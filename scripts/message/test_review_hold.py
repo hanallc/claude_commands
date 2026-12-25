@@ -847,6 +847,40 @@ class MessageKeyTests(unittest.TestCase):
         self.assertEqual(json.loads(change), {"one": records["one"]})
         self.assertEqual(self.read()["one"], records["one"])
 
+    def test_reads_share_the_base_until_a_join_replaces_it(self) -> None:
+        first = self.read()
+        self.assertIs(self.read().text, first.text)
+        first["two"] = {"last": {}}
+        with mock.patch.object(review_hold, "LARGE_KEY_FILE", 1):
+            review_hold.write_message_keys(self.root, first)
+        self.assertFalse(self.changes.exists())
+        fresh = self.read()
+        self.assertIsNot(fresh.text, first.text)
+        self.assertEqual(dict(fresh), {**self.initial, "two": {"last": {}}})
+
+    def test_reads_share_the_parsed_changes(self) -> None:
+        steps: tuple[tuple[str, bytes, dict[str, object]], ...] = (
+            ("first line", b'{"one":{"step":[1]}}\n', {"one": {"step": [1]}}),
+            ("added line", b'{"one":{"step":[1]}}\n{"two":{"step":[2]}}\n', {"one": {"step": [1]}, "two": {"step": [2]}}),
+            ("incomplete line", b'{"one":{"step":[1]}}\n{"two":{"step":[2]}}\n{"two":{"st',
+             {"one": {"step": [1]}, "two": {"step": [2]}}),
+            ("replaced line", b'{"one":{"step":[1]}}\n{"two":{"step":[2]}}\n{"two":{"step":[3]}}\n',
+             {"one": {"step": [1]}, "two": {"step": [3]}}),
+            ("longer new file", b'{"three":{"text":"' + b"y" * 256 + b'"}}\n', {"one": self.initial["one"], "three": {"text": "y" * 256}}),
+        )
+        earlier: list[tuple[review_hold.MessageKeyRecords, dict[str, object]]] = []
+        for name, content, values in steps:
+            with self.subTest(name):
+                _ = self.changes.write_bytes(content)
+                earlier.append((self.read(), values))
+                edited = self.read()
+                for key in values:
+                    cast(dict[str, object], edited[key])["edited"] = True
+                self.assertIs(self.read().changes, edited.changes)
+                self.assertEqual(dict(self.read()), {**self.initial, **values})
+        for records, values in earlier:
+            self.assertEqual(dict(records), {**self.initial, **values})
+
     def test_one_line_for_nested_changes_and_removals(self) -> None:
         records = self.read()
         last = cast(dict[str, dict[str, str]], records["one"])["last"]
@@ -931,12 +965,12 @@ class MessageKeyTests(unittest.TestCase):
         records = self.read()
         records["one"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
-        original = cast(Callable[[Path], tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
+        original = cast(Callable[..., tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
 
-        def replace_base(path: Path) -> tuple[dict[str, object], bytes]:
+        def replace_base(path: Path, *, share: bool = False) -> tuple[dict[str, object], bytes]:
             if path == self.changes and replacement.exists():
                 os.replace(replacement, self.base)
-            return original(path)
+            return original(path, share=share)
 
         replacement = self.root / "replacement"
         _ = replacement.write_bytes(b'{"replacement":{}}')
@@ -945,14 +979,14 @@ class MessageKeyTests(unittest.TestCase):
                              {"replacement": {}, "one": {"last": {}}})
 
     def test_reader_takes_the_lock_when_writers_change_every_read(self) -> None:
-        original = cast(Callable[[Path], tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
+        original = cast(Callable[..., tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
         writes: list[int] = []
 
-        def write_before(path: Path) -> tuple[dict[str, object], bytes]:
+        def write_before(path: Path, *, share: bool = False) -> tuple[dict[str, object], bytes]:
             with suppress(review_hold.MessageStateBusy), review_hold.lock_message_state(self.root, timeout=0):
                 writes.append(len(writes))
                 write_text_atomic(self.base, json.dumps({"write": {"count": len(writes)}}))
-            return original(path)
+            return original(path, share=share)
 
         for require_readable in (True, False):
             with self.subTest(require_readable=require_readable), mock.patch.object(review_hold, "_read_changes", write_before):
@@ -1007,11 +1041,11 @@ class MessageKeyTests(unittest.TestCase):
         self.assertEqual((self.root / review_hold.DAMAGED_KEYS).read_bytes(), b"broken\n")
 
     def test_reader_retries_an_incomplete_line_that_a_writer_replaces(self) -> None:
-        original = cast(Callable[[Path], tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
+        original = cast(Callable[..., tuple[dict[str, object], bytes]], getattr(review_hold, "_read_changes"))
         reads: list[int] = []
 
-        def replace_line(path: Path) -> tuple[dict[str, object], bytes]:
-            result = original(path)
+        def replace_line(path: Path, *, share: bool = False) -> tuple[dict[str, object], bytes]:
+            result = original(path, share=share)
             reads.append(len(reads))
             _ = self.changes.write_bytes(b'{"two":{}}\n')
             return result
@@ -1046,7 +1080,8 @@ class MessageKeyTests(unittest.TestCase):
             with original(directory, timeout=timeout):
                 yield
 
-        def change_base(_path: Path) -> tuple[dict[str, object], bytes]:
+        def change_base(_path: Path, *, share: bool = False) -> tuple[dict[str, object], bytes]:
+            self.assertFalse(share)
             if not locked:
                 write_text_atomic(folder / "keys.json", "{}")
             return {}, b""

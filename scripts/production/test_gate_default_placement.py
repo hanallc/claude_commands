@@ -46,6 +46,8 @@ from scripts.production.nightly_test_support import nightly_gate
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
+# A cleared environment keeps the settings folder of the checkout, so no test reads the live one.
+CHECKOUT_SETTINGS = {"CONF_DIR": str(REPOSITORY / "config")}
 
 
 DIRECT_GATE_ARGUMENTS = (
@@ -281,7 +283,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 source = Path(folder)
                 command = ["gate.py", "--tests-only"]
                 request = mock.Mock(spec=wire.PlacementRequest, local=wire.LocalAdmissionUnavailable("fixture"))
-                with (mock.patch.dict(os.environ, clear=True),
+                with (mock.patch.dict(os.environ, CHECKOUT_SETTINGS, clear=True),
                       mock.patch.object(first_step, "gate_targets", return_value=gate_names(("mac-linux",))),
                       mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(source)),
                       mock.patch.object(first_step, "_gate_request", return_value=request),
@@ -318,7 +320,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, GATE_PRELAUNCH_REFUSED_STATUS)
                 return subprocess.CompletedProcess(command, 0)
 
-            with (mock.patch.dict(os.environ, clear=True),
+            with (mock.patch.dict(os.environ, CHECKOUT_SETTINGS, clear=True),
                   mock.patch.object(first_step, "gate_targets", return_value=gate_names(("mac-linux", "natedev"))),
                   mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(source)),
                   mock.patch.object(first_step, "_gate_request", return_value=request),
@@ -356,7 +358,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             assignment = placed("aws")
             admitted = inherited_admission(assignment)
             targets = gate_names(("aws",))
-            with (mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY)}, clear=True),
+            with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PYTHONPATH": str(REPOSITORY)}, clear=True),
                   mock.patch.object(first_step, "gate_targets", return_value=targets),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--", *command]), 0)
@@ -409,7 +411,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     run.assert_called_once_with(Path.cwd(), [{module!r}], gate.SuiteMode.TARGETED)
                 """))
             targets = gate_names(("natedev",))
-            with (mock.patch.dict(os.environ, {"PYTHONPATH": str(REPOSITORY)}, clear=True),
+            with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PYTHONPATH": str(REPOSITORY)}, clear=True),
                   mock.patch.object(first_step, "gate_targets", return_value=targets),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(
                       inherited_admission(assignment))) as admit):
@@ -434,7 +436,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             grant = placed("natedev")
             admitted = inherited_admission(grant)
             targets = gate_names(("natedev",))
-            with (mock.patch.dict(os.environ, {}, clear=True),
+            with (mock.patch.dict(os.environ, CHECKOUT_SETTINGS, clear=True),
                   mock.patch.object(first_step, "gate_targets", return_value=targets),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit,
                   mock.patch.object(copies, "run_prepared_gate",
@@ -443,7 +445,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             self.assertEqual(result, 0)
             admit.assert_called_once_with(expanded, source, targets=targets, run_kind=placement.STANDARD_RUN)
             launch.assert_called_once_with(expanded, cwd=source, descriptors=(), environment={
-                "BUILDLOG_ITEM": "MISSING", "BUILDLOG_ITEM_SOURCE": "MISSING",
+                **CHECKOUT_SETTINGS, "BUILDLOG_ITEM": "MISSING", "BUILDLOG_ITEM_SOURCE": "MISSING",
                 "BUILDLOG_PREPARED_COPY": str(source),
                 "BUILDLOG_PLACEMENT_FILE": str(admitted.assignment_file),
                 "BUILDLOG_PLACEMENT_EPISODE": grant.assignment.episode,

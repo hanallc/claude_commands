@@ -3140,7 +3140,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         key = self.file_response(producer.id)
         members = staff.snapshot()
         identities = update_registration.QuestionStaff.for_record(members)
-        item = review_page.build_snapshot(self.root).records[key]
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(key, {row['key'] for row in snapshot.entries})
+        item = snapshot.records[key]
         self.assertIs(item.type, review_items.ReviewType.RESPONSE)
         self.assertIs(item.state, review_items.ReviewState.OPEN)
         self.assertIn('read', item.actions)
@@ -4218,7 +4220,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         producer = fixture_member('producer', name='fixture-producer', doc=staff.LiveDoc(local_machine(), doc))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
-        created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id))
+        with legacy_question_store():
+            created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id))
         with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
             self.assertTrue(review_submissions.answer(created.saved.key, 'The test passed.', created.saved.reply_token))
         snapshot = review_page.build_snapshot(self.root)
