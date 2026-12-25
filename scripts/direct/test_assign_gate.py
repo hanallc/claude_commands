@@ -83,6 +83,13 @@ class AssignmentFormsTests(AssignLauncherFixture):
                 self.assertIn(reason, result.stderr)
                 self.assertEqual(self.native.fixture.world.launches, [])
 
+    def test_old_astra_review_form_names_the_reviewer_command(self) -> None:
+        result = self.run_launcher(["bash", str(ASSIGN), "--role", "review", "--operation", "astra-review",
+                                    "--new-worker", "reviewer", "--prompt", str(self.prompt), "--session-dir", str(self.session_dir)])
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('~/.claude/scripts/direct/assign.sh --role reviewer --document "<document>" --focus "<focus>"', result.stderr)
+        self.assertEqual(self.native.fixture.world.launches, [])
+
     def test_removed_transport_routes_refuse(self) -> None:
         for route in ('--transport', '--legacy'):
             with self.subTest(route=route):

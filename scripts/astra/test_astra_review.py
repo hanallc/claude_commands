@@ -129,6 +129,16 @@ class BehaviorReviewRouteTests(StaffTestCase):
                     finish_phase="astra-review" if private_helper else "", finish_run=private_helper)),
                 worker.DispatchSubmission.SUBMITTED)
 
+    def test_run_as_a_program_names_the_reviewer_command(self) -> None:
+        scripts = Path(astra_review.__file__).resolve().parents[1]
+        for arguments in ((), (str(self.document), "focus"), ("--read", "review.md"), ("--retry", str(self.root)), ("--help",)):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([str(scripts / "lib/py"), str(scripts / "astra/astra_review.py"), *arguments],
+                                        text=True, capture_output=True, check=False)
+                self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                self.assertIn("/reviewer <document>", result.stderr)
+
     def test_fresh_review_holds_staff_open_lock(self) -> None:
         lock = Lock()
         self.environment["CODEX_THREAD_ID"] = fixture_member("producer", name="document-review-lock").current_session

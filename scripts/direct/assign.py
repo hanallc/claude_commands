@@ -209,7 +209,9 @@ def parse_arguments(arguments: list[str] | None = None) -> Arguments:
     if args.role in ("research", "propose"):
         parser.error(f"{args.role} is not available until Phase 6")
     if (args.target == "consultation-pane") != (args.operation == AssignmentOperation.ASTRA_REVIEW):
-        parser.error("--target consultation-pane and --operation astra-review are valid only together")
+        new_form = ('. To review a document, run `~/.claude/scripts/direct/assign.sh --role reviewer --document "<document>" --focus "<focus>"`.'
+                    if args.operation == AssignmentOperation.ASTRA_REVIEW else "")
+        parser.error(f"--target consultation-pane and --operation astra-review are valid only together{new_form}")
     if args.resume_pass or args.dispatch_id:
         try:
             args.resume_pass = str(uuid.UUID(args.resume_pass))

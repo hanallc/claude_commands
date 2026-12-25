@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -142,3 +143,9 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path, dispatch_lock
             return fresh_review(folder, evidence.prompt, cwd.resolve(), caller, documents + evidence.documents)
     write_text_atomic(log.parent / "prompt.md", prompt)
     return _managed_review(review, log, cwd, dispatch_lock)
+
+
+if __name__ == "__main__":
+    # A session that holds the old /astra_review text can still run this file.
+    print("astra_review: this program starts no review. Use /reviewer <document>.", file=sys.stderr)
+    raise SystemExit(2)
