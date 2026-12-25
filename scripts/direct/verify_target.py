@@ -16,7 +16,7 @@ try:
 except FileNotFoundError:
     pass
 
-from scripts.lib import build_folder_lock, build_folders, cargo_target_config, conf, folder_publication
+from scripts.lib import build_folder_lock, build_folders, cargo_target_config, conf, copy_record, folder_publication
 
 
 def prepare_folder(root: Path, path: Path) -> None:
@@ -51,6 +51,9 @@ def placement_root(path: Path, root: Path, fixture: Path | None) -> Path | None:
                 if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
                                      build_folders.MainOutput, build_folders.CiOutput)):
                     return root
+            # The path of an old clone directly in the build root has no form. Its task record is the proof.
+            if copy_record.in_build_clone(path):
+                return root
         return None
     if fixture is not None and fixture in path.parents:
         return fixture
