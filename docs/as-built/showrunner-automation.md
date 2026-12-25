@@ -1722,7 +1722,7 @@ After conversion, the unit row identifies the parent. A retry continues at the f
     `style_units.table` sums `FamilyCounts` across those families for each unit row.
     Findings built counts all built findings; Last 24 h counts findings first built in the last 24 hours.
     These columns and Findings left align right; text columns align left.
-    The recent count uses `built_at`, with `style_ledger.legacy_built_at_sql` for ledgers before schema 25 (`style-showrunner.md`).
+    The recent count uses `built_at`, which the Rust operation `unit_report` returns (`style-showrunner.md`).
     Findings left (`left_cell(approved, filed, split, now)`) counts filed findings with approved decisions.
     `FamilyCounts.filed` counts every filed finding in one family.
     Equal counts show `<approved>`; unequal counts show `<approved> approved of <filed> filed`.
@@ -1739,7 +1739,11 @@ After conversion, the unit row identifies the parent. A retry continues at the f
     The date is now plus `approved / r` days.
     Zero recent builds gives `no ETA: nothing built in 24 h`.
     Numbers use thousands commas; times and the date use the production zone.
-  - **Style reads and tests:** `unit_phases.main` passes each unit's staff worktree to `style_ledger.ledger_location`. A missing plan folder does not affect this lookup. A worktree that cannot be resolved supplies no ledger data for that row. It passes the explicit unit-to-database map to the renderer even when phase records are unavailable. One read-only SQLite connection serves each distinct database; missing databases or tables supply no data. No ledger lock or migration runs. The command overlaps independent reads. `display_cells.py` owns the shared step and escaping helpers used by both tables. `style_units.table` requires the keyword argument `ledger_paths` (unit id to database path); it never reads ledger paths from phase records. It also accepts `now`, `zone`, and `decision_folder` for fixed test inputs. Relative proposal paths use that folder; absolute paths stay absolute.
+    A ledger that cannot be read gives `unavailable` in Ticket and the three finding cells.
+    SQLite errors and reader errors stop the read of that ledger only. The other rows keep their data.
+    Step then shows the open step from the run records, or `unavailable`.
+    The total line is `All families: unavailable`. An anomaly line gives the cause of a failed ledger read.
+  - **Style reads and tests:** `unit_phases.main` passes each unit's staff worktree to `style_ledger.ledger_location`. A missing plan folder does not affect this lookup. A unit has no ledger path when its worktree is absent, is on another machine or cannot be resolved. Its row shows no ticket and zero counts, and the total line does not change. It passes the explicit unit-to-database map to the renderer even when phase records are unavailable. One read-only SQLite connection serves each distinct database; a missing database file gives an idle row with zero counts. No ledger lock or migration runs. The command overlaps independent reads. `display_cells.py` owns the shared step and escaping helpers used by both tables. `style_units.table` requires the keyword argument `ledger_paths` (unit id to database path); it never reads ledger paths from phase records. It also accepts `now`, `zone`, and `decision_folder` for fixed test inputs. Relative proposal paths use that folder; absolute paths stay absolute.
 
 - **Open proposals table (`proposals_table.py [--production <showrunner name>]`, `/showrunner:proposals`, user 2026-10-12).** The command prints a table of open proposals with the columns Proposed by, Proposal, Date, and State.
   It resolves the production document through staff and reads these three sources.
