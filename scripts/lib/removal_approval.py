@@ -57,7 +57,8 @@ KIND_WORDS = {
     RemovalKind.IDLE_WORKTREE_OUTPUT: "unused build output of open worktrees",
     RemovalKind.CARGO_BERTH_OUTPUT: "build output with test repositories of cargo-berth",
     RemovalKind.RETIRED_UNIT_BUILD: "build folders of retired units, with a hidden copy of commits that are not on main",
-    RemovalKind.FINISHED_WORKTREE: "finished worktrees",
+    RemovalKind.FINISHED_WORKTREE:
+        "finished worktrees: the checkout, the build folder, the local branch and the branch on origin",
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",
     RemovalKind.OLD_UNIT: "old build parts",
