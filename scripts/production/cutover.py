@@ -44,6 +44,10 @@ class MachineFacts:
     open_files: tuple[str, ...] = ()
 
 
+class PageNotReadyError(ConnectionError):
+    """The server gave a timeout or HTTP 503. A later read can pass."""
+
+
 class Programs(Protocol):
     def restart(self) -> None: ...
     def facts(self) -> Sequence[MachineFacts]: ...
@@ -54,36 +58,49 @@ def _start_deadline() -> float:
     return time.monotonic() + conf.read(manifest.CONFIG).number("server_start_seconds")
 
 
+def _wait_for_page(page: Callable[[str], bytes], path: str, deadline: float) -> str:
+    while True:
+        try:
+            return page(path).decode()
+        except PageNotReadyError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
 def check_pages(page: Callable[[str], bytes]) -> str:
     deadline = _start_deadline()
     while True:
-        body = page(page_frame.STUDIO_PAGE_PATH).decode()
+        body = _wait_for_page(page, page_frame.STUDIO_PAGE_PATH, deadline)
         match = re.search(r"<p data-list-source-failure[^>]*>([^<]*)", body)
         if not match or time.monotonic() >= deadline:
             break
         time.sleep(0.2)
-    _ = page(page_frame.STUDIO_PAGE_PATH + "?org-chart=1")
+    _ = _wait_for_page(page, page_frame.STUDIO_PAGE_PATH + "?org-chart=1", deadline)
     return html.unescape(match.group(1)).strip() if match else ""
 
 
 def _page(path: str) -> bytes:
-    return _read_page(go_check.server_address(), path)
+    return read_page(go_check.server_address(), path)
 
 
-def _read_page(address: tuple[str, int], path: str) -> bytes:
+def read_page(address: tuple[str, int], path: str) -> bytes:
     host, port = address
     connection = HTTPConnection(host, port, timeout=conf.read("review_links").whole("page_request_timeout_seconds"))
     try:
         connection.request("GET", path)
         response = connection.getresponse()
         body = response.read()
-        if response.status == 503:
-            raise ConnectionError(f"{host}{path} returned HTTP 503.")
-        if response.status != 200 or not body:
-            raise RuntimeError(f"{host}{path} returned HTTP {response.status} and {len(body)} bytes.")
-        return body
+    except OSError as error:
+        kind = PageNotReadyError if isinstance(error, TimeoutError) else ConnectionError
+        raise kind(f"Cannot read {host}{path}. {error}") from error
     finally:
         connection.close()
+    if response.status == 503:
+        raise PageNotReadyError(f"{host}{path} returned HTTP 503.")
+    if response.status != 200 or not body:
+        raise RuntimeError(f"{host}{path} returned HTTP {response.status} and {len(body)} bytes.")
+    return body
 
 
 def _command(*args: str) -> str:
@@ -119,7 +136,7 @@ def local_facts(machine: str) -> MachineFacts:
     while True:
         try:
             server = review_link.tailscale_ip(), port
-            data = list_records.json_fields(cast(object, json.loads(_read_page(server, "/console/loaded-revision"))))
+            data = list_records.json_fields(cast(object, json.loads(read_page(server, "/console/loaded-revision"))))
             break
         except (OSError, subprocess.SubprocessError):
             if time.monotonic() >= deadline:

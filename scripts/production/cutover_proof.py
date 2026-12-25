@@ -15,13 +15,11 @@ from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from http.client import HTTPConnection
 from itertools import zip_longest
 from os.path import commonprefix
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
-from urllib.parse import urlsplit
 
 from scripts.lib import conf, showrunner_state
 from scripts.lib.process_lineage import caller_processes
@@ -119,21 +117,7 @@ class IndependentServer(inside.PageServer):
             raise
 
     def page(self, path: str) -> bytes:
-        limit = conf.read("review_links").whole("page_request_timeout_seconds")
-        connection = HTTPConnection(urlsplit(self.address).netloc, timeout=limit)
-        try:
-            connection.request("GET", path)
-            response = connection.getresponse()
-            data = response.read()
-            if response.status == 503:
-                raise ConnectionError(f"HTTP 503 for {path}")
-            if response.status != 200 or not data:
-                raise RuntimeError(f"HTTP {response.status} for {path} with {len(data)} bytes")
-            return data
-        except OSError as error:
-            raise ConnectionError(f"Cannot read {path}. {error}") from error
-        finally:
-            connection.close()
+        return cutover.read_page((box.BOX_ADDRESS, conf.read("review_links").whole("server_port")), path)
 
 
 @dataclass
