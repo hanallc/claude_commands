@@ -2418,7 +2418,7 @@ On the Mac, the page shows the data of the Mac:
 
 - **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
   No Mac job reads account use. Only a command that you type can save a Mac reading.
-- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
+- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes readings to that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
 

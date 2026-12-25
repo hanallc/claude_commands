@@ -5080,7 +5080,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       stored_weekly_reset=reset, resets_at=accounts.StatusUnavailable(), fable_left_percent=45,
                       read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
-        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginProbeRefused("refused"))
+        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginRenewalFailed("refused"))
         with patch.object(accounts, "login_renewal_attempts", return_value={row.label: attempt}):
             markup = accounts_page.board(reading)
         first, second = [part.split("</tr>", 1)[0] for part in markup.split('data-account-row="claude1"')[1:]]

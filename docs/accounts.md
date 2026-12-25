@@ -456,7 +456,9 @@ Put `--probe` before the label: `accounts.py exec --probe claude3 -n check-idle`
 Its shutdown record has `probe: true` and `alerts: "none"`.
 Restart and move preserve the marker.
 A direct `send.py --to user` from that session sends no phone push.
-Login renewal reports the weekly credit refusal from its probe.
+The weekly credit check does not refuse a probe on a numbered account, because login renewal needs that start.
+Thus `accounts.py exec --probe claudeN` starts at 0%, also from `scripts/accounts/hello.sh`.
+It still refuses `exec --probe claude`, which uses the default home.
 
 `scripts/accounts/hello.sh <claudeN>` starts a throwaway probe session on that account, sends hello, prints the reply and exits. It needs no prompt; an allow rule covers it.
 
@@ -927,7 +929,11 @@ They normally wait an hour between quiet probes for a missing or expired login t
 A weekly reset after the last attempt permits one early probe.
 A stale login leaves the last weekly reset time in `usage.json`.
 The probe has a 120 s limit.
-After a successful probe, the same pass reads and saves usage.
+After a probe that ran, the same pass reads and saves usage, also when the probe ended with an error status.
+A probe at the weekly limit ends with an error status but renews the token.
+The renewal is a success if the usage read then finds a current token.
+A good reading, a held read and a read refused with status 429 each show this.
+The pass does not read usage when the probe reports an expired login or when the `claude` program is missing.
 On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
 The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
 Test roles and dry runs skip probes.
@@ -935,6 +941,7 @@ Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
 Status asks you to start a session when the login token is missing or expired and no probe result is available.
+It does not ask this while a successful renewal is newer than the last read attempt.
 A generic probe failure shows the probe time and leaves the login state unknown.
 The unknown login state is excluded from the fault count.
 Status and the Accounts page show `Run <label> login in a terminal.` for a past login end or an explicit probe expiry.
@@ -942,9 +949,11 @@ Status retires an earlier probe expiry when it sees a later login end that is st
 A queued move refreshes the target after its usage reset under the usual rules.
 If a missing or expired token already blocks the move, the notice shows a login step only when expiry is confirmed.
 The move check uses the login end from the live sign-in check as evidence and leaves the probe record unchanged.
-The launch check refuses a probe when credit use is off and no weekly usage is left.
-It records the attempt as `refused` and logs “login probe refused”.
-Status keeps the stored reading current unless the stored login end has passed.
+Each HTTP error of the Claude usage service adds one record to `~/.local/state/agent-notes/readings.jsonl`.
+The record holds the time, the account label, the HTTP status and the wait time from `Retry-After` in seconds.
+`retry_after_seconds` is `null` when the answer gave no usable wait time.
+The label is `unknown` when no account note has the login.
+No code uses the saved wait time.
 
 The Accounts page and launch check can use a newer weekly reading from the shared account note.
 They require an exact reset time in `weekly_usage_resets_at` to tell if the weekly window is still open.

@@ -2239,9 +2239,7 @@ def _login_probes(now: datetime, dry_run: bool, account_config: conf.ConfigRead)
         result = accounts.renew_login(named.label, account_config=account_config)
         accounts.save_login_renewal_attempt(named.label, accounts.LoginRenewalAttempt(now, result))
         lines.append(f"{named.label} login renewed" if isinstance(result, accounts.LoginRenewed)
-                     else f"{named.label} login renewal failed: {result.detail}"
-                     if isinstance(result, accounts.LoginRenewalFailed)
-                     else f"{named.label} login probe refused: {result.detail}")
+                     else f"{named.label} login renewal failed: {result.detail}")
     return lines
 
 

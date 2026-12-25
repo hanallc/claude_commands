@@ -75,6 +75,9 @@ A measurement at or below the limit clears the crossing and permits a new notice
 
 Natedev sends the Claude low quota and expiry pushes.
 The quota check uses saved weekly readings from `~/.local/state/agent-notes/readings.jsonl`.
+`agent_notes.save_usage_refusal` adds each HTTP error of the Claude usage service to the same log.
+A refusal record holds only `account`, `at`, `http_status` and `retry_after_seconds`, and the quota readers skip it.
+It uses the write lock and the 8-day limit of the log.
 The default log has a derived `readings.history-v1.json` cache with the decoded series.
 The reader reuses it only when the open log has the same file identity, size, and times.
 A missing or damaged cache causes a fresh log read.
@@ -160,8 +163,8 @@ It also holds the last observed end for each account and the key and dates of ea
 When an end moves later, it saves the observation time and the new end.
 The difference gives the login lifetime from the observation time.
 The probe attempt file `login_renewals.json` tracks attempts to recover expired or missing logins.
-Each attempt is `renewed`, `failed`, `refused` or `login_expired`.
-The launch check records `refused` when credit use is off and no weekly usage is left.
+Each attempt is `renewed`, `failed`, `login_expired` or `expiry_retired`.
+The reader skips a saved `refused` attempt, so the next pass can probe at once.
 A generic probe failure leaves the login state unknown.
 The page gives a login step when the stored login end has passed or a probe explicitly reports expiry.
 An explicit probe expiry applies to the login that the probe checked.
@@ -171,10 +174,8 @@ It keeps the retry time.
 The move check uses expiry evidence only for a move already blocked by a missing or expired token.
 It compares the login end from the live sign-in check with the usage store and uses the later date.
 It leaves the probe record unchanged.
-If the probe was refused and the stored login end has passed, the page still shows the login step.
-Before the weekly reset, a refused probe with no known login expiry keeps the reading current.
-Status omits the problem line and the `*` in this case.
-After the reset, the dot stays red and `read_ok` stays false until a new weekly reading arrives.
+If the probe failed and the stored login end has passed, the page still shows the login step.
+After the weekly reset, the dot stays red and `read_ok` stays false until a new weekly reading arrives.
 Status marks a failed read with `*`.
 Status and the Accounts page show the last read time and the reason in the reading's time zone.
 For an expired or missing Claude token, they show the next renewal time.
@@ -248,7 +249,9 @@ It refuses an unknown conflicting file rather than deleting private data.
 Launch preparation and preview refuse current weekly zero with credit use off.
 The Claude exec paths apply the same check to the launch home when Claude starts a session.
 Native staff restart and producer admission also check the launch home.
-The refusal shows the reset in the user zone, and login renewal reports the probe refusal.
+The refusal shows the reset in the user zone.
+The check does not refuse the login renewal probe of a numbered account.
+`prepare_claude_launch(checks_credit=False)` carries this choice from `exec_account`.
 Claude move checks use the saved Claude balance only when credit use is on.
 Fresh zero with an unknown reset blocks a move when credits cannot pay.
 An expired weekly or 5-hour reading at zero no longer blocks a move on that evidence.
@@ -966,6 +969,10 @@ The stop deadline adds `stop_grace_seconds` and `kill_grace_seconds` from `confi
 The [quota guide](../quota_alerts.md) owns phone episodes, forecasts, routing notices, and delivery retries.
 
 Login renewal uses named success and failure results.
+`renew_login` reads usage after each probe that ran, unless the probe reports an expired login or `claude` is missing.
+After an error status, the read outcomes `OK`, `HELD` and `RATE_LIMITED_429` make the renewal a success.
+`claude_live` gives these outcomes only after it checks that the token is present and not expired.
+Status treats a stored token failure as a held read while a successful renewal is newer than the stored read attempt.
 On natedev, the quota pass calls `agent_notes.renew_logins` before it checks Claude reminders.
 It reads the clock again to include usage that the probe saves during the pass.
 The refusal watcher renews logins before it takes the watch lock.
