@@ -1189,6 +1189,28 @@ try {
   const outageView = killCellProof?.includes('S3') ? execFileSync(process.env.PYTHON || 'python3', ['-c',
     'from scripts.review_links.browser_test_support import outage_view_script; print(outage_view_script())'],
     {cwd:repo, encoding:'utf8'}) : '';
+  // The contrast ratio of a text or an outline on its background, as a page function.
+  const contrastRatio = `(foreground, background, opacity = 1) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const pixel = canvas.getContext('2d', {willReadFrequently:true});
+    const luminance = () => {
+      const channels = Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3));
+      const linear = channels.map(value => {
+        const s = value / 255;
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    };
+    pixel.fillStyle = background;
+    pixel.fillRect(0, 0, 1, 1);
+    const second = luminance();
+    pixel.fillStyle = foreground;
+    pixel.globalAlpha = opacity;
+    pixel.fillRect(0, 0, 1, 1);
+    const first = luminance();
+    return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+  }`;
   const killMessage = (step, pid) => `nate killed your run "${step}" (pid ${pid}) from the Builds page at ${killTime}.`;
   const killWarning = name => `The run stops at once and its work is lost. This message goes to ${name}:`;
   const killWordsLabel = 'Your own words, added to the message (optional)';
@@ -1796,27 +1818,6 @@ try {
             machine:'natedev', used:1, reserved:9, counted:10, vcpus:32, started_at:remote.read_at,
             progress:{kind:'NoProgress'}};
           const card = `document.querySelector('.running-card')`;
-          const contrast = `(foreground, background, opacity = 1) => {
-            const canvas = document.createElement('canvas');
-            canvas.width = canvas.height = 1;
-            const pixel = canvas.getContext('2d', {willReadFrequently:true});
-            const luminance = () => {
-              const channels = Array.from(pixel.getImageData(0, 0, 1, 1).data.slice(0, 3));
-              const linear = channels.map(value => {
-                const s = value / 255;
-                return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-              });
-              return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-            };
-            pixel.fillStyle = background;
-            pixel.fillRect(0, 0, 1, 1);
-            const second = luminance();
-            pixel.fillStyle = foreground;
-            pixel.globalAlpha = opacity;
-            pixel.fillRect(0, 0, 1, 1);
-            const first = luminance();
-            return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
-          }`;
           const capHeight = `selector => {
             const style = getComputedStyle(document.querySelector(selector));
             const canvas = document.createElement('canvas').getContext('2d');
@@ -1845,7 +1846,7 @@ try {
             [...document.querySelectorAll(selector)].some(element => element.textContent.trim() === 'testing'))`);
           assert.deepEqual(testing, [true, true]);
           const metrics = await evaluate(`(() => {
-            const ratio = ${contrast};
+            const ratio = ${contrastRatio};
             const color = getComputedStyle(${card}).backgroundColor;
             const add = getComputedStyle(document.querySelector('.row-add'));
             const machine = getComputedStyle(document.querySelector('.walk-table .machine-icon.run'));
@@ -1874,7 +1875,7 @@ try {
             const tip = document.querySelector('#tip');
             const box = tip.getBoundingClientRect(), rows = runningRowBounds('row:' + ${JSON.stringify(gpu.key)});
             const machine = tip.querySelector('.machine[data-machine="hana-gpu"]:not(.machine-icon)');
-            const machineContrast = (${contrast})(getComputedStyle(machine).color, getComputedStyle(tip.firstElementChild).backgroundColor);
+            const machineContrast = (${contrastRatio})(getComputedStyle(machine).color, getComputedStyle(tip.firstElementChild).backgroundColor);
             return {title:tip.querySelector('dt.title')?.textContent, visible:tip.classList.contains('on'),
               clear:box.bottom <= rows.top || box.top >= rows.bottom || box.right <= rows.left || box.left >= rows.right,
               machineContrast};
@@ -2318,18 +2319,95 @@ try {
                 return;
               }
               if (row === 'R') {
-                // The browser stores the Kill, and the server refuses it. The next dialog shows the words again.
-                await evaluate(`${cell}.querySelector('.kill-run').click()`);
-                await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
+                // Each reload reads the stored words. R1 refuses the Kill; R2 gives no reply before a reload; R3 accepts the Kill.
+                const words = 'Use the next slot.';
+                const openWords = run => evaluate(`(() => {
+                  document.querySelector('td[data-kill-ref="${run}"] .kill-run').click();
+                  return document.querySelector('#kill-words').value;
+                })()`);
+                const cancel = () => evaluate(`document.querySelector('#kill-cancel').click()`);
+                const shownWords = async run => {
+                  const shown = await openWords(run);
+                  await cancel();
+                  return shown;
+                };
+                const reload = async () => {
+                  await navigate('memory_live.html');
+                  await read();
+                };
+                const type = text => evaluate(`(() => {
+                  const box = document.querySelector('#kill-words');
+                  box.value = '${text}';
+                  box.dispatchEvent(new Event('input', {bubbles:true}));
+                })()`);
+                await openWords(killRef);
+                await type(words);
+                if (column === '1') {
+                  // Each restore records the run of the box that gets the pictures.
+                  await evaluate(`(() => {
+                    window.pictureRuns = [];
+                    window.selectPastedPictures = () => () => ({restore:() => pictureRuns.push(killWordsRun)});
+                    window.stagePastedPictures = (id, selection) => { window.returnPictures = selection().restore; };
+                  })()`);
+                }
+                if (column === '2') {
+                  await cancel();
+                  await reload();
+                  assert.equal(await openWords(killRef), words, 'A reload keeps the words that are not sent.');
+                }
                 const started = new Promise(resolve => server.once('kill-post', resolve));
                 await evaluate(`document.querySelector('#kill-submit').click()`);
                 await started;
                 assert.equal(await evaluate(`document.querySelector('#kill-dialog').open`), false, name);
-                killPostReply(refusal);
-                await evaluate('window.killSubmit');
-                await evaluate(`${cell}.querySelector('.kill-run').click()`);
-                assert.deepEqual(await evaluate(`[document.querySelector('#kill-words').value,
-                  document.querySelector('#kill-words').readOnly]`), ['Use the next slot.', false], name);
+                if (column === '2') {
+                  const firstReply = killPostReply;
+                  const again = new Promise(resolve => server.once('kill-post', resolve));
+                  await reload();
+                  await again;
+                  firstReply(stoppingResult);
+                  assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a Kill with no reply.');
+                  await openWords(killRef);
+                  await type('Newer words.');
+                  await cancel();
+                  killPostReply(stoppingResult);
+                  await evaluate(`new Promise(resolve => {
+                    const look = () => sentKillWords.length ? setTimeout(look, 20) : resolve(true);
+                    look();
+                  })`);
+                  assert.equal(await shownWords(killRef), 'Newer words.', 'An accepted Kill keeps newer words.');
+                  await reload();
+                  assert.equal(await shownWords(killRef), 'Newer words.', 'A reload keeps the newer words.');
+                  return;
+                } else {
+                  killPostReply(column === '1' ? refusal : stoppingResult);
+                  await evaluate('window.killSubmit');
+                }
+                if (column === '1') {
+                  assert.equal(await openWords(killRef), words, name);
+                  assert.equal(await evaluate(`document.querySelector('#kill-words').readOnly`), false, name);
+                  await cancel();
+                  await shownWords(outsideRef);
+                  await evaluate('returnPictures()');
+                  assert.deepEqual(await evaluate('pictureRuns'), [], 'The box of another run gets no pictures.');
+                  await openWords(killRef);
+                  assert.deepEqual(await evaluate('[...new Set(pictureRuns)]'), [killRef], 'The next dialog of the run gets its pictures.');
+                  await cancel();
+                  // An upload that ends after Cancel gives an input event to the closed box.
+                  await type(words + ' With a picture.');
+                  assert.equal(await shownWords(killRef), words + ' With a picture.', 'The closed box keeps a late picture.');
+                  await openWords(killRef);
+                  await type(words);
+                  await cancel();
+                  await reload();
+                  assert.equal(await shownWords(killRef), words, 'A reload keeps the words of a refused Kill.');
+                  assert.equal(await shownWords(outsideRef), '', 'The dialog of another run shows no words.');
+                  assert.equal(await shownWords(killRef), words, 'The words stay with their run.');
+                  return;
+                }
+                // The page that sent the Kill shows no Kill button for the run now. A reload shows the button again.
+                await reload();
+                assert.equal(await shownWords(killRef), '', 'A reload shows no words of an accepted Kill.');
+                assert.equal(await evaluate(`sessionStorage.getItem('kill-words:' + location.pathname)`), null, name);
                 return;
               }
               if (row === 'S') {
@@ -2520,6 +2598,8 @@ try {
                 killPostReply = undefined;
                 killHoldSeconds = 0;
                 killUndone = false;
+                // The page stores its words when it closes. Each cell starts with none.
+                await evaluate('killWords.clear(); sentKillWords.length = 0;');
                 await navigate('memory_live.html');
                 try {
                   await checkCell(name);
@@ -2679,6 +2759,21 @@ try {
             assert.equal(confirmation.preview,killOffer.message);
             assert.equal(confirmation.warning,killWarning(killOffer.recipient_name));
             assert.equal(confirmation.wordsLabel,killWordsLabel);
+            const cancelRatios = await evaluate(`(() => {
+              const root = document.documentElement, cancel = getComputedStyle(document.querySelector('#kill-cancel'));
+              const ground = getComputedStyle(document.querySelector('#kill-dialog')).backgroundColor;
+              const ratio = () => (${contrastRatio})(cancel.color, ground, Number(cancel.opacity));
+              root.dataset.theme = 'contrast';
+              const on = ratio();
+              showKillWait({});
+              const off = ratio();
+              showKillWait(null);
+              delete root.dataset.theme;
+              return {on, off};
+            })()`);
+            for (const [state, ratio] of Object.entries(cancelRatios)) {
+              assert.ok(ratio >= 4.5, `The High contrast theme shows Cancel at ${ratio}:1 when it is ${state}.`);
+            }
             killResults = [{...killedResult,stop:'Run already ended',delivery:''}];
             assert.deepEqual(await evaluate(`(async () => {
               await refreshKill();
