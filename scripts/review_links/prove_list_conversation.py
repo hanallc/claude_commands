@@ -99,6 +99,7 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
         expected = chip.value
     elif read:
         # nate read the answer, so the row shows the state of the item or a saved Tell.
+        assert chip is not the_list.ListChip.ANSWERED, item.id
         expected = chip.value
     counts: dict[str, Counter[str]] = {facet.name: Counter() for facet in list_page.FILTER_FACETS}
     followup = the_list.has_open_followup(item)

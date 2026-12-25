@@ -1473,7 +1473,9 @@ class ListPageTests(ListPageFixture):
  check(log.hidden,'The Log stays folded.');
  check(replies.join('|')==='Keep the height.|Use the wide layout.','The detail shows both unread replies.');
  detail.querySelector('[value="read"]').click();
- await until(()=>document.querySelector('#filter-show-answered').dataset.filterCount==='0');
+ // The count changes at the press. The saved row has no unread reply.
+ await until(()=>document.querySelector('#filter-show-answered').dataset.filterCount==='0' &&
+  (!item.isConnected || item.dataset.replyChip!=='answered'));
 """)
         self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
@@ -1598,7 +1600,8 @@ class ListPageTests(ListPageFixture):
  const read=detail.querySelector('[value="read"]');
  check(read && !read.disabled,'Mark read is available.');
  read.click();
- await until(()=>answered.dataset.filterCount==='0');
+ // The count changes at the press. The saved row has no unread reply.
+ await until(()=>answered.dataset.filterCount==='0' && (!item.isConnected || item.dataset.replyChip!=='answered'));
  check(item.hidden || !item.isConnected,'The closed Question leaves Answered after Mark read.');
 """)
             saved = list_page.saved_action_state(MORTY.id, item.id, status=status, include_detail=True)
@@ -2442,8 +2445,7 @@ class ListPageTests(ListPageFixture):
   detail().querySelector('[value="read"]').click();
   if(DISMISS){
    await readHeld;
-   item().querySelector('.list-toggle').click();
-   check(!recordIsOpen(item()),'The user dismisses the card before the save response.');
+   check(!item().getClientRects().length,'The row and its card leave at the press, before the save response.');
    releaseRead();
   }
   await until(()=>item()?.dataset.state==='Closed');

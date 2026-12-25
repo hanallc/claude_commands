@@ -34,7 +34,7 @@ from scripts.message import review_hold, send as message_send, send_result, sess
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
-    change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
+    change_review, change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
     unrouted_alert,
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
@@ -3090,12 +3090,28 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_each_saved_action_reads_the_answer_that_the_page_showed(self) -> None:
         root = self.root / "reviews"
-        for action, fields in (("top", {}), ("add-tag", {"words": "menu"}), ("tell", {"words": "Use the short menu."})):
+        # A tag change reads only when the page sends the replies that it showed. A removal with an Undo sends none.
+        for action, fields, unread in (
+                ("top", {}, False), ("tell", {"words": "Use the short menu."}, False), ("read-shown", {}, False),
+                ("add-tag", {"words": "menu", "change_read": ""}, False), ("remove-tag", {"words": "speed"}, True)):
             with self.subTest(action), patch.object(change_page, "send_to_staff", return_value=None):
                 item = self.answered_item(f"Check {action}")
                 _ = list_page.save_action(root, urlencode(self.fields(item, action, **fields)),
                                           top_priority=list_page.TopPriority.SHOWN)
-                self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+                self.assertEqual(bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id))), unread)
+        for update in ("shown", "newer"):
+            with self.subTest("No", update=update):
+                item = self.answered_item(f"Check the {update} No")
+                ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run the gate.",
+                                       why="The layout fits.", config=False, requester=MORTY.id, source="morty")
+                fields, = (row.fields for row in list_page.go_rows(root) if f'value="{item.id}"' in row.fields)
+                go = {match[1]: html.unescape(match[2]) for match in
+                      re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', fields)}
+                if update == "newer":
+                    go["seen_update"] = "0" * 64
+                closed = list_page.save_go_no(root, urlencode({**go, "page": "/console/studio.html"}))
+                self.assertEqual(closed.ask.ask_id, ask.ask_id)
+                self.assertEqual(bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id))), update == "newer")
         for reply in ("shown", "newer"):
             with self.subTest("Go", reply=reply):
                 item = self.answered_item(f"Check the {reply} Go")
@@ -3113,6 +3129,34 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 unread = bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
                 self.assertEqual(unread, reply == "newer", "A Go reads only the reply that the page showed.")
 
+    def test_an_action_reads_an_answer_that_only_a_linked_change_has(self) -> None:
+        item, page, status = self.linked_change_records()
+        root = status.root
+        with patch.object(change_review, "_commit"), patch.object(change_page, "send_to_staff", return_value=None):
+            _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                   what="Check approval.", why="The change needs approval.", config=False,
+                                   requester=MORTY.id, source="morty")
+            for number, action in enumerate(("add-tag", "tell", "Go"), start=1):
+                with self.subTest(action):
+                    change_review.record_review_log(page.review_list, f"C{number}", "Answer: The window stays open.",
+                                                    page.production, OWNER.id, event_time=NOW + timedelta(minutes=number))
+                    signed = list_page.signed_tag_request(root, MORTY.id, item.id)
+                    self.assertTrue(signed["change_read"])
+                    current = list_records.load(MORTY.id, item.id)
+                    self.assertFalse(list_records.unread_answer_ids(current))
+                    if action == "Go":
+                        secret = change_browser.browser_manifest(change_page.console_folder(root))[0]
+                        form = list_page.approval_form(list_page.ListRecord(MORTY.id, current), ask, secret,
+                                                       change_read=signed["change_read"])
+                        go = {match[1]: html.unescape(match[2]) for match in
+                              re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                        _ = list_page.save_go(root, root, urlencode({**go, "page": "/console/studio.html"}), "192.0.2.2")
+                    else:
+                        _ = list_page.save_action(root, urlencode({**signed, "keeper": MORTY.id, "id": item.id, "action": action,
+                                                                   "words": "menu", "until": ""}))
+                    self.assertEqual(list_page.signed_tag_request(root, MORTY.id, item.id)["change_read"], "")
+
     def test_an_answer_line_after_the_close_counts_by_its_time(self) -> None:
         item = self.answered_item("Check the menu")
         self.assertTrue(list_records.unread_answer_ids(item))
@@ -3120,12 +3164,20 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         answer, before = item.log[last], item.log[:last]
         close = list_records.FieldChange("Closed", {})
         minute = timedelta(minutes=1)
-        for read, what, unread in (("close after the answer", close, False), ("read after the answer", list_records.MarkedRead(), False),
-                                   ("close before the answer", close, True), ("close at the answer time", close, True)):
+        read_line = list_records.MarkedRead()
+        change = (("change", "sdlc/C1"),)
+        for read, what, source, keys, unread in (
+                ("close after the answer", close, "nate", (), False), ("close before the answer", close, "nate", (), True),
+                ("close at the answer time", close, "nate", (), True), ("change close after the answer", close, "nate", change, True),
+                ("undone close after the answer", close, "nate", (), True),
+                ("read after the answer", read_line, list_records.PAGE_SOURCE, (), True),
+                ("change read after the answer", read_line, "nate", change, True),
+                ("picture answer after the answer", read_line, list_records.IMAGE_ANSWER_SOURCE, (), True)):
             with self.subTest(read):
                 moment = answer.time + (minute if "after" in read else -minute if "before" in read else timedelta())
-                state = list_records.ItemState.CLOSED if what is close else item.state
-                saved = replace(item, state=state, log=(*before, list_records.ItemChange(moment, what, "nate"), answer))
+                state = item.state if read.startswith("undone") else list_records.ItemState.CLOSED
+                line = list_records.ItemChange(moment, what, source, extra_keys=keys)
+                saved = replace(item, state=state, log=(*before, line, answer))
                 self.assertEqual(bool(list_records.unread_answer_ids(saved)), unread)
                 chip = list_page.item_reply(saved, parked=False, unread_reply=unread, open_question=False,
                                             open_ask=False, agent_question=False).chip

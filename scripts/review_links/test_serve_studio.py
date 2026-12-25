@@ -1658,6 +1658,7 @@ window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([me
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
 const listRequestSeconds=()=>1, startListSave=()=>{saving++;}, refreshAfterListSave=()=>{};
 let saving=0;
+const readAnswer=()=>({repeat(){},undo(){},end(){}});
 """ + list_page.TAG_SCRIPT + """
 const key='keeper/L1', replies={red:Promise.withResolvers(),blue:Promise.withResolvers(),read:Promise.withResolvers()};
 const reading=Promise.withResolvers();

@@ -1442,14 +1442,18 @@ def signed_item_request(entry: ListRecord, secret: str, *,
 class SignedTagRequest(TypedDict):
     request: str
     token: str
+    change_read: str
 
 
 def signed_tag_request(root: Path, keeper: staff.StaffId, identity: str) -> SignedTagRequest:
     item = list_records.load(keeper, identity)
     if item.state == list_records.ItemState.CLOSED:
         raise ValueError("the List item is closed")
-    request, token = signed_item_request(ListRecord(keeper, item), form_secret(root))
-    return {"request": request, "token": token}
+    changes = item_changes(ListRecord(keeper, item),
+                           review_page.read_linked_changes(root, set(item.reviews), staff.snapshot(), zone=user_zone()))
+    change_read = unread_item_replies(item, changes).read_data()
+    request, token = signed_item_request(ListRecord(keeper, item), form_secret(root), change_read=change_read)
+    return {"request": request, "token": token, "change_read": change_read}
 
 
 def signed_form_fields(entry: ListRecord, secret: str, *,
@@ -2322,13 +2326,25 @@ def given_go_html(item: list_records.ListItem, ask: list_records.Ask, names: sta
     return "" if replaced else unapplied_saves.lost_go_html(closed)
 
 
-def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note_id: str = "", note: str = "") -> str:
-    """Sign the same ask in the wide row and the item card."""
+def go_form_fields(entry: ListRecord, ask: list_records.Ask, secret: str,
+                   update: list_records.UnreadUpdate | list_records.NoUnreadUpdate, change_read: str = "") -> str:
+    """Give the hidden fields of a Go form: the signed ask and the unread replies that the page shows with it."""
     token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
-    update = the_list.unread_update(entry.item)
-    hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
-                     for name, value in (("keeper", entry.keeper), ("id", entry.item.id), ("ask", ask.ask_id), ("token", token),
-                                         *((("seen_update", update.fingerprint),) if isinstance(update, list_records.UnreadUpdate) else ())))
+    fields = {"keeper": entry.keeper, "id": entry.item.id, "ask": ask.ask_id, "token": token}
+    if isinstance(update, list_records.UnreadUpdate):
+        fields["seen_update"] = update.fingerprint
+    if change_read:
+        fields["change_read"] = change_read
+    return ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+                   for name, value in fields.items())
+
+
+def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note_id: str = "", note: str = "",
+                  change_read: str = "",
+                  update: list_records.UnreadUpdate | list_records.NoUnreadUpdate | None = None) -> str:
+    """Sign the same ask in the wide row and the item card. The item of a wide row has no log, so the row gives `update`."""
+    shown = the_list.unread_update(entry.item) if update is None else update
+    hidden = go_form_fields(entry, ask, secret, shown, change_read)
     description = f' aria-describedby="{note_id}"' if note_id else ' class="primary"'
     help_text = f'<small id="{note_id}">{note}</small>' if note_id else ''
     if isinstance(ask.details, list_records.ChoiceDetails):
@@ -2345,7 +2361,7 @@ def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note
 
 
 def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, secret: str,
-                       names: staff_names.StaffNames) -> str:
+                       names: staff_names.StaffNames, change_read: str = "") -> str:
     subject = question.subject
     heading = html.escape(f"question-{entry.key.replace('/', '-')}-{question.question_id}")
     asker = names.html(question.asker, owner_name(names.members, question.asker))
@@ -2370,7 +2386,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
     return (f'<section class="list-ask" aria-labelledby="{heading}"><h3 id="{heading}">Question to you</h3>'
             + f'<dl>{details}</dl><p>{note}</p>'
             + f'<form method="post" data-agent-reply="{question.question_id}" aria-labelledby="{heading}">'
-            + signed_form_fields(entry, secret, ask_signature=signature)
+            + signed_form_fields(entry, secret, ask_signature=signature, change_read=change_read)
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
             + '<input type="hidden" name="until" value="">'
             + f'<textarea class="list-composer" id="words-{heading}" name="words" rows="3" placeholder="Your words" '
@@ -2386,7 +2402,7 @@ def choice_recipients(item: list_records.ListItem, target: staff.StaffId) -> tup
     return tuple(dict.fromkeys(recipients))
 
 
-def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
+def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames, change_read: str = "") -> str:
     """Show open approvals, choices and the target of each Go.
 
     Open Go requests show in the Needs me list (go_rows), not in the row.
@@ -2410,10 +2426,11 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<dt>Who needs it</dt><dd>{names.html(member.id, member.name)}, {staff_role_html(member, names)}</dd>'
             + f'<dt>Why</dt><dd>{item_text_html(ask.why)}</dd></dl>'
             + approval_form(entry, ask, secret, note_id=box_id+"-note",
-                            note=ASK_NOTES[ask.kind].format(agent=agents))
+                            note=ASK_NOTES[ask.kind].format(agent=agents), change_read=change_read)
             + '</section>')
     if entry.item.agent_questions and new_model(entry.keeper):
-        boxes.extend(agent_question_box(entry, question, secret, names) for question in list_questions.open_questions(entry.item))
+        boxes.extend(agent_question_box(entry, question, secret, names, change_read)
+                     for question in list_questions.open_questions(entry.item))
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
@@ -2437,10 +2454,7 @@ def go_rows(root: Path, members: staff.StaffSnapshot | None = None, *,
     for row in items:
         entry = ListRecord(row.keeper, row.item)
         for ask in the_list.go_requests(entry.item, members):
-            token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
-            fields = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
-                             for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
-                                                 ("ask", ask.ask_id), ("token", token)))
+            fields = go_form_fields(entry, ask, secret, row.unread_update)
             rows.append(for_you_page.GoRow(go_request_row(entry, ask, requesters), fields))
     return tuple(rows)
 
@@ -3215,6 +3229,10 @@ class ShownReplyRead:
 def shown_reply_read(prefix: ListFormRequestPrefix, observed: str) -> ShownReplyRead:
     if not secrets.compare_digest(prefix.shown_replies, shown_replies_digest(observed)):
         raise question_record.AnswerRefused('Use Mark read on the List item.')
+    return parse_reply_read(observed)
+
+
+def parse_reply_read(observed: str) -> ShownReplyRead:
     if not observed:
         return ShownReplyRead(list_records.NoTimestamp.UNSET)
     cutoff, *fingerprints = observed.split(',')
@@ -3613,7 +3631,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             + ''.join(lines) + '</section>') if lines else ''
     count = log.markup.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
-    reply = item_reply(item, parked=parked, unread_reply=False,
+    reply = item_reply(item, parked=parked, unread_reply=bool(replies),
                        open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
                        open_ask=bool(the_list.needs_me_asks(item, names.members)),
                        agent_question=the_list.question_needs_nate(item))
@@ -4135,7 +4153,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                              definition=definition, approval_buttons=approval_buttons, approval_status=approval_status)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
-        ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
+        ask_boxes(entry, secret, names, change_read), latest_answer=latest_answer, schedule=schedule,
         linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links, names) + panel, links=links,
         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
@@ -4488,9 +4506,13 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if search_text.request:
         attributes["request-words"] = search_text.request
     if item.state is not list_records.ItemState.CLOSED:
-        title_request = form_nonce.take()
+        change_read = replies.read_data()
+        title_request = ListFormRequestPrefix(form_nonce.take(), the_list.published_unread_update(facts),
+                                              shown_replies=shown_replies_digest(change_read)).format()
         attributes["title-request"] = title_request
         attributes["title-token"] = signed_token(secret, entry.keeper, item.id, title_request)
+        if change_read:
+            attributes["change-read"] = change_read
     if change_unread is not None:
         attributes["unread-change"] = "true"
         attributes["change-answer-time"] = str(change_unread.timestamp())
@@ -4595,7 +4617,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     extra = ""
     if needs_me or attributes["unpark-needs-me"] == "true":
         start, waits, wait_asks = needs_me_items.render(entry.keeper, item, names, today,
-            approval=partial(approval_form, entry, secret=secret), owner_name=partial(owner_name, names.members),
+            approval=partial(approval_form, entry, secret=secret, change_read=replies.read_data(),
+                             update=the_list.published_unread_update(facts)), owner_name=partial(owner_name, names.members),
             text=item_text_html)
         attributes["wait-start"] = start
         attributes["wait-asks"] = json.dumps(wait_asks)
@@ -4703,6 +4726,10 @@ class NotFixedReceiptState(StrEnum):
 class NotFixedReceipt(TypedDict):
     request: str
     state: NotFixedReceiptState
+
+
+# The page sends this action when an action outside the item form read the shown replies.
+SHOWN_READ_ACTION = "read-shown"
 
 
 class ListTagAction(StrEnum):
@@ -4995,7 +5022,7 @@ def _shown_item(keeper: staff.StaffId, identity: str,
         item = list_records.load(keeper, identity)
     except (OSError, ValueError, list_records.ListError):
         return None
-    return item if isinstance(update, list_records.UnreadUpdate) and the_list.unread_update(item) == update else None
+    return item if the_list.unread_update(item) == update else None
 
 
 def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, shown: list_records.ListItem | None,
@@ -5007,6 +5034,8 @@ def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, sh
             # Also read the answers of the linked Changes that the page showed.
             with change_review.linked_answer_read_lock(root):
                 prepare_item_reply_read(root, keeper, shown_read, shown).save_changes()
+        elif not isinstance(shown.unread_at, datetime):
+            return None
         return the_list.mark_read_after_action(keeper, identity, shown)
     except (OSError, ValueError, list_records.ListError):
         return None
@@ -5701,18 +5730,20 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
         if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
-    # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
-    shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
+    # Each page action marks what nate saw as read. Mark read reads with its own checks.
+    # A title edit does not read. A tag removal reads when its Undo time ends, so it comes without `change_read`.
+    reads = action != "read" and ("change_read" in fields or not (edits_tags or edits_title))
+    shown = _shown_item(keeper, identity, prefix.seen_update) if reads else None
     shown_read = (shown_reply_read(prefix, fields["change_read"][0]) if "change_read" in fields
                   else ShownReplyRead(list_records.NoTimestamp.UNSET))
     delivery: ListActionSubmission
     if action == "approve-plan":
         model = list_settings.read_model(list_records.folder(keeper))
-        if shown is not None and model is list_settings.Model.OLD:
-            shown = None
         status = status or change_page.DeliveryStatus(root)
         delivery = _approve_plan(keeper, identity, fields["revision"][0],
                                  cast(plan_approval.ApprovalButton, words), request, status, model)
+    elif action == SHOWN_READ_ACTION:
+        delivery = change_page.NoMessageDelivery()
     elif action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
@@ -6385,7 +6416,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
 def _signed_go(root: Path, body: str, *, token_checked: bool = False) -> tuple[staff.StaffId, str, str, str, str, str]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "ask", "token", "page"}
-    if not required <= fields.keys() <= required | {"words", "delivery-mode", "delivery", "answer", "seen_update"} or any(len(values) != 1 for values in fields.values()):
+    if not required <= fields.keys() <= required | {"words", "delivery-mode", "delivery", "answer", "seen_update", "change_read"} or any(len(values) != 1 for values in fields.values()):
         raise question_record.AnswerRefused("use the Go button on this page")
     keeper = staff.StaffId(fields["keeper"][0])
     identity, ask_id = fields["id"][0], fields["ask"][0]
@@ -6397,8 +6428,17 @@ def _signed_go(root: Path, body: str, *, token_checked: bool = False) -> tuple[s
         raise question_record.AnswerRefused("use the Go button on this page")
     if "answer" in fields and not fields["answer"][0].strip():
         raise question_record.AnswerRefused("Select an answer to this question.")
+    _ = _shown_with_go(body)
     words = new_item_dialog.optional_feedback(fields.get("words", [""])[0])
     return keeper, identity, ask_id, fields["page"][0], words, fields.get("answer", [""])[0]
+
+
+def _shown_with_go(body: str) -> tuple[list_records.UnreadUpdate | list_records.NoUnreadUpdate, ShownReplyRead]:
+    """Read the unread update and the linked replies that the page showed with a Go."""
+    fields = parse_qs(body)
+    seen = fields.get("seen_update")
+    return (list_records.UnreadUpdate(seen[0]) if seen else list_records.NoUnreadUpdate.ABSENT,
+            parse_reply_read(fields.get("change_read", [""])[0]))
 
 
 def check_go(root: Path, body: str) -> None:
@@ -6433,8 +6473,10 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
             ) -> tuple[str, SavedActionState | None]:
     """Close the ask. Reuse the delivery ID when nate repeats an answer."""
     keeper, identity, ask_id, page, words, answer = _signed_go(root, body, token_checked=token_checked)
+    seen, shown_read = _shown_with_go(body)
     with go_ledger.locked(ledger):
         item = list_records.load(keeper, identity)
+        shown = item if isinstance(shown_read.cutoff, datetime) and the_list.unread_update(item) == seen else None
         saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
         if saved and isinstance(saved.details, list_records.ChoiceDetails):
             if saved.withdrawn:
@@ -6473,9 +6515,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
                                      names={row.id: row.name for row in map(members.by_id, recipients) if row is not None},
                                      copy_fallback=copy_fallback, go_id=go_id)
             try:
-                seen = parse_qs(body).get("seen_update")
-                item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer,
-                                        seen=list_records.UnreadUpdate(seen[0]) if seen else list_records.NoUnreadUpdate.ABSENT).item
+                item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer, seen=seen).item
             except the_list.SavedReadFailed as error:
                 raise GoSavedUnsent(str(error)) from error
             except BaseException as error:
@@ -6484,6 +6524,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
                 raise
     if not previous:
         unapplied_saves.clear(ledger, keeper, identity, ask_id)
+        item = _mark_read_after_action(root, keeper, identity, shown, shown_read) or item
     try:
         state = action_state(keeper, item, review_records=review_records, include_detail=True,
                              top_priority=TopPriority.SHOWN)
@@ -6514,7 +6555,7 @@ def save_go_no(root: Path, body: str, *, replay: bool = False, token_checked: bo
     if not any(ask.ask_id == ask_id and ask.kind is list_records.AskKind.GO
                for ask in the_list.answerable_asks(item, staff.snapshot())):
         raise the_list.ActionChanged("This request is no longer open.")
-    closed = the_list.close_go_no(keeper, identity, ask_id, source="nate")
+    closed = the_list.close_go_no(keeper, identity, ask_id, source="nate", seen=_shown_with_go(body)[0])
     unapplied_saves.clear(root, keeper, identity, ask_id)
     return GoNo(keeper, item, closed)
 
@@ -8928,11 +8969,14 @@ document.addEventListener('click',event=>{
  });
 },true);
 function listTagEditor(item){return item?.querySelector('.list-row [data-tag-editor]');}
-function tagRequest(key,keeper,id){
+/** Give a signed request with the replies that the item shows now. */
+function tagRequest(key,keeper,id,item){
  const row=rowIn(content,key);
- const form=recordDetails(row)?.querySelector('[data-feedback-form]');
- if(form) return {request:form.elements.request.value,token:form.elements.token.value};
- if(row?.dataset.titleRequest) return {request:row.dataset.titleRequest,token:row.dataset.titleToken};
+ const form=[item,row].map(shown=>recordDetails(shown)?.querySelector('[data-feedback-form]')).find(Boolean);
+ if(form) return form.signedRequest ??
+  {request:form.elements.request.value,token:form.elements.token.value,change_read:form.elements.change_read?.value ?? ''};
+ if(row?.dataset.titleRequest)
+  return {request:row.dataset.titleRequest,token:row.dataset.titleToken,change_read:row.dataset.changeRead ?? ''};
  if(!tagRequests.has(key)){
   const query=new URLSearchParams({'tag-fields':id,keeper});
   tagRequests.set(key,fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()})
@@ -9085,7 +9129,7 @@ function placeListNotices(){
   if(notice.parentNode!==place) place.append(notice);
  }
 }
-function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
+function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure,ended}){
  const duration=Number(content.dataset.tagUndoSeconds)*1000;
  if(!duration) return;
  const notice=document.createElement('div'),label=document.createElement('span'),button=document.createElement('button');
@@ -9099,7 +9143,7 @@ function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
  placeListNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
  const remove=()=>{undoItems.delete(notice);notice.remove();};
- void fade.finished.then(remove,remove);
+ void fade.finished.then(()=>{remove();ended?.();},remove);
  button.addEventListener('click',async()=>{
   if(button.disabled || fade.playState==='finished') return;
   button.disabled=true;fade.pause();
@@ -9115,8 +9159,35 @@ function freshListRequest(prefix){
  const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
  return prefix.replace(/\.[a-f0-9]{32}$/,'')+'.'+nonce;
 }
+/** Read the replies on the server that the page showed at the press of a change outside the item form. */
+async function saveAnswerRead(key,fields,answer){
+ // Without an unread update in the request, the item had no reply to read.
+ const unread=signed=>/^[a-f0-9]{96}/.test(signed.request) || signed.change_read;
+ if(!(fields instanceof Promise) && !unread(fields)){answer.end(true);return;}
+ startListSave();
+ let saved=false;
+ try{
+  const signed=await fields;
+  if(unread(signed)){
+   const [keeper,id]=key.split('/');
+   const {response,result}=await postListAction(new URLSearchParams({action:'read-shown',words:'',until:'',keeper,id,
+    request:freshListRequest(signed.request),token:signed.token,change_read:signed.change_read}),{buttonName:'Mark read'});
+   if(!response.ok || result.applied===false) throw new Error(result.reason || 'HTTP '+response.status);
+  }
+  saved=true;
+ }catch(error){
+  const row=rowIn(content,key);
+  if(row) tableView.showActionResult(row,undefined,'Item '+row.dataset.number,
+   {kind:'failure',message:'The answer is still unread. '+error.message});
+ }finally{
+  answer.end(saved);
+  saving--;
+  refreshAfterListSave(true);
+ }
+}
 function queueTagSave(key,action,tag,{undo=false,query=''}={}){
- const edit={action,words:tag,query};
+ // A removal with an Undo reads the answer when the Undo time ends. The Undo itself reads nothing.
+ const edit={action,words:tag,query,reads:!undo && !(action==='remove-tag' && Number(content.dataset.tagUndoSeconds)>0)};
  const draft=tagDrafts.get(key);
  const queue=tagSaves.get(key) ?? {edits:[]};
  tagSaves.set(key,queue);
@@ -9124,9 +9195,11 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  queue.latest=edit;
  tagErrors.delete(key);
  startListSave();
+ const row=rowIn(content,key),hadFocus=Boolean(row?.contains(document.activeElement));
  syncTagEditors(key);
- const answer=readAnswer(key);
- return saveListTag(key,edit,draft,undo).then(saved=>{answer.end(saved);return saved;}).finally(()=>{
+ const answer=undo ? null : readAnswer(key);
+ if(hadFocus && row.hidden && listOwnsFocus()) focusAfterQuestion(row);
+ return saveListTag(key,edit,draft,undo,answer).finally(()=>{
   queue.edits.splice(queue.edits.indexOf(edit),1);
   if(!queue.edits.length) tagSaves.delete(key);
   syncTagEditors(key);
@@ -9147,21 +9220,25 @@ async function readTagResult(response,receipt=false){
   throw new Error('The response has no saved tags.');
  return result;
 }
-async function saveListTag(key,edit,draft,undo){
+async function saveListTag(key,edit,draft,undo,answer){
  const [keeper,id]=key.split('/');
- const {action,words,query}=edit;
+ const {action,words,query,reads}=edit;
  const fields=tagRequest(key,keeper,id);
  let request='',result,saved=false,message;
+ // The read after a removal belongs to the replies at the press.
+ const endRead=done=>{if(done && !reads) void saveAnswerRead(key,fields,answer);else answer.end(done);};
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
   request=freshListRequest(signed.request);
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
+  if(reads) body.set('change_read',signed.change_read);
   result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
    slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
-  if(result.applied===false) return false;
+  if(result.applied===false){answer?.end(false);return false;}
   if(result.held){
    if(tagSaves.get(key).latest===edit) tagErrors.set(key,result.held);
+   if(answer) endRead(true);
    return true;
   }
   saved=true;
@@ -9192,11 +9269,16 @@ async function saveListTag(key,edit,draft,undo){
   for(const row of tagRows(key)) updateListTags(row,tags);
   tableView.apply();
  });
- if(action==='remove-tag'){
-  for(const tag of result?.removed_tags ?? []) offerListUndo({key,text:'Removed "'+tag+'".',
-   ariaLabel:'Undo removal of '+tag,restore:()=>queueTagSave(key,'add-tag',tag,{undo:true}),
-   failure:'Could not restore "'+tag+'".'});
- }
+ const removed=action==='remove-tag' ? result?.removed_tags ?? [] : [];
+ for(const tag of removed) offerListUndo({key,text:'Removed "'+tag+'".',ariaLabel:'Undo removal of '+tag,
+  restore:async()=>{
+   answer.undo();
+   const restored=await queueTagSave(key,'add-tag',tag,{undo:true});
+   if(!restored) answer.repeat();
+   return restored;
+  },
+  failure:'Could not restore "'+tag+'".',ended:()=>{if(!reads) endRead(true);}});
+ if(answer && (reads || !removed.length)) endRead(saved);
  return saved || Boolean(undo && tags?.includes(words));
 }
 """
@@ -10777,14 +10859,21 @@ function bindLinkedChange(card,view){
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const action=data.get('outcome');
+  const itemKey=item.dataset.key;
+  const shownReplies=tagRequest(itemKey,...itemKey.split('/'),item);
+  if(shownReplies instanceof Promise) void shownReplies.catch(()=>{});
   const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
   const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
-  const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){undoAll();return showAll;}});
+  const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
+   answer.undo();undoAll();
+   return ()=>{answer.repeat();showAll();};
+  }});
   bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
   const focus=control===document.activeElement ? control : null;
   const unchanged=[...card.querySelectorAll('.change-verdicts [aria-pressed=true]')].some(button=>changeVerdictAction(button)===action);
-  let refresh=false,saved=false;
+  let refresh=false,saved=false,kept=false;
   startListSave();
+  const answer=readAnswer(itemKey);
   showNotice('');
   const refused=async reason=>{
    refresh=true;
@@ -10808,6 +10897,7 @@ function bindLinkedChange(card,view){
    },
    kept:()=>{
     refresh=true;
+    kept=true;
     // A fresh card shows the saved verdict and accepts a new one.
     pendingChangeVerdicts.delete(key);undoAll();
     return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
@@ -10818,6 +10908,8 @@ function bindLinkedChange(card,view){
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
    foundSaved:()=>endUnconfirmedSave('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]'),
    finished:()=>{
+    if(saved || kept) void saveAnswerRead(itemKey,shownReplies,answer);
+    else answer.end(false);
     saving--;
     pendingChangeVerdicts.delete(key);
     if(!saved) undoAll();
@@ -11249,6 +11341,8 @@ function bindStudioQuestion(item,card,form,view){
   // The item closes at the press. Its row shows the result of the save.
   if(asks) view.closeCard(key);
   const submission=tableView.startAction(resultItem,{questionKey});
+  const shownReplies=tagRequest(key,...key.split('/'),item);
+  if(shownReplies instanceof Promise) void shownReplies.catch(()=>{});
   const answer=readAnswer(key);
   let saved=false;
   showNotice('');
@@ -11300,7 +11394,8 @@ function bindStudioQuestion(item,card,form,view){
     await refuse(reason);
    },
    finished:()=>{
-    answer.end(saved);
+    if(saved) void saveAnswerRead(key,shownReplies,answer);
+    else answer.end(false);
     hold.restore();
     // An answered question stays off the page until the next refresh brings its saved state.
     if(!saved) preview?.restore();
@@ -11588,9 +11683,9 @@ const tableView=createRecordTable({content:()=>content,
   }
   owner.focusValuePicker();
  },
- // A pressed action sends the words with it, so its row can leave.
+ // In Answered, words keep a row only while its answer is unread. Its draft stays saved.
  keepVisible:row=>row.dataset.undoPending!=='true' && row.dataset.sendHeld===undefined &&
-  !(closedRowsSelection?.active.show==='answered' && answerIsRead(row.dataset.key)) && rowHasWords(row),
+  (closedRowsSelection?.active.show!=='answered' || listRowChip(row.dataset)==='answered') && rowHasWords(row),
  closeHiddenItem:changingFilters=>!rowHasWords(tableView.openItem) && (changingFilters || !saving),
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
@@ -12112,9 +12207,14 @@ function bindAgentReply(form,item,view){
   const answer=button.dataset.answer ?? button.value;
   const repeat=prior?.answer===answer && prior.words===field.value && prior.request;
   const request=repeat ? prior.request : freshListRequest(data.get('request'));
-  if(repeat) data.set('token',prior.token);
+  if(repeat){
+   data.set('token',prior.token);
+   // The signed request of the first send names its replies.
+   if(prior.changeRead) data.set('change_read',prior.changeRead);
+   else data.delete('change_read');
+  }
   data.set('request',request);
-  const pending={words:field.value,answer,request,token:data.get('token'),sending:true};
+  const pending={words:field.value,answer,request,token:data.get('token'),changeRead:data.get('change_read'),sending:true};
   agentDrafts.set(key,pending);
   showDraft();
   const requestState=view.startItemRequest(item.dataset.key);
@@ -12396,6 +12496,7 @@ function bindFeedbackForm(form,view=tableView){
    changeRead:form.elements.change_read?.value,
    tellLabel:tell?.textContent,askReceiver:sendReceiver(ask),
    showAskName:form.hasAttribute('data-studio-question')};
+  form.signedRequest={request:signed.request,token:signed.token,change_read:signed.changeRead ?? ''};
   // An item can open again from the same page text, so each new send has its own number, also the first one.
   const newRequest=()=>({...signed,request:freshListRequest(signed.request)});
   let fresh=newRequest();
@@ -12430,6 +12531,7 @@ function bindFeedbackForm(form,view=tableView){
   async function saveTopDuringSend(){
    const request=newRequest(),data=new URLSearchParams(new FormData(form));
    data.set('action','top');data.set('words','');data.set('until','');data.delete('change_read');
+   if(signed.changeRead) data.set('change_read',signed.changeRead);
    data.set('request',request.request);data.set('token',request.token);
    startListSave();
    const answer=readAnswer(key);
@@ -12717,6 +12819,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!planReleased){
      planReleased=true;
+     answer.end(true);
      saving--;
      pageRefresh.changed();
      refreshAfterListSave(true);

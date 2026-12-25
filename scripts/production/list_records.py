@@ -1196,7 +1196,7 @@ class ListItem:
         if isinstance(self.native_question, NativeQuestionItem) and next(_unread_question_replies(self), None) is not None:
             return
         # A Closed item can have an unread answer after its last close.
-        late = _late_answers(self.log)
+        late = _late_answers(self)
         for index in range(len(self.log) - 1, -1, -1):
             entry = self.log[index]
             if index in late:
@@ -3765,23 +3765,24 @@ def _kept_question_changes(log: tuple[ItemChange, ...], start: int, end: int) ->
             yield log[index]
 
 
-def _late_answers(log: tuple[ItemChange, ...]) -> frozenset[int]:
-    """Find the log indexes of answers that a line above already read.
+def _late_answers(item: ListItem) -> frozenset[int]:
+    """Find the log indexes of answers from before the close of a Closed item.
 
-    The answer line comes after the read or the close in the log, but the answer time is before it.
+    The answer line comes after the close in the log, but the answer time is before it.
     At equal times the log order decides, so the answer is not late.
+    A read of the item or of a linked change does not count, because nate did not see the answer then.
+    An item that is open again shows such an answer as unread.
     """
+    if item.state is not ItemState.CLOSED:
+        return frozenset()
     late: set[int] = set()
-    latest_read: Timestamp = NoTimestamp.UNSET
-    for index, change in enumerate(log):
+    closed: Timestamp = NoTimestamp.UNSET
+    for index, change in enumerate(item.log):
         content = change.what
-        if (isinstance(content, MarkedRead) or content == "Marked read"
-                or isinstance(content, FieldChange) and content.action == "Closed"):
-            through = read_through(change)
-            if not isinstance(latest_read, datetime) or through > latest_read:
-                latest_read = through
-        elif (isinstance(content, (QuestionAnswered, ReturnedAnswer)) and isinstance(latest_read, datetime)
-              and change.time < latest_read):
+        if isinstance(content, FieldChange) and content.action == "Closed" and not is_change_history(change):
+            closed = change.time if not isinstance(closed, datetime) else max(closed, change.time)
+        elif (isinstance(content, (QuestionAnswered, ReturnedAnswer)) and isinstance(closed, datetime)
+              and change.time < closed):
             late.add(index)
     return frozenset(late)
 
@@ -3794,7 +3795,7 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
     if not isinstance(item.unread_since, datetime):
         return
     question = is_question_type(item)
-    late = _late_answers(item.log)
+    late = _late_answers(item)
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
@@ -3820,7 +3821,7 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
 
 
 def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
-    late = _late_answers(item.log)
+    late = _late_answers(item)
     log = (item.log[index] for index in range(len(item.log) - 1, -1, -1) if index not in late)
     return _question_reply_changes(log, item.legacy_read_replies, _nate_answer_times(item))
 

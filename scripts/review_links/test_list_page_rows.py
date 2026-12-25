@@ -16,7 +16,8 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from scripts.production import (
-    list_design, list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff, the_list, unrouted_alert,
+    list_design, list_destination, list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff,
+    the_list, unrouted_alert,
 )
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf
@@ -483,6 +484,107 @@ class ListPageTests(ListPageFixture):
         self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_first_list_after_a_saved_action_keeps_an_answered_row_out(self) -> None:
+        """The server read ends with the save, so the new list agrees with the press (List 6338)."""
+        linked = self.add("Check the window", list_records.ItemState.DELIVERED)
+        tagged = self.answered_item("Check the tag")
+        asked = self.answered_item("Choose the width")
+        _ = the_list.add_ask(MORTY.id, asked.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                             what="Check approval.", why="The change needs approval.", config=False,
+                             requester=MORTY.id, source="morty")
+        _ = the_list.mark_read(MORTY.id, linked.id, source="nate")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        helpers = f"const linked={linked.number},tagged={tagged.number},asked={asked.number};" + r"""
+ const shown=number=>Boolean(row(number)?.getClientRects().length);
+ const leaves=async(number,press,label)=>{
+  check(shown(number),label+' starts in Answered.');
+  press();
+  check(!shown(number),label+' takes the row out at the press.');
+  // Only the new list changes the reply of the row.
+  await ready(()=>row(number).dataset.replyChip!=='answered','the list after '+label,null);
+  check(!shown(number),label+' keeps the row out in the new list.');
+ };
+"""
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              self.studio_linked_changes_fixture(linked) as (_, page, status, _deliveries)):
+            for number, step in enumerate((r"""
+ await openRow(row(linked));
+ await leaves(linked,()=>{
+  const form=recordDetails(row(linked)).querySelector('[data-feedback-form]');
+  form.elements.words.value='Use the short menu.';
+  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  form.querySelector('[value="tell"]').click();
+ },'Tell with only a linked reply');
+""", r"""
+ await openRow(row(linked));
+ await ready(()=>change(2),'the linked change',null);
+ await leaves(linked,()=>thumb(2,'works').click(),'Works on a linked Change');
+ await openRow(row(tagged));
+ const words=recordDetails(row(tagged)).querySelector('[data-feedback-form]').elements.words;
+ words.value='A draft for later.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ await leaves(tagged,()=>{
+  const input=row(tagged).querySelector('[data-open-tag-editor] input');
+  input.focus();
+  input.value='menu';
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ },'Add tag with a draft');
+ check(document.activeElement!==document.body,'The keyboard focus moves to a row that shows.');
+ await openRow(row(asked));
+ await leaves(asked,()=>row(asked).querySelector('[data-go-form] button').click(),'An answer to an ask');
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+ await openRow(row(tagged));
+ check(recordDetails(row(tagged)).querySelector('[data-feedback-form]').elements.words.value==='A draft for later.',
+  'The draft stays saved.');
+"""), start=1):
+                change_review.record_review_log(page.review_list, f"C{number}", "Answer: The window stays open.",
+                                                page.production, OWNER.id, event_time=NOW + timedelta(minutes=number))
+                self.check_studio_linked_changes(helpers + r"""
+ await refreshList();
+ if(answerChip().getAttribute('aria-pressed')!=='true') answerChip().click();
+ await ready(()=>row(linked).dataset.replyChip==='answered' && shown(linked),'the unread linked reply',null);
+""" + step)
+            self.assertEqual(list_page.signed_tag_request(status.root, MORTY.id, linked.id)["change_read"], "")
+        for item in (tagged, asked):
+            self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_tag_removal_reads_the_answer_when_its_undo_time_ends(self) -> None:
+        item = self.answered_item("Check the tag")
+        _ = the_list.update(MORTY.id, item.id, {"tags": (list_records.Tag("speed"),)}, source="morty")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        start = f"const item=()=>row({item.number});" + r"""
+ const shown=()=>Boolean(item().getClientRects().length),notice=()=>document.querySelector('.list-tag-notice');
+ const removeTag=async()=>{
+  await openRow(item());
+  check(shown(),'The row starts in Answered.');
+  item().querySelector('[data-open-tag-editor] [data-value-pill="speed"] button').click();
+  check(!shown(),'The removal takes the row out at the press.');
+  await until(notice);
+  check(!shown(),'The row stays out during the Undo time.');
+ };
+"""
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            for end, unread, steps in (("Undo", True, r"""
+ notice().querySelector('button').click();
+ await until(shown);
+ await until(()=>!notice() && JSON.parse(item().dataset.tags).includes('speed'));
+ check(shown() && item().dataset.replyChip==='answered','Undo brings the row back unread.');
+"""), ("time", False, r"""
+ notice().getAnimations()[0].finish();
+ await until(()=>item().dataset.replyChip!=='answered');
+ check(!shown(),'The new list keeps the row out.');
+""")):
+                with self.subTest(end=end):
+                    self.studio_review_check(start + "await removeTag();")
+                    self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+                    self.studio_review_check(start + steps)
+                    saved = list_records.load(MORTY.id, item.id)
+                    self.assertEqual((bool(list_records.unread_answer_ids(saved)), bool(saved.tags)), (unread, unread))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_list_from_before_the_press_does_not_bring_an_answered_row_back(self) -> None:
         item = self.answered_item("Check the menu")
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
@@ -564,6 +666,34 @@ class ListPageTests(ListPageFixture):
   check(document.body.textContent.includes('Disk full.') && words.value==='Use the wide layout.',action+' shows the reason and keeps the words.');
  }
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
+        item = self.studio_team_question()
+        reply = list_exchange.Exchange(
+            list_exchange.Source.SCOPED_REPLY, "submission/question/width", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use 800 pixels.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(reply.source_key) as source:
+            _ = the_list.file_exchanges(source, (reply,), reply.question,
+                                        linked=list_destination.ListDestination(MORTY.id, item.number),
+                                        owner=OWNER.id, members=staff.snapshot())
+        self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(r"""
+ const item=row(1),button=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
+ check(item.dataset.unreadAnswer==='true','The item has an unread answer.');
+ await openRow(item);
+ await until(button);
+ const words=button().form.elements.feedback;
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ button().click();
+ await until(()=>row(1)?.dataset.unreadAnswer!=='true');
+""")
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_words_for_a_needs_me_item_leave_the_list_at_the_press(self) -> None:

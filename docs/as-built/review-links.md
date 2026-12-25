@@ -2801,8 +2801,9 @@ The question and reply chips use the saved exchanges, asks, and answers (List 22
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
 A read answer does not keep an item in Answered. The item then shows under its state (List 6338).
-A read or a close reads each answer with an earlier time, also when the log gets the answer line later.
+A Closed item has each answer from before its close as read, also when the log gets the answer line later.
 At equal times the log order decides. A later answer is unread.
+Mark read, a read of a linked Change and a picture answer do not read an answer line that the log gets later.
 The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its sort value unchanged.
 A search for New answer finds each row that shows it, also beside a reply pill.
@@ -3949,8 +3950,12 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
-- In Answered, each form action, tag change, Go and question card takes its row out at the press (List 6338).
-  The save reads the answers that the page showed. A later answer stays unread.
+- In Answered, these actions take the row out at the press: each form action, tag change, Go, question card
+  and verdict on a linked Change (List 6338).
+  The save reads the answers that the page showed, also those of linked Changes. A later answer stays unread.
+  The Go box in Needs me shows no linked Changes, so its Go and No read only the answers of the item.
+  A tag removal reads the answers when its Undo time ends. Undo brings the row back unread.
+  Words in the row do not keep it in Answered. The draft stays saved.
   Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
   A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
