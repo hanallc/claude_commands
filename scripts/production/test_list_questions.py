@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stderr
 from dataclasses import replace
+from datetime import timedelta
 from itertools import product
 from multiprocessing.synchronize import Barrier
 from typing import override
@@ -36,6 +37,121 @@ def compete(identity: str, choice: r.FoundWorkAnswer) -> str:
     except r.ListError as error:
         return str(error)
     return "saved"
+
+
+class NativeQuestionTests(unittest.TestCase):
+    def test_open_question_to_nate_is_working(self) -> None:
+        from scripts.lint.memory_test_support import write_config_fixture
+        from scripts.production import update_registration
+        from scripts.review_links import answer_sources, test_answer_sources as sources
+
+        fixture = sources.AnswerSourceTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        _ = write_config_fixture(fixture.root / "config/the_list.conf", "late_working_time=09:00\n")
+        for name in ("send", "postmaster", "codex_daemon"):
+            _ = write_config_fixture(fixture.root / "config" / f"{name}.conf")
+        keeper = sources.KEEPER.id
+        members = sources.MEMBERS
+        model = list_settings.Model.NEW
+        record = fixture.cut_native_question("Choose the runner")
+        answer_sources.file_saved_question(record, members)
+        legacy, = the_list.records(keeper)
+        list_settings.write_model(r.folder(keeper), model)
+        preview = the_list.project_question_migration(legacy, model=model)
+        the_list.migrate_question_item(keeper, legacy.id, legacy.native_question)
+        migrated = r.load(keeper, legacy.id)
+        self.assertEqual((preview.state, preview.marks), (migrated.state, migrated.marks))
+        self.assertIs(migrated.state, r.ItemState.WORKING)
+        answered = fixture.cut_native_question("Choose the runner", answered=True)
+        answer_sources.file_saved_question(answered, members)
+        self.assertNotIn(r.ItemMark.NEEDS_ME, r.load(keeper, legacy.id).marks)
+
+        notices: list[str] = []
+
+        def save_notice(recipient: staff.StaffRow, text: str, *, once_key: str, accept_deferred: bool = False) -> None:
+            if accept_deferred:
+                self.assertEqual(once_key, f"list-late:{due.date()}:{recipient.id}")
+            notices.append(text)
+
+        for day, closer in enumerate((sources.ASKER, sources.KEEPER)):
+            with self.subTest(closer=closer.name):
+                record = fixture.cut_native_question(closer.name)
+                answer_sources.file_saved_question(record, members)
+                key = update_registration.staff_question_source_key(record)
+                item, = (row for row in the_list.records(keeper)
+                         if row.native_question == r.NativeQuestionItem(r.QuestionItemKind.TO_NATE, key))
+                self.assertEqual((item.state, item.marks), (r.ItemState.WORKING, {r.ItemMark.NEEDS_ME}))
+                self.assertIs(r.shown_step(item), r.NoStep.ABSENT)
+                self.assertEqual(the_list.late_reason(item, START), "")
+                with self.assertRaisesRegex(r.ListError, "You cannot set a question's state directly"):
+                    _ = the_list.start_item(keeper, item.id, {}, source=closer.name)
+                if closer is sources.KEEPER:
+                    self.assertEqual(item.producer, closer.id)
+                due = sources.START.replace(hour=23) + timedelta(days=day)
+                notices.clear()
+                with patch.object(the_list, "_send_assignment_notice", save_notice):
+                    the_list.remind_late_producers(r.item_store(keeper), members, due)
+                    messages = "\n".join(notices)
+                    self.assertIn(f"{legacy.id} {legacy.title}", messages)
+                    self.assertNotIn(f"{item.id} {item.title}", messages)
+                    closed = the_list.close(keeper, item.id, "The runner is ready.", source=closer.name,
+                                            assigned_to=the_list.ListCloseCaller(closer, True))
+                self.assertIs(closed.state, r.ItemState.CLOSED)
+                withdrawal = update_registration.list_question_withdrawal(update_registration.read_question_record(record.path))
+                assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
+                self.assertIs(withdrawal.list_state, update_registration.WithdrawalListState.NEW)
+                opened = the_list.reopen(keeper, item.id, source=closer.name)
+                self.assertIs(opened.state, r.ItemState.WORKING)
+                self.assertTrue(the_list.question_can_ask_followup(opened, frozenset()))
+
+        def file(*exchanges: list_exchange.Exchange) -> r.ListItem:
+            with the_list.lock_exchange_source(exchanges[0].source_key) as source:
+                destination = the_list.file_exchanges(source, exchanges, "Choose the runner",
+                    linked=the_list.NextNumber.AVAILABLE, owner=sources.ASKER.id, members=members)
+            return r.load(keeper, f"L{destination.number}")
+
+        key = f"question/{sources.OWNER.id}/refusal.md"
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Use this runner?", sources.START, sources.ASKER.id,
+            list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.CLOSED)
+        self.assertIs(file(prompt).state, r.ItemState.CLOSED)
+        retry = replace(prompt, exchange_id="refusal:2", answer=list_exchange.QuestionWithoutAnswer.OPEN)
+        reopened = file(prompt, retry)
+        self.assertEqual((reopened.state, reopened.marks), (r.ItemState.WORKING, {r.ItemMark.NEEDS_ME}))
+        ask = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "How long?", sources.SECOND_ASK, list_exchange.Nate.USER,
+            sources.ASKER.id, list_exchange.QuestionWithoutAnswer.OPEN)
+        self.assertTrue(the_list.has_open_followup(file(prompt, retry, ask)))
+        reply = replace(ask, answer=list_exchange.ExchangeAnswer("Two minutes.", sources.SECOND_REPLY,
+                                                                list_exchange.AnswerRead.UNREAD))
+        returned = file(prompt, retry, reply)
+        self.assertIs(returned.state, r.ItemState.ANSWERED)
+        self.assertNotIn(r.ItemMark.NEEDS_ME, returned.marks)
+        read = the_list.mark_read(keeper, returned.id, source=r.PAGE_SOURCE)
+        self.assertIs(read.state, r.ItemState.WORKING)
+
+        private = r.UnallocatedQuestions(sources.OWNER.id)
+        pending = update_registration.QuestionRecord(private.path("L1"), sources.OWNER.id, sources.ASKER.id,
+            {"text": "Select a runner", "question": "Which runner?", "since": sources.FILED,
+             "asked_by": sources.ASKER.id, "review_id": "Q1"}, "open")
+        answer_sources.create_question(pending, members)
+        original = r.load_question_item(pending.path)
+        self.assertIs(original.state, r.ItemState.WORKING)
+        the_list.allocate_saved_question(pending, members)
+        # Restore the private copy as if the link write stopped after the public save.
+        conversation = original.conversation
+        assert conversation is not None
+        notice = list_exchange.Message("read", list_exchange.Nate.USER, "Read", sources.SECOND_REPLY,
+            reply_to=conversation.first, action=list_exchange.ConversationAction.MARK_READ)
+        with private.locked():
+            the_list.save_item(private, replace(original, conversation=conversation.append(notice)))
+        _ = update_registration.question_link(pending).write_text(f"{pending.owner}/{pending.path.name}\n")
+        the_list.allocate_saved_question(pending, members)
+        merged, = (row for row in the_list.records(keeper) if row.native_question == original.native_question)
+        assert merged.conversation is not None
+        self.assertEqual(merged.conversation.messages[-1], notice)
+        self.assertEqual((merged.state, merged.marks), (r.ItemState.WORKING, {r.ItemMark.NEEDS_ME}))
 
 
 class QuestionTests(unittest.TestCase):
@@ -332,3 +448,32 @@ done_when_length: "0"
             else:
                 with self.assertRaises(r.ListError):
                     _ = the_list.turn_into(row.keeper, item.id, r.ItemType.PLAN, "plan")
+
+    def test_turn_into_reads_the_answer_of_an_old_closed_question(self) -> None:
+        """List 6340: an old question has a filed answer but no native question record."""
+        for source, key in ((list_exchange.Source.SCOPED_REPLY, "submission/question/old"),
+                            (list_exchange.Source.PICTURE, "image/old")):
+            with self.subTest(source=source):
+                exchange = list_exchange.FiledExchange.from_exchange(list_exchange.Exchange(source, key, "followup:1",
+                    list_exchange.Direction.ANSWER_TO_NATE, "When does the button change?", START,
+                    list_exchange.Nate.USER, RUNNER.id,
+                    list_exchange.ExchangeAnswer("It changes today.", START, list_exchange.AnswerRead.READ)))
+                old = replace(self.fixture.add(), item_type=r.ItemType.QUESTION, state=r.ItemState.CLOSED, closed=START,
+                              closing_words="Same request as item 156.", filed_exchanges=(exchange,))
+                with self.store.locked():
+                    the_list.save_item(self.store, old)
+                saved = r.load(KEEPER, old.id)
+                self.assertIs(saved.native_question, r.NoQuestionItem.ORDINARY)
+                self.assertIsNone(saved.conversation)
+                self.assertEqual(the_list.turn_targets(saved), (r.ItemType.BUG, r.ItemType.ENHANCEMENT,
+                    r.ItemType.INVESTIGATION, r.ItemType.PROPOSAL, r.ItemType.TASK, r.ItemType.PLAN))
+                waiting = replace(exchange, answer=list_exchange.QuestionWithoutAnswer.OPEN)
+                self.assertEqual(the_list.turn_targets(replace(saved, filed_exchanges=(waiting,))), ())
+                request = uuid4().hex
+                task = the_list.turn_into(KEEPER, old.id, r.ItemType.TASK, request,
+                                          assignment=the_list.TaskAssignment(BOB.id, request))
+                self.assertEqual((task.number, task.item_type, task.state, task.owner),
+                                 (old.number, r.ItemType.TASK, r.ItemState.WORKING, BOB.id))
+                notice = the_list.feedback_requests(task)[request]
+                self.assertIn("Nate's words:\nWhen does the button change?", notice.words)
+                self.assertIn(f"{RUNNER.name}'s words:\nIt changes today.", notice.words)

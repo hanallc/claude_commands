@@ -661,7 +661,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
                                      run_kind=run_kind).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     # A placement with no source key always ends in the gate's source check refusal, so refuse before placement.
-    tree_key = read_source_key(source)
+    tree_key = treekey.read_source_key(source)
     if isinstance(tree_key, treekey.KeyUnread):
         raise FirstStepRefused(f'The source tree key cannot be read: {tree_key.reason}')
     source_key = execution_identity.SourceKeyKnown(tree_key)
@@ -686,23 +686,9 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         local=queue_place.local_context(local))
 
 
-def read_source_key(source: Path) -> str | treekey.KeyUnread:
-    """The key of the checkout, or the two reasons when a second read fails too.
-
-    A failed read says nothing about the files: git can pass its time limit while the disk is busy.
-    """
-    first = treekey.read_tree_key(str(source))
-    if not isinstance(first, treekey.KeyUnread):
-        return first
-    second = treekey.read_tree_key(str(source))
-    if not isinstance(second, treekey.KeyUnread):
-        return second
-    return treekey.KeyUnread(f'first read: {first.reason}; second read: {second.reason}')
-
-
 def source_refusal(assignment: placement.PlacementAssignment, source: Path) -> str | None:
     """Why the current checkout cannot use the assignment, or None when its key is the assignment source key."""
-    key = read_source_key(source)
+    key = treekey.read_source_key(source)
     if isinstance(key, treekey.KeyUnread):
         return f'The source tree key cannot be read: {key.reason}'
     placed = assignment.source_key
@@ -799,6 +785,24 @@ def admitted_run(command: Sequence[str], source: Path, *,
         selection = gate_targets(command, source)
         if not selection.names and local_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
             selection = replace(selection, names=(local_gate_name(),))
+    if (gate and not no_handoff and selection and selection.names and local_only_flag(tuple(command)) is None
+            and is_claude_gate_source(source)):
+        from scripts.build_targets.gate_targets import gate_scalers, scaler_gate_exclusion
+
+        registry = conf.read("build_targets")
+        for target in gate_scalers(registry):
+            if target.name not in selection.names:
+                continue
+            from scripts.aws_target import style_tools
+
+            try:
+                style_tools.prepare_gate(source)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                reason = "Cannot prepare cargo-style: " + " ".join(str(error).splitlines())
+                if not scaler_gate_exclusion(registry, target):
+                    raise FirstStepRefused(reason, 1) from error
+                print(reason, file=sys.stderr, flush=True)
+            break
     start = records.process_start_time(os.getpid())
     if start is None:
         raise FirstStepRefused('the command has no live process identity')
@@ -827,7 +831,9 @@ def admitted_run(command: Sequence[str], source: Path, *,
             grant: wire.Admitted | wire.LocalPlacementGranted | wire.Assignment | GatePlacement
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
-                request = replace(request, identity=replace(request.identity, replaces=replaces))
+                if replaces:
+                    ids = (*request.identity.replaces, *replaces)
+                    request = replace(request, identity=replace(request.identity, replaces=ids))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
                 _select_early(command, source, assignment_file)

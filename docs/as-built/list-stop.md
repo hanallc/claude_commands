@@ -24,7 +24,7 @@ An operation opens the locks read only, so a read-only sandbox also waits in a s
 Another refusal of the state folder, such as no permission, runs the function without admission.
 The List tools put it on `main`. Long programs, such as the merge, the land queue and shutdown, put it on each List writer
 that they call: the change review writers, `file_blocking`, the proposal writers and the List ownership moves.
-The New item command does not hold admission while it sends to the page server. It follows a held send to its result.
+The New item command does not hold admission while it sends to the page server. In a stop, it follows a held send to its result.
 During the drain or a stop, `fire-scheduled` sends nothing and exits with status 0.
 The next scheduled check handles due notices.
 
@@ -82,7 +82,7 @@ A restore first checks the backup. Then it changes only the paths that are diffe
 After the restore, recovery prints `Temporary file: <full path>` for each remaining temporary file of a selected target.
 The targets include named files and the stop record. A notice does not stop recovery.
 The next normal write of the target removes the temporary file after its writer exits.
-The next stop removes the backup of a released stop.
+The next stop keeps the backup of a released stop, and prints its path and size. A person removes it later by hand.
 
 ## Page reads during a stop
 
@@ -107,9 +107,11 @@ If the server starts during a stop, it leaves the reply proofs for the next star
 
 ## The proof
 
+Use `--new-base` only for the last sealed proof before a live stop.
+
 This command runs the stop on the full data of a sealed copy. It ends the tool in each state, recovers, and gives the times.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py run -- \
+~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py run --new-base -- \
     ~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/proof.py
 ```

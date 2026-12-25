@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import StringIO
 import json
 from pathlib import Path
@@ -14,13 +15,14 @@ from scripts.aws_target import config as aws_config
 from scripts.aws_target import gpu_size_trial, hana_placement_adapter as adapter, ledger, test_hana_placement
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.gate_pin import Pinned, gate_pin
+from scripts.aws_target.hana_placement import HanaStepRefused
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records, execution_identity, placement
 from scripts.build_queue.placement_test_support import PlacementFixture, coordinator_holder, placement_request
 from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import treekey
 from scripts.copies import copies
-from scripts.lib import process_start
+from scripts.lib import conf, process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
 
@@ -34,6 +36,63 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         with fixture.gpu_settings.open('a') as config:
             _ = config.write(f'# whole: 1..\nhana_gpu_runs_per_region={runs_per_region}\n')
         return fixture
+
+    def test_cpu_caps_ignore_removed_types_and_reject_listed_gpus(self) -> None:
+        fixture = self.fixture()
+        path = fixture.root / 'caps.conf'
+        for size in ('c7a.4xlarge', 'g6.2xlarge'):
+            with self.subTest(size=size):
+                _ = path.write_text('machines=m7a.4xlarge cpu 16\ntest_machines=g6.2xlarge gpu 8 off\n'
+                                    + 'hana_cpu_spot_max_usd_per_hour={"m7a.4xlarge":0.25,"' + size + '":0.3}\n')
+                if size == 'g6.2xlarge':
+                    with self.assertRaisesRegex(ValueError, 'Unsupported Hana standard'):
+                        _ = adapter.hana_cpu_spot_caps(conf.read(path))
+                else:
+                    self.assertEqual(adapter.hana_cpu_spot_caps(conf.read(path)), {'m7a.4xlarge': Decimal('0.25')})
+
+    def test_type_caps_limit_each_lane_and_an_empty_map_permits_no_type(self) -> None:
+        fixture = self.fixture()
+        _ = write_config_fixture(fixture.root / 'build_targets.conf',
+                                 'cap.hana-gpu.hana=0.50\ncap.hana-gpu.hana.gpu_tests=0.50\n')
+        path = fixture.root / 'caps.conf'
+        lists = ('machines=m7a.4xlarge cpu 16, c7a.4xlarge cpu 16 off\n'
+                 + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n')
+        lane = Decimal('0.50')
+        cpu, gpu = 'hana_cpu_spot_max_usd_per_hour', 'hana_gpu_spot_max_usd_per_hour'
+        all_gpu = {'g4dn.2xlarge': lane, 'g6.2xlarge': lane}
+        for label, gpu_tests, setting, expected, outside in (
+            ('lower type cap', False, cpu + '={"m7a.4xlarge":0.25}', {'m7a.4xlarge': Decimal('0.25')}, {'c7a.4xlarge'}),
+            ('equal caps', True, gpu + '={"g4dn.2xlarge":0.50,"g6.2xlarge":0.50}', all_gpu, set[str]()),
+            ('type outside the map', True, gpu + '={"g6.2xlarge":0.25}', {'g6.2xlarge': Decimal('0.25')}, {'g4dn.2xlarge'}),
+            ('no CPU type left', False, cpu + '={"c7a.2xlarge":0.25}', {}, {'m7a.4xlarge', 'c7a.4xlarge'}),
+            ('no GPU type left', True, gpu + '={"g5.2xlarge":0.25}', {}, {'g4dn.2xlarge', 'g6.2xlarge'}),
+            ('absent CPU map', False, '', {'m7a.4xlarge': lane}, set[str]()),
+            ('absent GPU map', True, '', all_gpu, set[str]()),
+        ):
+            with self.subTest(label):
+                _ = path.write_text(f'{lists}{setting}\n')
+                settings = conf.read(path)
+                self.assertEqual(adapter.hana_spot_prices(settings, gpu_tests=gpu_tests), expected)
+                self.assertEqual(adapter.hana_lane_caps(settings, gpu_tests=gpu_tests), adapter.HanaLaneCaps(lane, expected))
+                self.assertEqual(adapter.hana_types_outside_map(settings), outside)
+                if not expected:
+                    # The deployment grants each listed type, so only the empty map can refuse this step.
+                    state = target_config.ssh_target_state_directory('aws')
+                    state.mkdir(parents=True, exist_ok=True)
+                    _ = (state / 'gate-deployment.json').write_text(json.dumps({
+                        'instance_types': ['m7a.4xlarge', 'c7a.4xlarge'],
+                        'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge'],
+                    }))
+                    self.assertEqual(adapter.gpu_setup(HanaGpuNextestTransport(path, 'hana-gpu'), standard_spot=not gpu_tests),
+                                     HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
+
+    def test_a_gpu_destination_is_never_a_guest_destination(self) -> None:
+        gpu = placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', 'https://github.com/team/hana'), slot=1)
+        guest = replace(gpu, target='fixture-guest', scope=claim_state.RepositoryScope('claude'))
+        for number in (0, 1):
+            with self.subTest(number=number):
+                self.assertFalse(placement.is_saved_gate_guest_destination(replace(gpu, slot=number)))
+                self.assertTrue(placement.is_gate_guest_destination(replace(guest, slot=number)))
 
     def test_queue_keeps_the_spot_reason_until_the_claim_is_released(self) -> None:
         fixture = self.fixture()

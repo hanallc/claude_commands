@@ -1977,7 +1977,7 @@ class UnitRenameTests(UnitRenameFixture):
         renamed = staff.by_id(row.id)
         assert renamed is not None
         self.assertEqual(renamed.worktree, staff.PresentWorktree("natedev", destination))
-        self.assertEqual(list(source.parent.iterdir()), [])
+        self.assertFalse(os.path.lexists(source.parent))
         self.assertEqual((copy.path / "target/artifact").read_text(), "numbered copy")
         self.assertTrue(copy_lock.is_file())
         self.assertTrue((output / "1.lease.json").is_file())
@@ -2015,6 +2015,19 @@ class UnitRenameTests(UnitRenameFixture):
             self.assert_ok(rerun)
             self.assertEqual(rerun.stdout.strip(), "unchanged")
             self.assertEqual(final_files(self.root), before)
+        renamed = staff.by_id(own.id)
+        assert renamed is not None
+        self.assertEqual(renamed.name, "gamma")
+        self.assertEqual(staff.by_id(foreign.id), foreign)
+
+    def test_bare_unit_rename_selects_the_unit_of_a_codex_showrunner(self) -> None:
+        parent = next(row for row in staff.find(kind="showrunner") if row.name == "demo")
+        own = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        foreign_parent = fixture_member("showrunner", name="foreign")
+        foreign = fixture_member("unit", name="alpha", parent=foreign_parent.id)
+        self.env.update({"CODEX_THREAD_ID": parent.current_session, "CLAUDE_CODE_SESSION_ID": ""})
+        with RenameDisplays(own).installed():
+            self.assert_ok(self.invoke(["rename", "alpha", "gamma"]))
         renamed = staff.by_id(own.id)
         assert renamed is not None
         self.assertEqual(renamed.name, "gamma")

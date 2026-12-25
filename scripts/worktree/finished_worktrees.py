@@ -1,7 +1,7 @@
 """Make a worktree after checking for finished worktrees."""
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import fcntl
@@ -9,9 +9,11 @@ from functools import cache
 import os
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 import time
+from typing import Protocol, cast
 
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
@@ -77,14 +79,106 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
                                    paths=paths)
 
 
+@dataclass(frozen=True)
+class OpenWork:
+    folders: frozenset[Path]
+
+
+@dataclass(frozen=True)
+class WorkRecordsUnreadable:
+    """The sweep must keep every candidate."""
+
+
+@dataclass(frozen=True)
+class SkipOpenWorkCheck:
+    """Make checks for idle worktrees without the extra sweep rules."""
+
+
+UnfinishedWorkCheck = OpenWork | WorkRecordsUnreadable | SkipOpenWorkCheck
+SKIP_OPEN_WORK = SkipOpenWorkCheck()
+
+
+def run_work_folders(run: Path) -> set[Path]:
+    from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
+    from scripts.lib import session_folder
+
+    # Without a usable session root, a missing recorder file does not show that the run has no open work.
+    if run.name == session_folder.UNIT and (session_folder.session_root() is None or not session_folder.is_unit_folder(run)):
+        raise ValueError("Cannot identify the session root for the unit folder")
+
+    path = run / recorder_state.STATE_FILENAME
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return set()
+    if not stat.S_ISREG(mode):
+        raise ValueError("Invalid recorder file")
+    state = recorder_state.read_state(path)
+    names = pass_record.object_dict(state.get(recorder_state.WORK_NAMES_KEY, {}))
+    if names is None or any(not isinstance(name, str) or not name for name in names.values()):
+        raise ValueError("Invalid work_names")
+    folders = pass_record.open_worker_folders(state)
+    phases = recorder_state.open_phase_ids(state)
+    records = state.get(recorder_state.OPEN_PHASES_KEY, [])
+    if not isinstance(records, list) or len(cast(list[object], records)) != len(phases):
+        raise ValueError("Invalid open phases")
+    for phase in phases:
+        if not phase_paths.phase_directory_name(phase):
+            raise ValueError("Invalid phase name")
+        directory = phase_paths.phase_directory(run, phase)
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode) or not os.access(directory, os.R_OK | os.X_OK):
+            raise ValueError(f"Unreadable phase folder {directory}")
+        try:
+            mode = (directory / phase_paths.WORKTREE_FILE).lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"Invalid phase checkout file in {directory}")
+        checkout = phase_reservation.phase_worktree_override(directory)
+        if checkout is None or not checkout.is_absolute():
+            raise ValueError(f"Invalid phase checkout in {directory}")
+        folders.add(checkout)
+    return folders
+
+
+def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable:
+    """Check all open runs once per listing and again before each removal."""
+    if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
+        print("cannot check open work because the staff record is incomplete")
+        return WorkRecordsUnreadable()
+    folders: set[Path] = set()
+    runs = {row.run.path for row in snapshot.all_rows if isinstance(row.run, staff.OpenRun)}
+    for run in runs:
+        try:
+            for folder in run_work_folders(run.resolve()):
+                for saved in {folder, folder.resolve()}:
+                    folders.add(worktree_records.resolve_saved_path(saved).resolve())
+        except (OSError, RuntimeError, ValueError) as error:
+            print(removal_guard.single_line(f"cannot read the phase and worker task records of {run}: {error}"))
+            return WorkRecordsUnreadable()
+    return OpenWork(frozenset(folders))
+
+
+def open_work_keep_reason(path: Path, work: UnfinishedWorkCheck) -> WorktreeKeepReason | None:
+    if isinstance(work, WorkRecordsUnreadable):
+        return WorktreeKeepReason.WORK_UNREADABLE
+    if isinstance(work, OpenWork) and any(folder.is_relative_to(path) for folder in work.folders):
+        return WorktreeKeepReason.OPEN_WORK
+    return None
+
+
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                             read_directories: checkout_safety.ProcessDirectoryScan
                             = checkout_safety.process_directories, paths: tuple[Path, ...] | None = None,
-                            keep_unstarted: bool = False) -> tuple[Path, ...]:
+                            keep_unfinished_work: UnfinishedWorkCheck = SKIP_OPEN_WORK) -> tuple[Path, ...]:
     """Return each finished worktree of the unit."""
     return tuple(row.path for row in assess_unit_worktrees(
         source, unit_folder, unit, snapshot, read_directories=read_directories, paths=paths,
-        keep_unstarted=keep_unstarted) if isinstance(row, FinishedWorktree))
+        keep_unfinished_work=keep_unfinished_work) if isinstance(row, FinishedWorktree))
 
 
 @dataclass(frozen=True)
@@ -101,7 +195,7 @@ class FinishedWorktree:
 def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                           read_directories: checkout_safety.ProcessDirectoryScan
                           = checkout_safety.process_directories, paths: tuple[Path, ...] | None = None,
-                          keep_unstarted: bool = False,
+                          keep_unfinished_work: UnfinishedWorkCheck = SKIP_OPEN_WORK,
                           ) -> tuple[FinishedWorktree | KeptWorktree, ...]:
     """Run the finished-worktree checks and retain each reason a worktree stays."""
     unit_folder = unit_folder.resolve()
@@ -131,7 +225,10 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if (in_use := gate_or_lock_keep(path)) is not None:
             rows.append(KeptWorktree(path, in_use))
             continue
-        if keep_unstarted and unstarted(path):
+        if (reason := open_work_keep_reason(path, keep_unfinished_work)) is not None:
+            rows.append(KeptWorktree(path, reason))
+            continue
+        if isinstance(keep_unfinished_work, OpenWork) and unstarted(path):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNSTARTED))
             continue
         if (reason := checkout_safety.checkout_keep_reason(path, read_directories=read_once)) is not None:
@@ -285,10 +382,11 @@ def checkout_process_reason(path: Path) -> str:
 
 
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
-                 ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
-    """Run every check before the first removal, so a refusal changes nothing.
+                 timeout: float | None = None) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
+    """Run every check before the first removal, so a refusal removes nothing.
 
     Discard skips the checks of the work: uncommitted files and commits that are not on main.
+    It saves the commits under hidden refs as the last step.
     """
     if not discard:
         dirty = worktrees.dirty_check(path, all_untracked=True)
@@ -303,7 +401,7 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
         return kept
     if (in_use := gate_or_lock_keep(path)) is not None:
         return worktrees.Kept(path, in_use.value)
-    heads = merged_branch.AdvertisedHeads()
+    heads = merged_branch.AdvertisedHeads(timeout)
     found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(record, heads)
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
         return found
@@ -315,32 +413,82 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if (output := worktrees.output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
     if discard:
-        evidence = found[1]
-        local = evidence.branches.local
-        origin = evidence.push_tip
-        line = worktrees.discard_line(record.branch, local.commit if isinstance(local, merged_branch.PresentTip) else "",
-                                     origin.commit if isinstance(origin, merged_branch.PresentTip) else "")
-        return CheckedFinish(snapshot, line)
+        return CheckedFinish(snapshot, worktrees.save_discard(record, found[1]))
     return CheckedFinish(snapshot)
 
 
-def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
-                    discard: bool = False) -> worktrees.Kept | None:
-    """Remove the checkout under its publication names; Git refuses a checkout with changes unless discard."""
+class RemovalRecheck(Protocol):
+    """The steps of a caller inside the locks of the checkout removal. A text keeps the checkout."""
+
+    def before_lock(self) -> str:
+        """Check the worktree again under its publication names."""
+        ...
+
+    def under_lock(self) -> staff.StaffSnapshot | str:
+        """Check again under the checkout lock, and give the staff snapshot for the reservation release."""
+        ...
+
+    def removed(self) -> None:
+        """Record the removal directly after Git removed the checkout."""
+        ...
+
+
+class CheckoutRemovalFailed(worktrees.Kept):
+    """Every check passed, but Git did not remove the checkout."""
+
+
+def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked: CheckedFinish, *,
+                    discard: bool = False, recheck: RemovalRecheck | None = None) -> worktrees.Kept | None:
+    """Release the reservations and remove the checkout under its publication names and its lock.
+
+    Git refuses a checkout with changes unless discard. The release can wait for Berth, so it holds no move lock.
+    """
+    from scripts.direct import phase_reservation
+
     names = worktrees.checkout_publication_names(path, record.layout)
-    with build_folders.hold_publication_names(names), worktrees.move_lock():
-        if reason := build_folders.publication_removal_use(names):
+    with build_folders.hold_publication_names(names), ExitStack() as held:
+        if recheck is not None and (reason := recheck.before_lock()):
             return worktrees.Kept(path, reason)
         try:
-            with hold_checkout_lock(path):
-                result = worktrees.git(Path(record.repo), "worktree", "remove", *(("--force",) if discard else ()),
-                                       str(path), check=False)
+            _ = held.enter_context(hold_checkout_lock(path))
         except BlockingIOError:
             return worktrees.Kept(path, WorktreeKeepReason.LOCK_HELD.value)
-        if result.returncode:
-            return worktrees.Kept(path, "git worktree remove: " + removal_guard.single_line(
-                result.stderr or result.stdout or f"exit {result.returncode}"))
-    return None
+        snapshot = checked.snapshot if recheck is None else recheck.under_lock()
+        if isinstance(snapshot, str):
+            return worktrees.Kept(path, snapshot)
+        repository, branch = Path(record.repo), record.branch
+
+        def save_commit(commit: str) -> str:
+            worktrees.save_discard_tips(repository, branch, (commit,), "")
+            return worktrees.restore_line(branch, commit)
+
+        dropped = phase_reservation.Discard(checked.discard_line, save_commit) if checked.discard_line else None
+        try:
+            _ = phase_reservation.release_before_removal(path, repository, snapshot, discard=dropped)
+        except phase_reservation.StateRefused as error:
+            return worktrees.Kept(path, removal_guard.single_line(error))
+        with worktrees.move_lock():
+            if reason := build_folders.publication_removal_use(names):
+                return worktrees.Kept(path, reason)
+            # The release can take long. A commit on a detached HEAD would have no ref after the removal.
+            if recheck is not None and (reason := worktrees.head_branch_change(path, branch)):
+                return worktrees.Kept(path, reason)
+            failed = git_remove_checkout(path, repository, discard=discard)
+            if recheck is not None and not os.path.lexists(path):
+                recheck.removed()
+            return failed
+
+
+def git_remove_checkout(path: Path, repo: Path, *, discard: bool) -> CheckoutRemovalFailed | None:
+    try:
+        result = worktrees.git(repo, "worktree", "remove", *(("--force",) if discard else ()), str(path), check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = removal_guard.single_line(error)
+    else:
+        if not result.returncode:
+            return None
+        detail = removal_guard.single_line(result.stderr or result.stdout or f"exit {result.returncode}")
+    return CheckoutRemovalFailed(path, f"git worktree remove: {detail}")
 
 
 class CheckoutOutputWaitingForMove(worktrees.Kept):
@@ -361,15 +509,16 @@ class RemovedOutput:
     path: Path
 
 
-def finish(path: Path, *, discard: bool = False,
+def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None = None,
            ) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
+    A caller that no person started gives a recheck, which finish runs inside its locks. Then finish ends only
+    the branch that the record names, and each read of origin has a time limit.
     """
-    from scripts.direct import phase_reservation
-
+    timeout = build_folders.repository_git_timeout() if recheck is not None else None
     discard_line = ""
     requested = path
     path = path.resolve()
@@ -391,35 +540,46 @@ def finish(path: Path, *, discard: bool = False,
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
-        adopted = worktrees.adopt_head_branch(path, record, discard=discard)
-        if isinstance(adopted, worktrees.Kept):
-            return adopted
-        checked = check_finish(path, adopted, discard=discard)
+        if recheck is None:
+            adopted = worktrees.adopt_head_branch(path, record, discard=discard)
+            if isinstance(adopted, worktrees.Kept):
+                return adopted
+        elif reason := worktrees.head_branch_change(path, record.branch):
+            return worktrees.Kept(path, reason)
+        else:
+            adopted = record
+        checked = check_finish(path, adopted, discard=discard, timeout=timeout)
         if not isinstance(checked, CheckedFinish):
             return checked
         discard_line = checked.discard_line
-        try:
-            _ = phase_reservation.release_before_removal(path, Path(adopted.repo), checked.snapshot,
-                                                         discard=discard_line)
-        except phase_reservation.StateRefused as error:
-            return worktrees.Kept(path, removal_guard.single_line(error))
         if adopted != record:
             worktrees.write_record(adopted)
             revision = worktrees.worktree_record_revision(record_path)
-        if (kept := remove_checkout(path, adopted, discard=discard)) is not None:
-            if adopted != record and worktrees.worktree_record_revision(record_path) == revision:
+        kept = None
+        try:
+            kept = remove_checkout(path, adopted, checked, discard=discard, recheck=recheck)
+        finally:
+            # An exception keeps the checkout too, so its record names its first branch again.
+            if ((kept is not None or os.path.lexists(path)) and adopted != record
+                    and worktrees.worktree_record_revision(record_path) == revision):
                 worktrees.write_record(record)
+        if kept is not None:
             return kept
         if adopted != record:
             print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
                   + f"the record now names {adopted.branch}, and branch {record.branch} stays")
             record = adopted
+    elif discard:
+        found = worktrees.discard_cleanup_tips(record, merged_branch.AdvertisedHeads())
+        if isinstance(found, worktrees.Kept):
+            return found
+        discard_line = worktrees.save_discard(record, found[1])
     if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
-                                          merged_branch.AdvertisedHeads(), keep_without_own_work=False,
+                                          merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)
 
 
@@ -477,12 +637,14 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
         case RemovedOutput(path=output):
             print(f"finished {output}: removed the build output")
             return FinishExit.FINISHED.value
-        case worktrees.Ended(path=ended, branch=branch, origin_kept=True):
+        case worktrees.Ended(path=ended, branch=branch, origin_kept=True, saved=saved):
             print(f"finished {ended}: removed the checkout, its build output and local branch {branch}. "
-                  + f"Kept origin/{branch} because the local branch did not contain the origin tip.")
+                  + f"Kept origin/{branch} because the local branch did not contain the origin tip."
+                  + worktrees.restore_lines(branch, saved, origin_kept=True))
             return FinishExit.FINISHED.value
-        case worktrees.Ended(path=ended, branch=branch):
-            print(f"finished {ended}: removed the checkout, its build output and branch {branch} here and on origin")
+        case worktrees.Ended(path=ended, branch=branch, saved=saved):
+            print(f"finished {ended}: removed the checkout, its build output and branch {branch} here and on origin"
+                  + worktrees.restore_lines(branch, saved))
             return FinishExit.FINISHED.value
         case UncommittedWork(path=kept, reason=reason):
             print(f"{kept} kept: {reason}. The producer and the showrunner decide; "

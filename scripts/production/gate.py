@@ -87,8 +87,9 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, file_lock, git_files, index_move, run_result, session_folder, waits
+from scripts.lib import build_folders, cancellation, code_pin, conf, file_lock, git_files, index_move, run_result, session_folder, waits
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.code_pin import hold_checkout_code as hold_checkout_code
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.copy_record import CopyError
 from scripts.lib.waiting_rows import SETTINGS_PATHS, matching_worktree_entries, replay_settings_json
@@ -106,7 +107,7 @@ from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
     IMPORT_CHECK_JOB, ModuleCoverage, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
-    SuiteMode as SuiteMode, TreeSelection as TreeSelection,
+    SuiteMode as SuiteMode, TreeSelection as TreeSelection, whole_machine_jobs,
 )
 from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
@@ -234,10 +235,6 @@ class BoxModuleMemoryStop:
 
 class NoBoxModuleMemoryStop(Enum):
     DISABLED = auto()
-
-
-def whole_machine_jobs(factor: float, cpus: int) -> int:
-    return max(1, math.floor(factor * cpus))
 
 
 def whole_machine_memory_mib() -> float:
@@ -1884,7 +1881,7 @@ def compile_bytecode(repo: Path) -> None:
 def test_module_environment(root: Path, environment: dict[str, str]) -> dict[str, str]:
     """Use private roots and remove the caller's launch variables.
 
-    Set tripwires for build tools and live memory.
+    Read the settings of this checkout, not the live ones. Set tripwires for build tools and live memory.
     """
     root = root.absolute()
     buildlog = root / "buildlog"
@@ -1909,6 +1906,8 @@ raise SystemExit(99)
     owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
     paths = MessagePaths(environment.get("HOME") or str(Path.home()), environment.get("XDG_STATE_HOME", ""))
+    # A caller with its own settings folder, such as a gate fixture, keeps it.
+    _ = inherited.setdefault("CONF_DIR", str(Path(__file__).resolve().parents[2] / "config"))
     _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_STATE", str(Path(paths.state).parent.resolve()))
     _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_PAUSE", str(Path(paths.pause_holds).resolve()))
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
@@ -1950,11 +1949,11 @@ def finish_gate_job(job: RunningGateJob, status: int) -> GateJobResult:
         except ValueError:
             detail = f"(unreadable record): {line}"
         captured += f"\n{job.module}: a test read live memory {detail}\n"
-    config_marker = job.log.parent / "live-config-writes"
+    config_marker = job.log.parent / "live-config-violations"
     config_violation = config_marker.is_file()
     if config_violation:
-        path = config_marker.read_text(encoding="utf-8", errors="replace").partition("\n")[0]
-        captured += f"\n{job.module}: a test attempted to write live configuration at {path or '(path unavailable)'}\n"
+        attempt = config_marker.read_text(encoding="utf-8", errors="replace").partition("\n")[0]
+        captured += f"\n{job.module}: a test attempted to {attempt or 'use live configuration (path unavailable)'}\n"
     times = (gate_record.TimingNotApplicable() if job.kind is not GateJobKind.TEST_MODULE
              else gate_record.read_module_times(job.log.parent / "test-times.json"))
     job.folder_cleanup.close()
@@ -3151,7 +3150,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         root = folder_cleanup.enter_context(module_folder(recovery, folder_request))
                         log = root / "output.log"
                         job_environment = ({**environment, "TMPDIR": str(root)} if request.kind is GateJobKind.TYPE_CHECK
-                                           else test_module_environment(root, environment))
+                                           else test_module_environment(root, {"CONF_DIR": str(repo / "config"), **environment}))
                         if request.kind is GateJobKind.TYPE_CHECK:
                             _ = job_environment.pop("BUILDLOG_LIVE_MEMORY_TRIPWIRE", None)
                             node_options = job_environment.get("NODE_OPTIONS", "")
@@ -3611,15 +3610,13 @@ def restore_rollback_files(repo: Path, merged: str, environment: dict[str, str] 
                         "--staged", "--worktree", "--", *tracked, environment=environment)
 
 
-@contextmanager
-def hold_checkout_code(mode: int) -> Generator[int]:
-    """Use the lock that protects live checkout moves."""
-    from scripts.lib import waiting_rows
-    lock_path = waiting_rows.journal_path().with_suffix(".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.open_lock_file(lock_path) as lock, file_lock.recorded(lock.fileno(), lock_path):
-        fcntl.flock(lock, mode)
-        yield lock.fileno()
+def pin_checkout_code() -> None:
+    """Read the code of a long run from one commit until the run ends, reloads or starts again.
+
+    A merge or promotion by another run can move the installed checkout while this run waits on its tests
+    (List 5884, List 6098).
+    """
+    code_pin.pin_run()
 
 
 def rollback_merge(repo: Path, baseline: str, *, checkpoint: str = "", recorded_merge: str = "",
@@ -4773,7 +4770,7 @@ def _nightly_diagnostic_text(items: Sequence[NightlyUnitDiagnostic], failures: S
 def _send_nightly_notice(unit: staff.StaffRow, identity: str, text: str, *, key: str = "") -> bool:
     from scripts.production import showrunners
     try:
-        notice = showrunners.send_to_address(f"session:{unit.current_session}",
+        notice = showrunners.send_to_address(f"staff:{unit.id}",
             key or f"gate-nightly:{identity}:{unit.id}", text, recipient=unit.name, sender="gate")
         if not notice.failed:
             return True
@@ -5835,7 +5832,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
         caller = step_identity(mode.value, str(repo))
         labels: Mapping[str, memory_admit.UnitMembership] = {}
         if caller.session_id and not caller.unit:
-            labels = memory_admit.priority_labels([caller.session_id])
+            labels = memory_admit.session_units([caller.session_id])
         if memory_admit.queue_unit(caller.unit, caller.session_id, labels) == exempt_unit:
             machine = HoldExemptNamedModuleMachine()
     selected = NamedModules(tuple(f"scripts/{name}" for name in names))

@@ -21,14 +21,14 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import shown_time, user_zone
-from scripts.production import change_review, change_routing, list_exchange, next_item, staff, update_registration
+from scripts.production import change_review, change_routing, item_changes, list_exchange, next_item, staff, update_registration
 from scripts.production.update_registration import question_relay as question_relay
 from scripts.production.production_doc import Production, Refusal as ProductionRefusal
 from scripts.production.issues import source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
-from scripts.review_links import review_items, review_save_bug, review_submissions, staff_names
+from scripts.review_links import pasted_image, review_items, review_save_bug, review_submissions, staff_names
 from scripts.review_links.change_page import ReviewBrowser as ReviewBrowser
 from scripts.statusline import rebuild_row
 
@@ -200,6 +200,7 @@ def change_orders(grouped: dict[str, list[WaitingChange]], source: change_review
     return queues, orders
 
 
+@item_changes.session
 def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
             settings: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> PreparedReviews:
     if isinstance(settings, conf.UseConfiguredValue):
@@ -209,7 +210,8 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     folder = change_review.lists_directory()
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
     with review_items.guard_source(folder, sources, reports_load=True):
-        for path in source_paths(folder, change_review.PREFIX + '*.md', sources=sources):
+        paths = source_paths(folder, change_review.PREFIX + '*.md', sources=sources)
+        for path in dict.fromkeys([*paths, *item_changes.paths(folder)]):
             with review_items.guard_source(path, sources, reports_load=True):
                 snapshots[path] = review_items.read_change_list(path, sources)
     routing = change_page.list_routing(snapshots)
@@ -221,7 +223,7 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
             assignment = routing.owner_and_production(path, row)
             owner = assignment.owner
             tab = owner.tab
-            key = fallback + "/" + row["#"]
+            key = item_changes.qualified(fallback, row["#"])
             doc = assignment.production
             page = (change_page.AssignedReviewPage(path, doc, (row["#"],), row_token(browser, key), owner)
                     if isinstance(doc, Path) else doc)
@@ -348,6 +350,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
+        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -446,14 +449,15 @@ def choice_list(choices: list[str]) -> str:
 
 def followup_sections(item: update_registration.OutstandingItem) -> str:
     """Show each follow-up the user sent and the asker's reply."""
-    return "".join('<h2>Follow-up</h2>' + change_page.review_text_html(each["followup"], inline=True)
+    return "".join('<h2>Follow-up</h2>' + pasted_image.render_joined_words(
+                       each["followup"], lambda words: change_page.review_text_html(words, inline=True))
                    + '<h2>Reply</h2>' + answer_html(each["reply"])
                    for each in item.get("followups", []))
 
 
 def answer_html(text: str) -> str:
     """Show a showrunner reply or answer with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    return question_paragraphs(text)
 
 
 def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
@@ -478,8 +482,8 @@ def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
 
 
 def question_paragraphs(text: str) -> str:
-    """Show question paragraphs with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    """Show question paragraphs with pasted pictures and copy buttons for code blocks."""
+    return pasted_image.render_words(text, lambda words: page_frame.render_code_blocks(words, paragraph_text_html))
 
 
 def paragraph_text_html(text: str) -> str:
@@ -763,7 +767,10 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<p hidden data-empty></p><div class="navigation"><button type="button" data-next hidden>Skip for now</button></div>'
                + '<noscript>Enable JavaScript to review items and use Skip for now.</noscript></div>'
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
-    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at))
+    page = change_page.document(content, change_page.TITLES[kind])
+    if kind == "changes":
+        page = pasted_image.with_assets(page, settings)
+    return page_frame.complete_detail(page_frame.rendered(page, started, read_at))
 
 
 PAGE_STYLE = """<style>[hidden]{display:none!important}
@@ -835,11 +842,16 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
         source, separator, row_id = key.partition("/")
         paths = {path.stem.removeprefix(change_review.PREFIX): path
                  for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md")}
-        if not separator or source not in paths or re.fullmatch(r"C\d+", row_id) is None:
+        if moved_path := item_changes.path_for(change_review.lists_directory(), key):
+            paths[source] = moved_path
+            if item_changes.native(key):
+                row_id = key
+        elif not separator or source not in paths or re.fullmatch(r"C\d+", row_id) is None:
             raise question_record.AnswerRefused("this change is not on the page")
         empty: dict[str, str] = {}
         row = next((row for row in change_review.review_rows(paths[source]) if row["#"] == row_id), empty)
-        if not row.get("Verdict"):
+        verdict = change_review.current_verdict(row).words if moved_path else row.get("Verdict")
+        if not verdict:
             raise question_record.AnswerRefused("this change is not on the page")
         routing = change_page.list_routing({paths[source]: change_review.review_snapshot(paths[source])})
         assignment = routing.owner_and_production(paths[source], row)
@@ -860,8 +872,8 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
                                   feedback_closes=feedback_closes)
     answer = ""
     if fields["outcome"] not in (["validate"], ["question"]):
-        answer = next(row.get("Verdict", "") for row in change_review.review_rows(found.page.review_list)
-                      if row["#"] == found.row["#"])
+        saved = next(row for row in change_review.review_rows(found.page.review_list) if row["#"] == found.row["#"])
+        answer = change_review.current_verdict(saved).words if item_changes.moved() else saved.get("Verdict", "")
     return delivery, answer
 
 
@@ -1005,7 +1017,7 @@ def save_question_record(production: update_registration.QuestionScope, question
             assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
             item['followup'] = update_registration.PendingFollowup(
-                text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
+                text=words.strip(), sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
             item['waiting_why'] = reason
         else:
             raise change_page.AnswerRefused('choose an action on this card')
@@ -1270,7 +1282,8 @@ function bindPage(){
   form?.querySelectorAll('input[name=choice]').forEach(choice=>choice.addEventListener('change',()=>{
    box.value=choice.value;box.dispatchEvent(new Event('input',{bubbles:true}));box.focus();
   }));
-  // Answer and Followup send the box text, so they wait for text.
+  for(const button of form?.querySelectorAll('button[value="question"],button[value="feedback"]') ?? [])
+   button.dataset.needsText='';
   const needsText=()=>updateActions(form);
   if(box && form.querySelector('[data-needs-text]')){box.addEventListener('input',needsText);needsText();}
   const works=form?.querySelector('button:has([data-send-with-words])');
@@ -1316,9 +1329,13 @@ function advance(row){
  const ordered=viewRows(), at=ordered.indexOf(row), candidates=waiting();
  const following=candidates.find(r=>ordered.indexOf(r)>at) || candidates[0];
  go(following?.dataset.key || ''); }
+// While an answer waits for its reply, its words cannot change and no second press is possible.
 function updateActions(form){
+ const waiting=form.dataset.saving==='true';
+ form.elements.feedback.readOnly=waiting;
+ for(const choice of form.querySelectorAll('input[name=choice]')) choice.disabled=waiting;
  for(const button of form.querySelectorAll('button[name=outcome]'))
-  button.disabled=form.dataset.saving==='true' || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
+  button.disabled=waiting || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
 }
 async function save(row,form,outcome){
  if(form.dataset.saving==='true') return;
@@ -1334,12 +1351,16 @@ async function save(row,form,outcome){
  if(skip) data.set('feedback','');
  form.querySelectorAll('button[name=outcome]').forEach(b=>b.setAttribute('aria-pressed',String(b.value===outcome)));
  showActionFailure(state);
- row.dataset.pending='false';
- if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
- else show();
- motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
- function restore(undone,reason,unknown=''){
-  showActionFailure(state,undone ? reason : unknown || 'Not saved: '+reason);
+ let left=false;
+ function leave(){
+  left=true;
+  row.dataset.pending='false';
+  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
+  else show();
+  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ }
+ function restore(undone,reason){
+  showActionFailure(state,reason);
   row.dataset.pending='true';form.hidden=false;
   if(skip && undone){
    form.querySelectorAll('button[name=outcome]').forEach(button=>button.removeAttribute('aria-pressed'));
@@ -1350,11 +1371,11 @@ async function save(row,form,outcome){
    }
   }
   show();
-  if(current!==row){
+  if(current!==row && reason){
    const open=document.createElement('button');open.type='button';open.textContent='Open it';
    open.addEventListener('click',()=>go(row.dataset.key));
    const label=row.dataset.shown || row.querySelector('h1')?.textContent || row.dataset.key;
-   const message=undone ? 'Undone: '+label+'. It is back in the list.' : unknown ? label+': '+unknown+' It is back in the list.' : 'Not saved: '+label+'. '+reason;
+   const message=undone ? 'Undone: '+label+'. It is back in the list.' : label+'. '+reason;
    showActionFailure(saveNotice,message);
    saveNotice.dataset.key=row.dataset.key;
    saveNotice.append(' ',open);
@@ -1377,14 +1398,18 @@ async function save(row,form,outcome){
   };
  }
  try{
-  const options={onUndo,method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
+  // Without a browser copy, the words stay in view until the server has them.
+  const options={onUndo,onStored:stored=>{if(stored) leave();},itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+   method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();
   if(!response.ok){
    changedReceiver=reply.reason==='This item changed. Check it again before saving.';
-   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
+   throw new Error(reply.reason || 'The answer could not be saved.');
   }
+  if(reply.applied===false){restore(false,'');return;}
   saved=true;
+  if(!left) leave();
   showMovedItem(reply);
   if(skip){
    const stillNext=navigation===skipPosition;
@@ -1396,9 +1421,8 @@ async function save(row,form,outcome){
   }
  }catch(error){
   const undone=error instanceof SendUndone;
-  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
-  const unknown=saveTimeoutWords(error);
-  if(!undone || !restored) restore(undone,reason,unknown);
+  const reason=error instanceof SyntaxError ? 'The answer could not be saved.' : error.message;
+  if(!undone || !restored) restore(undone,reason);
  }finally{
   if(changedReceiver) await refreshReceivers(row,form).catch(()=>{});
   form.dataset.saving='false';updateActions(form);activeSaves--;pageRefresh.changed();

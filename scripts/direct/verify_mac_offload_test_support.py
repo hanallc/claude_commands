@@ -1494,7 +1494,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "release_token", "stop_token_renewer",
             "step_state", "publish_step_state", "lint_code_files", "tree_key", "set_verdict_keys", "after_tree_change",
             "start_tree_watch", "finish_tree_watch", "stop_tree_watch", "remove_tree_watch", "cancel_tree_run",
-            "record_mac_pass", "cache_record", "user_clock", "finish_mac_pass", "note_event",
+            "record_remote_pass", "cache_record", "cache_lookup", "user_clock", "finish_mac_pass", "note_event",
             "collect_hold_wait", "collect_routing_wait", "phase_wait_start", "phase_wait_holder_flags", "phase_wait_finish", "phase_wait_finish_all",
             "finish_hold_wait", "release_wait_claim", "step_can_retry", "remote_step_kind",
             "placement_once", "placement_failed", "start_routing_wait", "wait_for_placement", "buildlog_memory_event",
@@ -1851,20 +1851,37 @@ trap 'finish_tree_watch; finish_hold_wait; release_token' EXIT
 
     def wait_for_memory_wait(self, process: ManagedProcess[str]) -> None:
         """Wait for a held reply from this fixture's service."""
+        self.wait_until(lambda: self.memory_wait_delivered(process.pid), "the delivered admission wait", (process,))
+
+    def memory_wait_delivered(self, pid: int | None = None) -> bool:
+        """True when a verify, or the verify of this process, saved a held reply."""
         from scripts.build_queue import admission_client, admission_protocol as wire
 
-        def delivered() -> bool:
-            for path in (wait for hold in tool_folders(self.root / "tmp", "verify", pid=process.pid)
-                         for wait in hold.glob("placement-*.json.wait")):
-                try:
-                    notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
-                except (OSError, ValueError):
-                    continue
-                if isinstance(notice.last_reply, wire.Wait):
-                    return True
-            return False
+        for path in (wait for hold in tool_folders(self.root / "tmp", "verify", pid=pid)
+                     for wait in hold.glob("placement-*.json.wait")):
+            try:
+                notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
+            except (OSError, ValueError):
+                continue
+            if isinstance(notice.last_reply, wire.Wait):
+                return True
+        return False
 
-        self.wait_until(delivered, "the delivered admission wait", (process,))
+    def keep_mac_busy_until_memory_wait(self) -> None:
+        """Free the Mac in the first probe after a verify saved its memory wait. As in service, no ask frees it."""
+        from scripts.build_queue import placement
+        from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+
+        controls = caller_provider_controls(self, caller_admission(self, self.root, self.environment))
+        controls.set_host("mac", placement.TemporaryExclusion("busy"))
+        reader = controls.reader
+
+        def read(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.target == "mac" and self.memory_wait_delivered():
+                _ = controls.hosts.pop("mac", None)
+            return reader(key)
+
+        controls.reader = read
 
     def hold_memory(self) -> Path:
         """Hold admission through its private memory reading. Preserve unrelated sleep commands."""

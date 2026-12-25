@@ -125,7 +125,7 @@ class ShowrunnerTreeTests(test_showrunners.ShowrunnerFixture):
         self.assertEqual(self.successful("tree").splitlines(),
                          ["top\ttop", "  mid\tmid", "    leaf\t<not running>"])
         addresses = [address for address, _ in self.messages()]
-        self.assertEqual(addresses, [f"session:{showrunners.owner_for(name).current_session}" for name in ("mid", "top", "mid")])
+        self.assertEqual(addresses, [f"staff:{showrunners.owner_for(name).id}" for name in ("mid", "top", "mid")])
         to_child, to_parent, to_leafs_parent = (text for _, text in self.messages())
         self.assertIn("mid now reports to top. The root is top: send it each item for the user.", to_child)
         self.assertIn("never a unit", to_parent)
@@ -163,7 +163,7 @@ class ShowrunnerTreeTests(test_showrunners.ShowrunnerFixture):
         assert caller is not None
         attached = self.successful("attach", "mid", caller=caller.id)
         self.assertEqual(attached.splitlines(), ["mid now reports to top", "told mid"])
-        self.assertEqual([address for address, _ in self.messages()], [f"session:{showrunners.owner_for('mid').current_session}"])
+        self.assertEqual([address for address, _ in self.messages()], [f"staff:{showrunners.owner_for('mid').id}"])
         self.assertIn("name the parent: this session runs no production", self.refused("attach", "top"))
 
     def test_attach_refuses_and_names_the_cause_and_stores_nothing(self) -> None:
@@ -265,6 +265,9 @@ class ShowrunnerTreeTests(test_showrunners.ShowrunnerFixture):
                      runner("down", running=False), runner("orphan", running=True)]
             self.assertEqual([one["name"] for one in showrunner_tree.highest_running(below)], ["mid", "orphan"])
             self.assertEqual(showrunner_tree.highest_running([]), [])
+            # A showrunner on Codex runs with an address and no socket.
+            codex = showrunners.Showrunner(session="top", socket="", address="codex:thread", name="top", zone="UTC", doc="/d")
+            self.assertEqual([one["name"] for one in showrunner_tree.highest_running([codex, *every[1:]])], ["top", "alone"])
 
 
 if __name__ == "__main__":

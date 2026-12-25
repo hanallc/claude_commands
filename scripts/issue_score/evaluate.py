@@ -437,7 +437,7 @@ def _risk_report(field: str, observations: list[FieldObservation], *, complete: 
             "Coverage is the share taken (sure); Routed to user is the share unsure.", "", *_table(headers, rows)]
 
 
-def _goals(path: Path) -> dict[str, renumber.Goal]:
+def read_goals(path: Path) -> dict[str, renumber.Goal]:
     content = path.read_bytes()
     metadata = path.stat()
     source = renumber.SourceFile(path, content, stat.S_IMODE(metadata.st_mode),
@@ -449,6 +449,20 @@ def _goals(path: Path) -> dict[str, renumber.Goal]:
         raise ValueError(str(error)) from None
 
 
+def provisional_score(values: Mapping[str, str], goals: Mapping[str, renumber.Goal]) -> float:
+    """Calculate the score from the goal and the star ratings."""
+    goal_label = values["backlog_goal"]
+    if goal_label not in goals:
+        raise ValueError(f"Unknown backlog_goal for provisional score: {goal_label}")
+    return float(renumber.calculate_score(goals[goal_label], {field: values[field].count("⭐") for field in ORDINAL_FIELDS}))
+
+
+def _current_score(issue: vault.Issue, goals: Mapping[str, renumber.Goal]) -> float:
+    """Return the stored score, or the calculated score of an issue that has none."""
+    stored = issue.labels.get("backlog_score", "")
+    return float(stored) if stored else provisional_score(issue.labels, goals)
+
+
 def _ordering(issues: Sequence[vault.Issue], run: RunJudgments, goals: Mapping[str, renumber.Goal]) -> list[str]:
     actual: list[float] = []
     predicted: list[float] = []
@@ -457,7 +471,7 @@ def _ordering(issues: Sequence[vault.Issue], run: RunJudgments, goals: Mapping[s
         fields = {field: _object(value)["value"] for field, value in record["decided_fields"].items()}
         goal = str(fields["backlog_goal"])
         try:
-            score = float(issue.labels.get("backlog_score", ""))
+            score = _current_score(issue, goals)
         except ValueError:
             continue
         if not math.isfinite(score) or goal not in goals:
@@ -484,11 +498,11 @@ def _same_questions(first: ScoredIssue, second: ScoredIssue) -> bool:
     return json.dumps(first.get("variant_definitions", {})) == json.dumps(second.get("variant_definitions", {}))
 
 
-def _high_priority(issues: Sequence[vault.Issue]) -> list[vault.Issue]:
+def _high_priority(issues: Sequence[vault.Issue], goals: Mapping[str, renumber.Goal]) -> list[vault.Issue]:
     result: list[vault.Issue] = []
     for issue in issues:
         try:
-            if float(issue.labels.get("backlog_score", "")) >= 20:
+            if _current_score(issue, goals) >= 20:
                 result.append(issue)
         except ValueError:
             continue
@@ -549,14 +563,14 @@ def compare(run_id: str, *, split: Split = "all", repeat_run_id: str = "",
     lines = [f"# Issue score comparison{' — partial' if partial else ''}: {run_path.stem} ({split})", "",
              f"Scored: {candidate_count}; failed: {len(failed)}; unscored: {len(unscored)}; eligible rated issues: {len(eligible)}.", "",
              f"Excluded effort examples: {len(examples)}; admitted style issues excluded: {len(styles)}; loader skips: {len(skipped)}.", "",
-             "Labels and backlog_score are read from the current vault, never from the run. All metrics exclude effort examples and style issues.", "",
+             "Labels and backlog_score are read from the current records, never from the run. A missing backlog_score is calculated from the current goal and stars. All metrics exclude effort examples and style issues.", "",
              "RPS is normalized by K−1 on the five-star rubric. Pressure mass is zero at stars 4 and 5. Evidence-based urgency 4 and derived unfiled fallback areas receive exact-match metrics only. Brier is the sum over classes.", ""]
     models = sorted({run.scored[str(issue.path)]["model"] for issue in scored})
     versions = sorted({run.scored[str(issue.path)]["question_set_version"] for issue in scored})
     lines += [f"Models: {', '.join(models) or 'none'}; question versions: {', '.join(versions) or 'none'}.", ""]
     variants = sorted({run.scored[str(issue.path)].get("variant_set", "production") for issue in scored})
     lines += [f"Variant sets: {', '.join(variants) or 'none'}.", ""]
-    goals = _goals(goals_path)
+    goals = read_goals(goals_path)
     if baseline_run_id:
         baseline_failed = [issue for issue in eligible if str(issue.path) in baseline.failed]
         baseline_unscored = [issue for issue in eligible if str(issue.path) not in baseline.failed and str(issue.path) not in baseline.scored]
@@ -566,7 +580,7 @@ def compare(run_id: str, *, split: Split = "all", repeat_run_id: str = "",
                   f"Baseline scored: {sum(str(issue.path) in baseline.scored for issue in eligible)}; failed: {len(baseline_failed)}; unscored: {len(baseline_unscored)}.", "",
                   *(f"- Baseline missing: {_cell(issue.path)}" for issue in [*baseline_failed, *baseline_unscored]), ""]
     groups = [("all", scored), ("title-only", [issue for issue in scored if len(vault.clean_body(issue.body, scoring_config=scoring_config)) < title_only_character_limit(scoring_config=scoring_config)])]
-    high = _high_priority(scored)
+    high = _high_priority(scored, goals)
     groups.append(("score ≥ 20", high))
     for name, issues in groups:
         lines += [f"## Group: {name} (N={len(issues)})", "", *_ordering(issues, run, goals)]

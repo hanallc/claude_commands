@@ -216,6 +216,8 @@ class Questions:
     failed_rules: list[str]
     metadata: ReviewMetadata = ReviewMetadata()
     failures: tuple[RuleFailure, ...] = ()
+    # The questions with the draft words that each one quotes.
+    asked: tuple[ConsoleReviewQuestion, ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -296,6 +298,7 @@ class QuestionAwaitingFacts:
     questions: tuple[str, ...]
     failures: tuple[RuleFailure, ...] = ()
     model_unavailable: bool = field(default=False, kw_only=True)
+    asked: tuple[ConsoleReviewQuestion, ...] = field(default=(), compare=False, repr=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -529,9 +532,7 @@ class ProcessRunner(Protocol):
 
 def run_process(argv: list[str], *, timeout: float,
                 env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    pass_fds = env.pass_fds if isinstance(env, session_folder.ClaudeLaunchEnvironment) else ()
-    return subprocess.run(argv, capture_output=True, text=True, check=False,
-                          timeout=timeout, env=env, pass_fds=pass_fds)
+    return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout, env=env)
 
 
 @dataclass(frozen=True)
@@ -603,10 +604,8 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
     command.extend(["--system-prompt", system_prompt, "--json-schema", json.dumps(schema), "--output-format", "json",
                     "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt])
     try:
-        launch = session_folder.claude_launch(command[1:])
-        with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
-            result = runner([command[0], *launch.arguments], timeout=max(0.001, deadline - time.monotonic()),
-                            env=folder)
+        with session_folder.helper_launch(environment) as helper:
+            result = runner(command, timeout=max(0.001, deadline - time.monotonic()), env=helper)
     except subprocess.TimeoutExpired:
         return StructuredCall(model, ModelTimeout())
     except (OSError, ValueError) as error:
@@ -1666,7 +1665,7 @@ def combine_question_verdicts(draft: Draft, verdicts: Sequence[QuestionPartVerdi
         return Failed(draft, ["questions exceeds 3"], metadata, failures), line_review, kept.questions
     rules = list(dict.fromkeys(failure.rule for failure in failures))
     if questions:
-        return Questions(draft, questions, rules, metadata, failures), line_review, kept.questions
+        return Questions(draft, questions, rules, metadata, failures, kept.questions), line_review, kept.questions
     if failures:
         return Rewritten(draft, rules, metadata, failures), line_review, kept.questions
     return Approved(draft, metadata), line_review, kept.questions
@@ -1978,7 +1977,7 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
         result = QuestionAccepted(question)
     elif isinstance(outcome, Questions):
         result = QuestionAwaitingFacts(question, tuple(outcome.questions), outcome.failures,
-                                       model_unavailable=outcome.metadata.model_unavailable)
+                                       model_unavailable=outcome.metadata.model_unavailable, asked=outcome.asked)
     elif isinstance(outcome, Unreviewed):
         if console_kind and outcome.failures:
             result = QuestionReviewFailed(question, (outcome.why,), outcome.failures,
@@ -2585,6 +2584,27 @@ def text_approvals(value: object) -> dict[str, dict[str, TextApproval]]:
     return approvals
 
 
+def saved_text_approvals() -> dict[str, dict[str, TextApproval]]:
+    if not push_texts.REVIEWED_FILE.exists():
+        return {}
+    return text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
+
+
+def save_text_approvals(entries: list[push_texts.PushText], granted: dict[str, dict[str, TextApproval]]) -> None:
+    """Change only the records of these entries, so that approvals from another run stay."""
+    state_path().mkdir(parents=True, exist_ok=True)
+    with exclusive(state_path() / "text-approvals.lock"):
+        approvals = saved_text_approvals()
+        for entry in entries:
+            if entry.id in approvals:
+                current_examples = {example.name for example in entry.examples}
+                approvals[entry.id] = {name: approval for name, approval in approvals[entry.id].items()
+                                       if name in current_examples}
+            if entry.id in granted:
+                approvals.setdefault(entry.id, {}).update(granted[entry.id])
+        write_text_atomic(push_texts.REVIEWED_FILE, json.dumps(approvals, indent=2, sort_keys=True) + "\n")
+
+
 def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_process,
           authority: TextApprovalAuthority = REVIEWER_APPROVAL_REQUIRED) -> int:
     from scripts.notify import push_texts
@@ -2594,18 +2614,13 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
     unknown = set(ids) - {entry.id for entry in entries}
     if unknown:
         raise ValueError("unknown push text ids: " + ", ".join(sorted(unknown)))
-    approvals: dict[str, dict[str, TextApproval]] = {}
-    if approve and push_texts.REVIEWED_FILE.exists():
-        approvals = text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
-    failed = sample_missing = False
+    if approve:
+        _ = saved_text_approvals()  # An unreadable file stops the run before the reviews.
+    selected = [entry for entry in entries if not ids or entry.id in ids]
+    granted: dict[str, dict[str, TextApproval]] = {}
+    failed = False
     timeout_seconds: float | None = None
-    for entry in entries:
-        if ids and entry.id not in ids:
-            continue
-        if approve and entry.id in approvals:
-            current_examples = {example.name for example in entry.examples}
-            approvals[entry.id] = {name: approval for name, approval in approvals[entry.id].items()
-                                   if name in current_examples}
+    for entry in selected:
         digest = push_texts.fingerprint(entry)
         if approve and isinstance(authority, ReviewerApprovalRequired):
             response = text_asks.approval_for(entry.id, digest)
@@ -2613,18 +2628,11 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                 approval = TextApproval(
                     sha256=digest, time=response.time, objections=[],
                     reviewer=f"user-prompt: {response.words} ({response.session}, {response.time})")
-                approvals[entry.id] = {example.name: approval for example in entry.examples}
+                granted[entry.id] = {example.name: approval for example in entry.examples}
                 print(f"{entry.id} approved with the words {response.words!r}.")
                 continue
         for example in entry.examples:
-            # A typed approval above builds no example, so only an example reads the sample agent name.
-            try:
-                values = push_samples.example_values(example)
-            except push_samples.SampleAgentMissing as error:
-                print(f"review: {error}", file=sys.stderr)
-                sample_missing = True
-                break
-            rendered = push_texts.render_entry(entry, values)
+            rendered = push_texts.render_entry(entry, push_samples.review_values(example))
             draft = Draft(rendered.sender, {"note": "0", "decision": "1", "blocked": "2"}[rendered.need],
                           rendered.posted_title, rendered.action, rendered.posted_body, False, rendered.session)
             if timeout_seconds is None:
@@ -2642,15 +2650,10 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                     approval["objections"] = ([RuleFailureRecord(rule=failure.rule, quote=failure.quote)
                                                for failure in outcome.failures]
                                               if not isinstance(outcome, Approved) else [])
-                approvals.setdefault(entry.id, {})[example.name] = approval
-        if sample_missing:
-            break
-    # A missing sample holder stops the reviews; the approvals before it are saved, so a printed "approved" is kept.
+                granted.setdefault(entry.id, {})[example.name] = approval
     if approve:
-        scratch = push_texts.REVIEWED_FILE.with_suffix(".tmp")
-        _ = scratch.write_text(json.dumps(approvals, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        _ = scratch.replace(push_texts.REVIEWED_FILE)
-    return 2 if sample_missing else int(failed)
+        save_text_approvals(selected, granted)
+    return int(failed)
 
 
 def ask_text(text_id: str) -> int:

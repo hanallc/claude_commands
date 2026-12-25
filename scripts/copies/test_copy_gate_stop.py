@@ -17,9 +17,11 @@ import unittest
 from scripts.build_queue import test_kill_action
 from scripts.copies import copies
 from scripts.copies.copies_test_support import CALLER_RUN_VARIABLES, copies_environment
+from scripts.lib.build_steps import command_program, live_process_arguments
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint import memory_admit
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -85,6 +87,7 @@ GATE_STEP_LAUNCH = dedent("""\
           patch.object(gate_targets, "parent_reservation", return_value=admission_protocol.ParentReservation("test"))):
         raise SystemExit(copies.main(sys.argv[1:]))
     """)
+
 
 @dataclass(frozen=True)
 class CommandGroup:
@@ -172,8 +175,42 @@ class CopyCommandStopTests(unittest.TestCase):
                 self.assertTrue(select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)[0])
 
 
+# A gate that waits as an AWS gate does: it replaces itself with the real wait.sh. wait.sh installs its stop
+# traps before it prints the followed file, so the process number arrives when the wait can take a stop.
+WAITING_GATE = """\
+import subprocess
+from pathlib import Path
+from scripts.lib import waits
+if os.environ.get(waits.WAIT_RESUME_ENV) == 'fixture':
+    raise SystemExit(waits.stop_status(os.environ[waits.WAIT_END_ENV]))
+controller = subprocess.Popen(['sleep', '300'])
+ready = Path(__file__).with_name('ready')
+_ = ready.write_text(f'{os.getpid()}\\n')
+waits.exec_wait(['--interval', '0.05', '--pid', str(controller.pid), '--follow', str(ready),
+                 '--on-stop', f'kill -TERM {controller.pid}'],
+                [sys.executable, *sys.argv], {**os.environ, waits.WAIT_RESUME_ENV: 'fixture'})
+"""
+# A gate that replaces itself with a program of another name and keeps its process number.
+RENAMED_GATE = """\
+from pathlib import Path
+watcher = Path(__file__).with_name('gate_watcher.py')
+_ = watcher.write_text('import os, signal\\nprint(os.getpid(), flush=True)\\nsignal.pause()\\n')
+os.execv(sys.executable, [sys.executable, str(watcher)])
+"""
+
+
 class CopyGateStopTests(unittest.TestCase):
     def test_builds_stop_sends_term_to_the_supervised_gate(self) -> None:
+        self.check_builds_stop("print(os.getpid(), flush=True)\nsignal.pause()\n", "gate.py")
+
+    def test_builds_stop_ends_a_gate_that_waits_in_wait_sh(self) -> None:
+        self.check_builds_stop(WAITING_GATE, "wait.sh")
+
+    def test_builds_stop_ends_a_gate_that_became_another_program(self) -> None:
+        self.check_builds_stop(RENAMED_GATE, "gate_watcher.py")
+
+    def check_builds_stop(self, body: str, shown: str) -> None:
+        """Start a real copies wait and supervisor with a gate that runs body, then stop it from the page."""
         fixture = test_kill_action.KillActionTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -187,13 +224,13 @@ class CopyGateStopTests(unittest.TestCase):
         library.mkdir()
         _ = shutil.copyfile(source / "lib/wait.sh", library / "wait.sh")
         gate = scripts / "gate.py"
-        _ = gate.write_text("""\
-import os, signal
-with os.fdopen(int(os.environ.pop('BUILDLOG_PREPARED_GATE_FD')), 'rb') as ready:
-    assert ready.read(32) == f'{os.getpid()}\\n'.encode('ascii')
-print(os.getpid(), flush=True)
-signal.pause()
-""")
+        _ = gate.write_text(f"""\
+import os, signal, sys
+sys.path.insert(0, {str(source.parent)!r})
+if descriptor := os.environ.pop('BUILDLOG_PREPARED_GATE_FD', ''):
+    with os.fdopen(int(descriptor), 'rb') as ready:
+        assert ready.read(32) == f'{{os.getpid()}}\\n'.encode('ascii')
+{body}""")
         status = fixture.root / "status"
         copies = scripts / "copies" / "copies.py"
         copies.parent.mkdir()
@@ -221,6 +258,10 @@ copy_wait.run(sys.argv[5:-2], cwd=root, environment=dict(os.environ), child_fds=
         assert run.stdout is not None
         self.assertTrue(select.select([run.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
         gate_pid = int(cast(bytes, run.stdout.readline()))
+        proc = Path("/proc")
+        arguments = live_process_arguments(proc / str(gate_pid), memory_admit.process_table(proc)[gate_pid].start)
+        assert isinstance(arguments, list)
+        self.assertEqual(command_program(arguments), shown)
         self.assertEqual(fixture.gate_target(run).route.pid, gate_pid)
         fixture.assert_gate_run_kill(run)
         self.assertEqual(status.read_text(), "143\n")

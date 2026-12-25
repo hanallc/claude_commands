@@ -30,6 +30,8 @@ from unittest import mock
 from uuid import uuid4
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once, stop_in_child
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
+from scripts.notify.push_reference import PushIdentity
 from scripts.message import review_hold, send, send_budget
 from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_CLOSED_EXIT
@@ -1528,30 +1530,46 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             current_session=staff.StaffId(f"session-{index}"), former_names=(name,)) for index, name in enumerate(names)}
         return staff.snapshot()
 
-    def test_a_former_name_gives_the_new_name_when_a_machine_does_not_answer(self) -> None:
+    def test_a_former_name_gives_the_new_name_without_a_roster(self) -> None:
         _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
         start = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         report = self.enterContext(mock.patch.object(failed_lookup, "report"))
-        _ = self.renamed_rows("oldname")
-        complete = roster.Roster([], [])
-        down = roster.Roster([], [roster.PeerNotReachedProblem("mac: not reached: fixture")])
-        cases = (("complete", complete, complete), ("peer down", complete, down),
-                 ("this machine incomplete", roster.Roster([], ["cannot read the worker root"]), complete))
-        for label, here, peer in cases:
-            for once in ([], ["--key", f"notice-{label}", "--once"]):
-                errors = io.StringIO()
-                with (self.subTest(label=label, once=once), redirect_stderr(errors),
-                      mock.patch.object(roster, "roster", return_value=here),
-                      mock.patch.object(roster, "peer_roster", return_value=peer)):
-                    result = send.send(send.parse(["--to", "oldname", "--from", "session:test", "--text", "Report.", *once]))
-                    self.assertEqual((result.outcome, result.detail.removeprefix(send.BEFORE_ACCEPTANCE)),
-                                     ("refused", "oldname is now newname0; send to newname0"))
-                    self.assertIn("send.py: oldname is now newname0; send to newname0\n", errors.getvalue())
-                self.assertEqual(self.relayed, [])
-                self.assertFalse((self.root / "undelivered-messages").exists())
-                self.assertEqual(list((self.root / "queue").glob("*.jsonl")), [])
+        membership = self.renamed_rows("oldname")
+        here = self.enterContext(mock.patch.object(roster, "roster"))
+        peer = self.enterContext(mock.patch.object(roster, "peer_roster"))
+        for once in ([], ["--key", "notice", "--once"]):
+            errors = io.StringIO()
+            with self.subTest(once=once), redirect_stderr(errors):
+                result = send.send(send.parse(["--to", "oldname", "--from", "session:test", "--text", "Report.", *once]))
+                self.assertEqual((result.outcome, result.detail.removeprefix(send.BEFORE_ACCEPTANCE)),
+                                 ("refused", "oldname is now newname0; send to newname0"))
+                self.assertIn("send.py: oldname is now newname0; send to newname0\n", errors.getvalue())
+            self.assertEqual(self.relayed, [])
+            self.assertFalse((self.root / "undelivered-messages").exists())
+            self.assertEqual(list((self.root / "queue").glob("*.jsonl")), [])
+        here.assert_not_called()
+        for problems in ([], ["cannot read the worker root"]):
+            with self.subTest(problems=problems), redirect_stderr(io.StringIO()):
+                with self.assertRaises(send.RecipientNameMissing) as missing:
+                    _ = send.resolve_recipient("oldname", send.LocalThenPeer(), roster.Roster([], problems), membership=membership)
+                self.assertEqual(missing.exception.reason, "oldname is now newname0; send to newname0")
+        peer.assert_not_called()
         start.assert_not_called()
         report.assert_not_called()
+
+    def test_a_live_session_here_wins_over_a_former_name(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
+        self.session("unowned", "oldname")
+        _ = self.renamed_rows("oldname")
+        entry = roster.RosterEntry("machine", "claude", "freestanding", "", "running",
+            roster.Messageable("session:unowned"), "/work", roster.NoShowrunner(), roster.NoDirector(),
+            roster.NotAWorker(), session=roster.ClaudeSession("unowned"),
+            registry_name=roster.RegistryName("oldname"))
+        with mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])):
+            result = send.send(send.parse(["--to", "oldname", "--from", "session:test", "--text", "Report."]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual([message.to for message in self.relayed], [f"uds:{self.root / 'unowned.sock'}"])
 
     def test_other_missing_names_keep_their_result_when_the_peer_is_down(self) -> None:
         membership = self.renamed_rows("twice", "twice", "oldname")
@@ -2156,6 +2174,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 budgets.append((delivery, retirement))
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
             self.assertEqual(budgets[1][1] - budgets[0][1], 60)
+
+    def test_a_failed_retirement_on_the_mac_says_that_the_push_can_repeat(self) -> None:
+        identity = PushIdentity("Sender", "mac-push")
+        for output, expected in ((printed(0, "RETIRED: mac-push\n"), 0), (printed(1, "FAILED: no network\n"), send.EXIT["failed"]),
+                                 ("RETIRED: mac-push\n", send.EXIT["failed"])):
+            with (self.subTest(output=output), hidden_exit_codes(),
+                  mock.patch.object(send, "run", return_value=(0, output, ""))):
+                code, line = send.retire_record(identity, "fixture-peer")
+            self.assertEqual(code, expected, line)
+            self.assertEqual("may still repeat" in line, expected != 0)
 
     def test_unconfirmed_ssh_without_a_key_logs_unconfirmed(self) -> None:
         message = send.Message("codex:remote", "session:origin", "Report", "Report.", None)

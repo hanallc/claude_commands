@@ -23,6 +23,10 @@ def cast_path(name: str) -> Path:
     return pane_record.record_directory() / f".producer-cast-{quote(name, safe='')}"
 
 
+def unit_cast_path(parent: str, name: str) -> Path:
+    return pane_record.record_directory() / f".unit-cast-{quote(parent, safe='')}+{quote(name, safe='')}"
+
+
 def record_path(name: str) -> Path:
     return pane_record.record_directory() / f".producer-add-{quote(name, safe='')}"
 

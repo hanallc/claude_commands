@@ -218,7 +218,7 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def wake_loop(self) -> None:
         with self.wake_lock:
             if not self.closed:
-                os.eventfd_write(self.priority_events, 1)
+                os.eventfd_write(self.alert_events, 1)
 
     @override
     def _source_paths(self) -> set[Path]:

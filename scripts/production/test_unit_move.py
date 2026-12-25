@@ -45,6 +45,7 @@ from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
@@ -138,7 +139,12 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                         "session", "pane", "socket", "pid", "worktree", "unit_type", "launched_at"])
                 return True
 
+            timers = case.root / "notifier"
+            timer = timers / f"showrunner-{case.parent.id}" / "conf"
+            timer.parent.mkdir(parents=True)
+            write_text_atomic(timer, f"TARGET=session:{case.parent.id}\n")
             with (mock.patch.object(unit_lookup, "labeled_session", return_value=pane),
+                  mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers),
                   mock.patch.object(production_lifecycle, "require_new_document"),
                   mock.patch.object(add_showrunner, "checked"),
                   mock.patch.object(promote_showrunner, "stop", side_effect=stop_promotion),
@@ -146,8 +152,7 @@ class BoundDirectorLifecycleTests(unittest.TestCase):
                   mock.patch.object(add_showrunner, "main", return_value=0) as promote_launch,
                   mock.patch.object(worker, "restore", return_value=worker.ExitCode.OK),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(promote_showrunner.main([name, "--doc", str(case.child_doc), "--log", "child.log",
-                                                          "--model", "opus", "--effort", "high"]), 0, errors.getvalue())
+                self.assertEqual(promote_showrunner.main([f"{case.parent.name}/{name}", "--doc", str(case.child_doc), "--log", "child.log"]), 0, errors.getvalue())
             promotion_args = cast(list[str], promote_launch.call_args.args[0])
             self.assertIn(owner.current_session, promotion_args)
             if family == "codex":
@@ -1591,6 +1596,7 @@ print(finished_output.staff_home_output_use(path, root))
             "anomaly: source (conversation unreadable); not blocking"])
 
     def test_unknown_folder_resume_continues_only_through_the_target_guard(self) -> None:
+        use_default_code_mode()
         client = herdr.Herdr("agents")
         unknown = herdr.UnknownConversation("source (conversation unreadable)")
         target = herdr.NewTab("w1", self.owner.name)

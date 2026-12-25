@@ -124,34 +124,37 @@ Record the verdict through `/change_review` → verdict.
 
 ## proposal
 
-The next proposal waiting for the user's review: its title, then its file. Read
-the proposal in full: an issue is that file, and a plan backlog line in the
-ledger names its file. Mark: `proposal_issue.py mark-important <issue>`. Lead
-with its title, then say what it changes and why in plain words,
-then its proposed ranking values in one plain-text line. Record the user's
-answer through `/showrunner:proposal`.
+Read the proposal report on the List when the proposal route is `moved`.
+On `source`, read the issue file or the file that the backlog line names.
+Give the title, the change and the reason.
+Show the proposed ranking on one line.
+Use `proposal_issue.py mark-important <path>` for an important proposal.
+Use the List path or the original issue path for a moved proposal.
+Record the answer through `/showrunner:proposal`.
 
 ## efficiency
 
-The open nightly-review proposal: its line in the ledger that the `Efficiency
-ledger` line names, of the production doc (with `all-below`, also of each production below it). A
-production with no such line has no efficiency items. Each night's reports are
-in `<night>/config.md`, `<night>/rust.md` and `<night>/messages.md` beside the
-ledger. Where a cheap check exists (its measurement script, the line it cites),
-confirm the candidate still holds; record one already fixed as done.
+On `source`, read the ledger that the production document names under `Efficiency ledger`.
+With `all-below`, include each production below it. A production without a ledger has no source candidates.
+On `moved`, use the List item. A deferred item stays open with its reason.
+The reports are in `<night>/config.md`, `<night>/rust.md` and `<night>/messages.md` beside the ledger.
 
-Present only this item; never list the backlog.
-After the current-events check, give the current and proposed lines (file:line), then the measured gain and the cost.
-End with one choice line, based on that check:
-`approve (recommended — reason) / decline / defer / elaborate`.
-For a fix that belongs to another session, offer `relay` in place of `approve`.
+1. Check the finding with its measurement script or cited line when the check costs little.
+2. Record a finding that already has a fix as `done`.
+3. Present only the current finding.
+4. After the current-events check, give the current and proposed lines with the file and line number.
+5. Give the measured gain and the cost.
+6. End with `approve (recommended — reason) / decline / defer / elaborate`.
+7. Offer `relay` in place of `approve` for work that belongs to another session.
 
-Record the outcome as soon as it is decided. Never edit the ledger by hand. Run:
-`~/.claude/scripts/lib/py ~/.claude/scripts/nightly_review/candidates.py outcome E<n> <state> [--ledger <path>]`.
-`E<n>` is the item's id. `<state>` is `accepted --applied '<repo> <sha>'`,
-`declined`, `deferred`, `done` or `relayed`. Pass `--ledger` with the ledger
-that the `Efficiency ledger` line names, when it is not the nightly review's own.
-Apply an approved change; commit and push only when the user says so.
+Record the decision immediately. Never edit the ledger by hand.
+
+`~/.claude/scripts/lib/py ~/.claude/scripts/nightly_review/candidates.py outcome <id> <state> [--ledger <path>]`
+
+Use `E<n>` on `source`. Use `L<n>` on `moved`. An old E number also selects its item.
+Pass `--ledger` for a ledger other than the nightly ledger.
+The states are `accepted --applied '<repo> <sha>'`, `declined`, `deferred --waiting-why '<reason>'`, `done` and `relayed`.
+Apply an approved change. Commit and push only when the user says so.
 
 ## question
 
@@ -164,7 +167,7 @@ For a Question filed outside Review, use `--item` when the title identifies one 
 If the command lists matching keys, select the intended Question and use its full `--key`.
 
 In a producer session, `/next question` reads the producer's question folder.
-The Review page sends an answer to the producer's current session.
+The Studio sends an answer to the producer's current session.
 To answer in chat, run `update_registration.py answer --production <producer name> --item "<its text>"`.
 Use its relay line to send the answer to the producer.
 
@@ -196,14 +199,17 @@ Open investigations wait for the owner and do not appear in `/next`.
 
 ## Review actions
 
-All five kinds share Send feedback, Ask question and Later on the Review page.
+On the source route, all five kinds have Send feedback, Ask question and Later.
 Proposals and efficiencies also have Approve and Decline.
-Approve and Decline make the item Done at once.
-Approve sends the user's words and the record command to the owner showrunner.
-Run that command when the message arrives.
-Decline records the answer at once: a proposal's declined answer, or an efficiency's `declined` outcome.
-Send feedback closes questions, investigations, proposals and efficiencies.
-Ask question moves those items to Waiting.
+Both actions mark the record Done.
+Approve sends the words and command to the owner showrunner. Run the command when it arrives.
+Decline records the answer. Send feedback closes questions, investigations, proposals and efficiencies.
+Ask question moves them to Waiting.
+
+On the moved route, use Work on now or Add to queue for a New proposal.
+Use Turn into or Close for a Delivered proposal.
+An old form saves the button name and the words as a message on the item.
+
 On a change, Send feedback and Ask question send the words to the showrunner and move the change to Validating.
 Answer it with `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"`.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.

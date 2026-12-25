@@ -51,6 +51,9 @@ def member_family_pins(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         return {}
     fields = cast(dict[str, object], value)
+    families = fields.get("families")
+    if isinstance(families, dict):
+        return cast(dict[str, object], families).copy()
     label = fields.get("label")
     if isinstance(label, str) and isinstance(account := parse_account_label(label), NumberedAccountLabel):
         return {account.tool: fields}
@@ -423,11 +426,6 @@ def role_map_cache_file() -> Path:
     return groups_file().with_name("role_map_cache.json")
 
 
-def completion_plan_file() -> Path:
-    """The groups that the natedev refusal pass permits other machines to complete."""
-    return groups_file().with_name("completion_plan.json")
-
-
 @dataclass(frozen=True)
 class LoginHome:
     path: Path
@@ -481,10 +479,12 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
                                f"accounts {arguments[0] if arguments else 'command'} on {machine}")
         raise
     if returncode:
-        message = next((line.strip() for line in reversed(errors.splitlines()) if line.strip()),
-                       "remote role map command failed")
+        lines = [line.strip() for line in errors.splitlines() if line.strip()]
+        message = lines[-1] if lines else "remote role map command failed"
         if returncode == 255:
-            raise OSError(message)
+            # The missing exit code is the first line. Show it before the last line of the command.
+            reasons = [peer_reach.NO_EXIT_CODE, message] if peer_reach.NO_EXIT_CODE in lines else [message]
+            raise OSError(" ".join(dict.fromkeys(reasons)))
         raise RemoteCommandRefused(message)
     return output
 

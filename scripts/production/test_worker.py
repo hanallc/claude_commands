@@ -33,7 +33,7 @@ from uuid import UUID, uuid4
 
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
-from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
+from scripts.agents import detached_run_process, detached_run_record, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, role_map, worker_names
@@ -4570,6 +4570,34 @@ class WorkerCommandTests(unittest.TestCase):
     def test_stopped_run_restores_the_worker_after_park_close(self) -> None:
         self.check_stopped_parked_worker(prior_done=False, close_pending=True)
 
+    def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        path, _ = self.detached_record(row, row.name)
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            record = worker_lifecycle.read_json_object(path)
+            record.update(pane_dispatch_id=str(worker_panes.worker_pass(row, self.run_dir)["instance_id"]))
+            atomic_file.write_text_atomic(path, json.dumps(record))
+            self.agent.complete(pane)
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+        self.assertNotIn(pane, self.fixture.world.locations)
+        parent = self.fixture.parent.id
+        empty = accounts.ExhaustedAccount("codex2", datetime.now(timezone.utc) + timedelta(days=2))
+        request = worker.ParkedRestoreRequest(frozenset({row.id}), worker_panes.ConfiguredWorkerAccount.CURRENT,
+                                              {}, herdr.CodexLaunchRead.CURRENT)
+        with (worker_panes.worker_lock(parent, staff.WorkerName.parse(row.name)) as hold,
+              patch.object(accounts, "exhausted_start_account", return_value=empty) as read,
+              patch.object(worker_panes, "start_or_resume", side_effect=RuntimeError("started")) as start):
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertEqual(worker.restore_parked_worker(row, parent, hold), empty.reason)
+            self.assertEqual(read.call_args.kwargs, {"worker_family": "codex"})
+            start.assert_not_called()
+            # A restore command starts the worker on the account that it names.
+            with self.assertRaisesRegex(RuntimeError, "started"):
+                _ = worker.restore_parked_worker(row, parent, hold, request=request)
+
     def test_park_retry_accepts_a_closed_worker_from_before_terminal_ids(self) -> None:
         row, pane, park = self.worker_ready_to_park()
         launch = progress_history.ParkedWorkerLaunch(str(row.current_session), "codex", "fixture-model", "", "", "", "")
@@ -4583,7 +4611,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIsInstance(closed, worker_panes.Closed)
         stopped = worker_lifecycle.read_json_object(path)
         self.assertNotIn("worker_park_confirmed", stopped)
-        stopped.update(status="running", stop_pass_requested=True, stop_reason="Stop the fixture check",
+        stopped.update(status="running", run_stop_committed=True, stop_reason="Stop the fixture check",
                        exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(stopped))
         with patch.object(detached_runs, "_stopped_group_has_ended", return_value=True):
@@ -4610,11 +4638,13 @@ class WorkerCommandTests(unittest.TestCase):
     def test_committed_run_stop_prevents_parking(self) -> None:
         row, _, park = self.worker_ready_to_park()
         _, record = self.detached_record(row, "stopping")
-        record.update(status="running", pane_dispatch_id=park.instance, run_stop_committed=True)
-        with patch.object(detached_runs, "live_runs", return_value=[record]):
-            receipt = self.receipt()
-        assert isinstance(receipt, worker.DispatchWaitingForRuns)
-        self.assertFalse(receipt.can_park)
+        record.update(status="running", pane_dispatch_id=park.instance)
+        stops: tuple[detached_run_record.StopFields, ...] = ({"run_stop_committed": True}, {"stop_pass_requested": True})
+        for stop in stops:
+            with self.subTest(stop=stop), patch.object(detached_runs, "live_runs", return_value=[{**record, **stop}]):
+                receipt = self.receipt()
+                assert isinstance(receipt, worker.DispatchWaitingForRuns)
+                self.assertFalse(receipt.can_park)
 
     def test_failed_park_keeps_the_open_worker_stop_policy(self) -> None:
         self.check_failed_park_keeps_the_open_worker_stop_policy()
@@ -4646,7 +4676,7 @@ class WorkerCommandTests(unittest.TestCase):
             del self.fixture.world.unknown[pane]
 
         stopped = worker_lifecycle.read_json_object(path)
-        stopped.update(status="running", stop_pass_requested=True, stop_reason="Stop the fixture check",
+        stopped.update(status="running", run_stop_committed=True, stop_reason="Stop the fixture check",
                        exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(stopped))
         with patch.object(detached_runs, "_stopped_group_has_ended", return_value=True):
@@ -4656,7 +4686,7 @@ class WorkerCommandTests(unittest.TestCase):
     def test_stop_keeps_the_pass_when_the_worker_parks_after_the_run_finishes(self) -> None:
         row, pane, park = self.worker_ready_to_park()
         path, record = self.detached_record(row, "stop-during-park")
-        record.update(status="running", pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
+        record.update(status="running", pane_dispatch_id=park.instance, run_stop_committed=True, stop_reason="Stop the fixture check",
                       exit_code=143, finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
         deliver = detached_runs._send_result  # pyright: ignore[reportPrivateUsage]
@@ -4690,7 +4720,7 @@ class WorkerCommandTests(unittest.TestCase):
         path, record = self.detached_record(row, "parked-stop")
         scope: process_stop.RunSliceIdentity = {"unit": "fixture.slice", "path": "/fixture.slice",
                                                 "device": 4, "inode": 9}
-        record.update(pane_dispatch_id=park.instance, stop_pass_requested=True, stop_reason="Stop the fixture check",
+        record.update(pane_dispatch_id=park.instance, run_stop_committed=True, stop_reason="Stop the fixture check",
                       exit_code=143, shell_waiter=True, completion_after_slice_cleanup=True,
                       finished_at=datetime.now(timezone.utc).isoformat(), command_slice=scope)
         atomic_file.write_text_atomic(path, json.dumps(record))

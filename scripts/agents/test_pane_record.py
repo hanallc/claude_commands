@@ -23,7 +23,8 @@ from unittest import mock
 from scripts.agents import pane_record
 from scripts.lib.models_registry import LaunchModelConfiguration, LaunchSettings
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
+from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file
 from scripts.herdr import pane_reader, herdr, pane_launch
@@ -142,7 +143,7 @@ class PaneRecordTests(unittest.TestCase):
             return subprocess.run(command, input=payload, env=environment,
                                   capture_output=True, text=True, check=False, timeout=60)
 
-        with (short_socket_directory("h-") as config, socket.socket(socket.AF_UNIX) as listener,
+        with (shared_socket_directory() as config, socket.socket(socket.AF_UNIX) as listener,
               ThreadPoolExecutor(max_workers=1) as executor):
             environment["XDG_CONFIG_HOME"] = config
             session = environment["HERDR_SESSION"]
@@ -426,7 +427,7 @@ class PaneRecordTests(unittest.TestCase):
         self.assertEqual({key: value for key, value in entry.items() if key != "written_at"}, {
             "pane_id": "w1:p2", "session_id": "019b3a40-4250-7000-8000-000000000102", "config_dir": str(self.root / ".claude3"),
             "cwd": "/work/alpha", "name": "alpha", "model": "opus", "remote_control": True,
-            "environment": {"ENABLE_TOOL_SEARCH": "true"},
+            "environment": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"},
             "flags_read": True, "ended": False, "kind": "claude"})
 
     def test_hook_records_the_process_folder_after_a_shell_cd(self) -> None:
@@ -496,16 +497,17 @@ class PaneRecordTests(unittest.TestCase):
             del self.env[key]
         self.assertEqual(self.start("w1:p2", "019b3a40-4250-7000-8000-000000000102").returncode, 0)
         environment = cast(dict[str, str], self.entries()["w1:p2"]["environment"])
-        self.assertEqual(environment, {"ENABLE_TOOL_SEARCH": "true"})
+        self.assertEqual(environment, {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
         self.assertEqual(self.start("w1:p2", "different-conversation").returncode, 0)
-        self.assertEqual(self.entries()["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
+        self.assertEqual(self.entries()["w1:p2"]["environment"], {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
 
     def test_resume_projection_uses_current_session_without_rewriting_retained_evidence(self) -> None:
         from scripts.production.staff_test_support import fixture_session, isolated_staff_file, isolated_source_readers, source_environment
 
         path = self.root / "staff.json"
+        registry = write_registry(self.root / "models.conf")
         with (isolated_staff_file(path, {}),
-              mock.patch.dict(os.environ, source_environment(self.root / "sources")),
+              mock.patch.dict(os.environ, {**source_environment(self.root / "sources"), "MODELS_CONFIG_FILE": str(registry)}),
               isolated_source_readers()):
             parent = staff.ensure("showrunner", name="demo", runtime_id="019b3a40-4250-7000-8000-000000000101")
             owner = staff.ensure("unit", name="alpha", parent=staff.ReportsTo(parent.id),
@@ -773,11 +775,11 @@ class PaneRecordTests(unittest.TestCase):
             for _compaction in range(2):
                 hook = self.start("w1:p2", "019b3a40-4250-7000-8000-000000000102", source="compact")
                 self.assertEqual(hook.returncode, 0, hook.stderr)
-                self.assertEqual(self.entries()["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
+                self.assertEqual(self.entries()["w1:p2"]["environment"], {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
                 self.assertEqual(self.entries()["w1:p2"]["staff_id"], owner.id)
             hook = self.start("w1:p2", "different-conversation")
             self.assertEqual(hook.returncode, 0, hook.stderr)
-            self.assertEqual(self.entries()["w1:p2"]["environment"], {"ENABLE_TOOL_SEARCH": "true"})
+            self.assertEqual(self.entries()["w1:p2"]["environment"], {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0", "ENABLE_TOOL_SEARCH": "true"})
 
     def test_codex_publication_and_label_repair_keep_kind_without_claude_settings(self) -> None:
         from scripts.production import session_staff

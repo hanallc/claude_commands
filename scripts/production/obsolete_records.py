@@ -22,11 +22,13 @@ import sqlite3
 import sys
 from typing import TypedDict, cast
 
+from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
-from scripts.lib import atomic_file, conf
-from scripts.production import change_review as tables
+from scripts.lib import atomic_file
+from scripts.production import change_move, change_review as tables
 from scripts.production import investigation, issues, list_records, proposal_issue, record_store, staff, the_list
 from scripts.production import update_registration
+from scripts.production import list_settings
 from scripts.production.list_destination import ListDestination
 from scripts.review_links import item_links, new_item_dialog, review_page
 
@@ -548,15 +550,9 @@ class OldSource:
     stored: bool = False
 
     def digest(self, key: str) -> str:
-        data = self.path.read_bytes()
         if self.kind == "change":
-            identity = key.partition("/")[2]
-            rows = [line for line in data.splitlines() if line.startswith(b"|") and
-                    line.split(b"|", 2)[1].strip() == identity.encode()]
-            if len(rows) != 1:
-                raise ValueError(f"Expected one change row for {key}")
-            data = rows[0]
-        return sha256(data).hexdigest()
+            return change_move.digest(key, self.path)
+        return sha256(self.path.read_bytes()).hexdigest()
 
 
 @dataclass
@@ -564,6 +560,7 @@ class OldRecords:
     sources: dict[str, OldSource]
     rows: dict[str, list_records.ScannedListRow]
     targets: dict[str, list_records.ScannedListRow]
+    investigations: tuple[tuple[str, Path, bool], ...] = ()
 
 
 def old_records() -> OldRecords:
@@ -582,10 +579,16 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
         if row.item.id in rows:
             raise ValueError(f"Ambiguous item {row.item.id}")
         rows[row.item.id] = row
-    for path in sorted(root.glob("*/investigations/I*.md")):
+    investigations: list[tuple[str, Path, bool]] = []
+    owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
+    paths = (path for owner in owners for path in investigation.review_record_paths(owner, strict=True))
+    for path in sorted(paths, key=lambda path: ("archive" in path.relative_to(root).parts, path)):
         fields = {name: value.text for name, value in issues.located_numbered_note(path.read_text()).fields.items()}
         key = f"investigation/{fields['owner']}/{fields['id']}"
-        sources[key] = OldSource("investigation", path)
+        stored = (fields.get("kind") != investigation.InvestigationKind.BUG
+                  and fields["state"] == investigation.InvestigationState.READ and not fields.get("list_destination"))
+        investigations.append((key, path, fields["state"] != investigation.InvestigationState.READ))
+        sources[key] = OldSource("investigation", path, stored)
         if fields.get("list_destination"):
             destinations.append((key, ListDestination.decode(fields["list_destination"])))
         submission = new_item_dialog.decode_submission(fields.get("review_submission", ""))
@@ -607,24 +610,9 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
     for path in sorted([*root.glob("*/proposals/*.md"), *docs.glob("issues/*.md")]):
         if issues.issue_text_header(path.read_text()).decoded_fields().get("proposal_id"):
             sources[f"proposal/{path}"] = OldSource("proposal", path)
-    withdrawn: dict[str, list_records.ScannedListRow] = {}
-    try:
-        reviews = tables.lists_directory()
-    except conf.Unusable:
-        reviews = docs / "change-review"
-    for path in sorted(reviews.glob(f"{tables.PREFIX}*.md")):
-        owner = path.stem.removeprefix(tables.PREFIX)
-        lines = path.read_text().splitlines(True)
-        for section in (tables.SECTION, tables.REVIEWED):
-            columns, start, end = _table(path, lines, section)
-            for line in lines[start:end]:
-                change = dict(zip(columns, _table_cells(line, columns), strict=True))
-                key = owner + "/" + change["#"]
-                sources[key] = OldSource("change", path)
-                if change.get("Verdict") == tables.WITHDRAWN:
-                    number = change.get(tables.ITEM, "").removeprefix("L")
-                    if number.isdecimal() and (target := rows.get("L" + number)):
-                        withdrawn[key] = target
+    changes = list(change_move.records())
+    for key, path, _ in changes:
+        sources[key] = OldSource("change", path)
     ledger = Path.home() / ".local/state/nightly-review/ledger.md"
     if ledger.is_file():
         for index, line in enumerate(ledger.read_text().splitlines()):
@@ -642,7 +630,23 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
             aliases.append((origin.source_key, new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
                 metadata.owner, str(metadata.fields.get("review_id", "")), request)))
     targets = item_links.old_item_targets(rows.values(), aliases, destinations)
-    return OldRecords(sources, rows, withdrawn | targets)
+    family = list_settings.Family.CHANGES
+    moved = list_settings.is_moved(family)
+    stop = admission.read() if moved else None
+    released = moved and not (stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED)
+    for key, path, _ in changes:
+        # After release, a transfer takes precedence over the original Item cell.
+        if released and key in targets:
+            continue
+        destination = change_move.withdrawn_item(key, path, key in targets)
+        if destination == "stored":
+            sources[key] = OldSource("change", path, stored=True)
+        elif destination:
+            if destination in rows:
+                targets[key] = rows[destination]
+            else:
+                _ = targets.pop(key, None)
+    return OldRecords(sources, rows, targets, tuple(investigations))
 
 
 def destination_map(records: OldRecords) -> str:
@@ -657,7 +661,7 @@ def destination_map(records: OldRecords) -> str:
             rule += ", reviews" if key in row.item.reviews else ", stored link"
             rule += ", latest opening, highest number"
         elif source and source.stored:
-            item, rule = "stored, read only", "closed question"
+            item, rule = "stored, read only", "closed " + source.kind
         else:
             item, rule = "none", "no stored link"
         lines.append("\t".join((kind, key, item, rule)))
@@ -837,4 +841,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], lambda _: main()))

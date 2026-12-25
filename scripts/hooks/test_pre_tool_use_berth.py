@@ -5,13 +5,16 @@ import io
 import json
 import os
 import runpy
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
-from contextlib import chdir, redirect_stderr
+from contextlib import chdir, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,13 +25,25 @@ from scripts.berth import work_name
 from scripts.direct import phase_reservation
 from scripts.direct.test_phase_reservation import isolate_fixture_git
 from scripts.hooks import berth_edit_check
-from scripts.lib import unit_runs
+from scripts.lib import berth_bound, hook_limit, unit_runs
 from scripts.lib.git_test_support import commit_repository
 from scripts.production import staff
 
 
 class _Decide(Protocol):
     def __call__(self, raw: str, *, claude: bool) -> int: ...
+
+
+def wait_for_the_limit(*_arguments: object, **_options: object) -> berth_edit_check.EditCheck:
+    """Do not answer, so the time limit of the hook ends this check."""
+    time.sleep(600)
+    raise AssertionError("no time limit ended this check")
+
+
+def slow_check(*_arguments: object, **_options: object) -> berth_edit_check.EditCheck:
+    """Allow the edit after a short wait."""
+    time.sleep(0.5)
+    return berth_edit_check.EditCheck()
 
 
 @final
@@ -41,7 +56,10 @@ class ClaudeBerthTests(unittest.TestCase):
     record = staff.StaffSnapshot(())
     protected_tip = ""
     board_status = ""
+    claimed_reservation = "r1"
+    second_board_fails = False
     native_status = 0
+    native_waits = False
     fail_all_calls = False
     fail_after_release = False
     release_failure: tuple[str, str] | OSError | subprocess.TimeoutExpired | None = None
@@ -78,17 +96,31 @@ class ClaudeBerthTests(unittest.TestCase):
             if self.fail_all_calls and isinstance(self.release_failure, Exception):
                 raise self.release_failure
             if command[1] == "hook":
+                if self.native_waits:
+                    time.sleep(600)
                 return subprocess.CompletedProcess(command, self.native_status, "", "")
-            acquired = {"reservation_id": "r1", "coordination_run_id": "c1", "phase_start_head": self.head,
+            acquired = {"reservation_id": self.claimed_reservation,
+                        "coordination_run_id": self.claimed_reservation.replace("r", "c"), "phase_start_head": self.head,
                         "session_mapping_publication": {"status": "published"}}
             if command[1] == "claim":
                 status, data = "claimed", acquired
             elif command[1] == "board":
                 if self.board_status == "unavailable":
                     return subprocess.CompletedProcess(command, 1, "", "cannot confirm on board")
+                if self.board_status == phase_reservation.LEDGER_UNREADABLE:
+                    return subprocess.CompletedProcess(command, 4, json.dumps(
+                        {"status": self.board_status, "message": "no ledger", "payload": {"kind": "no_facts"}}), "")
+                if self.board_status == phase_reservation.UNKNOWN_RESERVATION:
+                    return subprocess.CompletedProcess(command, 5, json.dumps(
+                        {"status": "invalid_input", "message": "Reservation r1 does not exist.", "payload": {
+                            "data": {"reservation_id": "r1", "status": self.board_status}}}), "")
                 status = self.board_status or ("outstanding" if self.protected_tip else "active")
                 data = {"reservation_id": "r1", "lifecycle": {
                     "status": status, "protected_tip": self.protected_tip}}
+                if "r2" in command:
+                    if self.second_board_fails:
+                        return subprocess.CompletedProcess(command, 1, "", "cannot read r2")
+                    data = {"reservation_id": "r2", "lifecycle": {"status": phase_reservation.ACTIVE}}
             elif command[1] == "release":
                 if self.fail_after_release:
                     self.board_status = "unavailable"
@@ -187,10 +219,89 @@ class ClaudeBerthTests(unittest.TestCase):
               mock.patch("sys.stdin", io.StringIO(self.payload())),
               mock.patch.dict(os.environ, {phase_reservation.BOUND_PHASE_ENVIRONMENT: "1"}),
               mock.patch.object(berth_edit_check, "check_edit", side_effect=RuntimeError("fixture error")),
+              mock.patch.object(hook_limit, "process_age", return_value=0.0),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(main(), 2)
         self.assertIn("fixture error", errors.getvalue())
         self.assertEqual(self.calls, [])
+
+    def refusal(self, payload: str) -> str:
+        """Run the hook for Claude and return the reason of its one answer, a refusal."""
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.decide(payload, claude=True), 0)
+        answer = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))["hookSpecificOutput"]
+        self.assertEqual(answer["permissionDecision"], "deny")
+        return answer["permissionDecisionReason"]
+
+    def test_a_check_that_does_not_finish_refuses_the_claude_edit(self) -> None:
+        # List 6170: Claude allows an edit when its hook does not end in time.
+        self.native_waits = True
+        with mock.patch.object(berth_bound, "CLAUDE_EDIT_SECONDS", 1):
+            self.assertIn("did not finish in 1 seconds", self.refusal(self.payload("producer-session")))
+            with mock.patch.object(berth_edit_check, "check_edit", wait_for_the_limit):
+                self.assertIn("did not finish in 1 seconds", self.refusal(self.payload()))
+
+    def test_codex_and_claude_have_their_own_limit_that_counts_a_slow_start(self) -> None:
+        self.assertGreater(hook_limit.process_age(), 0)
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
+
+        def answer(age: float, *arguments: str) -> str:
+            with (mock.patch("sys.argv", [str(hook), *arguments]), mock.patch("sys.stdin", io.StringIO(self.payload())),
+                  mock.patch.object(hook_limit, "process_age", return_value=age),
+                  mock.patch.object(berth_edit_check, "check_edit", slow_check),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(main(), 0)
+            return output.getvalue()
+
+        # Codex ends its hook after 30 seconds. Claude waits, so the same slow check can finish there.
+        self.assertIn("did not finish in 25 seconds", answer(26))
+        self.assertEqual(answer(26, "--claude"), "")
+        self.assertIn("did not finish in 90 seconds", answer(91, "--claude"))
+
+    def test_a_cleanup_that_drops_the_alarm_does_not_stop_the_time_limit(self) -> None:
+        with self.assertRaises(hook_limit.OutOfTime), hook_limit.time_limit(time.monotonic()):
+            with suppress(hook_limit.OutOfTime):
+                time.sleep(600)
+            time.sleep(600)
+
+    def test_a_fault_in_the_time_limit_stops_no_edit(self) -> None:
+        with (mock.patch.dict(sys.modules, {"scripts.lib.hook_limit": None}), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
+
+    def test_no_cargo_berth_command_of_a_claude_edit_makes_a_network_read(self) -> None:
+        # List 5687: the calls get the environment of this process, or a copy of it.
+        hook = Path(__file__).with_name("pre-tool-use-berth.py")
+        _ = os.environ.pop("CARGO_BERTH_NO_REMOTE_READ", None)
+        run, seen = subprocess.run, list[tuple[str, str | None]]()
+
+        def read(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if command[0] == "cargo-berth":
+                environment = cast(dict[str, str], options.get("env") or os.environ)
+                seen.append((command[1], environment.get("CARGO_BERTH_NO_REMOTE_READ")))
+            return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **options)
+
+        for session in ("fixture-session", "producer-session"):
+            main = cast(Callable[[], int], runpy.run_path(str(hook))["main"])
+            with (mock.patch("sys.argv", [str(hook), "--claude"]), mock.patch("sys.stdin", io.StringIO(self.payload(session))),
+                  mock.patch.object(subprocess, "run", side_effect=read), redirect_stdout(io.StringIO())):
+                self.assertEqual(main(), 0)
+        self.assertEqual(seen, [("claim", "1"), ("check", "1"), ("hook", "1")])
+
+    def test_a_check_with_no_alarm_has_no_limit(self) -> None:
+        # List 6170: the check must also run when the system refuses the handler or the timer.
+        before = signal.getsignal(signal.SIGALRM)
+        for name in ("signal", "setitimer"):
+            with self.subTest(name=name):
+                self.calls.clear()
+                with (redirect_stdout(io.StringIO()) as output,
+                      mock.patch.object(signal, name, side_effect=ValueError("fixture"))):
+                    self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(self.calls[-1][0][0], "check")
+                self.assertEqual(signal.getsignal(signal.SIGALRM), before)
 
     def test_a_producer_uses_the_native_hook_after_an_import_or_staff_error(self) -> None:
         self.native_status = 7
@@ -238,7 +349,8 @@ class ClaudeBerthTests(unittest.TestCase):
         ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
         ledger.mkdir(exist_ok=True)
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
-            name: {"reservation_id": "r1", "coordination_run_id": "c1"} for name in names
+            name: {"reservation_id": self.claimed_reservation,
+                   "coordination_run_id": self.claimed_reservation.replace("r", "c")} for name in names
         }}))
 
     def test_legacy_work_without_a_saved_name_uses_its_original_key(self) -> None:
@@ -447,6 +559,160 @@ class ClaudeBerthTests(unittest.TestCase):
                 self.assertEqual(self.protected_tip, current)
                 self.assertFalse(phase.directory.exists())
 
+    def release_adhoc(self) -> int:
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            return phase_reservation.main(["release-adhoc-edit", "--session-dir", str(self.session_dir),
+                                           "--repo", str(self.repo), "--commit", self.head])
+
+    def start_adhoc_edit(self) -> phase_reservation.OpenPhase:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        self.map_reservation(work_name.read_work_name(phase.directory))
+        return phase
+
+    def assert_the_record_names_the_second_claim(self, files: str = "example.txt\n") -> None:
+        phase, = phase_reservation.open_phases(self.session_dir)
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.ACTIVE)
+        self.assertEqual(phase_reservation.recorded_reservation(phase.directory), "r2")
+        self.assertEqual((phase.directory / phase_reservation.FILES_FILE).read_text(), files)
+
+    def test_a_release_between_the_read_and_the_lock_keeps_the_new_claim(self) -> None:
+        # List 6343: the release removes the record after the edit hook reads the open work.
+        for reader in ("enrolled_phases", "missing_record_phases"):
+            with self.subTest(after=reader):
+                self.protected_tip = ""
+                self.claimed_reservation = "r1"
+                _ = self.start_adhoc_edit()
+                read = cast(Callable[..., object], getattr(phase_reservation, reader))
+
+                def release_after_the_read(*arguments: object, read: Callable[..., object] = read) -> object:
+                    answer = read(*arguments)
+                    self.assertEqual(self.release_adhoc(), 0)
+                    self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
+                    self.map_reservation()
+                    self.claimed_reservation = "r2"
+                    return answer
+
+                with (mock.patch.object(phase_reservation, "home_worktree", return_value=self.repo),
+                      mock.patch.object(phase_reservation, reader, side_effect=release_after_the_read) as window):
+                    self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                window.assert_called_once()
+                self.assert_the_record_names_the_second_claim()
+                shutil.rmtree(self.session_dir / phase_reservation.PHASES_DIR)
+
+    def leave_the_release_unconfirmed(self) -> phase_reservation.OpenPhase:
+        phase = self.start_adhoc_edit()
+        self.fail_after_release = True
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(self.release_adhoc(), 2)
+        self.assertIn("cannot confirm on board", errors.getvalue())
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.PENDING)
+        self.map_reservation()
+        self.claimed_reservation = "r2"
+        return phase
+
+    def test_an_edit_after_an_unconfirmed_release_keeps_the_new_claim(self) -> None:
+        # List 6343: Berth released r1, but the board read that confirms it failed.
+        other = commit_repository(self.repo, "Other work", allow_empty=True)
+        _ = subprocess.run(["git", "-C", str(self.repo), "reset", "--hard", self.head], check=True, capture_output=True)
+        for status, tip in (("outstanding", self.head), ("outstanding", other), (phase_reservation.UNKNOWN_RESERVATION, ""),
+                            *((status, "") for status in sorted(phase_reservation.RELEASED_LIFECYCLES))):
+            with self.subTest(status=status, tip=tip):
+                self.board_status = self.protected_tip = ""
+                self.claimed_reservation = "r1"
+                _ = self.leave_the_release_unconfirmed()
+                self.board_status, self.protected_tip = status, tip
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                self.assert_the_record_names_the_second_claim()
+                shutil.rmtree(self.session_dir / phase_reservation.PHASES_DIR)
+
+    def test_an_adhoc_check_finishes_a_pending_release(self) -> None:
+        _ = self.leave_the_release_unconfirmed()
+        self.board_status = ""
+        answer = phase_reservation.check_adhoc_edit(self.session_dir, self.repo, ["example.txt"], "fixture-session",
+                                                    owner=self.record.rows[0])
+        self.assertEqual(answer.status, phase_reservation.CLEAR)
+        self.assert_the_record_names_the_second_claim()
+
+    def test_the_new_claim_keeps_the_files_of_the_released_claim(self) -> None:
+        other = self.repo / "other.txt"
+        self.assertEqual(self.decide(self.payload(path=other), claude=True), 0)
+        _ = self.leave_the_release_unconfirmed()
+        self.board_status = ""
+        _ = other.write_text("Later work.\n")
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assert_the_record_names_the_second_claim("other.txt\nexample.txt\n")
+        phase, = phase_reservation.open_phases(self.session_dir)
+        self.map_reservation(work_name.read_work_name(phase.directory))
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(self.release_adhoc(), 0)
+        self.assertIn("uncommitted changes: 'other.txt'", errors.getvalue())
+        self.assert_the_record_names_the_second_claim("other.txt\nexample.txt\n")
+
+    def test_a_refused_new_claim_keeps_the_changed_files_of_the_released_claim(self) -> None:
+        other = self.repo / "other.txt"
+        self.assertEqual(self.decide(self.payload(path=other), claude=True), 0)
+        phase = self.leave_the_release_unconfirmed()
+        self.board_status = ""
+        _ = other.write_text("Later work.\n")
+        blocked = phase_reservation.CheckAnswer("blocked_by_overlap", "held elsewhere", None)
+        with mock.patch.object(phase_reservation, "_run_claim", return_value=(blocked, {})):
+            self.assertIn("held elsewhere", self.refusal(self.payload()))
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(self.release_adhoc(), 0)
+        self.assertIn("uncommitted changes: 'other.txt'", errors.getvalue())
+        self.assertEqual((phase.directory / phase_reservation.FILES_FILE).read_text(), "other.txt\nexample.txt\n")
+        other.unlink()
+        self.assertEqual(self.release_adhoc(), 0)
+        self.assertFalse(phase.directory.exists())
+
+    def test_the_next_edit_records_a_claim_that_the_pending_record_does_not_name(self) -> None:
+        # List 6343: a direct release ends r1 between the board read and the check.
+        phase = self.start_adhoc_edit()
+        name = work_name.read_work_name(phase.directory)
+        phase_reservation.committed(phase.directory, self.head)
+        self.claimed_reservation = "r2"
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.PENDING)
+        self.map_reservation(name)
+        self.protected_tip = self.head
+        self.calls.clear()
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assert_the_record_names_the_second_claim()
+        self.assertEqual(work_name.read_work_name(phase.directory), name)
+        self.assertEqual([(argv[0], key) for argv, key, _ in self.calls if argv[0] != "board"], [("check", name)])
+
+    def test_an_edit_keeps_a_pending_release_that_berth_does_not_prove(self) -> None:
+        phase = self.leave_the_release_unconfirmed()
+        pending = phase_reservation.read_state(phase.directory)
+        with self.subTest(status="unavailable"):
+            self.calls.clear()
+            self.assertIn("cannot confirm on board", self.refusal(self.payload()))
+            self.assertEqual([call[0][0] for call in self.calls], ["board"])
+            self.assertEqual(phase_reservation.read_state(phase.directory), pending)
+        with self.subTest(status="the second reservation is unavailable"):
+            self.board_status = ""
+            self.second_board_fails = True
+            self.map_reservation(work_name.read_work_name(phase.directory))
+            self.calls.clear()
+            self.assertIn("cannot read r2", self.refusal(self.payload()))
+            self.assertEqual([call[0][0] for call in self.calls], ["board", "board"])
+            self.assertEqual(phase_reservation.read_state(phase.directory), pending)
+        with self.subTest(status="ledger unreadable"):
+            self.board_status = phase_reservation.LEDGER_UNREADABLE
+            self.calls.clear()
+            self.assertEqual(self.decide(self.payload(), claude=True), 0)
+            self.assertEqual([call[0][0] for call in self.calls], ["board"])
+            self.assertEqual(phase_reservation.read_state(phase.directory), pending)
+
+    def test_an_edit_continues_a_pending_reservation_that_is_still_active(self) -> None:
+        phase = self.start_adhoc_edit()
+        phase_reservation.committed(phase.directory, self.head)
+        pending = phase_reservation.read_state(phase.directory)
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        self.assertEqual(phase_reservation.read_state(phase.directory), pending)
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
     def test_a_reservation_that_berth_released_ends_the_adhoc_record(self) -> None:
         args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
                 "--commit", self.head]
@@ -480,6 +746,103 @@ class ClaudeBerthTests(unittest.TestCase):
                     self.assertEqual(phase_reservation.main(args), 0)
                 self.assertFalse(phase.directory.exists())
                 self.protected_tip = ""
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+    def test_an_outstanding_commit_in_the_branch_ends_the_adhoc_record(self) -> None:
+        # List 6330: a phase checkpoint released the reservation, and Berth removed the session mapping.
+        for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            with self.subTest(kind=kind):
+                self.board_status = self.protected_tip = ""
+                self.claimed_reservation = "r1"
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                phase, = phase_reservation.open_phases(self.session_dir)
+                _ = (self.repo / "example.txt").write_text(kind)
+                self.protected_tip = commit_repository(self.repo, kind)
+                self.head = commit_repository(self.repo, "Later work", allow_empty=True)
+                if kind == phase_reservation.PENDING:
+                    phase_reservation.committed(phase.directory, self.head)
+                args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                        "--commit", self.head]
+                with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+                    self.assertEqual(phase_reservation.main(args), 0)
+                self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
+                self.assertFalse(phase.directory.exists())
+                # Berth gives the next edit of the same file a new claim while r1 stays outstanding.
+                self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+                self.claimed_reservation = "r2"
+                self.calls.clear()
+                answer = phase_reservation.check_adhoc_edit(self.session_dir, self.repo, ["example.txt"], "fixture-session",
+                                                            owner=self.record.rows[0])
+                self.assertEqual(answer.status, phase_reservation.CLEAR)
+                self.assert_the_record_names_the_second_claim()
+                active = cast(dict[str, object], phase_reservation.read_state(phase.directory)["active_phase_reservation"])
+                self.assertEqual(active["coordination_run_id"], "c2")
+                self.assertEqual([argv[0] for argv, _, _ in self.calls], ["claim", "check"])
+                self.assertNotIn("r1", [argument for argv, _, _ in self.calls for argument in argv])
+                self.assertEqual(phase_reservation.lifecycle(self.repo, "r1"), "outstanding")
+                shutil.rmtree(self.session_dir / phase_reservation.PHASES_DIR)
+
+    def test_an_outstanding_reservation_without_full_proof_keeps_the_adhoc_record(self) -> None:
+        other = commit_repository(self.repo, "Other work", allow_empty=True)
+        _ = subprocess.run(["git", "-C", str(self.repo), "reset", "--hard", self.head], check=True, capture_output=True)
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        example = self.repo / "example.txt"
+        _ = example.write_text("Committed work.\n")
+        self.head = commit_repository(self.repo, "Checkpoint")
+        self.board_status = "outstanding"
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
+                "--commit", self.head]
+        for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            if kind == phase_reservation.PENDING:
+                phase_reservation.committed(phase.directory, self.head)
+            for case, tip, text, code, reason in (
+                ("no commit", "", "Committed work.\n", 2, "Berth has no commit for reservation r1"),
+                ("commit not in the branch", other, "Committed work.\n", 2,
+                 f"Berth protects {other}, which HEAD does not contain"),
+                ("uncommitted change", self.head, "More work.\n", 0, "uncommitted changes: 'example.txt'"),
+            ):
+                with self.subTest(kind=kind, case=case):
+                    self.protected_tip = tip
+                    _ = example.write_text(text)
+                    with (mock.patch.object(staff, "caller_identity", return_value="fixture-session"),
+                          redirect_stderr(io.StringIO()) as errors):
+                        self.assertEqual(phase_reservation.main(args), code)
+                    self.assertIn(reason, errors.getvalue())
+                    self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], kind)
+        self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
+
+    def test_a_later_commit_of_an_adhoc_file_keeps_the_adhoc_record(self) -> None:
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        example = self.repo / "example.txt"
+        _ = example.write_text("Protected work.\n")
+        self.protected_tip = commit_repository(self.repo, "Checkpoint")
+        _ = subprocess.run(["git", "-C", str(self.repo), "switch", "-qc", "side"], check=True, capture_output=True)
+        _ = example.write_text("Work of another branch.\n")
+        side = commit_repository(self.repo, "Other work")
+        _ = subprocess.run(["git", "-C", str(self.repo), "switch", "-q", "main"], check=True, capture_output=True)
+        _ = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                            "merge", "--no-ff", "-qm", "Merge", "side"], check=True, capture_output=True)
+        merged = phase_reservation.commit_id(self.repo, "HEAD")
+        _ = example.write_text("Later work.\n")
+        later = commit_repository(self.repo, "Later work")
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo), "--commit"]
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+                with self.subTest(kind=kind):
+                    if kind == phase_reservation.PENDING:
+                        phase_reservation.committed(phase.directory, merged)
+                    with redirect_stderr(io.StringIO()) as errors:
+                        self.assertEqual(phase_reservation.main([*args, later]), 0)
+                    self.assertIn(f"change the ad hoc files: {later}. "
+                                  + f"Run `cd {shlex.quote(str(self.repo))} && cargo-berth release r1`", errors.getvalue())
+                    self.assertNotIn(side, errors.getvalue())
+                    self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], kind)
+            _ = subprocess.run(["git", "-C", str(self.repo), "reset", "--hard", merged], check=True, capture_output=True)
+            with self.subTest(case="merged work does not count"):
+                self.assertEqual(phase_reservation.main([*args, merged]), 0)
+                self.assertFalse(phase.directory.exists())
         self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
 
     def test_a_checkpoint_in_another_checkout_keeps_the_invoking_checkouts_adhoc_record(self) -> None:

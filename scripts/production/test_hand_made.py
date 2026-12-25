@@ -19,7 +19,6 @@ import tempfile
 import time
 from typing import BinaryIO, Literal, Unpack, cast, final, override
 import unittest
-from uuid import UUID
 from unittest import mock
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -219,6 +218,7 @@ class AttemptCase(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / "runtime").mkdir()
         self.repo = self.root / "repo"
         self.repo.mkdir()
         _ = (self.repo / "check.py").write_text(SCRIPT)
@@ -229,7 +229,7 @@ class AttemptCase(unittest.TestCase):
         clear_build_variables(self)
         self.cli = write_hand_made_fixture(self.root / "config")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **config_environment(self.cli.parent),
+            **config_environment(self.cli.parent), "XDG_RUNTIME_DIR": str(self.root / "runtime"),
             "BUILDLOG_DIR": str(self.root / "buildlog"), "BUILDLOG_TARGET": "natedev"})))
         _ = self.enterContext(mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")))
         _ = self.enterContext(mock.patch.object(
@@ -312,8 +312,8 @@ class HandMadeTests(AttemptCase):
         self.assertEqual(self.line.place.programs(), [[sys.executable, "check.py"]])
         self.assertEqual(self.line.closed, [("natedev", 0, "")])
         command = self.calls[0]
-        self.assertEqual(command[:4], [str(self.root / "claude"), "--session-id", command[2], "-p"])
-        self.assertEqual(UUID(command[2]).version, 4)
+        self.assertEqual(command[:2], [str(self.root / "claude"), "-p"])
+        self.assertNotIn("--session-id", command)
         self.assertEqual(command[command.index("--model") + 1:command.index("--model") + 4],
                          ["opus", "--effort", "high"])
         self.assertEqual(command[command.index("--tools") + 1], "")
@@ -470,7 +470,7 @@ class HandMadeTests(AttemptCase):
                    shift_log: str(self.root / "excluded-shift.log")}
         wrappers = {"RUSTC_WRAPPER": "sccache", "CARGO_BUILD_RUSTC_WRAPPER": "sccache"}
         shown = {"PKG_CONFIG_PATH": "/nonexistent/pkgconfig"}
-        with (mock.patch.dict(os.environ, removed | wrappers | shown),
+        with (mock.patch.dict(os.environ, removed | wrappers | shown | {"MOLD_JOBS": "4"}),
               mock.patch.object(self.line.place, "popen", wraps=self.line.place.popen) as launch):
             status, _ = self.attempt((sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"))
         self.assertEqual(status, 0)
@@ -483,7 +483,8 @@ class HandMadeTests(AttemptCase):
             self.assertEqual(program[shift_log], active_log)
             del program[shift_log]
         self.assertLessEqual(set(program), PROGRAM_VARIABLES | hand_made.SHOWN_VARIABLES
-                             | wrappers.keys() | {"CARGO_NET_OFFLINE", "PWD"})
+                             | wrappers.keys() | {"CARGO_NET_OFFLINE", "MOLD_JOBS", "PWD"})
+        self.assertEqual(program["MOLD_JOBS"], "1")
         self.assertEqual((program["HOME"], program["PATH"], program["TMPDIR"]),
                          (os.environ["HOME"], os.environ["PATH"], "/tmp"))
         self.assertFalse(removed.keys() & program.keys())
@@ -495,6 +496,7 @@ class HandMadeTests(AttemptCase):
         self.assertEqual(len(lines), 1)
         shown_to_model = cast(dict[str, str], json.loads(lines[0][len(prefix):]))
         self.assertLessEqual(shown.items(), shown_to_model.items())
+        self.assertNotIn("MOLD_JOBS", shown_to_model)
         self.assertFalse((removed.keys() | wrappers.keys()) & shown_to_model.keys())
 
     def test_the_run_starts_the_first_path_match_and_no_later_one(self) -> None:
@@ -1344,7 +1346,7 @@ class BuildsPageTests(unittest.TestCase):
 
     def test_a_hand_made_run_counts_in_the_run_limit_of_its_repository(self) -> None:
         limits = admission_records.RepositoryRunLimits({"natedev.hana": 2})
-        self.assertEqual(limits.for_step("natedev", "hana", "hand-made"), admission_records.RepositoryRunLimit(2))
+        self.assertEqual(limits.for_step("natedev", "hana", "hand-made", ci_job=False), admission_records.RepositoryRunLimit(2))
         settings = conf.read(REPOSITORY / "config/build_admission.conf")
         self.assertEqual(settings.number("program_first_peak_gib.hand-made"), 12)
 

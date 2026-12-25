@@ -24,6 +24,7 @@ from scripts.hooks.test_berth_hook import HookParent
 from scripts.production import staff
 from scripts.agents import remote
 from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.python_startup.sitecustomize import startup_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -32,8 +33,8 @@ from scripts.lint.memory_test_support import write_config_fixture
 
 
 HOOK = Path(__file__).with_name("stop-direct-continue.py")
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="stop-direct-bytecode-")
 STOP = HookParent(str(HOOK), "scripts.hooks.context_usage", "scripts.hooks.conversation_pause", "scripts.direct.progress_history",
                   "scripts.lint.ended_work", "scripts.production.unit_queue", "scripts.agents.detached_runs",
@@ -57,6 +58,24 @@ class DirectorStopFixture:
                 "model": "claude-sonnet-4", "usage": {"input_tokens": tokens},
             },
         }) + "\n", encoding="utf-8")
+
+    def write_codex_usage(self, tokens: int, window: int | None, *, compacted: bool = False) -> None:
+        """Write the rows of a Codex rollout in the order that Codex writes them."""
+        at = "2026-01-01T00:00:00.000Z"
+        usage = {"input_tokens": tokens - 1_000, "cached_input_tokens": tokens - 2_000, "output_tokens": 1_000,
+                 "reasoning_output_tokens": 500, "total_tokens": tokens}
+        rows: list[tuple[str, dict[str, object]]] = [
+            ("session_meta", {"id": SESSION, "timestamp": at, "cwd": str(self.root), "cli_version": "0.180.0"}),
+            ("turn_context", {"model": "gpt-fixture", "cwd": str(self.root)}),
+            ("response_item", {"type": "message", "role": "assistant",
+                               "content": [{"type": "output_text", "text": "Fixture reply."}]}),
+            ("event_msg", {"type": "token_count", "info": {
+                "total_token_usage": usage, "last_token_usage": usage, "model_context_window": window}}),
+        ]
+        if compacted:
+            rows.append(("compacted", {"message": "Fixture summary."}))
+        _ = self.transcript.write_text("".join(
+            json.dumps({"timestamp": at, "type": kind, "payload": payload}) + "\n" for kind, payload in rows))
 
     def set_unit_type(self, unit_type: staff.UnitType) -> None:
         document = cast(dict[str, object], json.loads(self.staff_file.read_text()))
@@ -179,7 +198,7 @@ def director_stop_fixture() -> Generator[DirectorStopFixture]:
         # This environment inherits no PYTHONPATH, so the hook path is the only entry.
         environment = startup_environment({
             "PATH": os.environ.get("PATH", ""), "HOME": str(root),
-            "PYTHONPYCACHEPREFIX": BYTECODE.name, "HERDR_BIN": MISSING_HERDR_BIN,
+            **child_bytecode_environment(Path(BYTECODE.name)), "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(root / "state"),
             "UNIT_HISTORY_DIR": str(history.parent), "UNIT_SYNC_WRITES": "0",
             "UNIT_QUEUE_STATE_DIR": str(root / "unit-queue"),
@@ -250,6 +269,21 @@ class DirectorStopTests(unittest.TestCase):
                 result = fixture.call_with_mocked_reads()
             self.assertEqual(result.returncode, 2)
             self.assertIn("/unit:merge run active", result.stderr)
+
+    def test_codex_rollout_wakes_a_director_near_the_context_limit(self) -> None:
+        # Each window reserves 33k for compaction and 25k for the handoff.
+        for tokens, window, compacted, code in (
+            (141_999, None, False, 0), (142_000, None, False, 2),
+            (41_999, 100_000, False, 0), (42_000, 100_000, False, 2),
+            (160_000, None, True, 0),
+        ):
+            with (self.subTest(tokens=tokens, window=window, compacted=compacted),
+                  director_stop_fixture() as fixture):
+                fixture.write_codex_usage(tokens, window, compacted=compacted)
+                result = fixture.call()
+                self.assertEqual((result.returncode, result.stdout), (code, ""), result.stderr)
+                if code == 2:
+                    self.assertIn(f"run active, {tokens:,} /", result.stderr)
 
     def test_stop_names_the_recorded_unit_command(self) -> None:
         for unit_type in staff.UNIT_TYPES:
@@ -511,6 +545,12 @@ class DirectorStopTests(unittest.TestCase):
                 self.assertEqual(read(root, OWNER), idle())
         _ = queue_order.path(OWNER.id).write_text("{}")
         self.assertIn("queue order", str(read(root, OWNER)))
+
+        # The Mac holds an old queue and no map. Without natedev, neither the old queue nor the plan is work.
+        unit_queue_map.map_path(OWNER.id).unlink()
+        with test_session_work.mac(root, ""), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(read(root, OWNER), idle())
+        self.assertEqual(errors.getvalue(), "")
 
     def test_direct_unit_with_a_pending_plan_phase_still_wakes(self) -> None:
         with director_stop_fixture() as fixture:

@@ -1,7 +1,8 @@
 """Exchange host-owned build records with each configured SSH peer.
 
 Natedev initiates every exchange. Each peer keeps its own success record.
-Rsync replaces complete files and excludes local admission and pending state.
+Rsync excludes local admission and pending state. A month file whose copy is intact gets only its new rows.
+Rsync replaces each other changed file.
 """
 
 from __future__ import annotations
@@ -14,13 +15,15 @@ import math
 import shlex
 import subprocess
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import NotRequired, TypedDict, cast
 from urllib.parse import quote
 
+from scripts.buildlog import copied_ends
 from scripts.buildlog import health
 from scripts.buildlog import record
 from scripts.buildlog import store
@@ -35,11 +38,12 @@ from scripts.buildlog.transfer_bytes import (
 from pathlib import Path
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.build_targets.target_config import SshTarget, read_targets
+from scripts.build_targets.target_config import SshTarget, main_macos_name, read_targets
 from scripts.lib import conf
 
 REMOTE_ROOT = ".local/state/buildlog/"
 LOCK_NAME = "sync.lock"
+NO_SENT_FILES: Mapping[str, int] = MappingProxyType({})
 
 
 class SyncRecord(TypedDict):
@@ -49,6 +53,7 @@ class SyncRecord(TypedDict):
     last_ok: str | None
     last_failure: NotRequired[str]
     transfers: NotRequired[list[TransferBytes]]
+    sent_files: NotRequired[dict[str, int]]
 
 
 @dataclass(frozen=True)
@@ -75,12 +80,13 @@ class NeverSynced:
 
 @dataclass(frozen=True)
 class SyncStatus:
-    """The status holds the peer, attempt time, outcome, and last success and failure."""
+    """The status holds the peer, attempt time, outcome, last success and failure, and the inode of each month file sent."""
     at: str
     peer: str
     ok: bool
     last_good: LastSynced | NeverSynced
     last_failure: SyncFailure | NoSyncFailure
+    sent_files: Mapping[str, int] = NO_SENT_FILES
 
 
 @dataclass(frozen=True)
@@ -169,21 +175,31 @@ def read_status(peer: str = "") -> SyncStatus | NeverSynced:
         failure = SyncFailure(str(fields['last_failure']))
     elif not ok:
         failure = SyncFailure(at)
+    sent_files = fields.get("sent_files")
     return SyncStatus(
         at, peer_host, ok,
         LastSynced(last_ok) if isinstance(last_ok, str) else NeverSynced(),
         failure,
+        {name: inode for name, inode in cast(dict[str, object], sent_files).items() if isinstance(inode, int)}
+        if isinstance(sent_files, dict) else NO_SENT_FILES,
     )
 
 
 
+def _keeps_mac_status(target: str) -> bool:
+    """`sync.json` holds the status of one Mac: the Mac that takes the macOS steps (List 2782)."""
+    macs = record.mac_targets()
+    return target in macs and target == main_macos_name(macs)
+
+
 def read_target_status(target: str) -> SyncStatus | NeverSynced:
     status = read_status(target)
-    if isinstance(status, NeverSynced) and target in record.mac_targets():
+    if isinstance(status, NeverSynced) and _keeps_mac_status(target):
         return read_status()
     return status
 
-def write_status(peer: str, ok: bool, target: str = "mac") -> None:
+def write_status(peer: str, ok: bool, target: str = "mac",
+                 sent_files: Mapping[str, int] = NO_SENT_FILES) -> None:
     now = store.utc_iso(time.time())
     previous = read_target_status(target)
     status: SyncRecord = {
@@ -195,12 +211,14 @@ def write_status(peer: str, ok: bool, target: str = "mac") -> None:
     ledger = active_transfers.get()
     if isinstance(ledger, TransferLedger):
         status["transfers"] = ledger.transfers
+    if sent_files:
+        status["sent_files"] = dict(sent_files)
     if not ok:
         status['last_failure'] = now
     elif isinstance(previous, SyncStatus) and isinstance(previous.last_failure, SyncFailure):
         status['last_failure'] = previous.last_failure.at
     write_text_atomic(status_path(peer), json.dumps(status) + "\n")
-    if target in record.mac_targets():
+    if _keeps_mac_status(target):
         write_text_atomic(status_path(), json.dumps(status) + "\n")
 
 
@@ -355,30 +373,46 @@ def ssh_options(host: str) -> list[str]:
 
 def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
               reach_timeout: float, rsync_timeout: float) -> int:
+    push_folders = (host, store.CI_DIR) if host == "natedev" else (host,)
+    month_files = copied_ends.month_files(root, push_folders)
+    previous = read_status(peer.host)
+    sent_files = previous.sent_files if isinstance(previous, SyncStatus) else NO_SENT_FILES
     remote_refresh = ("mkdir -p " + REMOTE_ROOT + '; echo "rc=$?"; '
                       + "~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/health.py")
+    if month_files:
+        remote_refresh += ("; ~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/copied_ends.py "
+                           + shlex.join(month_files))
     reach = run(["ssh", *options, peer.host, remote_refresh], reach_timeout)
     if reach is None or reach.returncode == 255:
         reason = "timed out" if reach is None else (reach.stderr.strip().splitlines() or ["no output"])[-1]
         print(f"buildlog sync: {peer.host} did not answer ({reason}); a later sync can retry")
-        write_status(peer.host, False, peer.target)
+        write_status(peer.host, False, peer.target, sent_files)
         return 0
     codes = [match.group(1) for line in reach.stdout.splitlines() if (match := re.fullmatch(r"rc=(\d+)", line.strip()))]
     if not codes or codes[-1] != "0":
         detail = f"reported rc={codes[-1]}" if codes else "no rc= line in command output"
         print(f"buildlog sync: mkdir on {peer.host} failed: {detail}")
-        write_status(peer.host, False, peer.target)
+        write_status(peer.host, False, peer.target, sent_files)
         return 1
     shell = shlex.join(["ssh", *options])
     exclusions = ["--exclude=admission/", "--exclude=pending-steps/", "--exclude=pending-launches/",
                   "--exclude=*.lock", "--exclude=*.tmp", "--exclude=*.sqlite*", "--exclude=*.bak*"]
-    push_folders = (host, store.CI_DIR) if host == "natedev" else (host,)
+    grown = copied_ends.grown_files(root, sent_files, copied_ends.read_reply(reach.stdout))
+    if grown and failed(
+        f"push of new rows to {peer.host}",
+        run(["rsync", "-tR", "--append", "--compress", "-e", shell, *(f"{root}/./{name}" for name in grown),
+             f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
+    ):
+        write_status(peer.host, False, peer.target, sent_files)
+        return 1
+    already_sent = [f"--exclude=/{name}" for name in grown]
     sources = [str(root / name) for name in push_folders if (root / name).is_dir()]
     if sources and failed(
         f"push to {peer.host}",
-        run(["rsync", "-rt", "--compress", "-e", shell, *exclusions, *sources, f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
+        run(["rsync", "-rt", "--compress", "-e", shell, *already_sent, *exclusions, *sources,
+             f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
     ):
-        write_status(peer.host, False, peer.target)
+        write_status(peer.host, False, peer.target, sent_files)
         return 1
     # Host-owned append files keep their paths across peers. Never replace local files.
     owned_hosts = record.synchronized_hosts() if peer.legacy_override else record.target_hosts(peer.target)
@@ -388,8 +422,8 @@ def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
         "--exclude=*", f"{peer.host}:{REMOTE_ROOT}", f"{root}/",
     ]
     if failed(f"pull from {peer.host}", run(pull, rsync_timeout)):
-        write_status(peer.host, False, peer.target)
+        write_status(peer.host, False, peer.target, sent_files)
         return 1
-    write_status(peer.host, True, peer.target)
+    write_status(peer.host, True, peer.target, month_files)
     print(f"buildlog sync: exchanged with {peer.host}")
     return 0

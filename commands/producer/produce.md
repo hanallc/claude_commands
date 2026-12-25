@@ -110,7 +110,8 @@ Use `the_list.py update --id L<n>` to update your items in the List producer's f
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
-A New item message asks for a short, clear summary title. Set it at once with `--title`.
+When a New item message asks for a short, clear summary title, set it at once with `--title`.
+When nate chose a showrunner or a unit as the assignee, that assignee gets the request and writes the title. Do not write it.
 For a Bug or Enhancement, start with "Fix:" and a verb in the imperative, and state the result wanted.
 Give the number now and the number wanted when there is one. Never write a fact sentence.
 For other types, use plain words that state the work to do. A Scheduled item keeps its instruction as the title.
@@ -121,7 +122,7 @@ Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
 A mark keeps the state and queue place of a New, Queued or Working item.
 Give a new ETA with `--clear-mark Paused` if you know the date.
 For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
-For a question with fixed answers, name the answers with `ask --kind choice`.
+For fixed answers, see the choice command below.
 For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
 An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
@@ -137,7 +138,7 @@ Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
-The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task.
+The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task. To choose it, see "Type" in `~/.claude/commands/new_item.md`.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use the List producer's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
@@ -145,9 +146,10 @@ Use Delivered only when the whole item is done and nate can check it. Use Workin
 Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
+The same command answers a question from New item with the ID that Studio shows. The agent that nate asked, its producer, the holder of the duty `missing-agent-questions` and each agent that had the question can answer. The first answer stays.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place. A repeat of the same words saves nothing more.
-When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order. A question on an open change gets the same two orders: its unit first, then the producer of its List item.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order. A question on an open change gets the same two orders: its unit first, then the producer of its List item. A question from New item goes to the agent that nate asked, then to its producer, then to the holder of the duty `missing-agent-questions`.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 At nate's request, assign your item to a different producer with `the_list.py update --id L<n> --producer <name>`.
@@ -166,15 +168,31 @@ When nate approves a decision, add one List item for it in the same turn. Its Do
 Where a rule needs nate's typed go for a named change, his Go or Approved on the List page for that ask is that go.
 It covers only that change, for that target session, and the target session can use the go ID once.
 Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py <go id>` prints `go ok`.
+Run that check directly before the action.
+If no part of the action ran, the target session runs `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
+The same Go is then valid again. If a part ran, send `done` or `refused`.
+Only a Go takes these results. An approval does not, so it cannot return.
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
-For fixed answers, use `ask --kind choice` with `--then` and repeated `--answer` options.
-The item owner can open this ask too.
+The item owner, item producer or List producer can open a choice. A choice grants no permission.
+Give the target, question, reason, next step and two to four different answers.
+Use the Needs me sentence in `--what` if no choice that nate can answer covers it.
+Only the item producer or List keeper can change the sentence with `update`.
+The usual recipient, the item owner and each open choice target receive nate's typed feedback once per staff member.
 
-For an approval, the item producer or the List producer opens the ask.
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
+
+A repeat question returns the open ask ID and keeps the original answers.
+nate's typed words leave the choice open unless he uses **Close item** or **Works**.
+If they answer the question, use `the_list.py withdraw-ask LN --ask A1 --reason "nate answered in words."`.
+
+For a Go or an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
+Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+The Studio shows an open Go that waits for nate now under "Stops work now".
 For Go only, add both `--team <staff id>` and `--stops "<the step that waits>"`.
+The team that owns the item can also open a Go with these two flags.
 `--stops` names the exact step that waits.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 
@@ -195,7 +213,7 @@ The showrunner sends the item number, the repo or worktree path, the branch, the
 File each point that waits for nate under your producer name.
 Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
-Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
+Your fixed staff ID owns the questions and their count. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
 If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 

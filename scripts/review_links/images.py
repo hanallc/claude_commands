@@ -177,6 +177,19 @@ def _with_questions(record: image_store.ImageRecord, questions: tuple[question_r
                                     *(question_record.stored(question) for question in questions)]}
 
 
+def question_picture_lines(source_key: str, question_id: str) -> tuple[str, ...]:
+    """Give the lines of the pictures that arrived after the words of a filed Mockups question."""
+    kind, _, identity = source_key.partition("/")
+    if kind != "image":
+        return ()
+    try:
+        record = image_store.read_record(images_root(review_link.review_root().resolve()) / identity)
+    except (OSError, ValueError, KeyError, TypeError):
+        # A deleted picture record has no lines.
+        return ()
+    return tuple(record.get("question_pictures", {}).get(question_id, {}).values())
+
+
 def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRecord,
                  listings: ImageListRecords | None = None) -> ImageReview:
     item = ((listings or ImageListRecords()).read(record, record["list_item"])
@@ -184,7 +197,7 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
     questions = _picture_questions(record, item)
     pending: dict[str, change_page.SavedQuestionDelivery] = {}
     if isinstance(item, ListItem):
-        keeper = _linked_image_keeper(record, item.id)
+        keeper = linked_image_keeper(record, item.id)
         for question in questions:
             if question.answer is None:
                 target = list_question_delivery.list_question_target(keeper, item, question.recipient_id(keeper))
@@ -194,7 +207,12 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
         if saved["answer"] is None:
             target = change_page.image_question_target(images_root(status.root) / record["id"] / image_store.RECORD, record)
             _ = pending.setdefault(saved["question_id"], target.saved(question_record.read(saved)))
-    shown = _with_questions(record, questions)
+    shown: image_store.ImageRecord = _with_questions(record, questions)
+    if pictures := record.get("question_pictures"):
+        # The receipt matches the original words. Add the lines only to the question on the page.
+        shown = {**shown, "questions": [
+            {**row, "words": question_record.shown_words(row["words"], pictures.get(row["question_id"], {}).values())}
+            for row in shown.get("questions", [])]}
     if not pending:
         return ImageReview(shown)
     with status.locked():
@@ -226,12 +244,16 @@ class ImageCaption:
         return "\n".join((self.title, *(f"Look for: {line}" for line in self.look_for)))
 
 
-def _caption_fields(title: str, look_for: tuple[str, ...], limit: int) -> ImageCaption:
+def _title_limit_finding(title: str, limit: int) -> str:
+    if len(title) <= limit:
+        return ""
+    return f"--title has {len(title)} characters. The limit is {limit}. Put the details in --look-for lines."
+
+
+def _caption_fields(title: str, look_for: tuple[str, ...]) -> ImageCaption:
     title = title.strip()
     if title.splitlines() != [title]:
         raise ValueError("The image title must be one nonempty line.")
-    if len(title) > limit:
-        raise ValueError(f"--title has {len(title)} characters. The limit is {limit}. Put the details in --look-for lines.")
     lines = tuple(line.strip() for line in look_for)
     if any(line.splitlines() != [line] for line in lines):
         raise ValueError("Each --look-for value must be one nonempty line.")
@@ -244,7 +266,9 @@ def _prepare_caption_rewrite(draft: ConsoleDraft, limit: int, extra: str) -> Con
     title, *lines = draft.text.removesuffix(extra).splitlines()
     if any(not line.startswith("Look for:") for line in lines):
         raise ValueError("The caption needs a title and Look for lines.")
-    caption = _caption_fields(title, tuple(line.removeprefix("Look for:") for line in lines), limit)
+    caption = _caption_fields(title, tuple(line.removeprefix("Look for:") for line in lines))
+    if finding := _title_limit_finding(caption.title, limit):
+        raise ValueError(finding)
     return ConsoleDraft(caption.text + extra)
 
 
@@ -258,7 +282,7 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     A sequence names every image in order, and image is its first image.
     """
     limit = conf.read("review_links").whole("max_chars.image_title")
-    caption = _caption_fields(title, look_for, limit)
+    caption = _caption_fields(title, look_for)
     if staff.snapshot().by_id(owner) is None:
         raise ValueError(f"no staff record for owner {owner}")
     if two_halves and (before is not None or sequence):
@@ -279,6 +303,8 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
         layout = "sequence of images"
     directory = images_root(review_link.review_root().resolve())
     files = (image, *(path for path, _ in sequence), *((before,) if before is not None else ()))
+    if two_halves and image.suffix.casefold() in image_store.VIDEO_SUFFIXES:
+        raise ValueError(image_store.VIDEO_RULE)
     key = console_text.draft_key("image-caption", str(directory), owner, list_item or "", layout,
                                  *(str(path.resolve()) for path in files))
     lines = [f"Name: {name}" for name in names]
@@ -288,11 +314,13 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
                 lines.append(f"{field.capitalize()}: {answer}")
     extra = "".join(f"\n{line}" for line in lines)
     console_text.require(caption.text + extra, "image caption", identity=key, caption_layout=layout, list_item=list_item,
+                         caller_findings=_title_limit_finding(caption.title, limit),
                          prepare_rewrite=lambda draft: _prepare_caption_rewrite(draft, limit, extra))
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
         record = image_store.register_file(image, directory, caption.title, str(owner), subject, look_for=caption.look_for, before=before,
-                                           list_item=list_item, list_keeper=keeper, sequence=sequence, review_brief=review_brief)
+                                           list_item=list_item, list_keeper=keeper, sequence=sequence,
+                                           allow_video=True, review_brief=review_brief)
     console_text.clear_refusal(key)
     return record
 
@@ -437,6 +465,18 @@ def _owner_reference(token: str, record: image_store.ImageRecord) -> str:
     return _owner_reference_signature(token, record["id"], reference) + "." + reference
 
 
+def sign_form_again(fields: Mapping[str, str], local: str, owner: Callable[[], str]) -> dict[str, str]:
+    """Sign a picture form of this machine for the owner machine. Give nothing for a wrong token."""
+    identity = fields["image"]
+    if not secrets.compare_digest(fields["token"].encode(), request_token(local, identity).encode()):
+        return {}
+    signed = {"token": request_token(owner(), identity)}
+    signature, _, reference = fields.get("owner_reference", "").partition(".")
+    if secrets.compare_digest(signature.encode(), _owner_reference_signature(local, identity, reference).encode()):
+        signed["owner_reference"] = _owner_reference_signature(owner(), identity, reference) + "." + reference
+    return signed
+
+
 def _read_owner_reference(token: str, identity: str, signed: str) -> image_store.ImageAnswers:
     signature, _, reference = signed.partition(".")
     if not secrets.compare_digest(signature.encode(), _owner_reference_signature(token, identity, reference).encode()):
@@ -470,6 +510,20 @@ def zoom_link(record: image_store.ImageRecord, label: str, file: str, attributes
     zoom_label = f' data-image-zoom-label="{html.escape(label, quote=True)}"' if label else ''
     return (f'<a data-image-zoom{zoom_label}{attributes} href="{path}" target="_blank" rel="noopener"><img src="{path}" '
             + f'alt="{html.escape(f"{label}: {alt}" if label else alt, quote=True)}" loading="lazy"></a>')
+
+
+def video_player(record: image_store.ImageRecord) -> str:
+    path = html.escape(image_path(record), quote=True)
+    identity = record["id"]
+    return (f'<div class="video-slot"><div class="mockup-video"><video id="video-{identity}"'
+            + f' src="{path}" playsinline preload="metadata"'
+            + ' tabindex="0" role="button" aria-label="Enlarge video"></video>'
+            + f'<div class="video-bar"><button id="video-play-{identity}" type="button" aria-label="Play">'
+            + '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">'
+            + '<path d="M3 1L15 8L3 15Z"/><g><rect x="3" y="2" width="3.6" height="12" rx="1"/>'
+            + '<rect x="9.4" y="2" width="3.6" height="12" rx="1"/></g></svg></button>'
+            + f'<time>0:00</time><input id="video-time-{identity}" type="range" min="0" max="0" step="any" value="0" aria-label="Video time">'
+            + '<time>0:00</time></div><p hidden>This browser cannot play the video.</p></div></div>')
 
 
 def picture(record: image_store.ImageRecord, label: str, file: str) -> str:
@@ -542,9 +596,9 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
                  question_receiver: page_frame.SendReceiver = page_frame.SendWithoutName.UNAVAILABLE,
                  routes: str = "", question: bool = True, owner_reference: str = "", question_round: str = "") -> str:
     closing_buttons = ''.join(
-        page_frame.send_button(label, receiver, f'type="submit" name="action" value="{action}"')
+        page_frame.send_button(label, receiver, f'type="submit" name="action" value="{action}"' + (' disabled' if action == "feedback" else ""))
         for action, label in (("approved", "Approved"), ("feedback", "Send Feedback")))
-    returning_buttons = (page_frame.send_button("Ask question", question_receiver, 'type="submit" name="action" value="question"')
+    returning_buttons = (page_frame.send_button("Ask question", question_receiver, 'type="submit" name="action" value="question" disabled')
                          if question else "")
     question_data = f' data-question-round="{question_round}"' if question_round and question_round != round_id else ""
     return (f'<form method="post" data-image-form{question_data} data-owner-reference="{html.escape(owner_reference, quote=True)}">'
@@ -553,7 +607,7 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
             + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
-            + f'{pasted_image.ATTRIBUTE}></textarea>'
+            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>'
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
@@ -591,7 +645,9 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
          linked_picture: bool = False, removed_attempts: str = "", editable: bool = True) -> str:
     """Render an image card. A link to a hidden card shows the picture and its details."""
     pair = "before" in record
-    if "sequence" in record:
+    if Path(record["file"]).suffix.casefold() in image_store.VIDEO_SUFFIXES:
+        pictures = video_player(record)
+    elif "sequence" in record:
         pictures = sequence_pictures(record, record["sequence"])
     else:
         pictures = "".join(picture(record, label, file) for label, file in shown_files(record))
@@ -634,7 +690,7 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
             + details + actions + removed_attempts + '</article>')
 
 
-def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
+def linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
     return staff.StaffId(record["list_keeper"]) if "list_keeper" in record else the_list.image_list_folder_keeper(identity)
 
 
@@ -847,7 +903,7 @@ def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_res
 def _saved_attempt_html(identity: str, answer: image_store.MockupsFeedbackAttempt, members: staff.StaffSnapshot) -> str:
     if "display" not in answer:
         raise ValueError(f"{identity}: missing Mockups answer words")
-    words = html.escape(answer["display"].read())
+    words = pasted_image.render_words(answer["display"].read(), html.escape)
     waits = _wait_text(members, answer.get("waits", {}).items())
     status = html.escape("\n".join(filter(None, (waits, ANSWER_PENDING))))
     return (f'<section data-saved-image-answer><p class="image-answer-words">{words}</p>'
@@ -1123,7 +1179,7 @@ def ask_question(root: Path, identity: str, words: str, status: change_page.Deli
         item = record["list_item"]
         # TEMPORARY: removed in List 2973 phase 4
         reserved = tuple(question["question_id"] for question in record.get("questions", []))
-        return list_question_delivery.ask_work(_linked_image_keeper(record, item), item, f"image/{identity}",
+        return list_question_delivery.ask_work(linked_image_keeper(record, item), item, f"image/{identity}",
                                                staff.StaffId(record["owner"]), words, status,
                                                attempt=attempt, reserved_questions=reserved)
     target = change_page.image_question_target(folder / image_store.RECORD, record)
@@ -1342,7 +1398,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                             # Empty recipients keep the attempt available for a retry with the original draft.
                             return key, saved
                         attempt["words"] = _answer_words(identity, draft.action, draft.words)
-                    keeper = _linked_image_keeper(saved, list_item)
+                    keeper = linked_image_keeper(saved, list_item)
                     approved = attempt["message"].partition("\n")[0] == ANSWER_PREFIX + ANSWERS["approved"]
                     producer = the_list.save_image_answer(
                         keeper, list_item, key.partition("/")[0], attempt["words"],
@@ -1396,8 +1452,8 @@ def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.Staf
                                    ) -> ImageDeliveryAddress | UnavailableImageRecipient:
     if isinstance(row.exited, staff.Exited):
         return UnavailableImageRecipient(f"{row.name} has stopped.")
-    address = f"session:{row.current_session}"
     if base_kind(row.kind) == "worker":
+        address = f"session:{row.current_session}"
         from scripts.message import roster, send
 
         participants = roster.MessageParticipants(frozenset({row.current_session}))
@@ -1407,7 +1463,8 @@ def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.Staf
             entry = matches.entries[0]
             if roster.is_closed_or_stopped_worker(entry):
                 return UnavailableImageRecipient(f"{row.name} is unavailable ({entry.status}).")
-    return ImageDeliveryAddress(address)
+        return ImageDeliveryAddress(address)
+    return ImageDeliveryAddress(f"{STAFF_PREFIX}{row.id}")
 
 
 def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.StaffId, key: str,
@@ -1576,6 +1633,45 @@ def save_answer(root: Path, identity: str, answer: str, feedback: str, round_id:
                             claim if isinstance(claim, file_lock.ExclusiveLock) else None)
 
 
+def saved_question_id(root: Path, identity: str, words: str) -> str:
+    """Recover the question when a restart supplies only the words receipt."""
+    record = image_store.read_record(images_root(root) / identity)
+    if "list_item" in record:
+        item = list_records.load(linked_image_keeper(record, record["list_item"]), record["list_item"])
+        record = _with_questions(record, _picture_questions(record, item))
+    for row in reversed(record.get("questions", [])):
+        if row["words"] == words:
+            return row["question_id"]
+    raise ValueError("The image has no matching question.")
+
+
+def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> image_store.ImageRecord:
+    directory = images_root(root)
+    with file_lock.exclusive(directory / LOCK):
+        record = image_store.read_record(directory / identity)
+        lines = record.setdefault("question_pictures", {}).setdefault(question, {})
+        if key not in lines:
+            lines[key] = line
+            image_store.write_record(directory / identity, record)
+        return record
+
+
+def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> tuple[staff.StaffId, ...]:
+    """Add the line to the answer. Return each recipient that already got the answer without it."""
+    directory = images_root(root)
+    lock = _answer_receipt(directory, identity, key).with_suffix(".lock")
+    with file_lock.exclusive(lock), file_lock.exclusive(directory / LOCK):
+        answers = image_store.read_answers(directory, identity)
+        attempt = answers["attempts"][key]
+        sent = attempt.setdefault("picture_recipients", {})
+        if line not in sent:
+            attempt["message"] += "\n" + line
+            sent[line] = [recipient for recipient in attempt["recipients"] if recipient in attempt["confirmed"]
+                          or attempt.get("pending") or recipient in attempt.get("waits", {})]
+            image_store.write_answers(directory, answers)
+        return tuple(staff.StaffId(recipient) for recipient in sent[line])
+
+
 def deliver_saved_answer(saved: SavedImageAnswer) -> None:
     """Send the saved answer after the response leaves the handler."""
     try:
@@ -1728,15 +1824,17 @@ class FeedbackRetry:
 
 def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
                     maintenance: image_store.AnswerMaintenance | None = None, *,
-                    stopping: Callable[[], bool] = lambda: False) -> None:
-    """Send saved feedback through the same delivery path as a form."""
+                    stopping: Callable[[], bool] = lambda: False) -> bool:
+    """Send saved feedback through the same delivery path as a form. Return False while work is left."""
     directory = images_root(root)
-    if stopping() or not directory.is_dir():
-        return
+    if stopping():
+        return False
+    if not directory.is_dir():
+        return True
     scan = (maintenance if maintenance is not None else image_store.AnswerMaintenance()).refresh(
         directory, stopping=stopping)
     if stopping():
-        return
+        return False
     attempts = {(identity, key) for identity, keys in scan.retry_keys.items() for key in keys}
     alerts = {(path.name, "alert"): path for path in directory.glob(".review-link-image-receipt-*.alert")}
     attempts.update(alerts)
@@ -1745,7 +1843,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
             del retries[address]
     for identity, key in sorted(attempts):
         if stopping():
-            return
+            return False
         address = (identity, key)
         previous = retries.get(address)
         if previous is not None and monotonic() < previous.due:
@@ -1766,6 +1864,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
         delay = (MOCKUPS_RECOVERY_INITIAL_SECONDS if previous is None
                  else min(MOCKUPS_RECOVERY_MAX_SECONDS, previous.delay * 2))
         retries[address] = FeedbackRetry(monotonic() + delay, delay)
+    return scan.complete and not retries
 
 
 # The group index is as wide as its cells need above 900px, so no name or time wraps.
@@ -1818,6 +1917,23 @@ color:inherit;text-decoration:none;overflow-wrap:anywhere}
 [data-image-layout]{grid-template-columns:max-content minmax(0,1fr);column-gap:64px}
 [data-image-layout]>div{width:100%;max-width:1376px;justify-self:center}
 [data-images] article:not(.pair),[data-empty]{max-width:680px;margin-inline:auto}}
+.mockup-video{margin:0;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;
+color:var(--ink);background:var(--surface-2,light-dark(var(--card),#1f1e1b))}
+.mockup-video:popover-open{margin:auto;width:calc(100vw - 32px);max-height:100dvh}
+.mockup-video::backdrop{background:#000c}
+.mockup-video video{display:block;width:100%;background:#000;cursor:zoom-in}
+.mockup-video:popover-open video{height:calc(100dvh - 98px);object-fit:contain;cursor:zoom-out}
+.mockup-video p{margin:12px}
+.video-bar{display:flex;align-items:center;gap:14px;padding:10px 14px;font-size:14px}
+.video-bar button{display:grid;place-items:center;flex:none;width:44px;height:44px;margin:0;padding:0;
+border:0;border-radius:8px;background:var(--accent);color:white;cursor:pointer}
+.video-bar button[aria-label="Play"] g,.video-bar button[aria-label="Pause"] path{display:none}
+.video-bar time{flex:none;font-variant-numeric:tabular-nums}
+.video-bar time:last-child{color:var(--ink-2)}
+.video-bar input{appearance:none;min-width:0;flex:1;margin:0;height:44px;cursor:pointer;
+background:linear-gradient(90deg,var(--accent) var(--played,0%),light-dark(var(--line),#4a4943) 0) center/100% 6px no-repeat}
+.video-bar input::-webkit-slider-thumb{appearance:none;width:18px;height:18px;border-radius:50%;background:white;box-shadow:0 0 2px #0006}
+.video-bar input::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:white;border:0;box-shadow:0 0 2px #0006}
 .image-sequence{display:grid;gap:10px;outline:none}
 .image-sequence:focus-visible{outline:2px solid var(--accent);outline-offset:6px;border-radius:6px}
 .sequence-bar{display:flex;align-items:center;gap:10px;min-width:0;font-size:14px}
@@ -1840,7 +1956,8 @@ background:none;cursor:pointer;opacity:.6}
 </style>"""
 
 SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
-          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
+          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
+          + pasted_image.WORDS_SCRIPT + page_frame.SENT_WORDS_SCRIPT) + r"""(() => {
 const answerPending = """ + json.dumps(ANSWER_PENDING) + r""";
 const waitWords = """ + json.dumps(dict(WAIT_WORDS)) + r""";
 const empty = document.querySelector('[data-empty]');
@@ -1939,7 +2056,7 @@ function feedbackReceipt(result) {
 function feedbackWaits(result) {
   return (result?.waits || []).map(({recipient, wait}) => recipient + ' ' + waitWords[wait]).join('\n');
 }
-const pictureStates = new Map();
+const pictureStates = new Map(), sentWords = [];
 const forms = root => [...root.querySelectorAll('form[data-image-form]')];
 const imageId = form => form.elements.image.value;
 const formStatus = form => form.querySelector('[data-image-status]');
@@ -1950,10 +2067,15 @@ function pictureState(image) {
   return pictureStates.get(image);
 }
 try {
-  for (const [image, {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference, error}] of
+  for (const [image, {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference, error, requestId}] of
        JSON.parse(sessionStorage.getItem(draftStorageKey) || '[]')) {
+    const draft = {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference};
+    if (requestId) {
+      sentWords.push([image, {...draft, requestId}]);
+      continue;
+    }
     const state = pictureState(image);
-    state.draft = {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference};
+    state.draft = draft;
     state.draftError = typeof error === 'string' ? error : '';
   }
 } catch { /* The browser may block storage. */ }
@@ -1965,7 +2087,7 @@ function keepDraft(draft) {
   return draft && (draft.words.trim() || draft.retryAction || draft.questionRequest);
 }
 function saveDrafts() {
-  const drafts = [];
+  const drafts = [...sentWords];
   for (const [image, {draft, draftError}] of pictureStates) {
     if (keepDraft(draft)) drafts.push([image, {...draft, error: draftError}]);
   }
@@ -2052,20 +2174,25 @@ function restoreForms(root, previous = []) {
   }
   const previousEdits = new Map(previous.filter(form => !cardSubmitBlocked(form))
                                         .map(form => [imageId(form), form]));
+  const answerConfirmed = ({words, token, retryAction, retryRound}) => {
+    let digest;
+    return confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
+      (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent);
+  };
   let cleared = false;
+  for (const entry of [...sentWords]) {
+    if (!answerConfirmed(entry[1])) continue;
+    sentWords.splice(sentWords.indexOf(entry), 1);
+    cleared = true;
+  }
   for (const [image, state] of pictureStates) {
     if (state.answer) continue;
     const previousForm = previousEdits.get(image);
     const unresolved = previousForm && document.hasUnresolvedImagePaste?.(previousForm.elements.feedback);
-    if (state.draft && !unresolved) {
-      const {words, token, retryAction, retryRound} = state.draft;
-      let digest;
-      if (confirmed[token]?.some(([action, round, sent]) => retryAction === action &&
-        (retryRound ?? null) === round && (digest ??= draftWordsDigest(words.trim())) === sent)) {
-        state.draft = null;
-        state.draftError = '';
-        cleared = true;
-      }
+    if (state.draft && !unresolved && answerConfirmed(state.draft)) {
+      state.draft = null;
+      state.draftError = '';
+      cleared = true;
     }
     const draft = state.draft;
     let form = editable.get(image);
@@ -2073,9 +2200,9 @@ function restoreForms(root, previous = []) {
       const template = document.querySelector('[data-image-draft-template]').content;
       const savedCard = removed.get(image);
       if (suppressed.has(draft.token)) continue;
-      const linkedSequence = root.dataset.linkedImage === image &&
-        root.querySelector('[data-linked-picture] [data-image-sequence]');
-      const original = linkedSequence || savedCard || previousForm?.closest('[data-image-draft]') ? template.firstElementChild
+      const linkedControls = root.dataset.linkedImage === image &&
+        root.querySelector('[data-linked-picture] :is([data-image-sequence], .video-slot)');
+      const original = linkedControls || savedCard || previousForm?.closest('[data-image-draft]') ? template.firstElementChild
         : previousForm?.closest('article') ?? template.firstElementChild;
       const card = original.cloneNode(true);
       card.id = 'image-draft-' + image;
@@ -2109,7 +2236,9 @@ function restoreForms(root, previous = []) {
 }
 function setPictureSubmitting(image, submitting) {
   for (const form of forms(list)) {
-    if (imageId(form) === image) setCardSubmitting(form, submitting);
+    if (imageId(form) !== image) continue;
+    setCardSubmitting(form, submitting);
+    if (!submitting) syncAnswerRoutes(form, pictureState(image).draft);
   }
 }
 function clearDraft(state, form) {
@@ -2118,10 +2247,25 @@ function clearDraft(state, form) {
   if (form) form.elements.feedback.value = '';
   saveDrafts();
 }
+function returnDraft(image, sent, message) {
+  const state = pictureState(image), latest = state.draft?.words ? state.draft : null;
+  const {words, token, round, title, ownerReference, questionRequest} = sent;
+  state.draft = latest ? {...latest, words: appendWords(latest.words, words), questionRequest: undefined}
+    : {words, token, round, title, ownerReference, questionRequest};
+  state.draftError = message;
+  state.revision++;
+  const form = forms(list).find(form => imageId(form) === image);
+  if (!form) return void pageRefresh.refresh(true);
+  form.elements.feedback.value = state.draft.words;
+  syncAnswerRoutes(form, state.draft);
+  showActionFailure(formStatus(form), message);
+}
 function syncAnswerRoutes(form, draft) {
+  const words = form.elements.feedback.value.trim();
+  for (const button of form.querySelectorAll('button[value="feedback"],button[value="question"]'))
+    button.disabled = Boolean(form.dataset.sending) || !words;
   const [current, ...saved] = form.querySelectorAll('[data-image-answer-route]');
   if (!current) return;
-  const words = form.elements.feedback.value.trim();
   let digest;
   for (const button of form.querySelectorAll('button[value="feedback"],button[value="approved"]')) {
     const round = (draft?.retryAction === button.value ? draft.retryRound : undefined)
@@ -2190,9 +2334,170 @@ document.addEventListener('close', event => {
   showSequence(box, Number(shown.dataset.sequenceImage));
   shown.focus({preventScroll: true});
 }, true);
-function bind(root, previous) {
+function videoLength(video) {
+  if (Number.isFinite(video.duration)) return video.duration;
+  const ranges = video.seekable;
+  return ranges.length ? ranges.end(ranges.length - 1) : 0;
+}
+function reloadVideo(video) {
+  const time = video.currentTime;
+  video.load();
+  video.currentTime = time;
+}
+function stopVideo(video) {
+  video.starting = false;
+  video.pause();
+}
+function videoStatus(video) {
+  return fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store', signal: pageRequestSignal()})
+    .then(reply => reply.status, () => 0);
+}
+const videoSent = status => status === 200 || status === 206;
+function showVideo(video, shown) {
+  const player = video.parentElement;
+  video.hidden = player.querySelector('.video-bar').hidden = !shown;
+  player.querySelector('p').hidden = shown;
+}
+// The text stays until the server sends the file.
+async function showReturnedVideo(video) {
+  if (!videoSent(await videoStatus(video)) || !video.missing || !video.isConnected) return;
+  video.missing = false;
+  video.reloadedAt = undefined;
+  showVideo(video, true);
+  video.load();
+}
+async function videoFailed(video) {
+  const {error} = video;
+  let missing = false;
+  if (error.code !== MediaError.MEDIA_ERR_DECODE) {
+    // Code 4 is an unknown format or a failed request. The status and a second load show which one.
+    const status = error.code !== MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? 0 : await videoStatus(video);
+    if (video.error !== error || !video.isConnected) return;
+    const sent = videoSent(status);
+    missing = status === 404 || status === 416;
+    if (!sent && !missing) return stopVideo(video);
+    if (sent && video.reloadedAt === undefined) {
+      const playing = video.starting || !video.paused;
+      video.reloadedAt = video.currentTime;
+      reloadVideo(video);
+      if (playing) video.play().catch(() => {});
+      return;
+    }
+  }
+  stopVideo(video);
+  video.missing = missing;
+  showVideo(video, false);
+}
+function bindVideo(player) {
+  const video = player.querySelector('video'), button = player.querySelector('button');
+  const bar = player.querySelector('input'), [position, length] = player.querySelectorAll('time');
+  const clock = seconds => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+  let frame;
+  function update() {
+    const duration = videoLength(video);
+    const playing = !video.paused && !video.ended;
+    const action = playing ? 'Pause' : 'Play';
+    if (button.getAttribute('aria-label') !== action) button.setAttribute('aria-label', action);
+    if (Number(bar.max) !== duration) {
+      length.textContent = clock(duration);
+      bar.max = duration;
+    }
+    const now = clock(video.currentTime);
+    if (position.textContent !== now) position.textContent = now;
+    if (bar.getAttribute('aria-valuetext') !== now) bar.setAttribute('aria-valuetext', now);
+    bar.value = video.currentTime;
+    bar.style.setProperty('--played', (duration ? 100 * video.currentTime / duration : 0) + '%');
+    cancelAnimationFrame(frame);
+    if (playing && video.isConnected) frame = requestAnimationFrame(update);
+  }
+  for (const event of ['durationchange','progress','loadeddata','play','pause','ended','seeked','timeupdate']) {
+    video.addEventListener(event, update);
+  }
+  // One automatic reload is permitted until the video plays past that place or the user presses Play.
+  video.addEventListener('timeupdate', () => {
+    if (!video.paused && video.currentTime > video.reloadedAt) video.reloadedAt = undefined;
+  });
+  video.addEventListener('playing', () => { video.starting = false; });
+  video.addEventListener('error', () => videoFailed(video));
+  if (video.error) videoFailed(video);
+  update();
+  button.onclick = () => {
+    if (!video.paused) return stopVideo(video);
+    if (video.ended) video.currentTime = 0;
+    video.reloadedAt = undefined;
+    // A failed load pauses the video. This keeps the Play press until the video plays or stops.
+    video.starting = true;
+    if (video.error) reloadVideo(video);
+    // The error event reports a failed load.
+    video.play().catch(() => {});
+  };
+  bar.oninput = () => { if (video.readyState) video.currentTime = bar.valueAsNumber; };
+  video.onclick = () => {
+    if (!player.showPopover) return;
+    if (player.hasAttribute('popover')) return player.hidePopover();
+    player.parentElement.style.height = player.offsetHeight + 'px';
+    player.popover = 'auto';
+    player.showPopover();
+    video.setAttribute('aria-label', 'Close large video');
+  };
+  video.onkeydown = event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    video.click();
+  };
+  player.ontoggle = event => {
+    if (event.newState !== 'closed') return;
+    player.removeAttribute('popover');
+    player.parentElement.style.height = '';
+    video.setAttribute('aria-label', 'Enlarge video');
+  };
+}
+// Both lists must stay connected during moveBefore. A file URL includes the picture id.
+// A player with a failed first load gives its place to the new player, which loads the file again.
+function replaceImages(fresh) {
+  const players = new Map();
+  for (const video of list.querySelectorAll('.video-slot video')) {
+    const empty = !video.starting && video.error && !video.readyState && !video.currentTime;
+    if (video.hidden || !empty) players.set(video.src, video);
+  }
+  const moves = [];
+  for (const slot of fresh.querySelectorAll('.video-slot')) {
+    const video = players.get(slot.querySelector('video').src);
+    if (!video) continue;
+    players.delete(video.src);
+    const mark = document.createComment('video');
+    slot.replaceWith(mark);
+    moves.push([mark, video, slot]);
+  }
+  list.before(fresh);
+  for (const [mark, video, slot] of moves) {
+    const player = video.parentElement, kept = player.parentElement;
+    try {
+      if (mark.parentElement.moveBefore) {
+        mark.parentElement.moveBefore(kept, mark);
+      } else {
+        const time = video.currentTime, playing = !video.paused, large = player.hasAttribute('popover');
+        mark.before(kept);
+        if (time) video.currentTime = time;
+        if (playing) video.play().catch(() => {});
+        if (large) player.showPopover?.();
+      }
+    } catch {
+      // Use the new player if the browser cannot restore the old one.
+      kept.remove();
+      mark.before(slot);
+    }
+    mark.remove();
+    if (video.missing) showReturnedVideo(video);
+  }
+  list.remove();
+}
+function bind(root) {
+  for (const player of root.querySelectorAll('.mockup-video')) {
+    if (!player.ontoggle) bindVideo(player);
+  }
   showSequences(root);
-  document.restorePastedImagePreviews?.(root, previous);
+  document.restorePastedImagePreviews?.(root);
   for (const form of forms(root)) {
     const state = pictureState(imageId(form));
     syncAnswerRoutes(form, state.draft);
@@ -2252,7 +2557,11 @@ async function submit(event) {
   showSavedWaits(list);
   saveDrafts();
   const card = form.closest('article');
-  const hold = holdCard(card, apply);
+  const hold = holdCard(card, hidden => {
+    const video = card.querySelector('video');
+    if (hidden && video) stopVideo(video);
+    apply();
+  });
   const submitted = form.closest('[data-image-draft]');
   // A saved answer or a linked picture stays; only the sent draft leaves it.
   const staying = !question && submitted && (card.hasAttribute('data-linked-picture') ||
@@ -2260,16 +2569,25 @@ async function submit(event) {
   const draftOnly = staying && submitted !== card;
   // The item leaves at the press and the save runs after it (docs/console_pages.md).
   const showSent = () => submitted?.removeAttribute('data-send-held');
-  if (draftOnly) {
-    submitted.setAttribute('data-send-held', '');
-    apply();
-  } else hold.hide();
+  const onStored = stored => {
+    if (!stored) return;
+    if (draftOnly) {
+      submitted.setAttribute('data-send-held', '');
+      apply();
+    } else hold.hide();
+  };
   let postFailed = false, retryable = true, checkingSend = true;
   let answerId;
   try {
     const response = await hold.post(location.pathname, {
-      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(),
-      onRequestId: id => { if (!question) answerId = id; },
+      method: 'POST', body, requestTimeoutSeconds: pageRequestSeconds(), onStored,
+      itemName: draft.title || card.querySelector('h2')?.textContent.trim() || image,
+      buttonName: (event.submitter?.querySelector('span') ?? event.submitter)?.textContent.trim() || action || 'Delete',
+      onRequestId: id => {
+        if (!question) answerId = id;
+        draft.requestId = id;
+        saveDrafts();
+      },
       filedReceipt: question ? undefined : feedbackReceipt,
     }, question ? sendReceiver(event.submitter) : undefined);
     checkingSend = false;
@@ -2292,7 +2610,7 @@ async function submit(event) {
       readEdit(form, state);
       saveDrafts();
     }
-    if (!completed) throw new PageSaveRefusal('The server did not confirm the save.');
+    if (!completed) throw new PageSaveRefusal(""" + json.dumps(page_frame.UNCONFIRMED_SAVE) + r""");
     noteSaveSuccess('Images');
     const draftConfirmed = state.revision === revision;
     if (draftConfirmed) clearDraft(state, form);
@@ -2323,11 +2641,11 @@ async function submit(event) {
       state.answerGeneration = serverGeneration;
       hold.hide();
     } else {
+      delete state.draft?.requestId;
       showSent();
       hold.restore();
     }
-    const message = undone ? error.message
-      : checkingSend ? saveTimeoutWords(error) || error.message : pageSaveLine(error);
+    const message = undone || checkingSend ? error.message : pageSaveLine(error);
     state.draftError = message;
     if (!checkingSend && (!retryable || undone) && !question && state.revision === revision) {
       state.draft.retryAction = undone ? retryAction : undefined;
@@ -2357,7 +2675,7 @@ async function submit(event) {
     });
   }
 }
-const sending = () => list.querySelector('[data-paste-sending]') || [...pictureStates.values()].some(state => state.active);
+const sending = () => [...pictureStates.values()].some(state => state.active);
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const own = ++refreshRequest;
   const linked = linkedRequest();
@@ -2408,10 +2726,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const previousTarget = linkedScrollTarget()?.id;
     const restoreFocus = restoreFocusAfterRefresh();
     motion.finish();
-    const replaced = list;
-    replaced.replaceWith(fresh);
+    replaceImages(fresh);
     list = fresh;
-    bind(list, replaced);
+    bind(list);
     apply();
     restoreFocus();
     if (previousRate !== refreshSeconds()) pageRefresh.restart();
@@ -2470,6 +2787,11 @@ bind(list);
 // An image link opens its image at once.
 apply();
 openLinkedImage();
+followSentWords(sentWords, ([image, sent], message) => {
+  if (message === null) void pageRefresh.refresh(true);
+  else returnDraft(image, sent, message);
+  saveDrafts();
+});
 })();"""
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
@@ -2540,7 +2862,7 @@ def main(arguments: list[str]) -> int:
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
             print(f"Image link: {picture_links.console_link(origin, record['id'])}")
             if design_run is not None and item_id:
-                keeper = _linked_image_keeper(record, item_id)
+                keeper = linked_image_keeper(record, item_id)
                 try:
                     replace_copies = the_list.finish_design(keeper, item_id, design_run)
                 except (*review_link.SNAPSHOT_ERRORS, staff.StaffRefused) as error:
@@ -2580,4 +2902,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

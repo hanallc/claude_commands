@@ -9,7 +9,7 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from inspect import currentframe
 from pathlib import Path
@@ -154,25 +154,15 @@ def _gpu_claim_needs_slot(record: claim_state.RunRecord) -> bool:
             and not assigned_gpu_cleanup_confirmed(record['claim_id'], holder_ended=True)))
 
 
-def live_gpu_claims(paths: claim_state.StatePaths, *, remove_ended: bool = True) -> tuple[claim_state.HeldClaim, ...]:
+def live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
     """Read claims that hold slots. Hold the claim lock during this check."""
     live: list[claim_state.HeldClaim] = []
     for held in claim_state.read_claims(paths):
         if _gpu_claim_needs_slot(held.record):
             live.append(held)
-        elif remove_ended:
+        else:
             held.path.unlink()
     return tuple(live)
-
-
-def read_live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
-    """Read GPU claims without creating or changing provider state."""
-    try:
-        _ = paths.directory.stat()
-    except FileNotFoundError:
-        return ()
-    with claim_state.shared_lock(paths.lock):
-        return live_gpu_claims(paths, remove_ended=False)
 
 
 def assigned_gpu_controller_lock(directory: Path, trial: str) -> Path:
@@ -196,10 +186,13 @@ def idle_gpu_worker(lock_path: Path) -> Generator[None]:
         yield
 
 
-def stop_box_unit(unit: str) -> int:
+def stop_box_unit(unit: str, *, timeout: float = 5, on_absent: Callable[[], None] = lambda: None) -> int:
     stopped = subprocess.run(['systemctl', '--user', '--no-block', 'stop', unit + '.service'],
-                             env=process_stop.user_systemd_environment(), check=False, timeout=5)
-    return 0 if stopped.returncode == 5 else stopped.returncode
+                             env=process_stop.user_systemd_environment(), check=False, timeout=timeout)
+    if stopped.returncode == 5:
+        on_absent()
+        return 0
+    return stopped.returncode
 
 
 def stop_active_controller(trial: str, unit: str) -> None:

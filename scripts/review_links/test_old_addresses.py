@@ -1,14 +1,18 @@
 """Check saved places against the family routes in a temporary List."""
+from contextlib import ExitStack
 from dataclasses import replace
+import time
+from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 
 from scripts.for_you import action
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, list_settings, the_list, update_registration
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, console_paths, old_addresses, page_frame, review_actions, review_items, review_page
-from scripts.review_links.browser_test_support import shared_firefox
+from scripts.review_links import answer_sources, console, console_paths, old_addresses, page_frame, review_actions, review_items, review_page
+from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 from scripts.review_links.old_addresses import Card, NoChange, Studio
-from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, old_review_place
 
 
 class OldAddressTests(ReviewLinksServerFixture):
@@ -52,7 +56,7 @@ class OldAddressTests(ReviewLinksServerFixture):
         selected = review_actions.studio_card_url(change.key)
         other_item = studio + page_frame.list_item_fragment(row.keeper, other.number)
         cases: tuple[tuple[str, old_addresses.Result], ...] = (
-            (action.review_place(key), Studio(item)),
+            (old_review_place(key), Studio(item)),
             (query + "item=builds/C1", missing),
             (query + "filter-key=builds/C1", missing),
             (query + "key=builds/C1", missing),
@@ -80,8 +84,10 @@ class OldAddressTests(ReviewLinksServerFixture):
             ("/console/changes.html?type=questions&show=answered", Studio(studio + "#type=question&show=answered")),
             ("/console/investigations.html?source-owner=unit", Studio(studio + "#type=investigation&owner=unit")),
             ("/console/review.html?type=efficiency&state=Closed", Studio(studio + "#show=closed")),
+            (query + "type=for-you", Studio(studio + "#show=needs-me")),
+            (query + "type=for-you&show=all#q=layout", Studio(studio + "#show=needs-me")),
             ("/console/review.html?type=bug&sort=State", Studio(studio + "#type=bug&sort=State")),
-            (action.review_place(command.key), Card(review_actions.studio_card_url(command.key))),
+            (old_review_place(command.key), NoChange()),
             ("/console/" + action.FOR_YOU_QUERY, NoChange()),
             ("/console/review.html?body=" + key + "&view=card", NoChange()),
             ("/console/review.html?item=" + key + "&version=1", NoChange()),
@@ -115,14 +121,77 @@ class OldAddressTests(ReviewLinksServerFixture):
         cancelled = store.withdraw(withdrawn.key, requested_by=user.id, reason="The release ended.")
         for saved in (finished, cancelled):
             with self.subTest(status=saved.status):
-                link = urlsplit(action.review_place(saved.key))
+                link = urlsplit(old_review_place(saved.key))
                 target = old_addresses.resolve(case.root, link.path, link.query, self.server.review_cache.get())
-                self.assertIsInstance(target, Card)
-                assert isinstance(target, Card)
-                response = self.request(target.url)
-                self.assertEqual(response.status, 200)
-                for text in (saved.title, saved.status.capitalize(), saved.evidence or saved.withdraw_reason):
-                    self.assertIn(text.encode(), response.body)
+                self.assertEqual(target, NoChange())
+                response = self.request(link.geturl())
+                self.assertEqual((response.status, response.headers["location"]), (303, "/console/" + action.FOR_YOU_QUERY))
+
+    def test_console_places_without_a_review_entry(self) -> None:
+        case, _, _ = self.filed_studio_team_question(changes=1)
+        self.assertNotIn("review", {page.identity for page in self.server.console_pages()})
+        studio = console_paths.console_place_url("studio", page_frame.STUDIO_PAGE_PATH)
+        place = console_paths.console_place_url
+        for address, target in (
+            ("/console/?page=review", studio),
+            ("/console/?page=questions", studio),
+            (place("review", "https://elsewhere.invalid/console/review.html"), studio),
+            (place("review", "/console/studio.html"), studio),
+            (place("review", "/console/review.html?type=question#q=layout"), "/console/review.html?type=question#q=layout"),
+            (place("changes", "/console/changes.html?state=working"), "/console/changes.html?state=working"),
+        ):
+            with self.subTest(address=address):
+                reply = self.request(address)
+                self.assertEqual((reply.status, reply.headers.get("location")), (303, target))
+        # An open console from before the change still names Review. Its news request gives it the new menu.
+        status, body = self.post("/console/news", "open=review")
+        self.assertEqual((status, b'"menu"' in body), (200, True), body)
+        self.assertEqual(self.post("/console/news", "open=nowhere")[0], 400)
+        # An open change row keeps its card before its family moves.
+        change = review_page.build_snapshot(case.root).records["page-owner/C1"]
+        old = place("review", review_page.PAGE_PATH + "?" + urlencode({"item": change.key}))
+        reply = self.request(old)
+        self.assertEqual((reply.status, reply.headers.get("location")),
+                         (303, review_page.PAGE_PATH + "?" + urlencode({"item": change.key})))
+
+    def assert_console_facts(self, browser: MarionetteFirefox, expected: list[object]) -> None:
+        """Read the page parameter, the open frame, its type and search, the Review entries and the error view."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (facts := browser.script("""
+const frame=document.querySelector('.frame-area iframe:not([hidden])');
+const place=new URLSearchParams(frame?.contentWindow.location.hash.slice(1));
+return [new URL(location.href).searchParams.get('page'),frame?.dataset.consolePage,
+ place.get('type')||'',place.get('q')||'',document.querySelectorAll('[data-page=review]').length,
+ document.querySelector('#page-unavailable')?.hidden,document.querySelector('#console-down')?.open];
+""", [])) != expected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(facts, expected)
+
+    def test_browser_open_review_tab_and_old_review_link_change_to_studio(self) -> None:
+        _, _, row = self.filed_studio_team_question()
+        review = console.ConsolePage("review", "Review", "inbox", "Review", console.AvailablePage(review_page.PAGE_PATH))
+        origin = f"http://127.0.0.1:{self.port}"
+        before = ExitStack()
+        self.addCleanup(before.close)
+        _ = before.enter_context(patch.object(self.server, "console_pages", return_value=(*self.server.console_pages(), review)))
+        _ = before.enter_context(patch.object(old_addresses, "wrapped_place", return_value=""))
+        browser = shared_firefox()
+        with browser.page(origin + "/console/?page=review", 1200, 800):
+            self.assert_console_facts(browser, ["review", "review", "", "", 1, True, False])
+            before.close()
+            list_settings.write_routes(list_records.folder(row.keeper), {family: Route.MOVED for family in Family})
+            # The tab reads the news again when it gets the focus.
+            _ = browser.script("dispatchEvent(new Event('focus'));", [])
+            self.assert_console_facts(browser, ["studio", "studio", "", "", 0, True, False])
+            link = console_paths.console_place_url("review", review_page.PAGE_PATH + "?type=question#q=layout")
+            _ = browser.script("""
+const page=document.querySelector('.frame-area iframe:not([hidden])').contentDocument;
+const link=page.createElement('a');
+link.href=arguments[0];link.target='_top';
+page.body.append(link);
+link.click();
+""", [link])
+            self.assert_console_facts(browser, ["studio", "studio", "question", "layout", 0, True, False])
 
     def test_source_places_after_a_partial_move(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)

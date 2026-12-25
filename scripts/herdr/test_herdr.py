@@ -873,6 +873,10 @@ class NativePaneSessionTests(StaffTestCase):
                 evidence = pane_reader.pane_foreground(place, {**info, "foreground_processes": processes})
                 self.assertIsInstance(evidence, pane_reader.UnknownPaneOwner)
             self.assertEqual(pane_reader.pane_foreground(place, named_shell), pane_reader.ObservedEmpty(place, shell))
+            foreground_test_support.write_argv(proc, shell, [
+                "bash", "-p", "/fixture/relaunch_wait.sh", "python3", "/fixture/relaunch.py", "run", "--", "claude"])
+            waiting = pane_reader.pane_foreground(place, {**info, "foreground_processes": [{**process, "name": "bash"}]})
+            self.assertIsInstance(waiting, pane_reader.PaneWithNonAgentForeground, "A waiting relaunch holds its pane.")
             (proc / str(shell) / "cmdline").unlink()
             self.assertEqual(pane_reader.pane_foreground(place, named_shell), pane_reader.ObservedEmpty(place, shell))
 
@@ -1526,16 +1530,17 @@ class StartupClock:
 
 
 class ShellKeyboardTests(unittest.TestCase):
-    def test_codex_exit_leaves_both_launch_lines_intact(self) -> None:
-        for enabled in (True, False):
-            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as folder:
+    def test_killed_agent_leaves_both_launch_lines_intact(self) -> None:
+        kitty, modify_other_keys = b"\x1b[>7u" * 2, b"\x1b[>4;2m"
+        for modes in (b"", kitty, modify_other_keys, kitty + modify_other_keys):
+            with self.subTest(modes=modes), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 master, slave = os.openpty()
                 try:
                     with (patch.dict(os.environ, {"HOME": folder}),
                           fake_current_scope(root, "target.scope") as updates,
                           patch.object(pane_reader, "_PLATFORM", "linux")):
-                        self.check_launch(master, slave, enabled)
+                        self.check_launch(master, slave, modes)
                         expected = ["--user", "set-property", "--runtime", "target.scope",
                                     *agent_memory_properties(runtime=True)]
                         self.assertEqual(updates.read_text().splitlines(), [" ".join(expected)])
@@ -1543,48 +1548,59 @@ class ShellKeyboardTests(unittest.TestCase):
                     os.close(slave)
                     os.close(master)
 
-    def check_launch(self, master: int, slave: int, enabled: bool) -> None:
-        mode = 0
+    def check_launch(self, master: int, slave: int, modes: bytes) -> None:
+        kitty = modify_other_keys = False
+        typed = ""
         title = "old title"
         keys: list[bytes] = []
         lines: list[str] = []
         client = herdr.Herdr("agents")
 
         def render() -> None:
-            nonlocal mode, title
+            nonlocal kitty, modify_other_keys, title
             while select.select([master], [], [], 0)[0]:
                 data = os.read(master, 4096)
                 for part in data.split(b"\x1b")[1:]:
-                    if part == b"[>7u":
-                        mode = 7
-                    elif part == b"[<99u":
-                        mode = 0
+                    if part in (b"[>7u", b"[<99u"):
+                        kitty = part == b"[>7u"
+                    elif part in (b"[>4;2m", b"[>4;0m"):
+                        modify_other_keys = part == b"[>4;2m"
                     else:
                         self.assertTrue(part.startswith(b"]2;") and part.endswith(b"\x07"), part)
                         title = part[3:-1].decode()
 
-        if enabled:
-            program = r'import os, signal; os.write(1, b"\x1b[>7u" * 2); signal.pause()'
-            with subprocess.Popen([sys.executable, "-I", "-S", "-c", program], stdout=slave) as child:
+        if modes:
+            program = "import os, signal, sys; os.write(1, bytes.fromhex(sys.argv[1])); signal.pause()"
+            with subprocess.Popen([sys.executable, "-I", "-S", "-c", program, modes.hex()], stdout=slave) as child:
                 try:
                     self.assertTrue(select.select([master], [], [], 5)[0])
                 finally:
                     child.terminate()
             self.assertEqual(child.returncode, -signal.SIGTERM)
             render()
-            self.assertEqual(mode, 7)
+            self.assertEqual((kitty, modify_other_keys), (b"[>7u" in modes, b"[>4;2m" in modes))
 
         def run(*args: str, **_options: object) -> str:
+            nonlocal typed
             render()
             if args == ("pane", "get", "worker"):
                 return json.dumps({"result": {"pane": {"terminal_title": title}}})
             if args == ("pane", "send-keys", "worker", "ctrl+g"):
-                keys.append(b"\x1b[103;5u" if mode else b"\x07")
+                if kitty:
+                    keys.append(b"\x1b[103;5u")
+                    typed += "3;5u"
+                elif modify_other_keys:
+                    keys.append(b"\x1b[27;5;103~")
+                    typed += ";5;103~"
+                else:
+                    keys.append(b"\x07")
+                    typed = ""
             elif args[:2] == ("pane", "read"):
-                return "fixture% " + ("3;5u" if keys[-1] != b"\x07" else "")
+                return "fixture% " + typed
             else:
                 self.assertEqual(args[:3], ("pane", "run", "worker"))
-                lines.append(args[3])
+                lines.append(typed + args[3])
+                typed = ""
             return ""
 
         with (patch.object(herdr, "check_target", return_value=True),
@@ -1595,6 +1611,8 @@ class ShellKeyboardTests(unittest.TestCase):
             self.assertEqual(keys, [b"\x07"])
             self.assertEqual(split_scope_preamble(lines[0])[1], ". /fixture/launch")
             run_scope_preamble(lines[0])
+            # A reset is harmless when the mode is already off.
+            _ = os.write(slave, b"\x1b[>4;0m")
             client.run_in_pane("worker", ["codex", "resume", "thread"], terminal="one", exit_marker="herdr-exit-123")
         self.assertEqual(keys, [b"\x07", b"\x07"])
         self.assertEqual(title, "old title")
@@ -1604,14 +1622,16 @@ class ShellKeyboardTests(unittest.TestCase):
 
 
     def test_damaged_key_needs_a_new_marker_before_each_retry(self) -> None:
-        self.check_reset("retry")
+        for damage in ("3;5u", ";5;103~"):
+            with self.subTest(damage=damage):
+                self.check_reset("retry", damage)
 
     def test_damaged_key_and_missing_marker_stop_at_the_deadline(self) -> None:
-        for failure in ("damaged", "missing"):
-            with self.subTest(failure=failure):
-                self.check_reset(failure)
+        for failure, damage in (("damaged", "3;5u"), ("damaged", ";5;103~"), ("missing", "3;5u")):
+            with self.subTest(failure=failure, damage=damage):
+                self.check_reset(failure, damage)
 
-    def check_reset(self, case: str) -> None:
+    def check_reset(self, case: str, damage: str) -> None:
         client = herdr.Herdr("agents")
         clock = StartupClock()
         markers: list[str] = []
@@ -1623,7 +1643,7 @@ class ShellKeyboardTests(unittest.TestCase):
         def write(_fd: int, data: bytes) -> int:
             nonlocal reads, title
             if data.startswith(b"\x1b[<99u"):
-                prefix = b"\x1b[<99u\x1b]2;"
+                prefix = b"\x1b[<99u\x1b[>4;0m\x1b]2;"
                 self.assertTrue(data.startswith(prefix) and data.endswith(b"\x07"))
                 marker = data[len(prefix):-1].decode()
                 self.assertTrue(marker)
@@ -1652,7 +1672,7 @@ class ShellKeyboardTests(unittest.TestCase):
                 self.assertEqual(title, "oldtitle")
                 keys.append(markers[-1])
             elif args[:2] == ("pane", "read"):
-                return "fixture% 3;5u " if case == "damaged" or len(keys) == 1 else "fixture% "
+                return f"fixture% {damage} " if case == "damaged" or len(keys) == 1 else "fixture% "
             else:
                 self.assertEqual(args[:3], ("pane", "run", "worker"))
                 commands.append(args[3])
@@ -2325,6 +2345,8 @@ class PromptSubmissionTests(unittest.TestCase):
 
         for label, program, script_path, command, parent, recipient, accepted in (
             ("approved script", "python3", script, "run", leader, agent, True),
+            ("waiting shell", "bash", script, "run", leader, agent, True),
+            ("waiting shell of another package", "bash", other_script, "run", leader, agent, False),
             ("other script", "python3", other_script, "run", leader, agent, False),
             ("parent generation changes", "python3", script, "run", leader, agent, False),
             ("child generation changes", "python3", script, "run", leader, agent, False),
@@ -2346,7 +2368,8 @@ class PromptSubmissionTests(unittest.TestCase):
                 _ = parent_stat.write_text(stat_line(leader, program, 23455, 100))
                 parent_exe.unlink(missing_ok=True)
                 parent_exe.symlink_to(self.root / "bin" / program)
-                _ = parent_cmdline.write_bytes(os.fsencode(f"{program}\0{script_path}\0{command}\0"))
+                wait = f"bash\0-p\0{script_path.with_name('relaunch_wait.sh')}\0python3" if program == "bash" else program
+                _ = parent_cmdline.write_bytes(os.fsencode(f"{wait}\0{script_path}\0{command}\0"))
                 command_reads = 0
 
                 def read_command(path: Path) -> bytes:
@@ -4525,6 +4548,57 @@ class LaunchDestinationTests(StaffTestCase):
                 self.assertEqual(errors.getvalue().splitlines(), [
                     "agent_scope: target.scope: stderr: refused the update"] if refused else [])
 
+    def test_a_staff_resume_uses_the_program_of_the_conversation(self) -> None:
+        member = fixture_member("showrunner", name="resume-family")
+        cases: tuple[tuple[member_launch.Family, list[str], str], ...] = (
+            ("claude", ["--resume", member.current_session], "claude"), ("codex", ["resume", member.current_session], "codex"),
+            ("claude", ["--session-id", member.current_session], "assigned"))
+        for family, arguments, expected in cases:
+            with (self.subTest(family=family, arguments=arguments),
+                  patch.object(member_launch, "configured_launch",
+                               side_effect=member_launch.LaunchConfigurationRefused("fixture")) as configured):
+                result = herdr.launch_prepared_agent("agents", herdr.NewTab("showrunners", member.name),
+                    herdr.PreparedAgentEnvironment(self.root, {}), family, arguments, herdr.NoOpeningPrompt(), 5000,
+                    agent=member.id)
+            self.assertEqual(result.outcome, herdr.AgentNotStarted("fixture"))
+            configured.assert_called_once_with(member.id, worker_family=family, resume_family=expected)
+
+    def test_each_later_codex_start_of_a_member_sets_its_staff_id_and_launch_mark_in_the_pane(self) -> None:
+        member = fixture_member("showrunner", name="codex-start")
+        destinations: tuple[tuple[str, herdr.ExistingPane, list[str]], ...] = (
+            ("resume and account move", herdr.ExistingPane("target", "terminal"), ["resume", member.current_session]),
+            ("restart", herdr.ScopedRestartPane("target", "terminal", member.current_session, "fixture", lambda: None),
+             ["resume", member.current_session]),
+            ("program change", herdr.ProfileSwitchPaneLaunch("target", "terminal"), []),
+        )
+        for name, destination, arguments in destinations:
+            sourced: list[str] = []
+
+            def run_in_pane(_pane: str, command: list[str], *, terminal: str = "") -> None:
+                self.assertEqual(terminal, "terminal")
+                if command[0] == ".":
+                    sourced.append(Path(command[1]).read_text(encoding="utf-8"))
+
+            client = herdr.Herdr("agents")
+            row = {"pane_id": "target", "terminal_id": "terminal"}
+            with (self.subTest(launch=name), layout_codex_launch(self.root) as configured,
+                  patch.object(client, "run_in_pane", side_effect=run_in_pane),
+                  patch.object(client, "panes", return_value=[row]), patch.object(client, "pane_row", return_value=row),
+                  patch.object(client, "command_terminal", return_value="terminal"),
+                  patch.object(herdr, "check_target", return_value=True),
+                  patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                  patch.object(client, "start_agent", return_value=herdr.PromptSubmissionNotRequired()),
+                  patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired())):
+                # The caller removes the inherited id before each start.
+                prepared = herdr.PreparedAgentEnvironment(self.root, {"PATH": os.defpath}, frozenset({"STAFF_ID"}))
+                result = herdr.launch_prepared_agent("agents", destination, prepared, "codex", arguments,
+                    herdr.NoOpeningPrompt(), 5000, agent=member.id, configured=configured, client=client)
+                self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
+                shell = subprocess.run(["/bin/sh", "-c", f'{sourced[0]}\nprintf "%s %s" "$STAFF_ID" "$HERDR_AGENT_PANE"'],
+                                       env={"PATH": os.environ["PATH"], "STAFF_ID": "old"},
+                                       capture_output=True, text=True, check=True)
+                self.assertEqual(shell.stdout, f"{member.id} 1")
+
     def test_worker_launch_refuses_before_creating_a_pane_during_reboot(self) -> None:
         from scripts.herdr import test_worker_panes, worker_panes
 
@@ -5590,6 +5664,51 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), "herdr fixture:w1:p1: closure is pending; record retained\n")
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
+
+    def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
+        for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
+                             ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("arrow", "checkout → echo $"), ("continuation", "more #"),
+                             ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
+                             ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
+            with self.subTest(case=case), self.retained() as (client, path, entry):
+                listing = self.listing()
+                if case in ("agent", "program"):
+                    listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 123,
+                        "foreground_processes": [{"pid": 123, "name": "claude" if case == "agent" else "vim"}]}
+                if case == "exec":
+                    listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 998042,
+                        "foreground_processes": [{"pid": 998042, "name": "ssh", "argv": ["ssh", "host"]}]}
+                terminal = "old" if case == "replacement" else "term-one"
+                errors = io.StringIO()
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=screen) as read,
+                      patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
+                    if case == "unreadable":
+                        read.side_effect = herdr_types.HerdrFailure("screen unavailable")
+                    if case == "child":
+                        with patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("sleep",))):
+                            self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                    else:
+                        self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                close.assert_not_called()
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
+
+    def test_empty_prompt_closes_an_idle_shell(self) -> None:
+        for prompt in ("%", "natedev .claude%", "mac .claude%"):
+            with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
+                listing = self.listing()
+                def close(*arguments: str) -> str:
+                    self.assertEqual(arguments, ("pane", "close", "w1:p1"))
+                    listing["panes"] = []
+                    return ""
+
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=prompt),
+                      patch.object(client, "run", side_effect=close)):
+                    self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_close_refuses_proved_foreground_work_and_keeps_the_launch(self) -> None:
         with self.retained() as (client, path, entry):
@@ -8942,6 +9061,24 @@ class HerdrTests(unittest.TestCase):
               self.assertRaises(pane_reader.AgentBlocked)):
             client.prompt("pane-1", "work", target="fixture-submission")
         self.assertEqual(len(self.commands()), 1)
+
+    def test_a_text_too_long_for_an_argument_goes_through_the_socket(self) -> None:
+        client = self.herdr
+        starts = herdr.SubmitStarts(1500)
+        wait = {"until": ["working", "blocked"], "timeout_ms": 1500}
+        with (patch.object(client, "run") as command,
+              patch.object(client, "socket_request", return_value={}) as request):
+            client._prompt("pane-1", "Short.")  # pyright: ignore[reportPrivateUsage]
+            command.assert_called_once_with("agent", "prompt", "pane-1", "Short.")
+            request.assert_not_called()
+            for text, proof, expected in (("w" * 200_000, herdr.SUBMIT_UNPROVED, None), ("é" * 70_000, starts, wait)):
+                client._prompt("pane-1", text, proof=proof)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(request.call_args, call("agent.prompt", target="pane-1", text=text, wait=expected))
+            request.reset_mock()
+            with self.assertRaisesRegex(pane_reader.HerdrCommandNotStarted, "longer than herdr accepts"):
+                client._prompt("pane-1", "w" * 1_100_000)  # pyright: ignore[reportPrivateUsage]
+            request.assert_not_called()
+            command.assert_called_once()
 
     def test_untracked_idle_pane_with_an_empty_composer_is_ready_without_a_transcript_turn(self) -> None:
         self.configure_herdr(["agent", "get", "pane-1"], json.dumps({"result": {"agent": {"agent_status": "idle"}}}))

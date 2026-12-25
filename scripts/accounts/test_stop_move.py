@@ -309,7 +309,8 @@ class StopMoveTests(unittest.TestCase):
                                              shown_after_end=timedelta())
             self.assertNotIn("data-stop-move", card)
             self.assertEqual(moves.open_group_batches("units"), ())
-            self.assertEqual(moves.group_member_admissions(running.batch_id), {})
+            self.assertEqual(moves.group_member_admissions(running.batch_id),
+                             {identity: moves.GroupMemberAdmission(identity, identity, target)})
             return stop_resume.ClaudeUp(identity, "w1:p1", target)
 
         for invocation in ("retry", "batch"):
@@ -720,7 +721,7 @@ class StopMoveTests(unittest.TestCase):
             pending, = saved
             self.assertEqual(moves.read_latest_request(identity), pending)
             self.assertEqual(moves.group_admission_target(batch, identity), TARGET)
-            accounts.recover_local_group_batches()
+            accounts.recover_local_group_batches("units")
             recovered = moves.read_latest_request(identity)
             assert isinstance(recovered, moves.LatestMoveRequest)
             self.assertEqual(recovered.target, TARGET)

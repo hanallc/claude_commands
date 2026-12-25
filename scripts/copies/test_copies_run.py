@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import gate_dispatch
+from scripts.aws_target.cloud_gate_test_support import fixture_pack
 from scripts.aws_target.daily_limit import DailyLimitScope
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_queue import admission_service, admission_wire, placement
@@ -67,7 +68,8 @@ def fixture_box(repo: Path, *, mode: gate.SuiteMode, type_dirs: Sequence[str],
 
 
 def spending_allowed(_bindings: tuple[gate_dispatch.GateDispatchBinding, ...], _now: int,
-                     _wake: Callable[[], None], _daily_limit: DailyLimitScope) -> Future[admission_service.ScalerEligibility]:
+                     _wake: Callable[[], None], _daily_limit: DailyLimitScope,
+                     _run: placement.SpendingRun) -> Future[admission_service.ScalerEligibility]:
     answer: Future[admission_service.ScalerEligibility] = Future()
     answer.set_result(placement.AllowedHost())
     return answer
@@ -129,6 +131,7 @@ class HandGatePlacementTests(unittest.TestCase):
             observed = fixture.root / "box.json"
             environment["GATE_BOX_FIXTURE_RESULT"] = str(observed)
             repo = self.fixture_source(fixture.root, environment)
+            _ = fixture_pack(fixture.root / ".local/state/build-targets/aws", repo=repo)
             commit = commit_repository(repo, "Fixture gate", env=environment)
             launcher = str(REPOSITORY / copies.GATE_SCRIPT)
             if types and not nightly:

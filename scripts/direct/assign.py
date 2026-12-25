@@ -1400,7 +1400,10 @@ def execute_retry_assignment(args: Arguments, env: dict[str, str], instance: uui
         "--reply", reply, "--early-ready", early_ready, "--lens", lens, "--fix-cause", saved.fix_cause,
         "--fix-pass", str(fix_pass), "--launcher-command", json.dumps(launcher),
         "--completion-actions", json.dumps(asdict(actions)), "--new-pass-instance-id", str(instance)]
-    if saved.model or saved.effort:
+    # A saved model belongs to the program of the first launch.
+    first_family = text(passed.get("launch_family"))
+    same_program = not first_family or first_family == text(object_map(passed.get("called_agent")).get("family"))
+    if same_program and (saved.model or saved.effort):
         _, model, effort, _ = resolve_model(saved, role, worker_env)
         command += ["--model", model, "--effort", effort]
     return call(command, worker_env, check=False).returncode

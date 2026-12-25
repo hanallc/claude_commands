@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import Mock, patch
 
-from scripts.hooks import conversation_pause, goal_card
+from scripts.hooks import conversation_pause, goal_card, prompt_steps
 from scripts.lib import script_prompts
 from scripts.production import goal, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
@@ -48,7 +48,7 @@ class GoalCardPromptTests(StaffTestCase):
             "XDG_STATE_HOME": str(self.root / "xdg-state"),
         })))
         # A typed prompt records activity in every session: keep it off the live auto silence state.
-        _ = self.enterContext(cast(AbstractContextManager[object], patch.object(HOOK, "_record_activity")))
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.object(prompt_steps, "record_activity")))
 
     @cached_property
     def producer(self) -> staff.StaffRow:
@@ -228,7 +228,7 @@ class GoalCardPromptTests(StaffTestCase):
                 clock = Mock(now=Mock(return_value=HOLD_PROMPT_TIME))
                 with (self.subTest(role=member.kind, codex=codex),
                       patch.object(goal_card, "datetime", clock),
-                      patch.object(HOOK, "_record_activity"),
+                      patch.object(prompt_steps, "record_activity"),
                       patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
                     result = self.run_prompt(member.current_session, prompt, codex=codex)
                     paths = [cast(Path, call.args[0]) for call in opened.call_args_list]
@@ -244,7 +244,7 @@ class GoalCardPromptTests(StaffTestCase):
         _ = staff.set_run(director.id, staff.OpenRun(self.root / "run"))
         registry = self.root / "xdg-state" / "holds.json"
         registry.mkdir(parents=True)
-        with (patch.object(HOOK, "_record_activity"),
+        with (patch.object(prompt_steps, "record_activity"),
               patch.object(goal_card, "context", return_value="Goal text.")):
             result, errors = self.prompt_result(director.current_session, WORDS)
         self.assert_context(result, "Goal text.")
@@ -284,7 +284,7 @@ class ProducerActivityTests(StaffTestCase):
     def activity(self, prompt: str) -> list[list[str]]:
         self.spawned.clear()
         with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.session}),
-              patch.object(HOOK, "_record_typed_prompt"),
+              patch.object(prompt_steps, "record_typed_prompt"),
               patch("sys.stdin", StringIO(json.dumps({"session_id": self.session, "prompt": prompt}))),
               redirect_stdout(StringIO())):
             cast(Callable[[], None], getattr(HOOK, "main"))()
@@ -303,7 +303,7 @@ class ProducerActivityTests(StaffTestCase):
                 self.assertEqual(self.activity(prompt), [])
 
     def test_the_loop_timer_prompts_are_script_prompts(self) -> None:
-        name = cast(Callable[[conversation_pause.PromptSource, str], str], getattr(HOOK, "activity_name"))
+        name = prompt_steps.activity_name
         for prompt in LOOP_PROMPTS:
             with self.subTest(prompt=prompt[:30]):
                 source = conversation_pause.prompt_source(prompt, frozenset, tuple, lambda _text: False)

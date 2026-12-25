@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast, override
@@ -23,33 +23,12 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, workflow
-from scripts.review_links import console, page_frame
-
-
-def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
-                      ) -> tuple[ManagedProcess[bytes], ShortSocketDirectory]:
-    """Start Chrome with a private folder that stays until the process stops."""
-    # The browser can stay open after the current fixture removes its configuration and temporary folders.
-    settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
-    system_root = Path(settings.text("roots.system")).expanduser()
-    sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
-    socket_folder = Path(sockets.name)
-    try:
-        process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                         env={**environment, **browser_socket_variables(sockets.name),
-                              "XDG_CONFIG_HOME": str(socket_folder / "config"),
-                              # A stalled session bus can block Chrome before it replies to DevTools.
-                              "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket_folder / 'absent-bus'}"})
-    except BaseException:
-        sockets.cleanup()
-        raise
-    return process, sockets
+from scripts.review_links import console, console_down, page_frame
+from scripts.review_links.page_chrome import Browser, PageChrome, shared_browser_environment, start_pipe_chrome
 
 
 def pressure_text() -> str:
@@ -65,6 +44,30 @@ def pressure_text() -> str:
     return "; ".join(lines)
 
 
+def outage_view_script() -> str:
+    """Put the outage page of the console in a test page. Its health address answers when `consoleDown` is false."""
+    script = console_down.SCRIPT.replace("USER_ZONE", '"Asia/Ho_Chi_Minh"').replace("NO_ANSWER_MS", "60000").replace(
+        "AFTER_MS", "0").replace("ASK_MS", "900000").replace("PAGE_MS", "60000")
+    return f"""
+window.consoleDown=true;
+window.shownPress=()=>{{
+ const view=document.getElementById('console-down'),press=view.querySelector('#down-press');
+ return view.open && !press.hidden ? press.querySelector('dd').innerText : '';
+}};
+document.head.insertAdjacentHTML('beforeend',{json.dumps(f"<style>{console_down.STYLE}</style>")});
+document.body.insertAdjacentHTML('beforeend',{json.dumps(console_down.VIEW)});
+{{
+ const shell={{dataset:{{frameRetrySeconds:'0.05'}}}},pageFetch=window.fetch;
+ window.fetch=async()=>{{
+  if(consoleDown) throw new TypeError('The console is down.');
+  return new Response('{{}}');
+ }};
+{script}
+ window.fetch=pageFetch;
+}}
+"""
+
+
 def browser_stall_text(problem: str, method: str, waited: float, process_state: str) -> str:
     """Name what the browser was doing when it stopped answering, so a red names its trigger."""
     return f"{problem} (last command {method}, waited {waited:.1f} s, {process_state}; {pressure_text()})"
@@ -75,44 +78,6 @@ def chrome_stall_text(process: ManagedProcess[bytes], method: str, started: floa
     returncode = process.poll()
     state = f"Chrome pid {process.pid} alive" if returncode is None else f"Chrome pid {process.pid} exited {returncode}"
     return browser_stall_text("Chrome did not answer", method, time.monotonic() - started, state)
-
-
-class Browser:
-    def __init__(self, process: ManagedProcess[bytes], sockets: ShortSocketDirectory | None = None) -> None:
-        self.process: ManagedProcess[bytes] = process
-        self.closed: bool = False
-        self.resources: ExitStack = ExitStack()
-        self._sockets: ShortSocketDirectory | None = sockets
-
-    def close(self) -> None:
-        if self.closed:
-            return
-        try:
-            self.resources.close()
-        finally:
-            try:
-                self.process.stop(STOP_WAIT_SECONDS)
-            except KeyboardInterrupt:
-                self.process.close()
-                self._finish_close()
-                raise
-            self._finish_close()
-
-    def _finish_close(self) -> None:
-        if self._sockets is not None:
-            self._sockets.cleanup()
-        self.closed = True
-
-    @contextmanager
-    def stop_on_error(self) -> Generator[None]:
-        try:
-            yield
-        except BaseException as error:
-            try:
-                self.close()
-            except BaseException as cleanup_error:
-                error.add_note(f"Browser cleanup failed: {cleanup_error}")
-            raise
 
 
 class _ChromeCommandError(RuntimeError):
@@ -368,9 +333,6 @@ def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float)
 
 
 NO_DATA_FILE: dict[str, object] = {}
-# A shared browser outlives the test that starts it. A test can patch these folders into os.environ and remove them
-# at its end, while the browser still writes there. So the browser takes the values that the process had at import.
-PROCESS_BROWSER_FOLDERS: Mapping[str, str | None] = {name: os.environ.get(name) for name in ("XDG_CACHE_HOME", "XDG_STATE_HOME")}
 # Headless Firefox cannot make a window narrower than this; a narrower page narrows its tab in the shared Firefox.
 FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
@@ -419,12 +381,6 @@ def private_firefox_command(profile: Path, width: int, height: int, *, dark: boo
     return command, {**os.environ, "MOZ_HEADLESS_WIDTH": str(width), "MOZ_HEADLESS_HEIGHT": str(height)}
 
 
-
-
-def shared_browser_environment() -> dict[str, str]:
-    """Return the current environment with the browser folders of the process, not of the running test."""
-    environment = {name: value for name, value in os.environ.items() if name not in PROCESS_BROWSER_FOLDERS}
-    return environment | {name: value for name, value in PROCESS_BROWSER_FOLDERS.items() if value is not None}
 
 
 def wait_for_firefox_load(command: Callable[..., object], destination: str, *, previous_origin_ms: float = 0) -> None:
@@ -667,95 +623,6 @@ def shared_firefox() -> MarionetteFirefox:
     return browser
 
 
-class PageChrome(Browser):
-    """Keep one headless Chrome and open each page in a new browser context.
-
-    A new Chrome for each page cost about 1 s of CPU to start.
-    A new browser context keeps no cookies, storage or cache from an earlier page, as a new profile does.
-    """
-
-    def __init__(self, chrome: str, arguments: tuple[str, ...]) -> None:
-        self.root: Path = Path(tempfile.mkdtemp(prefix="page-chrome-"))
-        self.log: Path = self.root / "chrome.log"
-        with self.log.open("wb") as log:
-            # Chrome reads commands on fd 3 and writes replies on fd 4.
-            process, sockets = start_pipe_chrome(
-                ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "page-chrome", chrome, "--headless", "--no-sandbox",
-                 "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", *arguments, "--remote-debugging-pipe",
-                 f"--user-data-dir={self.root / 'profile'}", "about:blank"], log, shared_browser_environment())
-        super().__init__(process, sockets)
-        self.pending: bytearray = bytearray()
-        self.sequence: int = 0
-        self.loaded: set[tuple[str, str]] = set()
-
-    @override
-    def close(self) -> None:
-        super().close()
-        shutil.rmtree(self.root, ignore_errors=True)
-
-    def read(self, deadline: float) -> dict[str, object]:
-        reader = self.process.stdout
-        assert reader is not None
-        while (end := self.pending.find(b"\0")) < 0:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
-                raise TimeoutError("Chrome did not answer:\n" + self.log.read_text(errors="replace"))
-            chunk = os.read(reader.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError("Chrome stopped:\n" + self.log.read_text(errors="replace"))
-            self.pending.extend(chunk)
-        message = cast(dict[str, object], json.loads(self.pending[:end]))
-        del self.pending[:end + 1]
-        if message.get("method") == "Page.lifecycleEvent":
-            event = cast(dict[str, str], message["params"])
-            if event["name"] == "load":
-                self.loaded.add((cast(str, message["sessionId"]), event["loaderId"]))
-        return message
-
-    def command(self, method: str, parameters: Mapping[str, object], deadline: float, session: str = "") -> dict[str, object]:
-        self.sequence += 1
-        request: dict[str, object] = {"id": self.sequence, "method": method, "params": parameters}
-        if session:
-            request["sessionId"] = session
-        writer = self.process.stdin
-        assert writer is not None
-        data = memoryview(json.dumps(request).encode() + b"\0")
-        while data:
-            data = data[os.write(writer.fileno(), data):]
-        while (reply := self.read(deadline)).get("id") != self.sequence:
-            pass
-        if "error" in reply:
-            raise RuntimeError(f"{method}: {reply['error']}")
-        return cast(dict[str, object], reply["result"])
-
-    def dom(self, destination: str, window_size: tuple[int, int] | None) -> subprocess.CompletedProcess[str]:
-        """Load the page as `chrome --dump-dom` does and return the DOM after the load event."""
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
-        context = cast(str, self.command("Target.createBrowserContext", {}, deadline)["browserContextId"])
-        try:
-            target = self.command("Target.createTarget", {"url": "about:blank", "browserContextId": context}, deadline)
-            session = cast(str, self.command("Target.attachToTarget",
-                                             {"targetId": target["targetId"], "flatten": True}, deadline)["sessionId"])
-            for method, parameters in (("Page.enable", {}), ("Page.setLifecycleEventsEnabled", {"enabled": True}),
-                                       ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
-                _ = self.command(method, parameters, deadline, session)
-            if window_size is not None:
-                width, height = window_size
-                _ = self.command("Emulation.setDeviceMetricsOverride",
-                                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
-                                 deadline, session)
-            navigation = self.command("Page.navigate", {"url": destination}, deadline, session)
-            if "errorText" in navigation:
-                raise RuntimeError(f"Page.navigate: {navigation['errorText']}")
-            while (session, cast(str, navigation["loaderId"])) not in self.loaded:
-                _ = self.read(deadline)
-            result = self.command("Runtime.evaluate", {"expression": "document.documentElement.outerHTML",
-                                                       "returnByValue": True}, deadline, session)
-        finally:
-            _ = self.command("Target.disposeBrowserContext", {"browserContextId": context}, deadline)
-        return subprocess.CompletedProcess(destination, 0, cast(str, cast(dict[str, object], result["result"])["value"]), "")
-
-
 class _SharedPageChrome:
     """Hold the Chromes that the page checks of this test module share, one for each command line."""
 
@@ -848,6 +715,7 @@ function fixtureUndo(){
  const realFetch=window.fetch.bind(window),posts=[];
  window.fetch=async(url,options={})=>{
   if(options.method!=='POST') return realFetch(url,options);
+  if(String(url).endsWith('/confirm')) return Response.json({});
   if(String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
   if(new Headers(options.headers).get('X-Undo-Hold')!=='1') throw new Error('The action sent no hold header.');
   posts.push(new URLSearchParams(options.body));
@@ -855,7 +723,7 @@ function fixtureUndo(){
  };
 """ + UNTIL_SCRIPT + r"""
  const toast=()=>window.top.document.querySelector('[data-send-undo]');
- async function undo(expected='Saved.'){
+ async function undo(expected='Sending.'){
   await until(()=>toast()?.querySelector('button'),'The Undo toast did not show.');
   const current=toast();
   const button=current.querySelector('button');
@@ -894,7 +762,6 @@ STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),
     ("aws", "AWS", "cloud", "AWS", 3900),
-    ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
     ("disks", "Disks", "hard-drive", "Disks", 600),
     ("images", "Mockups", "image", "Mockups", 45),
@@ -908,7 +775,8 @@ def write_workflow_fixture(folder: Path) -> None:
     _ = write_config_fixture(folder / "workflow.conf", "".join(
         f"{section}.{member.name.lower()}.shown={workflow.FIXED.word(member)}\n"
         for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
-                                 ("types", list_records.ItemType)) for member in members))
+                                 ("types", list_records.ItemType), ("steps", list_records.WorkStep),
+                                 ("buttons", workflow.Button)) for member in members))
 
 
 @contextmanager
@@ -1046,10 +914,13 @@ function response(status=200){
 window.fetch=async(url,options={})=>{
  if(options.method==='HEAD') return response();
  if(String(url).includes('report.json')) return {ok:false,status:404};
- // The Disks page also reads the Builds data; the status checks count only the page's own reads.
+ // Count only the main page reads.
+ if(String(url).includes('?view=move-data')) return {ok:true,status:200,json:async()=>({
+  members:[],accounts:[],profiles:[],receipts:[],roles:[],model_labels:{},capacity:{},capacity_error:'',queued_profiles:[]
+ })};
  if(original.includes('<title>Disks</title>') && String(url).includes('memory.json')) return {ok:false,status:404};
  if(options.method==='POST' && String(url)!=='measure')
-  return saveFails ? {...response(502),json:async()=>({reason:'HTTP 502'})} : response();
+  return saveFails && !String(url).endsWith('/confirm') ? Response.json({reason:'Read refused.'},{status:400}) : Response.json({});
  if(String(url)==='measure') return {ok:!measureFails,status:measureFails ? 502 : 200,
   json:async()=>({state:'current',reason:measureFails ? 'HTTP 502' : ''})};
  reads++;
@@ -1092,7 +963,8 @@ window.fetch=async(url,options={})=>{
  };
  const shown=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const requestTimer=()=>[...intervals.values()].find(timer=>timer.ms===expectedPeriod);
- const clock=()=>[...intervals.values()].find(timer=>timer.ms===1000);
+ // The paste script has a timer of the same length.
+ const clock=()=>({run:()=>[...intervals.values()].filter(timer=>timer.ms===1000).forEach(timer=>timer.run())});
  const read=async()=>{if(expectedPeriod){perf+=expectedPeriod+1;requestTimer().run();}else shown();await flush();};
  try{
   checkMeasure();
@@ -1227,7 +1099,7 @@ window.fetch=async(url,options={})=>{
   if(failedSaveForm){
    mode='pending';saveFails=true;const first=pending.length;await read();
    failedSaveForm.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await flush();
-   check(failedSaveForm.querySelector('[data-save-status]').textContent==='Not saved: HTTP 502',
+   check(failedSaveForm.querySelector('[data-save-status]').textContent==='Read refused.',
     'the failed investigation save retains its error');
    const before=reads;await read();
    check(reads===before+1,'a failed investigation save permits the next scheduled read while the older read remains pending');
@@ -1383,8 +1255,10 @@ NEWER_SCRIPT_PROBE = r"""<script>
   const newer=NEWER,realFetch=window.fetch;
   let posts=0,timedOut=false;
   window.fetch=(url,options)=>{
-   // The save never answers, so only its timeout signal can end it. The reload after it checks the marker.
+   // Only the timeout signal ends the first attempt. The outbox repeats the save, and the repeat gets a refusal.
    if(SAVES && options?.method==='POST'){
+    if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+    if(timedOut) return Promise.resolve(Response.json({reason:'The fixture refuses the save.'},{status:400}));
     posts++;
     return new Promise((_,reject)=>options.signal?.addEventListener('abort',()=>{
      timedOut=true;sessionStorage.setItem('reload-probe-timeout','1');reject(options.signal.reason);
@@ -1414,7 +1288,7 @@ NEWER_SCRIPT_PROBE = r"""<script>
    ready();
    await refresh();
   }
-  // A save waits for its timeout, then the page reloads.
+  // A save waits for its timeout and its repeat, then the page reloads.
   for(let wait=0;wait<100;wait++) await pause(100);
   sessionStorage.removeItem('reload-probe');
   failures.push('the page did not reload; its status is '+status());
@@ -1430,7 +1304,7 @@ def newer_script_reload_results(page: str, *, newer: str, place: str, start: str
     `newer` supplies the refresh response. `place` scrolls the page and `placed` checks the open content.
     `start` sets the initial state. Use `type(field, words)` to set a draft.
     With `holds`, verify the held reload shows no status text, then run `end` to release the hold.
-    With `saves`, wait for the save timeout to release the hold.
+    With `saves`, the first attempt times out and the refusal of its repeat releases the hold.
     """
     probe = (NEWER_SCRIPT_PROBE.replace("PLACED", placed).replace("PLACE", place).replace("START", start)
              .replace("END", end).replace("HOLDS", "true" if holds else "false")

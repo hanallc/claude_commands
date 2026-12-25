@@ -22,8 +22,8 @@ Send the producer no message for this update.
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.
-Send no worker work to a unit in this mode; treat its direct work as normal phase work.
-The director writes the code, runs the tests, and does the reviews directly.
+Send no worker work to a unit in this mode; treat the work of its subagents as normal phase work.
+Subagents write the code and do the reviews. The director runs the tests. In the Hana repository, the director does the work itself.
 Follow <NoWorkerMode/> in `commands/unit/direct.md` for the phase gates and the next-phase assign rule.
 Merge unit directors follow `commands/unit/merge.md`; they wait for workers when capacity is absent.
 
@@ -277,11 +277,10 @@ When you have no text for nate, end the turn with `—` alone.
     yours do not (user, 2026-10-27). When its owner clears it, nothing changes
     for you. If a child sends you an item for the user, tell the child to keep
     it in its own list.
-  - **Turn a unit into a lower showrunner only with
-    `/showrunner:promote_showrunner <unit> <production doc>`**, once the unit
-    has committed the new production's doc. The unit keeps its conversation,
-    restarts on the showrunner account and reports to you, and its staff row
-    becomes a showrunner row.
+  - Use `agents promote UNIT` to make a unit a lower showrunner. Git must ignore its untracked production document and its untracked log.
+    The same conversation resumes on the showrunner account and reports to you.
+  - Use `agents demote SHOWRUNNER` to make a lower showrunner a unit.
+  - Use `agents cast SESSION unit NAME --showrunner <this showrunner>` to give a plain Claude or Codex session a unit role.
   - **Start a lower showrunner only with `/showrunner:add_showrunner
     <production doc>`**, never in your own pane and never as a unit. It gets
     its own herdr session on the selected account and is attached to you
@@ -310,10 +309,9 @@ When you have no text for nate, end the turn with `—` alone.
     For these add-ons, give each number `current`, `next` or `drop`: build it in
     this run, save it for later, or drop it. An add-on that fixes a wrong
     result is `current`.
-  - Do not settle an add-on of a moved owner. Nate answers its found-work question.
+  - Do not settle an add-on of a moved owner. Its owner follows “Found work” in `docs/direct_plan_format.md`.
     An owner has moved when `~/.local/state/unit-queue/<staff id>.list.json` exists. It then takes its work from the List.
-    Ask your own found-work question under “Found work” in `docs/direct_plan_format.md`.
-    Do not create the item or give the work before nate answers.
+    Use the same section for work that you find. Give no such work to a unit before nate approves it.
     When an old add-on of a moved owner gets a late answer, send the answer to its director.
     The director records it under the same section.
   - Style tools file one decision per rule and crate under one rule text.
@@ -623,7 +621,10 @@ notice to the unit director before any merge command runs:
    `migrate` refuses an old row with several explicit commits and no batch file and keeps the row.
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
-   Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
+   A row that a group returned keeps its place one time. The next `add` of the same unit and List item takes it with no option.
+   Change the place of a row only when nate asks. Use `move "<label>" --place <n> --words "<nate's words>" --tab "<tab>" --at "<time>"`.
+   Copy his words exactly. Never write words for nate.
+   Use `withdraw` to remove a free row or a kept place. Wait for a claimed group to finish before adding its replacement.
    Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step. A first test run or a push validation stops at once. The command refuses when the group publishes the row.
 5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
    nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
@@ -633,7 +634,9 @@ notice to the unit director before any merge command runs:
    Stop a detached merge with `detached_runs.py stop --reason "<why>" <record>`.
    A showrunner can always stop its own merge batch.
    Keep each item's flags on its line.
-   Set `--bump` on a bump row. Use single commands for child handoffs.
+   Follow `commands/showrunner/merge_first.md` or `commands/showrunner/bypass.md` for an order from nate.
+   The merge unit runs `take-merge-first` or `take-bypass` as the notice specifies.
+   Use single commands for child handoffs.
    Add one `--trailer <line>` per required attribution line. Use
    `--regime trial` if the broad review used the craft lens. The default regime is `after`.
    Use `--holds <K>` for the number of held checkpoints in this phase.
@@ -649,11 +652,7 @@ notice to the unit director before any merge command runs:
    With either flag, omit `--review-trial` and `--delivers`. Add
    `--cancel-prior` only with `Push: validate_and_push` when this push supersedes
    an older queued or running CI run on the merge branch and no CI point is
-   watching its result or diagnosing a red run. Add `--bump` only for a user's
-   bump: merge and push the code checkpoint first, then gate the pushed tip
-   in a detached clone in the background; red goes to the unit and the
-   showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
-   and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
+   watching its result or diagnosing a red run. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
    A group bisects red results and publishes each green part. Follow its recorded holds and returns.
    After each successful promotion, the queue sends each owner showrunner one urgent notice for its rows.
    The notice gives the main tip and each merge hash. Without promotion, it gives the branch and its tip with the merge hashes.
@@ -675,7 +674,7 @@ For each distinct user-visible result:
 
 1. Check the project's live log for entries it replaces.
 2. Read every `change review: ok` line from `merge_checkpoint.py`.
-   Identify each `C<n>` row by the list path on its report line.
+   Identify each `C<n>` row by the list path on its report line. A name that starts with `change/` is complete.
    The script checks the `Change-Review:` line on each incoming non-merge commit.
    A commit can omit the line if every changed file is Markdown or matches a test path.
    On a `change review: failed` line, add the missing rows to the named list.
@@ -689,6 +688,7 @@ For each distinct user-visible result:
    several results, pass `--separate-result` for every row. A row on hana's
    list uses the bare `C<n>` as its feature-log ID.
    Other feature-log IDs retain the list name, such as `<list>/C3`.
+   A name that starts with `change/` is the full feature-log ID.
    The displayed review ID names the responsible showrunner and can differ from the feature-log ID.
 
 Several results get several rows. Internal-only work gets none; write
@@ -748,6 +748,7 @@ returns it to its unit.
    projects close out through `/validate_and_push`, so skip to step 2. The
    feature-log review ID remains bare `C<n>` on hana's list.
    Other lists retain `<list>/C<n>`, using the list filename's showrunner.
+   A new change retains its full `change/` name.
    Use that stored ID even when the page displays a different responsible showrunner.
    A row with no proposal skips this step.
    - A landing row runs `add --review <id>`, or `supersede --review <id>` when
@@ -1067,6 +1068,9 @@ Use `cargo-berth sequence` for merge order.
       action of "A wait for a word only the user can type in your tab".
       For a Go request, have the item's producer open the ask with
       `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+      Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+      As the owner, open a choice with
+      `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
       Send no `session.needs_go` and no <Notify/> `blocked` alert for a refusal.
       nate sees the ask at his next Studio visit.
    4. **Rule 4's limit holds.** Each hour, run

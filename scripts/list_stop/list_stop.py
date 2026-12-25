@@ -71,6 +71,12 @@ class ListStop:
         """The change passed its check. The List stays stopped until the release or the recovery."""
         self._save(StopState.SWITCHED)
 
+    def files_to_restore(self) -> tuple[Path, ...]:
+        """Give the named files that a recovery writes. There are none if the recovery restores nothing."""
+        if self.record.state in (*NOTHING_CHANGED, StopState.RELEASED):
+            return ()
+        return backup.named_files(self.record.backup)
+
     def recover(self) -> None:
         """Go back by the saved state. Before the change starts there is nothing to restore."""
         if self.record.state is StopState.RELEASED:
@@ -96,8 +102,8 @@ def list_stop(name: str) -> Generator[ListStop]:
             if last.state is not StopState.RELEASED:
                 raise StopRefused(f"The stop {last.name} did not end. Its state is: {last.state}. Use recover first.")
             if last.backup.exists():
-                # After a release the List is repaired forward, so no recovery reads this backup.
-                backup.remove(last.backup)
+                print(f"The backup of the last stop stays: {last.backup} ({backup.size(last.backup) / 1_000_000:.1f} MB). "
+                      + "Remove it by hand.", file=sys.stderr, flush=True)
         stop = ListStop(settings, StopRecord(name, StopState.STOPPED, settings.backup_folder / secrets.token_hex(8)))
         try:
             admission.write(stop.record)

@@ -251,7 +251,7 @@ class HoldEnforcerTests(unittest.TestCase):
 
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         member = fixture_member("producer", name="holder")
-        _ = (self.holders / "holder").rename(self.holders / member.id)
+        (self.holders / "holder").unlink()
         _ = self.process(10, "bash", argv=("bash", "verify.sh", "check"))
         _ = self.process(11, "python3", parent=10, argv=("python3", "gate.py", "--affected"))
         _ = self.process(20, "python3", argv=("python3", "gate.py"))
@@ -304,7 +304,10 @@ class HoldEnforcerTests(unittest.TestCase):
             status()
             return original_wait(holder, proc_root, sleep=advance, clock=lambda: self.now)
 
+        # Publish the hold after tick 11000 and before PID 50 starts at tick 12000.
         with mock.patch.object(hold_enforcer, "wait_for_kept_runs", side_effect=wait), \
+             mock.patch.object(time, "clock_gettime_ns", return_value=115_000_000_000), \
+             mock.patch.object(os, "sysconf", return_value=100), \
              mock.patch.object(hold_enforcer, "admission_state", return_value=self.run_state()), \
              mock.patch.object(hold_enforcer, "start"), \
              mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, \
@@ -916,7 +919,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(holder.release, build_hold.KnownReleaseEta(end))
         self.assertEqual(holder.purpose, "renewed work")
 
-    def test_drain_renewal_survives_the_old_end_during_the_first_scan(self) -> None:
+    def test_drain_renewal_survives_the_old_end(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         member = fixture_member("producer", name="holder")
         (self.holders / "holder").unlink()
@@ -926,21 +929,71 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(45, "custom-build")
         _ = build_hold.start_hold(self.holders, build_hold.holder_of("holder"), "old work",
                                   build_hold.DatedReleaseEta(old_end), now, (kept,))
-        discover = hold_enforcer.drain_identities
-
-        def expire_during_scan(proc_root: Path, identity: build_hold.HolderIdentity) -> tuple[build_hold.ProcessIdentity, ...]:
-            self.assertEqual(build_hold.release_cycle(self.holders, member.id, ended_by=old_end), build_hold.HOLD_CONTINUES)
-            self.assertIn(kept, build_hold.read_holder(self.holders / member.id).keep)
-            return discover(proc_root, identity)
-
-        with (mock.patch.object(hold_enforcer, "drain_identities", side_effect=expire_during_scan),
+        with (mock.patch.object(hold_enforcer, "drain_identities") as discover,
               mock.patch.object(hold_enforcer, "start"),
               mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO())):
             self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "renewed work",
                                              *FUTURE_RELEASE_ETA, "--proc-root", str(self.proc)]), 0)
+        discover.assert_not_called()
+        self.assertEqual(build_hold.release_cycle(self.holders, member.id, ended_by=old_end), build_hold.HOLD_CONTINUES)
         holder = build_hold.read_holder(self.holders / member.id)
         self.assertEqual(holder.purpose, "renewed work")
         self.assertIn(kept, holder.keep)
+
+    def drain(self, state: admission_state.ServiceState, published: int, *arguments: str) -> None:
+        """Run the drain command at this boot tick, and check that it starts the enforcer and waits."""
+        with (mock.patch.object(admission_state, "read_state", return_value=state),
+              mock.patch.object(time, "clock_gettime_ns", return_value=published * 10_000_000),
+              mock.patch.object(os, "sysconf", return_value=100),
+              mock.patch.object(hold_enforcer, "start") as start,
+              mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0) as wait,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "frame times", *arguments,
+                                             *FUTURE_RELEASE_ETA, "--proc-root", str(self.proc)]), 0)
+        self.assertIn("natedev is draining for frame times.", output.getvalue())
+        start.assert_called_once_with()
+        wait.assert_called_once()
+
+    def test_drain_renewal_keeps_no_run_that_started_in_the_hold(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        path = self.holders / fixture_member("producer", name="holder").id
+        (self.holders / "holder").unlink()
+        reservation = self.local_reservation(101, admission_protocol.RunIdentity(100, "11000"))
+        # A scan would keep run 100 in each case: through the live claim, or through the reservation that names it.
+        cases = (("live Mac claim", ("bash", "verify.sh", "final"), self.run_state()),
+                 ("local reservation", ("python3", "copies.py", "run"), self.run_state(reservations=(reservation,))))
+        for name, run, state in cases:
+            with self.subTest(name):
+                path.unlink(missing_ok=True)
+                for process in self.proc.glob("[0-9]*"):
+                    shutil.rmtree(process)
+                self.claimed = frozenset()
+                self.drain(self.run_state(), 10_500)
+                self.assert_kept(build_hold.read_holder(path).keep)
+                _ = self.process(100, run[0], argv=run, session="runner")
+                _ = self.process(101, "bash", parent=100, argv=("bash", "verify.sh", "lint"))
+                _ = self.process(102, "python3", parent=101, argv=("python3", "offload.py", "run"))
+                self.claimed = frozenset({build_hold.ProcessIdentity(102, "11000")})
+                self.drain(state, 11_500)
+                # The Mac step ends, and the run starts its next step on natedev.
+                self.claimed = frozenset()
+                for pid in (101, 102):
+                    shutil.rmtree(self.proc / str(pid))
+                self.assert_next_step(100, hold_enforcer.WouldStopBuild)
+
+    def test_drain_renewal_keeps_the_kept_runs_and_adds_an_explicit_keep(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        path = self.holders / fixture_member("producer", name="holder").id
+        (self.holders / "holder").unlink()
+        self.run_with_step()
+        self.drain(self.run_state(slot_owner=100), 11_500)
+        self.assert_kept(build_hold.read_holder(path).keep, 100, 101)
+        for pid in (101, 102):
+            shutil.rmtree(self.proc / str(pid))
+        _ = self.process(110, "custom-build")
+        self.drain(self.run_state(), 12_500, "--keep", "110")
+        self.assert_kept(build_hold.read_holder(path).keep, 100, 101, 110)
+        self.assert_next_step(100, hold_enforcer.KeptBuild)
 
     def test_release_during_second_drain_scan_does_not_restore_the_hold(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
@@ -967,6 +1020,37 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertIn("the hold was released", output.getvalue())
         start.assert_not_called()
         wait.assert_not_called()
+
+    def test_release_after_the_last_drain_write_ends_the_command(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        path = self.holders / fixture_member("producer", name="holder").id
+        (self.holders / "holder").unlink()
+        replace = os.replace
+        for name, last_write in (("first drain", 2), ("renewal", 1)):
+            with self.subTest(name):
+                if name == "renewal":
+                    _ = build_hold.start_hold(self.holders, build_hold.holder_of("holder"), "old work",
+                                              build_hold.NoReleaseEta(), datetime.now(timezone.utc))
+                writes: list[Path] = []
+
+                def write_then_release(source: Path, destination: Path) -> None:
+                    replace(source, destination)
+                    if destination == path:
+                        writes.append(destination)
+                        if len(writes) == last_write:
+                            path.unlink()
+
+                with (mock.patch.object(os, "replace", side_effect=write_then_release),
+                      mock.patch.object(hold_enforcer, "start") as start,
+                      mock.patch.object(hold_enforcer, "wait_for_kept_runs") as wait,
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
+                                                     *FUTURE_RELEASE_ETA, "--proc-root", str(self.proc)]), 0)
+                self.assertEqual(len(writes), last_write)
+                self.assertFalse(path.exists())
+                self.assertEqual(output.getvalue(), "the hold was released; drain ends\n")
+                start.assert_not_called()
+                wait.assert_not_called()
 
     def test_parser_rejects_removed_hold_command_and_drain_option(self) -> None:
         for arguments in (["hold", "--for", "test"], ["clear", "--for", "test", "--drain"]):
@@ -1210,7 +1294,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", exit_code))
                 self.assertEqual(saved.get("stop_reason"), "stopped for timed test; run again after the release")
-                self.assertIs(saved.get("stop_pass_requested"), True)
+                self.assertIs(saved.get("run_stop_committed"), True)
                 request, = saved.get("hold_stop_requests", [])
                 self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request))
                 result = detached_runs.result_text(saved, detached_runs.command_result(saved))

@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ from typing import BinaryIO, Literal, TextIO, cast, get_args, override
 from uuid import uuid4
 import zlib
 
-from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger
+from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger, style_tools
 from scripts.aws_target.aws_cli import AwsUnavailable
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, CloudGateSwitch, account_settings_path, cloud_gate_launch_switch,
@@ -260,7 +261,9 @@ def import_record(folder: Path, row: dict[str, object]) -> ClaimResultLocation:
     location: ClaimResultLocation = 'inline'
     try:
         # The result leaves the checkout: a gate copy is a reused slot.
-        relative = keep_result(json.dumps(row).encode(), store.CLOUD_GATE_PLACE, at, record_id)
+        # It leaves out the record, because the month row has it.
+        kept = {name: value for name, value in row.items() if name != 'record'}
+        relative = keep_result(json.dumps(kept).encode(), store.CLOUD_GATE_PLACE, at, record_id)
         imported['result'] = relative
         location = (store.root() / relative).absolute()
     except OSError as error:
@@ -390,7 +393,7 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
     return sorted(modules, key=lambda name: Path(name).parts)
 
 
-def lost_box_passes(text: str, modules: Sequence[str]) -> dict[str, float]:
+def lost_box_passes(lines: Iterator[str], modules: Sequence[str]) -> dict[str, float]:
     """Return the seconds of each requested module that passed on a box that AWS ended.
 
     A module with a red or stopped result on that box runs again on the next box with the first-run rules.
@@ -398,7 +401,7 @@ def lost_box_passes(text: str, modules: Sequence[str]) -> dict[str, float]:
     requested = set(modules)
     passed: dict[str, float] = {}
     red: set[str] = set()
-    for line in text.splitlines():
+    for line in (part for raw in lines for part in raw.splitlines()):
         result = re.fullmatch(r'(\S+) exit=(-?\d+) seconds=(\d+\.\d+)( stopped)?', line)
         if result is None or 'scripts/' + result[1] not in requested:
             continue
@@ -451,8 +454,8 @@ def lost_box(repo: Path, folder: Path, *, aws_ended: bool, head: str, tree: str)
     if aws_ended and log.exists():
         request = spot_pass_source(repo, folder, head, tree)
         if isinstance(request.get('modules'), list):
-            with suppress(OSError):
-                passes = lost_box_passes(log.read_text(), cast(list[str], request['modules']))
+            with suppress(OSError), log.open() as lines:
+                passes = lost_box_passes(lines, cast(list[str], request['modules']))
             source = {key: request[key] for key in ('commit', 'tree')}
     # The worker writes launch.json when AWS accepts the box, and gate.log when it reads a new push.
     ended = log if log.exists() else outcome
@@ -549,7 +552,12 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
     if urlsplit(origin).password or urlsplit(origin).query or ('://' in origin and urlsplit(origin).username):
         raise GateRequestRefused('The origin URL must contain no credential')
     folder.mkdir(parents=True, exist_ok=True)
+    try:
+        pins = style_tools.commits(repo, commit)
+    except ValueError as error:
+        raise GateRequestRefused(str(error)) from error
     request: dict[str, object] = {'attempt': folder.name, 'commit': commit, 'head': head, 'tree': tree, 'dirty_paths': sorted(dirty), 'origin': origin,
+        'style_commits': pins,
         'origin_main': origin_main, 'clone_url': gate_availability.settings().text('clone_url'),
         'mode': mode.value, 'modules': modules, 'source_key': '',
         'expires': int(time.time()) + gate_availability.settings().whole('lifetime_minutes') * 60,
@@ -1630,7 +1638,9 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     if record is None:
         print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
     else:
-        print((folder / 'gate.log').read_text(), end='', flush=True)
+        with (folder / 'gate.log').open() as log:
+            shutil.copyfileobj(log, sys.stdout)
+        _ = sys.stdout.flush()
     return completed
 
 

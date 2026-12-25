@@ -38,13 +38,13 @@ from typing import IO, ClassVar, NamedTuple, cast, override
 from scripts.lib import process_group
 from scripts.lib.git_test_support import fixture_git_environment
 
-from scripts.production import merge_checkpoint, showrunners
+from scripts.production import land_queue, merge_checkpoint, showrunners
 from scripts.production import change_review
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import fake_unit_host, production_doc, staff, unit_lookup
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
 from scripts.message import sessions
@@ -247,7 +247,7 @@ if name == "basedpyright":
 '''.replace("__HANG_GUARD__", str(TEST_HANG_GUARD_SECS))
 
 
-BUMP_TEST_STUB = STUB + '''
+URGENT_TEST_STUB = STUB + '''
 import subprocess
 with open(Path(__TEST_REPOSITORY__) / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
@@ -260,7 +260,7 @@ def git(*arguments):
 
 gate_pid = os.getppid()
 run = {"cwd": str(Path.cwd()), "head": git("rev-parse", "HEAD"),
-       "origin": git("ls-remote", os.environ["BUMP_TEST_ORIGIN"], "refs/heads/production").split()[0],
+       "origin": git("ls-remote", os.environ["URGENT_TEST_ORIGIN"], "refs/heads/production").split()[0],
        "branch": subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip(),
        "gate_pid": gate_pid, "gate_start": sessions.process_start(gate_pid),
        "session": os.getsid(0), "stdin_closed": os.read(0, 1) == b""}
@@ -276,14 +276,17 @@ if fail_once.exists():
     fail_once.unlink()
     raise SystemExit(1)
 if (state / "gate-red").exists() and "-E" not in args:
-    print("    FAIL [  0.1s] (1/1) fixture bump_contract_failed", flush=True)
+    print("    FAIL [  0.1s] (1/1) fixture urgent_contract_failed", flush=True)
     print(" Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped", flush=True)
-    print("    FAIL [  0.1s] (1/1) fixture bump_contract_failed", flush=True)
+    print("    FAIL [  0.1s] (1/1) fixture urgent_contract_failed", flush=True)
     raise SystemExit(1)
 '''.replace("__TEST_REPOSITORY__", repr(str(Path(__file__).resolve().parents[2])))
 
-BUMP_SEND_STUB = STUB + '''
+URGENT_SEND_STUB = STUB + '''
 import uuid
+if args[args.index("--text") + 1].startswith(("On main at ", "Published to ")):
+    (state / ("publication-" + uuid.uuid4().hex)).write_text(json.dumps(args))
+    raise SystemExit(0)
 if (state / "slow-delivery").exists():
     with open(Path(__TEST_REPOSITORY__) / "scripts/lib/package_root.py") as package_root:
         exec(package_root.read(), {"__file__": package_root.name})
@@ -294,7 +297,7 @@ if (state / "stop-before-showrunner-notice").exists():
     with open(Path(__TEST_REPOSITORY__) / "scripts/lib/package_root.py") as package_root:
         exec(package_root.read(), {"__file__": package_root.name})
     from scripts.production import staff
-    recipient = staff.local_snapshot().by_current_session(args[args.index("--to") + 1].removeprefix("session:"))
+    recipient = staff.local_snapshot().by_member_reference(args[args.index("--to") + 1].partition(":")[2])
     if recipient is not None and recipient.kind == "showrunner":
         import signal
         os.kill(os.getppid(), signal.SIGKILL)
@@ -312,7 +315,7 @@ print("SENT: fixture", flush=True)
 '''.replace("__TEST_REPOSITORY__", repr(str(Path(__file__).resolve().parents[2])))
 
 
-class BumpGateObservation(NamedTuple):
+class AfterMergeGateObservation(NamedTuple):
     checkout: Path
     head: str
     origin: str
@@ -430,7 +433,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         private = copies_environment(root, repository="origin", configuration=self.root)
         self.env = {**fixture_git_environment(root.parent), **private, **interpreter_cache_environment(root.parent / "interpreter-cache"), "CONF_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"), "HOME": str(home), "STAFF_FILE": str(root / "staff.json"),
                     "GIT_CONFIG_SYSTEM": os.devnull,
-                    # Fixture bump gates stay in the test's own scope; GateScopeTests covers the real scope.
+                    # Fixture after-merge gates stay in the test's own scope; GateScopeTests covers the real scope.
                     "BUILDLOG_SCOPE": "0",
                     "MERGE_CHECKPOINT_STYLE_SYNC": str(self.bin / "style_sync.py"),
                     "MERGE_CHECKPOINT_STYLE_LEDGER": str(self.bin / "style_ledger.py"),
@@ -638,20 +641,32 @@ class MergeCheckpointFixture(unittest.TestCase):
         if delivers is not None and "--shrink" not in extra and "--as-built" not in extra:
             arguments.extend(("--delivers", delivers))
         arguments.extend(extra)
+        if "--tests-after-merge" in extra and "--claim" not in extra and "--shrink" not in extra and "--as-built" not in extra:
+            folder = Path(self.env.setdefault("GATE_STATE_DIR", str(self.root / "line")))
+            folder.mkdir(exist_ok=True)
+            words = [word for word in arguments[2:] if word != "--tests-after-merge"]
+            row = land_queue.LineItem(label=f"alpha {phase}", batch="", commits=[sha], added=STARTED,
+                                      destination="example", branch="production", policy="full", invocation=shlex.join(words))
+            with mock.patch.dict(os.environ, self.env):
+                if not land_queue.pending_urgents():
+                    claim = land_queue.UrgentClaim(row=row, merged=False, claim_id="a" * 64)
+                    _ = (folder / "bump-claim.json").write_text(json.dumps({"a" * 64: claim}))
+                arguments = shlex.split(land_queue.take_urgent())
+                self.assertIn("--tests-after-merge", arguments)
         process = self.invoke(arguments)
         return MergeResult(process, before)
 
-    def prepare_bump_gate(self, *, red: bool = False, blocked: bool = True) -> None:
+    def prepare_after_merge_gate(self, *, red: bool = False, blocked: bool = True) -> None:
         """Use the normal merge fixture with file handshakes and private recipients."""
         for name in ("gate-runs", "gate-notices"):
             (self.state / name).mkdir()
         for enabled, marker in ((red, "gate-red"), (blocked, "gate-blocked")):
             if enabled:
                 (self.state / marker).touch()
-        self.executable(self.bin / "checkpoint-test", BUMP_TEST_STUB)
-        self.executable(self.bin / "send.py", BUMP_SEND_STUB)
+        self.executable(self.bin / "checkpoint-test", URGENT_TEST_STUB)
+        self.executable(self.bin / "send.py", URGENT_SEND_STUB)
         self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
-        self.env["BUMP_TEST_ORIGIN"] = str(self.origin)
+        self.env["URGENT_TEST_ORIGIN"] = str(self.origin)
         self.env.update(fake_unit_host.environment(self.state))
         with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
             production_membership("example", "alpha")
@@ -661,7 +676,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         records = self.root / "sessions"
         records.mkdir()
         self.env["NOTIFIER_SESSIONS_DIR"] = str(records)
-        sockets = Path(self.enterContext(short_socket_directory()))
+        sockets = Path(self.enterContext(shared_socket_directory()))
         for name, pid in (("alpha", os.getpid()), ("showrunner", fake_unit_host.live_pid(self))):
             address = sockets / (name + ".sock")
             held = socket.socket(socket.AF_UNIX)
@@ -679,9 +694,9 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = (timer / "conf").write_text(
             f"TARGET=session:{runner.id}\nCHECK=zsh /fixture/production_check.sh {runner.id}\n"
         )
-        self.addCleanup(self.stop_bump_gates)
+        self.addCleanup(self.stop_after_merge_gates)
 
-    def refuse_bump_slot(self) -> None:
+    def refuse_urgent_slot(self) -> None:
         git = shutil.which("git")
         assert git is not None
         # A shell wrapper: each git call of the checkpoint passes through it, and sh starts fast.
@@ -696,7 +711,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         ]))
 
     @contextmanager
-    def refuse_bump_gate_launch(self) -> Generator[None]:
+    def refuse_after_merge_gate_launch(self) -> Generator[None]:
         original = subprocess.Popen
 
         def launch(command: Sequence[str], *, stdin: int | None = None,
@@ -704,7 +719,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                    cwd: str | Path | None = None, env: Mapping[str, str] | None = None,
                    text: bool = False, start_new_session: bool = False,
                    pass_fds: Sequence[int] = ()) -> subprocess.Popen[str] | subprocess.Popen[bytes]:
-            if any(Path(word).name == "bump_gate.py" for word in command):
+            if any(Path(word).name == "after_merge_gate.py" for word in command):
                 raise OSError("fixture gate launch refused")
             return original(command, stdin=stdin, stdout=stdout, stderr=stderr, cwd=cwd, env=env,
                             text=text, start_new_session=start_new_session, pass_fds=pass_fds)
@@ -712,7 +727,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         with mock.patch.object(subprocess, "Popen", side_effect=launch):
             yield
 
-    def move_bump_recipients(self) -> None:
+    def move_urgent_recipients(self) -> None:
         timer = next((self.root / "notifier").glob("showrunner-*/conf"))
         timer_text = timer.read_text()
         with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env, message_root=self.root):
@@ -733,11 +748,11 @@ class MergeCheckpointFixture(unittest.TestCase):
                 _ = path.write_text(json.dumps(row))
         _ = timer.write_text(timer_text)
 
-    def launch_competing_bump_gate(self, tip: str) -> ManagedProcess[bytes]:
+    def launch_competing_after_merge_gate(self, tip: str) -> ManagedProcess[bytes]:
         path = merge_checkpoint.checkpoint_step_record(self.checkout, tip, "bump-gate")
         output = self.enterContext((self.state / "competing-gate.log").open("wb"))
         process = self.enterContext(launch_process(
-            [sys.executable, str(SCRIPT.with_name("bump_gate.py")), "--record", str(path)],
+            [sys.executable, str(SCRIPT.with_name("after_merge_gate.py")), "--record", str(path)],
             cwd=self.checkout, env=self.env, stdin=subprocess.DEVNULL,
             stdout=output, stderr=subprocess.STDOUT,
         ))
@@ -749,11 +764,11 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.addCleanup(cleanup)
         return process
 
-    def wait_competing_bump_gate(self, process: ManagedProcess[bytes]) -> None:
-        wait_until(lambda: process.poll() is not None or len(self.bump_gate_runs()) > 1,
+    def wait_competing_after_merge_gate(self, process: ManagedProcess[bytes]) -> None:
+        wait_until(lambda: process.poll() is not None or len(self.after_merge_gate_runs()) > 1,
                    self.state / "gate-runs", processes=(process,))
 
-    def bump_gate_record(self, tip: str) -> dict[str, object]:
+    def after_merge_gate_record(self, tip: str) -> dict[str, object]:
         path = merge_checkpoint.checkpoint_step_record(self.checkout, tip, "bump-gate")
         return cast(dict[str, object], json.loads(path.read_text()))
 
@@ -763,45 +778,45 @@ class MergeCheckpointFixture(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def wait_bump_result(self, tip: str) -> dict[str, object]:
+    def wait_urgent_result(self, tip: str) -> dict[str, object]:
         path = merge_checkpoint.checkpoint_step_record(self.checkout, tip, "bump-gate")
-        return self.wait_bump_result_at(path)
+        return self.wait_urgent_result_at(path)
 
-    def wait_bump_result_at(self, path: Path) -> dict[str, object]:
+    def wait_urgent_result_at(self, path: Path) -> dict[str, object]:
         wait_until(lambda: path.exists() and checkpoint_gate.read_record(path)["result"] in ("red", "green", "blocked"),
                    path.parent)
         record = cast(dict[str, object], json.loads(path.read_text()))
         pid = cast(int, record["pid"])
         if pid:
-            self.wait_bump_process_exit(pid)
+            self.wait_urgent_process_exit(pid)
         return record
 
-    def bump_gate_runs(self) -> list[BumpGateObservation]:
-        runs: list[BumpGateObservation] = []
+    def after_merge_gate_runs(self) -> list[AfterMergeGateObservation]:
+        runs: list[AfterMergeGateObservation] = []
         for path in sorted((self.state / "gate-runs").glob("*.json")):
             row = cast(dict[str, object], json.loads(path.read_text()))
-            runs.append(BumpGateObservation(
+            runs.append(AfterMergeGateObservation(
                 Path(cast(str, row["cwd"])), cast(str, row["head"]), cast(str, row["origin"]),
                 cast(str, row["branch"]), cast(int, row["gate_pid"]), cast(str, row["gate_start"]),
                 cast(int, row["session"]), cast(bool, row["stdin_closed"]),
             ))
         return runs
 
-    def wait_bump_gate_runs(self, count: int) -> list[BumpGateObservation]:
-        wait_until(lambda: len(self.bump_gate_runs()) >= count, self.state / "gate-runs")
-        return self.bump_gate_runs()
+    def wait_after_merge_gate_runs(self, count: int) -> list[AfterMergeGateObservation]:
+        wait_until(lambda: len(self.after_merge_gate_runs()) >= count, self.state / "gate-runs")
+        return self.after_merge_gate_runs()
 
-    def bump_notices(self) -> list[list[str]]:
+    def urgent_notices(self) -> list[list[str]]:
         return [cast(list[str], json.loads(path.read_text()))
                 for path in sorted((self.state / "gate-notices").glob("*.json"))]
 
-    def release_bump_gate(self) -> None:
+    def release_after_merge_gate(self) -> None:
         (self.state / "gate-release").touch()
 
-    def wait_bump_gate_exit(self, run: BumpGateObservation) -> None:
-        self.wait_bump_process_exit(run.gate_pid)
+    def wait_after_merge_gate_exit(self, run: AfterMergeGateObservation) -> None:
+        self.wait_urgent_process_exit(run.gate_pid)
 
-    def wait_bump_process_exit(self, pid: int) -> None:
+    def wait_urgent_process_exit(self, pid: int) -> None:
         try:
             descriptor = os.pidfd_open(pid)
         except ProcessLookupError:
@@ -816,7 +831,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         except ChildProcessError:
             pass
 
-    def stop_bump_gate(self, run: BumpGateObservation) -> None:
+    def stop_after_merge_gate(self, run: AfterMergeGateObservation) -> None:
         if run.checkout in (self.checkout, self.gate_checkout):
             return
         if isinstance(sessions.process_liveness(run.gate_pid, run.gate_start), sessions.LiveSessionProcess):
@@ -829,9 +844,9 @@ class MergeCheckpointFixture(unittest.TestCase):
             except ChildProcessError:
                 pass
 
-    def stop_bump_gates(self) -> None:
-        for run in self.bump_gate_runs():
-            self.stop_bump_gate(run)
+    def stop_after_merge_gates(self) -> None:
+        for run in self.after_merge_gate_runs():
+            self.stop_after_merge_gate(run)
 
     def events(self, command: str) -> list[list[str]]:
         path = self.state / "events.jsonl"

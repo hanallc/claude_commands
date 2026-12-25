@@ -44,7 +44,7 @@ scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validat
 # Director, check this command on today's main before the stop.
 scripts/lib/py scripts/list_copy/list_copy.py compare "$APPROVED" "$REPORT/validation"
 scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
-scripts/lib/py -c 'from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(), sep="\n")'
+scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
 scripts/lib/py scripts/production/owner_report.py
 ```
 

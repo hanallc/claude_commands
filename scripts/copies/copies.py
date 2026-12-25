@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     )
     from scripts.build_queue import admission_wire, first_step, placement
     from scripts.lib import build_folders, process_supervisor, removal_guard
+    from scripts.build_queue.pending_replacement import PendingReplacement
     from scripts.copies.copy_run_state import CopyAdmissionRelease, CopyRunWait
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
@@ -545,7 +546,7 @@ def delivery_job_item(revision: str) -> ItemRecord | None:
 def commit_job_item(message: str) -> ItemRecord | None:
     subject = message.partition("\n")[0]
     phase = re.fullmatch(r"Merge .+ phase (\S+)(?: shrink| as-built)? \([0-9a-f]+\) into \S+", subject)
-    items = item_refs.resolve_items("", (message,), (subject,))
+    items = item_refs.commit_items(subject, message)
     if len(items) == 1:
         return submitted_item(items[0])
     if not items and phase and (item := item_refs.phase_item(phase[1])):
@@ -3267,8 +3268,8 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
                  *, receiver_setup: str = "", protect_fixed_recovery: bool = False,
-                 refusal_key: str = "") -> list[str]:
-    """Refresh a leased mirror through the remote copy owner."""
+                 refusal_key: str = "", added_folder: Path | None = None) -> list[str]:
+    """Refresh a leased mirror through the remote copy owner. An added folder goes to the top of the mirror."""
     from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
@@ -3285,7 +3286,8 @@ def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path,
     return ["rsync", RSYNC_RECEIVER_WRITE_TIME_FLAGS, "--compress", "--delete", f"--rsync-path={receiver}",
             *(f"--exclude=/{name}" for name in exclusions),
             f"--exclude-from={excludes}", "-e", shlex.join(["ssh", *options]),
-            f"{source}/", f"{mirror.host}:{shlex.quote(mirror.path)}/"]
+            f"{source}/", *([str(added_folder)] if added_folder is not None else []),
+            f"{mirror.host}:{shlex.quote(mirror.path)}/"]
 
 
 def remote_use_command(mirror: RemoteFolderRegistration, command: str, *, clear_fetch: str = "") -> str:
@@ -4634,15 +4636,21 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
     """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
     from scripts.build_queue import admission_client
+    try:
+        return tuple(admission_client.replacement_run(value) for value in values)
+    except argparse.ArgumentTypeError as error:
+        raise CopyError(str(error)) from error
+
+
+def direct_replacement(replaces: tuple[admission_wire.RunIdentity, ...]) -> PendingReplacement:
+    """This run and the --replace run ids. The queue knows a run by its start time in /proc."""
+    from scripts.build_queue import admission_records, pending_replacement
     from scripts.build_queue.admission_wire import RunIdentity
 
-    runs: list[RunIdentity] = []
-    for value in values:
-        run = admission_client.parse_run_identity(value)
-        if not isinstance(run, RunIdentity):
-            raise CopyError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
-        runs.append(run)
-    return tuple(runs)
+    start = admission_records.process_start_time(os.getpid())
+    if start is None:
+        raise CopyError("--replace works only on Linux; this host has no /proc")
+    return pending_replacement.PendingReplacement(RunIdentity(os.getpid(), start), replaces)
 
 
 def start_copy_wait(state: CopyRunWait) -> NoReturn:
@@ -4702,12 +4710,15 @@ def load_copy_admission(saved: CopyAdmissionRelease) -> first_step.FirstStepAdmi
 
 def finish_copy_result(result: subprocess.CompletedProcess[str], scope: ExitStack, *,
                        tree: Path, command: Sequence[str], paths: Sequence[str],
-                       before: Sequence[PublicationCandidates], captured: str) -> int:
-    from scripts.build_queue import first_step
+                       before: Sequence[PublicationCandidates], captured: str,
+                       environment: Mapping[str, str]) -> int:
+    from scripts.build_queue import first_step, pending_replacement
 
     if result.stderr:
         _ = sys.stderr.write(result.stderr)
     command_exit = result.returncode if result.returncode >= 0 else 128 - result.returncode
+    if command_exit == 0 and pending_replacement.is_pending(environment):
+        print("copies: --replace had no effect: this run took no place in the build queue", file=sys.stderr)
     selection = PublicationSelection.CHANGED
     if command_exit == 0 and not isinstance(verify_command(command), VerifyCommand):
         tool = tuple(build_call_arguments(command)[:1])
@@ -4840,7 +4851,8 @@ def finish_copy_run(args: CopyArguments, descriptor: int) -> int:
                                                else bytes.fromhex(value) for name, value in group.items()}
                                                for group in state.before]
         return finish_copy_result(result, scope, tree=state.tree, command=state.command,
-                                  paths=args.publish, before=before, captured=state.output)
+                                  paths=args.publish, before=before, captured=state.output,
+                                  environment=state.environment)
 
 
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy, *,
@@ -4851,14 +4863,14 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     from scripts.lib.folder_publication import LockedPublicationHold, publication_hold
     from scripts.copies.copy_run_state import CopyPublicationHold, CopyRunWait
     from scripts.build_queue.admission_records import checked_owner
-    from scripts.build_queue import first_step, placement
+    from scripts.build_queue import first_step, pending_replacement, placement
     from scripts.build_targets.gate_targets import aws_first_holds, gate_reason_labels
 
     assignments = assignments or {}
     command = rebase_gate_launcher(command)
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -4884,7 +4896,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                       and Path(launcher[0]).is_absolute())
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
-        raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
+        command = [*command, *(word for value in args.replaces for word in ("--replace", value))]
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
@@ -4939,6 +4951,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 _ = (output / "paths.json").write_text(json.dumps(args.publish))
                 captured = environment["COPIES_STEP_OUTPUT"] = str(output)
         else:
+            # A host with no /proc refuses the ids before the copy is made.
+            pending = direct_replacement(replaces) if replaces else None
             if command_program(command) in GATE_SCRIPTS:
                 _ = scope.enter_context(hold_gate_publication(absolute_gate_outputs({**os.environ, **assignments})))
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
@@ -4965,6 +4979,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
+            if pending is not None and isinstance(prepared, DirectCommandCopy):
+                environment.update(pending_replacement.save(Path.cwd().parent / "pending-replacement.json", pending))
             if is_type_gate(command):
                 environment["COPIES_RUN_PID"] = str(os.getpid())
             target = tree / "target"
@@ -5007,7 +5023,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         else:
             result = launch()
         return finish_copy_result(result, scope, tree=tree, command=command,
-                                  paths=args.publish, before=before, captured=captured)
+                                  paths=args.publish, before=before, captured=captured, environment=environment)
 
 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
@@ -5027,7 +5043,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
         assignments["COPIES_RUN_PID"] = str(os.getpid())
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     item = resolve_item(args.item, command, merge_source=source, commit="HEAD")
     assignments.update(item_environment(item))
     paths = command_write_paths(source, {**os.environ, **assignments})
@@ -6067,8 +6083,18 @@ def detach_run(arguments: list[str]) -> int | None:
         return None
     scripts = Path(__file__).resolve().parents[1]
     python = str(scripts / "lib" / "py")
+    label: list[str] = []
+    words = iter(arguments)
+    for word in words:
+        if word == "--":
+            label.extend((word, *words))
+            break
+        if word == "--replace":
+            _ = next(words, None)
+        elif not word.startswith("--replace="):
+            label.append(word)
     status = subprocess.run([python, str(scripts / "agents" / "detached_runs.py"), "start",
-                             "--label", f"copies.py {shlex.join(arguments)}",
+                             "--label", f"copies.py {shlex.join(label)}",
                              "--", python, str(Path(__file__).resolve()), *arguments]).returncode
     if status in DETACH_END_STATUSES:
         return status

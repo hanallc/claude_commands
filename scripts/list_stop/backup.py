@@ -137,14 +137,22 @@ def _temporary_files(stores: tuple[Store, ...]) -> set[Path]:
     return found
 
 
+def _checksums(folder: Path) -> _Checksums:
+    return cast(_Checksums, json.loads((folder / CHECKSUMS).read_text(encoding="utf-8")))
+
+
+def named_files(folder: Path) -> tuple[Path, ...]:
+    """Give each file that the change named at the backup."""
+    return tuple(Path(path) for path in _checksums(folder)["files"])
+
+
 def restore(stores: tuple[Store, ...], folder: Path) -> None:
     """Give each store and each named file the content of the backup. A named file that was absent goes away.
 
     An interrupted restore can run again from its start.
     """
-    checksums = cast(_Checksums, json.loads((folder / CHECKSUMS).read_text(encoding="utf-8")))
-    saved = checksums["stores"]
-    stores = (*stores, *_named([Path(path) for path in checksums["files"]]))
+    saved = _checksums(folder)["stores"]
+    stores = (*stores, *_named(named_files(folder)))
     if set(saved) != {store.name for store in stores}:
         raise BackupFault("the backup holds other stores than the config")
     for store in stores:
@@ -183,8 +191,13 @@ def _restore_store(store: Store, wanted: Entries, copy: Path) -> None:
             write_bytes_atomic(path, (copy / name).read_bytes(), mode=entry["mode"])
 
 
+def size(folder: Path) -> int:
+    """Count the bytes of the files of a backup."""
+    return sum((Path(current) / name).lstat().st_size for current, _, names in os.walk(folder) for name in names)
+
+
 def remove(folder: Path) -> None:
-    """Remove a backup that no recovery needs."""
+    """Remove a backup that no recovery needs. Only a test or a proof calls this, for its own backup."""
     for current, _, _ in os.walk(folder):
         Path(current).chmod(0o700)
     shutil.rmtree(folder)

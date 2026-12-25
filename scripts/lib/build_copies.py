@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
 
 from scripts.buildlog.store import host_name
-from scripts.lib import build_folder_lock, build_folders, copy_record, git_files, git_rescue
+from scripts.lib import build_copy_wait, build_folder_lock, build_folders, copy_record, git_files, git_rescue
 
 
 if TYPE_CHECKING:
@@ -180,27 +180,28 @@ def _copy_sources(source: Path) -> tuple[Path, tuple[Path, ...], tuple[tuple[Pat
 
 
 @contextmanager
-def _copy_commit(repository: Path, source: Path, commit: str) -> Generator[None]:
+def _copy_commit(repository: Path, source: Path, commit: str) -> Generator[tuple[build_copy_wait.TakeReference, ...]]:
     """Retain one imported commit in the owner repository until the take ends."""
     owner = git_files.at(repository)
     if owner.common_dir == git_files.at(source).common_dir:
-        yield
+        yield ()
         return
-    reference = f"refs/build-copies/take-{uuid4().hex}"
+    status = owner.common_dir_status
+    take = build_copy_wait.TakeReference(repository, owner.toplevel, owner.git_dir, owner.common_dir,
+                                         status.st_dev, status.st_ino, f"refs/build-copies/take-{uuid4().hex}")
+    reference = take.name
     previous = _git(repository, "rev-parse", "HEAD")
     try:
         _ = _git(repository, "fetch", "--no-tags", "--no-write-fetch-head", "--force", "--",
                  str(source), f"{commit}:{reference}")
         if not _git(repository, "merge-base", reference, previous, accepted=(0, 1)):
             raise CopyRepositoryMismatch(repository, source)
-        yield
+        yield (take,)
     finally:
-        names = build_folders.path_change_names((repository, owner.git_dir, owner.common_dir))
-        with build_folders.hold_publication_names(names, wait=True, extend=True):
-            current = git_files.at(repository)
-            if current != owner or not os.path.samestat(current.common_dir_status, owner.common_dir_status):
-                raise CopyGitFailure(f"{repository}: the Git store changed before private ref removal")
-            _ = _git(repository, "update-ref", "-d", reference)
+        try:
+            build_copy_wait.remove_take_reference(take)
+        except (build_copy_wait.TakeReferenceFailure, subprocess.TimeoutExpired) as error:
+            raise CopyGitFailure(str(error)) from error
 
 
 _COPY_OUTPUT = ("target", build_folders.COPY_USE_STAMP)
@@ -326,6 +327,7 @@ class LeasedCopy:
     number: int
     env: Mapping[str, str]
     pass_fds: tuple[int, ...]
+    references: tuple[build_copy_wait.TakeReference, ...] = ()
 
     @property
     def cargo_dir(self) -> Path:
@@ -390,7 +392,7 @@ def take_copy(source: Path, commit: str, *, showrunner: str, unit: str, work: st
                         raise build_folders.CopySourceBusy(f"{source}: the copy source changed")
                     if _git(source, "ls-tree", revision, "--", "target", build_folders.COPY_USE_STAMP):
                         raise CopyGitFailure(f"{revision}: the commit tracks a reserved copy path")
-                    _ = imported.enter_context(_copy_commit(repository, source, revision))
+                    references = imported.enter_context(_copy_commit(repository, source, revision))
                     try:
                         _ = unit_claim.enter_context(build_folders.unit_allocation_lock(parent, exclusive=False))
                     except BlockingIOError as error:
@@ -442,7 +444,7 @@ def take_copy(source: Path, commit: str, *, showrunner: str, unit: str, work: st
                     "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(target),
                     build_folders.NUMBERED_COPY_LOCK_ENV: str(descriptor),
                     build_folders.COPY_KEEP_ENV: str(build_folders.copy_keep_file(path)),
-                }), (descriptor, *claims, *floor))
+                }), (descriptor, *claims, *floor), references)
                 return
         if isinstance(selection, ExactCopyRequest):
             raise BlockingIOError(f"{parent}: assigned copy {selection.number} is unavailable")
@@ -614,7 +616,8 @@ def _require_ended(state: scratch.Live | scratch.Ended | scratch.Unknown) -> Non
 
 
 def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: BorrowerIndex | None,
-                         parent: build_folders.AuthorizedRemovalParent | None) -> frozenset[Path]:
+                         parent: build_folders.AuthorizedRemovalParent | None,
+                         check_borrowers: bool = True) -> frozenset[Path]:
     if not numbered and path.parent != root and build_folders.is_temporary_build_folder(path.parent):
         raise BuildFolderInUse(f"{path.parent}: the parent has a temporary folder lease")
     with ExitStack() as probes:
@@ -652,6 +655,8 @@ def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: Bo
             raise BuildFolderInUse(f"{child.lock}: a lease lock or owner is active")
         if child is not None:
             raise BuildFolderInUse(f"{path}: a child lease cannot be verified")
+        if not check_borrowers:
+            return frozenset()
         borrowers = _borrower_index() if snapshot is None else snapshot
         missing_alternates: set[Path] = set()
         _require_ended(borrowers.lifetime(path, object_roots=roots,
@@ -679,7 +684,8 @@ def _copy_publication_names(path: Path, root: Path, parent: build_folders.Author
 
 @contextmanager
 def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | None = None,
-                         parent: build_folders.AuthorizedRemovalParent | None = None) -> Generator[ClaimedBuildFolder]:
+                         parent: build_folders.AuthorizedRemovalParent | None = None,
+                         check_borrowers: bool = True) -> Generator[ClaimedBuildFolder]:
     with ExitStack() as claim:
         try:
             if parent is None:
@@ -699,7 +705,8 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
             keep = build_folders.copy_keep_file(path)
             if numbered and (os.path.lexists(keep) if parent is None else parent.contains(keep.name)):
                 raise BuildFolderInUse(f"{path}: the numbered copy has a keep file")
-            missing_alternates = _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot, parent=parent)
+            missing_alternates = _check_unused_folder(path, root, numbered=numbered, snapshot=snapshot, parent=parent,
+                                                      check_borrowers=check_borrowers)
             if parent is not None:
                 parent.check_current(path)
         except BuildFolderInUse:
@@ -728,6 +735,15 @@ def claim_unused_build_folder(path: Path) -> Generator[ClaimedBuildFolder]:
     root = build_folders.build_root() if parent is None else parent.build_root
     with _claim_unused_folder(path, root, parent=parent) as claim:
         yield claim
+
+
+def assess_unused_build_folder(path: Path) -> None:
+    """Run the claim checks without the search for Git borrowers, then release the claim.
+
+    This result does not permit a removal.
+    """
+    with _claim_unused_folder(path, build_folders.build_root(), check_borrowers=False):
+        pass
 
 
 @dataclass(frozen=True)
@@ -1267,6 +1283,10 @@ def _temporary_folders(root: Path) -> Iterator[Path]:
 
 def unused_build_folders(root: Path) -> list[UnusedBuildFolder]:
     """List unused numbered copies, gone units, and ownerless temporary folders."""
+    from scripts.lib import scratch
+
+    # One walk now lets each of the many folders below skip the search for its own Git objects.
+    _ = scratch.temporary_repositories()
     borrowers = _borrower_index()
     current = _current_unit_names()
     found: list[UnusedBuildFolder] = []
@@ -1327,19 +1347,23 @@ def main(argv: Sequence[str]) -> int:
                 ("--showrunner", cast(str | None, args.showrunner), names.showrunner)):
             if given is not None and given != resolved:
                 raise ValueError(f"{option} {given!r} differs from the staff name {resolved!r}")
-        with take_copy(cast(Path, args.source), cast(str, args.commit), showrunner=names.showrunner,
-                       unit=names.unit, work=cast(str, args.work), purpose=cast(str, args.purpose),
-                       hold_command=bool(command)) as copy:
+        with (build_folders.capture_folder_releases() as releases,
+              take_copy(cast(Path, args.source), cast(str, args.commit), showrunner=names.showrunner,
+                        unit=names.unit, work=cast(str, args.work), purpose=cast(str, args.purpose),
+                        hold_command=bool(command)) as copy):
             if not command:
                 print(copy.path, flush=True)
                 _ = sys.stdin.read(1)
                 return 0
             descriptor = build_folders.build_folder_lock_fd(copy.path)
-            environment = {**os.environ, **copy.env, "BUILD_FOLDER": str(copy.path),
-                           "BUILD_FOLDER_LOCK_FD": str(descriptor)}
-            return build_folders.run_build_command(command, path=copy.path, environment=environment,
-                pass_fds=build_folders.held_build_folder_descriptors(),
-                publication=build_folders.command_publication_hold((copy.path,)))
+            environment = {**copy.env, "BUILD_FOLDER": str(copy.path), "BUILD_FOLDER_LOCK_FD": str(descriptor)}
+            build_folders.check_command_output_links(copy.path, {**os.environ, **environment}, command)
+            paths = (copy.path,)
+            descriptors = build_folders.command_publication_descriptors(
+                paths, build_folders.held_build_folder_descriptors(), build_folders.command_publication_hold(paths))
+            build_copy_wait.wait_in_shell(command, environment=environment, descriptors=descriptors,
+                                          held=(*descriptors, *copy.pass_fds), release=releases[copy.path],
+                                          references=copy.references)
     except (OSError, ValueError, CopyGitFailure, subprocess.SubprocessError) as error:
         print(f"copies: {error}", file=sys.stderr)
         return 1

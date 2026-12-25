@@ -29,7 +29,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member
-from scripts.review_links import branch_page, change_page, page_frame, serve
+from scripts.review_links import accounts_ready, branch_page, change_page, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
 
 
@@ -361,7 +361,7 @@ class BranchPageTests(unittest.TestCase):
             body = urlencode({"token": page.token, "branch": branch})
             headers = {"Content-Type": "application/x-www-form-urlencoded"}
             before = fixture.remote_names()
-            with serve.ReviewLinksServer((serve.tailscale_ip(), 0), root) as server:
+            with started_review_server(("127.0.0.1", 0), root) as server:
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 thread.start()
                 connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
@@ -742,7 +742,7 @@ class BranchPageTests(unittest.TestCase):
                         self.assertEqual(deletions.call_count, 1)
                         stamps = dict(server.module_stamps)
                         with patch.object(serve, "loaded_module_stamps",
-                                          return_value={Path(serve.__file__): serve.ModuleStampUnavailable.UNREADABLE}):
+                                          return_value={Path(serve.__file__): accounts_ready.ModuleStampUnavailable.UNREADABLE}):
                             server.next_code_check = 0
                             serve.ReviewLinksServer.service_actions(server)
                         self.assertEqual(server.module_stamps, stamps)

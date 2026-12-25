@@ -10,16 +10,17 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Generator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import final, override
 from unittest import mock
 
-from scripts.lib import cargo_output, finished_output, removal_guard, scratch
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
+from scripts.lib import build_folder_lock, build_folders, cargo_output, copy_record, finished_output, removal_guard, scratch, session_folder
+from scripts.lib.removal_bwrap_test_support import HOLD, LINUX_CHECKOUT, RemovalSandbox, set_removal_mode
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
-from scripts.lint.test_sweep_finished import HOLD, set_removal_mode
+from scripts.mac_test import floor_claims
 
 LOCK = """
 import fcntl
@@ -39,7 +40,11 @@ import subprocess
 import sys
 import time
 
-checkout, tools, hold, lock, proved = sys.argv[1:]
+checkout, tools, hold, lock, records = sys.argv[1:]
+sys.path.insert(0, checkout)
+from scripts.lib.removal_approval import RemovalKind
+from scripts.lib.removal_bwrap_test_support import check_kept_without_approval
+
 # The sweep cannot read the fd folder of one process of this user, as it cannot read pid 1 on natedev.
 DENY = '''
 import errno
@@ -153,13 +158,15 @@ def sweep():
     return run("-c", DENY, str(unreadable.pid), str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders")
 
 
-if proved == "proved":
+if records != "unproved":
     # Three report runs, then the proof record that names their removal lists.
     runs = [sweep() for _ in range(3)]
     lists = [line.removeprefix("removal list: ") for found in runs for line in found.stdout.splitlines()
              if line.startswith("removal list: ")]
     prove = run(str(Path(checkout) / "scripts/lint/sweep.py"), "prove", "session", *lists)
     assert prove.returncode == 0, [found.stdout + found.stderr for found in (*runs, prove)]
+if records == "approved":
+    check_kept_without_approval(RemovalKind.SESSION, sweep, root)
 result = sweep()
 for child in holders:
     child.stdin.close()
@@ -187,7 +194,8 @@ def target(folder: str) -> Path:
 class SessionSweepProofTests(unittest.TestCase):
     """Rule A removes an ended folder whole; rule B removes only old clone targets elsewhere."""
 
-    def sweep(self, mode: str, proved: str) -> tuple[RemovalSandbox, str]:
+    def sweep(self, mode: str, records: str) -> tuple[RemovalSandbox, str]:
+        """Run the sweep in the sandbox. With "approved", one run without the approval comes first and removes nothing."""
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-session-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
@@ -195,7 +203,7 @@ class SessionSweepProofTests(unittest.TestCase):
         outside = sandbox.outside.read_bytes()
         git = shutil.which("git")
         assert git is not None
-        result = sandbox.python("-c", SESSION_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD, LOCK, proved)
+        result = sandbox.python("-c", SESSION_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD, LOCK, records)
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         self.assertNotIn("kept every session folder", printed)
@@ -232,7 +240,7 @@ class SessionSweepProofTests(unittest.TestCase):
         self.assert_nothing_removed(sandbox, printed)
 
     def test_remove_mode_removes_the_ended_folder_and_old_targets_with_the_proof_record(self) -> None:
-        sandbox, printed = self.sweep("remove", "proved")
+        sandbox, printed = self.sweep("remove", "approved")
         self.assertNotIn("session proof record is missing", printed)
         self.assertIn(f"removed ended session folder {str(ENDED)!r}", printed)
         self.assertFalse(sandbox.host_path(ENDED).exists())
@@ -257,6 +265,8 @@ class EndedFolderTests(unittest.TestCase):
         self.folder.mkdir()
         self.cutoff = time.time()
         _ = self.enterContext(mock.patch.object(session_sweep.SessionOwners, "keep", return_value=None))
+        self.enterContext(mock.patch.dict(os.environ, {
+            session_folder.ROOT_ENV: str(self.root), session_folder.FORMER_ROOT_ENV: str(self.root / "former")}))
 
     def write(self, name: str, text: str = CANARY) -> Path:
         path = self.folder / name
@@ -299,6 +309,16 @@ class EndedFolderTests(unittest.TestCase):
         self.saved_repo()
         path = self.write("ignored")
         self.assert_kept(REASON.LOOSE_FILE, path)
+
+    def test_folder_stays_while_another_session_folder_borrows_its_objects(self) -> None:
+        self.saved_repo()
+        borrower = self.root / "other/deep/clone"
+        borrower.parent.mkdir(parents=True)
+        self.git("clone", "--shared", "-q", str(self.folder), str(borrower))
+        reason = f"borrowed: {borrower} still uses its git objects"
+        self.assertEqual(self.ended(), reason)
+        self.assertEqual(self.remove(), reason)
+        self.assertTrue((self.folder / "tracked").is_file())
 
     def test_removal_keeps_the_target_of_a_link_outside_the_folder(self) -> None:
         outside = self.root / "keep.txt"
@@ -439,9 +459,143 @@ class EndedFolderTests(unittest.TestCase):
         _ = self.write("cache/objects/output")
         self.assertIsInstance(self.ended(), int)
 
+    def test_two_clones_that_only_name_each_other_keep_the_session(self) -> None:
+        first, second = self.folder / "first", self.folder / "second"
+        self.git("init", "-q", "--initial-branch=main", str(first))
+        self.git("-C", str(first), "commit", "-qm", "only in session", "--allow-empty")
+        self.git("clone", "-q", str(first), str(second))
+        self.git("-C", str(first), "remote", "add", "origin", str(second))
+        self.assertIn(self.ended(), [f"{REASON.GIT_WORK.value} ({repo})" for repo in (first, second)])
+
     def test_a_clean_repo_with_all_commits_on_origin_main_can_go(self) -> None:
         self.saved_repo()
         self.assertIsInstance(self.ended(), int)
+
+    @contextmanager
+    def held_copy(self) -> Generator[Path]:
+        """Make a saved clone in a folder of the copy tool, and hold its lock."""
+        with build_folders.leased_build_folder(build_folders.UniqueBuildFolder(
+                "clone-owner.", build_folders.ExplicitBuildParent(self.folder))) as copy:
+            for arguments in (("init", "-q", "--initial-branch=main"), ("commit", "-qm", "saved", "--allow-empty"),
+                              ("remote", "add", "origin", "https://example.invalid/repo.git"),
+                              ("update-ref", "refs/remotes/origin/main", "HEAD")):
+                self.git("-C", str(copy), *arguments)
+            yield copy
+
+    def assert_copy_files_keep(self, copy: Path) -> None:
+        files = copy.with_name(copy.name + ".lock"), build_folders.lease_path(copy)
+        kept = [f"{REASON.LOOSE_FILE.value} ({path})" for path in files]
+        self.assertIn(self.ended(), kept)
+        self.assertIn(self.remove(), kept)
+        self.assertTrue(all(path.is_file() for path in files))
+
+    def test_the_lock_and_lease_files_of_a_free_saved_copy_go_with_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            pass
+        self.assertTrue(build_folders.lease_path(copy).is_file())
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertFalse(self.folder.exists())
+
+    def test_a_held_copy_keeps_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            self.assert_copy_files_keep(copy)
+
+    def test_the_lock_and_lease_files_of_an_unsaved_copy_keep_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            shutil.rmtree(copy / ".git")
+        self.assert_copy_files_keep(copy)
+
+    def test_a_file_that_the_copy_tool_did_not_write_keeps_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            pass
+        lock, lease = copy.with_name(copy.name + ".lock"), build_folders.lease_path(copy)
+        other = self.write(copy.name + ".notes")
+        self.assert_kept(REASON.LOOSE_FILE, other)
+        other.unlink()
+        for path in (lock, lease):
+            with self.subTest(path=path.suffix):
+                saved = path.read_text()
+                _ = path.write_text(CANARY)
+                self.assert_copy_files_keep(copy)
+                _ = path.write_text(saved)
+        self.assertIsInstance(self.ended(), int)
+
+    def recorded_copy(self) -> Path:
+        """Make a free saved copy with the four record files of the copy tool."""
+        with self.held_copy() as copy:
+            files = {copy_record.RECORD: json.dumps({"task": "gate:proof", "test_hana_clone": True}),
+                     floor_claims.MIRROR_SESSION: "s1\n", floor_claims.MIRROR_MARK: "registered remote mirror\n",
+                     floor_claims.MIRROR_RECORD: json.dumps(
+                         {"kind": "remote-mirror", "owner": "o", "repo": "hana", "session": "s1"})}
+            for name, text in files.items():
+                _ = (copy / name).write_text(text)
+            _ = (copy / ".git" / scratch.BUSY).write_text("")
+            # The copy tool names its record files in the exclude file of the copy.
+            _ = (copy / ".git/info/exclude").write_text("".join(f"/{name}\n" for name in files))
+        return copy
+
+    def test_the_record_files_of_a_saved_copy_go_with_the_folder(self) -> None:
+        _ = self.recorded_copy()
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertFalse(self.folder.exists())
+
+    def test_record_files_that_do_not_agree_keep_the_folder(self) -> None:
+        copy = self.recorded_copy()
+        for name, text in ((copy_record.RECORD, "{}"), (floor_claims.MIRROR_SESSION, "s2\n"),
+                           (floor_claims.MIRROR_MARK, "other\n"), (floor_claims.MIRROR_RECORD, "{}")):
+            with self.subTest(name):
+                saved = (copy / name).read_text()
+                _ = (copy / name).write_text(text)
+                for result in (self.ended(), self.remove()):
+                    self.assertIsInstance(result, str)
+                self.assertTrue((copy / name).is_file())
+                _ = (copy / name).write_text(saved)
+        self.assertIsInstance(self.ended(), int)
+
+    def test_a_held_or_changed_busy_file_keeps_the_folder(self) -> None:
+        busy = self.recorded_copy() / ".git" / scratch.BUSY
+        kept = f"{REASON.LOOSE_FILE.value} ({busy})"
+        with scratch.busy_locks(busy.parent.parent, create=False) as free:
+            self.assertTrue(free)
+            self.assertEqual(self.ended(), kept)
+            self.assertEqual(self.remove(), kept)
+        _ = busy.write_text("1")
+        self.assertEqual(self.ended(), kept)
+        self.assertEqual(self.remove(), kept)
+        self.assertTrue(busy.is_file())
+
+    def test_the_removal_holds_both_locks_from_the_check_of_the_work_to_the_end(self) -> None:
+        """A process that gets a lock after the check of the work could add work that the removal then loses."""
+        copy = self.recorded_copy()
+        states: list[tuple[str, bool]] = []
+        check, remove = session_sweep.saved_repo_files, removal_guard.remove_session_folder
+
+        def read_locks() -> None:
+            with scratch.busy_locks(copy, create=False) as free:
+                states.append((build_folder_lock.probe(copy, copy.parent, lambda: build_folder_lock.NO_WAIT), free))
+
+        def checked_work(repo: Path, folder: Path) -> session_sweep.SavedRepoFiles | tmp_sweep.GitWork:
+            read_locks()
+            return check(repo, folder)
+
+        def removed(checked: removal_guard.CheckedEntry) -> None:
+            read_locks()
+            remove(checked)
+
+        with (mock.patch.object(session_sweep, "saved_repo_files", side_effect=checked_work),
+              mock.patch.object(removal_guard, "remove_session_folder", side_effect=removed)):
+            self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertEqual(states, [("held", False)] * 2)
+
+    def test_another_file_in_a_recorded_copy_keeps_the_folder(self) -> None:
+        copy = self.recorded_copy()
+        with (copy / ".git/info/exclude").open("a") as exclude:
+            _ = exclude.write(".direnv/\n")
+        path = self.write(f"{copy.name}/.direnv/flake-profile")
+        self.assert_kept(REASON.LOOSE_FILE, path)
+        self.assertEqual(self.remove(), f"{REASON.LOOSE_FILE.value} ({path})")
 
     def test_removal_checks_for_a_loose_file_under_the_folder_lock(self) -> None:
         self.assertEqual(self.ended(), 0)

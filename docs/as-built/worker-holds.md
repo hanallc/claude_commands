@@ -14,11 +14,19 @@ A file follows the time of the write. No part deletes a month file. A file lock 
 
 Each line has one source:
 
-- `typed`: the prompt hook writes it for a prompt Nate types between turns.
-- `queued`: `scripts/production/prompt_record.py` writes it for a prompt Nate types while the session works.
+- `typed`: the prompt hook writes it for a prompt Nate types, also while the session works.
+- `queued`: `scripts/production/prompt_record.py` writes it for the delivery of a prompt Nate typed while the session worked.
+- `script`: the prompt hook writes it for words a script typed or a scheduled task gave. `prompt_record.py` writes it for the queued delivery of such words.
+- `unproved`: `prompt_record.py` writes it for a queued prompt that has no line from the prompt hook.
 - `imported`: the one import writes it, with `imported_at`.
 - `console`: a Go button press writes it, with `item`, `action` and `signature`. List 232 adds the press and the signature check.
 
+The prompt hook also runs for a prompt that waits in the queue. Claude Code queues the prompt after the hook ends.
+The hook uses up the evidence of a script (`conversation-pause.md`), so its line is the only proof of who typed the prompt.
+`prompt_ledger.hook_source` finds the first hook line with the same session and hash from the submission to the delivery.
+A `typed` line gives `queued`. A `script` line gives `script`. No line gives `unproved`.
+The proof needs no pane, so a reader in another session gets the same result as the Stop hook.
+If a checkpoint kept a delivery without its time, the search ends at the time of the read.
 Claude Code saves queued prompts as attachments in the conversation file.
 The reader requires a queue `remove` row with reason `absorbed_mid_turn` and a command ID that matches the attachment.
 The Stop hook starts `prompt_record.py queued <session> <transcript>` in its own process, so the Stop worker imports no production module.
@@ -27,8 +35,11 @@ If it finds new queue evidence, it checks both sides of the offset for a matchin
 A quote check with delivery evidence but no prompt record line reads the file again.
 A file new to the record is read from its start, and its prompts before the record start stay out.
 Both hooks write only for the session transcript in an account folder.
+The prompt hook also writes a `typed` or `script` line for a unit or a showrunner on Codex. The session ID is the thread ID.
+The transcript must be the rollout of that thread in `sessions/YYYY/MM/DD` of a `.codex*` folder in the password-file home.
+A Codex prompt that Nate types while the session works gets no `queued` line, and the import reads no Codex rollout.
 
-The first typed prompt after deploy starts `prompt_record.py import` in its own process.
+The first `typed` or `script` line after deploy starts `prompt_record.py import` in its own process.
 It imports typed prompts and confirmed queued prompts from the last 7 days.
 It sets the record start and the offset of each file.
 It reads the files without the record lock. A second import that starts while the first runs stops at once.
@@ -36,11 +47,12 @@ A quote check that starts while the import runs waits for the import to end, the
 A row that an agent wrote in a conversation file in those 7 days is imported as if Nate typed it.
 
 A quote counts when a `typed`, `queued` or `imported` line agrees on session, prompt hash and time within `match_seconds`.
+A `script`, `unproved` or `console` line is no quote.
 The hash covers the full prompt, including any paste blocks.
 The quote check uses only the words outside those blocks.
 For a queue attachment, the matching remove row is also required.
 A quote with no line is refused with words that say it is older than the record and that Nate types it again.
-The first typed prompt of each UTC day starts `prompt_ledger.py daily` in its own process.
+The first `typed` or `script` line of each UTC day starts `prompt_ledger.py daily` in its own process.
 It checks the chain and that the last line of the last check is still in place.
 A break sends one message to the holder of the duty in `alert_to`.
 Run `./scripts/lib/py scripts/lib/prompt_ledger.py check` to read the chain.

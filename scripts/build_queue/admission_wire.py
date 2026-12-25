@@ -56,6 +56,10 @@ def _no_job_start() -> records.NoJobStart:
     return records.NO_JOB_START
 
 
+def _no_github_run() -> records.GitHubRunNotRecorded:
+    return records.GITHUB_RUN_NOT_RECORDED
+
+
 class AdmissionUnavailable(RuntimeError):
     """A bounded queue query has no answer."""
 
@@ -317,6 +321,8 @@ class ServiceEstimateRequest(CallerCode):
     route: target_config.StepRoute = field(default_factory=lambda: records.DIRECT_CARGO, kw_only=True)
     # An older client sends no job start, and the service reads that as NoJobStart.
     job_start: records.CiJobStart = field(default_factory=_no_job_start, kw_only=True)
+    # An older client sends no GitHub run, and the service reads that as GitHubRunNotRecorded.
+    github_run: records.CiGitHubRun = field(default_factory=_no_github_run, kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
 
 
@@ -386,24 +392,6 @@ class WordsNotGiven:
 
 
 WORDS_NOT_GIVEN = WordsNotGiven()
-
-
-@dataclass(frozen=True)
-class PrioritySetRequest(CallerCode):
-    """Set queue priority for a unit and record the actor and the user's words."""
-    request_id: str
-    unit: str
-    why: str | WordsNotGiven
-    actor: str
-
-
-@dataclass(frozen=True)
-class PriorityClearRequest(CallerCode):
-    """The request clears queue priority with an actor, optional unit, and the user's words."""
-    request_id: str
-    actor: str
-    unit: str = ""
-    why: str | WordsNotGiven = WORDS_NOT_GIVEN
 
 
 @dataclass(frozen=True)
@@ -931,7 +919,7 @@ class DispatchStatus:
 
 Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | LaunchRequest
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
-           | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
+           | BuildHistoryRequest | ExplainRequest | MineRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
            | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
@@ -943,7 +931,6 @@ Reply = (VerifyRunSlotWaiting
          | QueueMoved | QueueMoveConflict)
 
 _GROUPED_CLOUD_ADMIT = "cloud_group_admit"
-_UNIT_PRIORITY_ONLY = "priority applies to a unit"
 _REQUESTS: dict[str, type] = {
     "verify_run_slot": VerifyRunSlotRequest,
     "service_estimate": ServiceEstimateRequest, "admit": AdmitRequest, "launch": LaunchRequest, "release": ReleaseRequest,
@@ -954,7 +941,7 @@ _REQUESTS: dict[str, type] = {
     "machine_permission": MachinePermissionRequest,
     "machine_pin": MachinePinRequest,
     "end_step_plan": EndStepPlanRequest,
-    "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
+    "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
     "consume_permission": ConsumePermission, "execution_report": ExecutionReport, "settlement": SettlementRequest,
     "prerequisite": PrerequisiteReport, "cancel_placement": CancelPlacement,
@@ -997,9 +984,6 @@ def _read_wire_record(record: dict[str, object]) -> dict[str, object]:
     # Phase 33: older clients sent ShapeP90 with a fixed ten-percent share.
     if record.get("kind") == "ShapeP90":
         return {**record, "kind": "ShapeRankedPeak", "share_percent": 10}
-    priority = record.get("priority")
-    if isinstance(priority, dict):
-        record["priority"] = records.upgrade_queue_priority(cast(dict[str, object], priority))
     return record
 
 
@@ -1069,16 +1053,10 @@ def _write_wire_record(value: object) -> object:
 
 def parse_record(text: str, schema: type[T]) -> T:
     value = cast(object, json.loads(text, object_hook=_read_wire_record))
-    if getattr(schema, "__name__", "") == "QueuePriority" and isinstance(value, dict):
-        value = records.upgrade_queue_priority(cast(dict[str, object], value))
     return _parse_value(value, schema)
 
 
 def _parse_value(value: object, schema: type[T]) -> T:
-    if schema is PrioritySetRequest and isinstance(value, dict):
-        value = cast(dict[str, object], value)
-        if "target" in value:
-            raise ValueError(_UNIT_PRIORITY_ONLY)
     if schema in (QueueMoveRequest, QueueUndoRequest):
         if not isinstance(value, dict):
             raise ValueError("Invalid queue move request.")
@@ -1112,8 +1090,6 @@ def parse_envelope(line: str | bytes, variants: dict[str, type]) -> tuple[int, o
         name = envelope.get("type")
         if not isinstance(name, str) or set(envelope) != {"v", "type", "data"}:
             raise ValueError("invalid admission envelope")
-        if variants is _REQUESTS and name == "priority_run_set":
-            raise ValueError(_UNIT_PRIORITY_ONLY)
         schema = variants.get(name)
         if schema is None:
             raise ValueError("invalid admission envelope")

@@ -36,7 +36,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import (
     UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture,
 )
-from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, offload, run_token
+from scripts.mac_test import claim_state, eligibility, mac_queue_run, mac_test, mac_transport, offload, run_token
 from scripts.production.gate_routes import SuiteMode
 from scripts.worktree import worktrees
 
@@ -376,7 +376,7 @@ sys.exit(71)
                                            mac_repository=saved)
         current, = claim_state.read_claims(self.paths)
         self.assertEqual(current.record["pid"], os.getpid())
-        self.assertEqual(result, offload.TakenOverMacClaim("original-mac", 1))
+        self.assertEqual(result, offload.TakenOverMacClaim("original-mac"))
         self.assertEqual(controller.claim_identity, claim_state.claim_identity(retained.record))
         self.assertEqual(controller.claim_scope_key, claim_state.claim_fence_scope_key(retained.path, retained.record))
         self.assertEqual(controller.mac_repository, saved)
@@ -471,7 +471,7 @@ sys.exit(71)
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
         second_identity = claim_state.ClaimIdentity("second", "wait", "attempt")
         folder = offload.fixed_folder_record(second_identity, "mac", "second")
-        check.assert_called_once_with(config, "second", offload_folder_record.ALL_MIRRORS, "mac", 1, saved_folder=folder,
+        check.assert_called_once_with(config, "second", offload_folder_record.ALL_MIRRORS, "mac", saved_folder=folder,
                                       identity=second_identity)
         self.assertIn(str(lease), diagnostic.getvalue())
         self.assertEqual(first.read_bytes(), before)
@@ -721,7 +721,7 @@ sys.exit(71)
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
         old = claim_state.ClaimIdentity("old", "old-episode", "old-attempt")
         folder = offload.fixed_folder_record(old, "mac", path.stem)
-        check.assert_called_once_with(connection, "fixture-mac", offload_folder_record.ALL_MIRRORS, "mac", 1, saved_folder=folder,
+        check.assert_called_once_with(connection, "fixture-mac", offload_folder_record.ALL_MIRRORS, "mac", saved_folder=folder,
                                       identity=old)
         self.assertEqual(claim_state.read_claims(self.paths), ())
 
@@ -769,7 +769,7 @@ sys.exit(71)
                 queue_repository, _ = step_estimator.git_identity(["cargo", "check"], str(self.checkout))
                 assert isinstance(queue_repository, RepositoryIdentity)
                 repository_name = "source-b" if changed else ".claude"
-                mirror = offload.request_mirror(config, replace(request, slot=1), eligibility.KnownRepository(repository_name))
+                mirror = offload.request_mirror(config, request, eligibility.KnownRepository(repository_name))
                 before = legacy.read_bytes()
                 claim_calls: list[str] = []
 
@@ -1529,18 +1529,18 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
 
                 def claim(current: offload.ProcessController, _config: eligibility.OffloadConfig,
                           step: offload.OffloadRequest, _repo: eligibility.RepositoryIdentity,
-                          _slots: tuple[int, ...] = (), **_options: object) -> offload.MacClaimAnswer:
+                          **_options: object) -> offload.MacClaimAnswer:
                     if isinstance(step.admission, offload.MacClaimFromWait):
                         with self.assertRaises(copies.BusyRemoteMirror), copies.remote_lease(old_mirror):
                             self.fail("The cleanup lease must be held during handoff")
                         current.mac_repository = scope
                         current.claim_identity = identity
-                        return offload.TakenOverMacClaim("old-mac", 1)
+                        return offload.TakenOverMacClaim("old-mac")
                     self.assertFalse(held.path.exists())
                     self.assertIsInstance(current.claim_identity, claim_state.NoClaimIdentity)
                     current.mac_repository = saved
                     with copies.remote_lease(old_mirror):
-                        return offload.FreshMacClaim(1)
+                        return offload.FreshMacClaim()
 
                 def release(command: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
                     self.assertEqual(command[command.index("--claim-id") + 1], identity.claim_id)
@@ -1564,7 +1564,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     self.assertEqual(take.call_count, 2)
                     saved_folder = offload.fixed_folder_record(identity, "mac", "run")
                     check.assert_called_once_with(config, "old-mac", offload_folder_record.ALL_MIRRORS if legacy else repo,
-                                                  "mac", 1, saved_folder=saved_folder, identity=identity)
+                                                  "mac", saved_folder=saved_folder, identity=identity)
                     release_child.assert_called_once()
                     run.assert_called_once()
 
@@ -1670,7 +1670,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                          (self.repo.name, REPOSITORY_KEY, f"{stem}.json"))
         self.assertEqual(saved.fence_directory, stem)
         self.assertTrue(saved.fence_generation)
-        self.assertEqual(saved.history_key.key, str(self.repo))
+        self.assertEqual(saved.history_key.key, REPOSITORY_KEY)
         self.assertEqual(controller.attempt_evidence.repository_key, saved.history_key.key)
         self.assertEqual(origin_reads, [str(self.repo)])
 
@@ -1681,7 +1681,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                            1, 1, 1, "1", {"linux_only.checkout": ""})
         request = offload.OffloadRequest(self.checkout, "hana", "test", offload.NO_RESULT_FILE, (),
                                          "direct", "", target="mac")
-        old = offload.TakenOverMacClaim("old-mac", 1)
+        old = offload.TakenOverMacClaim("old-mac")
         with mock.patch.object(offload, "claim_for_run", return_value=old) as claim, \
                 mock.patch.object(offload, "check_current_leftovers", return_value=offload_folder_record.LeftoversEnded()) as check, \
                 mock.patch.object(offload, "release_claim", return_value=offload.ClaimReleaseConfirmed()) as release, \
@@ -1701,16 +1701,16 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                      ) -> offload.TakenOverMacClaim | offload.FreshMacClaim:
                 self.assertFalse(retire_wait)
                 if claim.call_count == 2:
-                    return offload.TakenOverMacClaim(config.host, 1)
+                    return offload.TakenOverMacClaim(config.host)
                 current.mac_repository = mac_repository
-                return offload.FreshMacClaim(1)
+                return offload.FreshMacClaim()
 
             claim.side_effect = take_over_then_claim
             run.return_value = offload.PassedOnMac(1)
             result = offload.run_offload(offload.ProcessController(), config, request, time.monotonic())
             self.assertIsInstance(result, offload.PassedOnMac)
             self.assertEqual(claim.call_count, 3)
-            check.assert_called_once_with(config, config.host, offload_folder_record.ALL_MIRRORS, "mac", 1,
+            check.assert_called_once_with(config, config.host, offload_folder_record.ALL_MIRRORS, "mac",
                                           saved_folder=offload.NO_FIXED_OFFLOAD_FOLDER,
                                           identity=claim_state.NO_CLAIM_IDENTITY)
             release.assert_called_once()
@@ -1732,7 +1732,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                   ) -> offload.FreshMacClaim:
             self.assertFalse(retire_wait)
             current.mac_repository = mac_repository
-            return offload.FreshMacClaim(1)
+            return offload.FreshMacClaim()
 
         with mock.patch.object(offload, "claim_for_run", side_effect=claim) as take, \
                 mock.patch.object(offload, "claimed_run", return_value=offload.PassedOnMac(1)) as run:
@@ -1768,7 +1768,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     queue_repository, _ = step_estimator.git_identity(["cargo", "check"], str(checkout))
                     assert isinstance(queue_repository, RepositoryIdentity)
                     if local_origin:
-                        self.assertEqual(queue_repository.key, str(self.repo))
+                        self.assertEqual(queue_repository.key, REPOSITORY_KEY)
                     else:
                         self.assertTrue(queue_repository.key.startswith("git-root:"))
                     waiting = self.native_claim(checkout)
@@ -1879,7 +1879,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                 return_value=offload.ReportedMacStatus(0, offload.CleanupKept())) as stream,
         ):
             result = offload.run_offload(controller, config, request, time.monotonic())
-        self.assertIsInstance(result, offload.PassedOnMac if request.target == "mac" else offload.PassedOnTarget)
+        self.assertIsInstance(result, offload.PassedOnMac)
         stream.assert_called_once()
         arguments = cast(list[str], stream.call_args.args[0])
         return shlex.split(arguments[-1])
@@ -2188,19 +2188,20 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                + "# range: 5e-324..\nleftover_timeout_s=2\n")
         commands: list[tuple[str, ...]] = []
 
-        def fake_ssh(command: tuple[str, ...]) -> int:
+        def fake_ssh(command: list[str]) -> mac_transport.CommandOutput:
             claim, = claim_state.read_claims(self.paths)
             self.assertEqual(claim.record["what"], "migrate --repo claude_commands")
             self.assertEqual(claim.record["worktree"], str(self.checkout))
             self.assertIs(mac_test.claim_kind(claim.record), mac_test.MacClaimKind.MIRROR)
-            commands.append(command)
-            return 255
+            commands.append(tuple(command))
+            return mac_transport.CommandOutput(255, "", "")
 
         with (mock.patch.object(worktrees, "main_checkout_for_word", return_value=self.checkout),
               mock.patch.object(worktrees, "_run_ssh", fake_ssh)):
             self.assertEqual(worktrees.migrate_on_mac("claude_commands", dry_run=False), 255)
         remote = ("~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py"
                   + " migrate --repo claude_commands")
+        remote = f"(\n{remote}\n)\nprintf '\\nrc=%s\\n' \"$?\""
         self.assertEqual(commands, [("ssh", *mac_linux.SSH_OPTIONS, "-o", f"ConnectTimeout={mac_linux.SSH_CONNECT_TIMEOUT_SECONDS}",
                                      *eligibility.server_alive_options(UNREACHABLE_WAIT_FIXTURE_SECONDS), "fixture-mac", remote)])
         self.assertIn("ServerAliveInterval=15", commands[0])

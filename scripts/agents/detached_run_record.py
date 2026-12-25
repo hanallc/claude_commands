@@ -21,10 +21,9 @@ class StopFields(TypedDict, total=False):
     stop_reason: str
     scope_error: str
     hold_stop_requests: list[str]
-    # Older supervisors read only stop_pass_requested. The next commit changes
-    # the write to run_stop_committed after those supervisors exit.
-    stop_pass_requested: Literal[True]
+    # Writers set run_stop_committed. Saved records of older runs have stop_pass_requested.
     run_stop_committed: Literal[True]
+    stop_pass_requested: Literal[True]
 
 
 def stop_committed(record: Mapping[str, object]) -> bool:
@@ -59,6 +58,8 @@ class RunRecord(StopFields):
     # The command leads its own session, so this group is the command's process group.
     command_group: NotRequired[int]
     command_started: NotRequired[str]
+    command_memory_max: NotRequired[int | Literal["off"]]
+    memory_limit_hit: NotRequired[Literal[True]]
     command_slice: NotRequired[process_stop.RunSliceIdentity]
     stop_notice_id: NotRequired[str]
     completion_after_slice_cleanup: NotRequired[Literal[True]]
@@ -85,6 +86,11 @@ def _is_hold_stop_requests(value: object) -> TypeGuard[list[str]]:
 
 
 def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
+    maximum = raw.get("command_memory_max", 0)
+    if maximum != "off" and (type(maximum) is not int or maximum < 0):
+        return False
+    if "memory_limit_hit" in raw and (raw["memory_limit_hit"] is not True or maximum in (0, "off")):
+        return False
     pane_dispatch = raw.get("pane_dispatch_id")
     match raw:
         case {
