@@ -562,7 +562,8 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (14, "copy", 0), (14, "same", 0), (14, "report", 0), (14, "title", 1),
+            (15, "copy", 0), (15, "same", 0), (15, "report", 0), (15, "title", 1),
+            (14, "copy", 0), (14, "same", 0), (14, "step", 0), (14, "feedback", 1), (14, "keyless", 0), (14, "report", 1), (14, "title", 1),
             (13, "copy", 0), (13, "same", 0), (13, "step", 0), (13, "feedback", 1), (13, "keyless", 0), (13, "report", 1), (13, "title", 1),
             (12, "copy", 0), (12, "same", 0), (12, "step", 0), (12, "feedback", 1), (12, "keyless", 0), (12, "report", 1), (12, "title", 1),
             (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 1), (11, "parked", 0),
@@ -639,7 +640,7 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 14:
+                if version < 15:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if change == "report":

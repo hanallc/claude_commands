@@ -1810,7 +1810,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 14
+_LIST_PROJECTION_VERSION = 15
 _TEAM_TURN = "nate_waits_for_team"
 _TELL_WAITS = "tell_waits"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
@@ -1865,7 +1865,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1879,7 +1879,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 revision = hashlib.sha256(content).hexdigest()
                 # A saved unread mark must agree with the Studio unread time.
                 unread = data["fields"]["unread_since"]
-                # Version 14 reads an answer by its time and names a Tell that waits for the producer. A version 13 row can lack them.
+                # Version 15 reads an answer by its time and names a Tell that waits for the producer. An older row can lack them.
                 reply_can_change = older and (bool(data["studio_facts"]["replies"])
                                               or data["fields"]["state"] != ItemState.CLOSED.value and b'"feedback"' in content)
                 if (allowed and turn_known and not reply_can_change
@@ -1918,7 +1918,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
 
 def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
-    # Version 14 names the New items of nate that wait for a first answer. A version 13 row can lack them.
+    # Version 15 names the New items of nate that wait for a first answer. An older row can lack them.
     if new_item_dialog.KEY_PREFIX.encode() in content:
         return False
     if version >= 12:
