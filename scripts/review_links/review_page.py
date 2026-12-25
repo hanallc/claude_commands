@@ -1293,10 +1293,11 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
         entry['handoff'] = (requested.isoformat(), requested.strftime('%b %d %H:%M %Z'))
-    if (item.state == ReviewState.WAITING and item.waiting_why and (
+    # The row has no space for a picture. The opened card shows it.
+    if (item.state == ReviewState.WAITING and (waiting_why := pasted_image.without_images(item.waiting_why)) and (
             isinstance(item.source, review_items.ChangeSource)
             or isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission))):
-        entry['waitingWhy'] = item.waiting_why
+        entry['waitingWhy'] = waiting_why
     validate_text(entry['title'])
     for value in entry.values():
         if isinstance(value, str):
@@ -3212,7 +3213,7 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
         return inputs.names.html(who, label)
 
     def line_html(index: int | str, stamp: str, words: str, actor: str) -> str:
-        return (f'<li data-log-index="{index}">'+stamp+'<span>'+html.escape(words)
+        return (f'<li data-log-index="{index}">'+stamp+'<span>'+pasted_image.render_joined_words(words, html.escape)
                 +(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
 
     for index, entry in enumerate(item.log):
@@ -3392,17 +3393,10 @@ class NoMatchingVerdictAction(Enum):
 def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatchingVerdictAction:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if item_changes.moved():
-        kind = change_review.current_verdict(source.row).kind
-        if kind is change_review.ChangeVerdictKind.WORKS:
-            return page_frame.VerdictAction.WORKS
-        if kind is change_review.ChangeVerdictKind.NOT_WORKS:
-            return page_frame.VerdictAction.NOT_FIXED
-        return NoMatchingVerdictAction.ABSENT
-    words = change_review.linked_verdict_words(source.row)
-    if change_review.lands(words):
+    verdict = change_review.current_verdict(source.row)
+    if verdict.kind is change_review.ChangeVerdictKind.WORKS:
         return page_frame.VerdictAction.WORKS
-    if re.match(r'^not works(?:\s|:|$)', words, re.IGNORECASE):
+    if verdict.fault_pressed:
         return page_frame.VerdictAction.NOT_FIXED
     return NoMatchingVerdictAction.ABSENT
 
@@ -3410,7 +3404,7 @@ def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatc
 def linked_change_state(item: ReviewItem) -> ReviewState:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if change_review.linked_reviewed_fault(source.row):
+    if change_review.linked_reviewed_without_works(source.row):
         return review_items.change_state(source.row | {'Verdict': ''}, source.slots)
     return item.state
 
@@ -3620,7 +3614,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
             body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
     if (target := inputs.linked_change) is not None:
         authors = dict(target.answerers)
-        for saved in target.questions:
+        for saved in target.shown_questions:
             body.append('<h3>Question from nate</h3>' + time(datetime.fromisoformat(saved.asked_at))
                         + change_browser.answer_html(saved.words))
             if saved.answer is not None:
@@ -3847,7 +3841,7 @@ def render(root: Path, *, show: str = 'open') -> bytes:
 def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *, waiting_why: str,
                 surface: CardSurface = CardSurface.REVIEW) -> bytes:
     """Serve one expanded card with its document styles."""
-    if entry['state'] == ReviewState.WAITING and waiting_why:
+    if entry['state'] == ReviewState.WAITING and (waiting_why := pasted_image.without_images(waiting_why)):
         entry = {**entry, 'waitingWhy': waiting_why}
     settings = json.dumps({'entry': entry, 'titleText': change_page.CODE_SPAN.sub(r"\1", entry['title']),
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
@@ -4460,7 +4454,7 @@ WAITING_REASON_STYLE = '.review-waiting-why{display:block;color:var(--ink-3);fon
 
 
 def waiting_reason_html(reason: str) -> str:
-    return WAITING_REASON_START + html.escape(reason) + WAITING_REASON_END if reason else ''
+    return WAITING_REASON_START + pasted_image.render_joined_words(reason, html.escape) + WAITING_REASON_END if reason else ''
 
 
 STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + item_links.NUMBER_STYLE + WAITING_REASON_STYLE + '''

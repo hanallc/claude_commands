@@ -207,6 +207,9 @@ class AlertsPageTests(unittest.TestCase):
             self.assertIn('data-receiver-name>sdlc</span>', self.row(body, 42))
             self.assertIn('data-no-holder>No duty holder</span>', self.row(body, 42))
             self.assertIn('data-duty="unrouted-alerts"', self.row(body, 42))
+            self.assertIn('data-duty="missing-agent-questions"', self.row(body, 42),
+                          "Alert 42 does not name the missing-agent-questions holder.")
+            self.assertIn('<div class="receiver-line">No session: <button', self.row(body, 42))
             self.assertNotIn("data-receiver=", self.row(body, 22))
             self.assertEqual(re.findall(r'data-recipient="([^"]+)"', body), ["builds", "sdlc", "bob", "archive"])
             _ = write_config_fixture(self.root / "config" / "aws_target.conf", "notification_recipient=aws-cost-changes\n")
@@ -243,7 +246,8 @@ class AlertsPageTests(unittest.TestCase):
             ((staff.Duty.BUILD_FOLDER_SWEEP_ALERTS,), (63,)), ((staff.Duty.AWS_GATE_FAULTS,), (68,)),
             ((staff.Duty.AWS_NOTICES,), (21, 69, 70, 73, 74, 77)), ((staff.Duty.AWS_COST_CHANGES,), (24, 25, 26)),
             ((staff.Duty.QUOTA_NOTICES,), (33,)), ((staff.Duty.SHOWRUNNER_FAULTS,), (36,)),
-            ((staff.Duty.ACCOUNT_FAULTS,), (75,)), ((staff.Duty.UNROUTED_ALERTS,), (42, 71)),
+            ((staff.Duty.ACCOUNT_FAULTS,), (75,)), ((staff.Duty.UNROUTED_ALERTS,), (71,)),
+            ((staff.Duty.UNROUTED_ALERTS, staff.Duty.MISSING_AGENT_QUESTIONS), (42,)),
             ((staff.Duty.BACKUP_ALERTS,), (43,)), ((staff.Duty.PROMPT_LEDGER_ALERTS,), (44,)),
             ((staff.Duty.SETTINGS_KEY_NOTICES,), (45,)), ((staff.Duty.CHANGE_RECORD_ALERTS,), (72,)),
             ((staff.Duty.VAULT_SAVE_ALERTS,), (78,)), ((staff.Duty.SAVE_FAULTS,), (79,)),

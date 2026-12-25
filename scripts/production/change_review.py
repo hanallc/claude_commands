@@ -5389,6 +5389,8 @@ class ChangeVerdictKind(Enum):
 class CurrentChangeVerdict:
     kind: ChangeVerdictKind
     words: str
+    # The button "Does not work" shows as pressed. An older verdict in other words came from no button.
+    fault_pressed: bool = False
 
 
 NO_CHANGE_VERDICT = CurrentChangeVerdict(ChangeVerdictKind.NONE, '')
@@ -5405,7 +5407,13 @@ def _linked_words(event: review_events.ReviewLog) -> str:
 
 
 def _checked_verdict(words: str) -> CurrentChangeVerdict:
-    return CurrentChangeVerdict(ChangeVerdictKind.WORKS if lands(words) else ChangeVerdictKind.NOT_WORKS, words)
+    return CurrentChangeVerdict(ChangeVerdictKind.WORKS if lands(words) else ChangeVerdictKind.NOT_WORKS, words,
+                                fault_pressed=re.match(r'not works(?:\s|:|$)', words, re.IGNORECASE) is not None)
+
+
+def _check_fault(earlier: CurrentChangeVerdict, words: str) -> CurrentChangeVerdict:
+    """Take the words of the check. The button that nate pressed before the check stays pressed."""
+    return replace(earlier, kind=ChangeVerdictKind.NOT_WORKS, words=words.removeprefix(VALIDATION_FAULT_PREFIX))
 
 
 def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
@@ -5418,13 +5426,13 @@ def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
     for event in review_events.decode(row.get('Review log', '')):
         if _is_linked_verdict(event):
             if event.explicit_fault:
-                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words)
+                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words, fault_pressed=True)
                 try:
                     cell_is_logged = date.fromisoformat(row.get("Date", "")) <= event.time.astimezone(user_zone()).date()
                 except ValueError:
                     cell_is_logged = True
             elif event.words.startswith(VALIDATION_FAULT_PREFIX) and item_changes.moved():
-                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
+                verdict = _check_fault(verdict, event.words)
             else:
                 verdict = _checked_verdict(_linked_words(event))
                 cell_is_logged |= cell == verdict.words
@@ -5438,7 +5446,7 @@ def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
             if verdict.kind is ChangeVerdictKind.NONE:
                 verdict = CurrentChangeVerdict(ChangeVerdictKind.BACKFILL_CLOSED, words)
         elif event.words.startswith(VALIDATION_FAULT_PREFIX):
-            verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
+            verdict = _check_fault(verdict, event.words)
     if cell and not cell_is_logged:
         return _checked_verdict(cell)
     return verdict
@@ -5460,14 +5468,12 @@ def linked_verdict_words(row: Mapping[str, str]) -> str:
                  if _is_linked_verdict(event)), '')
 
 
-def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
-    """Check if a linked row has a failed verdict in the Reviewed table."""
+def linked_reviewed_without_works(row: Mapping[str, str]) -> bool:
+    """Check if a linked row in the Reviewed table has no Works verdict. A backfill close is such a row."""
     verdict = row.get('Verdict', '')
     if not row.get(ITEM) or not verdict or verdict == WITHDRAWN:
         return False
-    if item_changes.moved():
-        return current_verdict(row).kind is ChangeVerdictKind.NOT_WORKS
-    return not lands(verdict)
+    return current_verdict(row).kind is not ChangeVerdictKind.WORKS
 
 
 def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime) -> None:

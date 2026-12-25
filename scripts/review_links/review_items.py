@@ -479,7 +479,9 @@ def change_history_fields(path: Path, row: str, transport: object) -> object:
         for pair in item.filed_exchanges:
             if pair.source_key != key or pair.exchange_id != "question:" + tag:
                 continue
-            if pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED:
+            # The move closed the feedback of each change with a verdict. It still waits here until a reply.
+            # A Works verdict shows the change as done.
+            if pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED and "kind" not in question:
                 _ = fields.pop("question", None)
                 return fields or None
             question["text"] = pair.question

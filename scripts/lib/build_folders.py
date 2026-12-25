@@ -2959,6 +2959,11 @@ def may_remove_folder_tree(*paths: Path) -> bool:
         return False
 
 
+def in_source_checkout(output: Path) -> bool:
+    """Tell whether the folder or its parent is a Git checkout. A lock or a mark there would change the checkout."""
+    return os.path.lexists(output / ".git") or os.path.lexists(output.parent / ".git")
+
+
 def mark_folder_use(path: Path) -> None:
     """Update the use stamp while the caller holds the folder lock."""
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
