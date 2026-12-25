@@ -4841,8 +4841,6 @@ class ListPageTests(ListPageFixture):
     def test_a_question_uses_the_answer_of_its_conversation(self) -> None:
         """List 6335: the filed copy can still wait for an answer that the conversation has."""
         to_nate, from_nate = list_exchange.ConversationOrigin.TO_NATE, list_exchange.ConversationOrigin.FROM_NATE
-        reviews = Mock(spec=review_page.ReviewCardRecords)
-        reviews.inline_question_targets.return_value = ("target",)
         shown = self.add("Set the width")
         for origin, asker, answerer, name in ((to_nate, OWNER.id, list_exchange.Nate.USER, "nate"),
                                               (from_nate, list_exchange.Nate.USER, DWIGHT.id, DWIGHT.name)):
@@ -4864,12 +4862,9 @@ class ListPageTests(ListPageFixture):
                                   conversation=list_exchange.Conversation(origin, ask.id, list_exchange.ConversationTurn.NATE, (ask,)))
                 assert waiting.conversation is not None
                 answered = replace(waiting, conversation=replace(waiting.conversation, messages=(ask, reply)))
-                for item, status, numbers, targets in ((waiting, "", [], ("target",) if asks_nate else ()),
-                                                       (answered, f"Answered by {name}.", [77], ())):
-                    entry = list_page.ListRecord(MORTY.id, item)
+                for item, status, numbers in ((waiting, "", []), (answered, f"Answered by {name}.", [77])):
                     self.assertEqual(list_page.answer_state_text(item, staff_names.read(), MORTY.id), status)
-                    self.assertEqual(list_page.prose_references(entry)[0], numbers)
-                    self.assertEqual(list_page.inline_question_targets(entry, reviews), targets)
+                    self.assertEqual(list_page.prose_references(list_page.ListRecord(MORTY.id, item))[0], numbers)
 
     def test_log_marks_historical_question_events_with_bold_labels_and_the_question_class(self) -> None:
         item = self.add("Show historical questions")

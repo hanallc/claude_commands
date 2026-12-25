@@ -2114,7 +2114,7 @@ def resolve_prose_targets(keeper: staff.StaffId, links: ListLinks, numbers: Iter
 def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
     if entry.item.state is list_records.ItemState.CLOSED or not isinstance(reviews, review_page.ReviewCardRecords):
         return ()
-    keys = {exchange.source_key for exchange in the_list.displayed_exchanges(entry.item)
+    keys = {exchange.source_key for exchange in entry.item.filed_exchanges
             if exchange.source is not list_exchange.Source.LIST
             and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
             and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN}
