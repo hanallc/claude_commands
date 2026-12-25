@@ -193,7 +193,8 @@ class DeliveryCheckTests(StaffTestCase):
         # A cargo-courier of this machine must not run. The search uses the PATH and the home.
         self.assertTrue(Path.home().is_relative_to(self.root), Path.home())
         with patch.dict(os.environ, {"PATH": str(self.courier.parent)}):
-            self.assert_claude_fault("The listener of claude-unit is not proved: cargo-courier is not found.")
+            self.assert_claude_fault("The listener of claude-unit is not proved: "
+                                     + "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin.")
 
     def test_a_mac_fault_fails_both_families(self) -> None:
         answers: tuple[tuple[peer_reach.Reply | Exception, int, str], ...] = (

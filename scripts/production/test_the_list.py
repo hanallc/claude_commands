@@ -1354,6 +1354,95 @@ class TheListTests(unittest.TestCase):
         _ = the_list.update(MORTY.id, end.id, {"blocked_by": ()}, source="morty")
         self.assertNotIn(end.number, the_list.after_links(MORTY.id))
 
+    @staticmethod
+    def link_rows_after_restart() -> tuple[list[object], set[str]]:
+        """Clear the memory as a restart does. Give the link rows and the items whose links came from their own files."""
+        cast(dict[object, object], getattr(the_list, "_after_indexes")).clear()
+        read_row = cast(Callable[..., object], getattr(the_list, "_saved_folder_row"))
+        read_rows = cast(Callable[[staff.StaffId], list[object]], getattr(the_list, "_folder_rows"))
+        with patch.object(the_list, "_saved_folder_row", side_effect=read_row) as reads:
+            rows = sorted(read_rows(MORTY.id), key=lambda row: cast(int, getattr(row, "number")))
+        return rows, {cast(Path, call.args[0]).stem for call in reads.call_args_list}
+
+    def linked_items(self) -> tuple[list_records.ListItem, list_records.ListItem, list_records.ListItem]:
+        """Add three items with each kind of link. The answers name the new item in each form of an answerer and a time."""
+        first, second, third = self.add("First"), self.add("Second"), self.add("Third")
+        _ = the_list.update(MORTY.id, second.id, {
+            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),),
+            "related_to": (third.number,)}, source="morty")
+        _ = the_list.add_tag(MORTY.id, second.id, list_records.Tag("gpuhana"), source="morty")
+        exchanges = tuple(list_exchange.FiledExchange(
+            list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/Q{number}.md", "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, f"Where — {number}?", START, OWNER.id, answerer,
+            list_exchange.ExchangeAnswer(f"Here.\n\nNew item: {second.id}", moment, list_exchange.AnswerRead.READ))
+            for number, answerer, moment in (
+                (1, OWNER.id, START), (2, list_exchange.RecordedAnswerer("astra"), list_exchange.TimeNotRecorded.ABSENT)))
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(list_records.load(MORTY.id, first.id), filed_exchanges=exchanges))
+        return first, second, third
+
+    def test_a_restart_reads_the_links_of_only_the_changed_items(self) -> None:
+        first, second, third = self.linked_items()
+        full, _ = self.link_rows_after_restart()
+        self.assertEqual(len(the_list.folder_links(MORTY.id)[1]), 1)
+        the_list.save_link_rows()
+        saved = self.root / "state/counts/list-links.json"
+        stamp = record_store.file_stamp(saved)
+        self.assertEqual(self.link_rows_after_restart(), (full, set()))
+        the_list.save_link_rows()
+        self.assertEqual(record_store.file_stamp(saved), stamp)
+
+        added = self.add("Added")
+        _ = the_list.add_tag(MORTY.id, second.id, list_records.Tag("later"), source="morty")
+        (list_records.folder(MORTY.id) / f"{third.id}.md").unlink()
+        rows, reads = self.link_rows_after_restart()
+        self.assertEqual(reads, {second.id, added.id})
+        saved.unlink()
+        self.assertEqual(self.link_rows_after_restart(), (rows, {first.id, second.id, added.id}))
+
+    def test_an_unusable_file_of_saved_links_gives_a_full_read(self) -> None:
+        first, second, third = self.linked_items()
+        everything = {first.id, second.id, third.id}
+        full, _ = self.link_rows_after_restart()
+        the_list.save_link_rows()
+        saved = self.root / "state/counts/list-links.json"
+        complete = saved.read_text()
+        row = cast(dict[str, dict[str, dict[str, list[object]]]], json.loads(complete))
+        damaged = row["folders"][str(list_records.folder(MORTY.id))][f"{second.id}.md"]
+        infinite = complete.replace(json.dumps(damaged, separators=(",", ":")),
+                                    json.dumps([damaged[0], [float("inf"), *cast(list[object], damaged[1])[1:]]]))
+        damaged[1] = ["bad"]
+        for damage, content, reads in (("empty", "", everything), ("cut", complete[:len(complete) // 2], everything),
+                                       ("zeros", "\0" * len(complete), everything), ("no head", "{}", everything),
+                                       ("one bad row", json.dumps(row), {second.id}),
+                                       ("infinite number", infinite, {second.id})):
+            with self.subTest(damage=damage):
+                _ = saved.write_text(content)
+                self.assertEqual(self.link_rows_after_restart(), (full, reads))
+        _ = saved.write_text(complete)
+        with self.list_config.open("a") as config:
+            _ = config.write("# A changed setting can change a row.\n")
+        self.assertEqual(self.link_rows_after_restart(), (full, everything))
+
+    def test_the_links_of_a_backup_are_not_saved(self) -> None:
+        _ = self.linked_items()
+        _ = self.link_rows_after_restart()
+        saved = self.root / "state/counts/list-links.json"
+        backup = self.root / "backup/list"
+        copy = backup / MORTY.id / "list"
+        _ = shutil.copytree(list_records.folder(MORTY.id), copy)
+        remove = record_store.show_lists_from(lambda: record_store.ListView(backup=backup))
+        try:
+            self.assertEqual(len(the_list.after_links(MORTY.id)), 1)
+            the_list.save_link_rows()
+            self.assertFalse(saved.exists())
+        finally:
+            remove()
+        the_list.save_link_rows()
+        folders = cast(dict[str, dict[str, object]], json.loads(saved.read_text()))["folders"]
+        self.assertEqual(folders.keys(), {str(list_records.folder(MORTY.id))})
+
     def test_sequence_follows_after_links_and_includes_related_links_on_the_open_item(self) -> None:
         after = the_list.SequenceLink(2, 1, the_list.LinkOrder.AFTER)
         related = the_list.SequenceLink(2, 3, the_list.LinkOrder.RELATED)
@@ -4926,7 +5015,6 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertIn(f"Refused options: {field}", error)
                     self.assertEqual(list_records.load(MORTY.id, item.id), item)
         owner_fields = (
-            (("--title", "New title"), "--title"),
             (("--description", "New description"), "--description"),
             (("--state", "Working", "--owner", OWNER.id), "--owner, --state"),
             (("--related-to",), "--related-to"),
@@ -4939,6 +5027,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(self.command("update", "--id", item.id, "--eta", "Paused", *options),
                                      (1, "", "the_list: An owner can use only --latest-status, --next-step and --eta. "
                                              + f"The List refuses {refused}.\n"))
+                    self.assertEqual(list_records.load(MORTY.id, item.id), item)
+            not_filed = (f"The List has no record that nate filed {item.id} with New item. "
+                         + "Only its producer can change the title.")
+            for options, reason in (((), not_filed),
+                                    (("--state", "Working"), "An owner can use only --latest-status, --next-step and --eta. "
+                                                             + f"The List refuses --state, --title. {not_filed}")):
+                with self.subTest(title=options):
+                    self.assertEqual(self.command("update", "--id", item.id, "--eta", "Paused", "--title", "New title", *options),
+                                     (1, "", f"the_list: {reason}\n"))
                     self.assertEqual(list_records.load(MORTY.id, item.id), item)
         working = self.add(changes={"producer": OTHER.id, "state": list_records.ItemState.WORKING,
                                     "eta": date(2026, 11, 20)})
@@ -4959,6 +5056,60 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(self.command("update", "--id", saved.id, option, value),
                                      (1, "", f"the_list: {reason}\n"))
                     self.assertEqual(list_records.load(MORTY.id, saved.id), saved)
+        self.assertEqual(self.notices, [])
+
+    def test_owner_sets_the_title_of_an_item_that_nate_filed_one_time(self) -> None:
+        def file(source: str = "nate via New item", kind: ItemType = ItemType.BUG) -> list_records.ListItem:
+            return the_list.add(MORTY.id, "The page shows two buttons and", owner=RUNNER.id, source=source,
+                                changes={"producer": OTHER.id, "item_type": kind})
+
+        def refuse(item: list_records.ListItem, reason: str, *options: str, caller: staff.StaffRow = RUNNER) -> None:
+            before = list_records.load(MORTY.id, item.id)
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                self.assertEqual(self.command("update", "--id", item.id, *options), (1, "", f"the_list: {reason}\n"))
+            self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+        title = "Fix: Show one button on the page"
+        for source, kind in (("nate via New item", ItemType.BUG), ("nate via /new_item", ItemType.TASK)):
+            with self.subTest(source=source, kind=kind):
+                item = file(source, kind)
+                with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                    self.assertEqual(self.command("update", "--id", item.id, "--title", title), (0, "", ""))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual((saved.title, saved.log[-1].source, saved.log[-1].what),
+                                 (title, RUNNER.name, list_records.OwnerUpdateChange("Updated", {"title": title})))
+                refuse(item, f"The title of {item.id} is changed already. Only its producer can change it now.",
+                       "--title", "Fix: Show a button", "--latest-status", "The repair is ready.")
+
+        for caller, other_title in ((OTHER, "Fix: Show the first button"), (None, "One button")):
+            with self.subTest(changed_by=caller.name if caller else "nate"):
+                item = file()
+                if caller is None:
+                    _ = the_list.save_title(MORTY.id, item.id, uuid4().hex, item.title, other_title)
+                    # The first title comes back, but the log keeps the change.
+                    _ = the_list.save_title(MORTY.id, item.id, uuid4().hex, other_title, item.title)
+                else:
+                    with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                        self.assertEqual(self.command("update", "--id", item.id, "--title", other_title), (0, "", ""))
+                refuse(item, f"The title of {item.id} is changed already. Only its producer can change it now.",
+                       "--title", title)
+
+        item = file()
+        refuse(item, f"{item.id} belongs to another owner. An owner can change only its own items.",
+               "--title", title, caller=OWNER)
+        refuse(item, "An owner can use only --title, --latest-status, --next-step and --eta. The List refuses --state.",
+               "--title", title, "--state", "Working")
+        with patch.object(the_list, "_check_owner_update_fields", side_effect=(None, list_records.ListError("changed"))) as check:
+            refuse(item, "changed", "--title", title)  # The check runs again under the item lock.
+        self.assertEqual(check.call_count, 2)
+        limit = LIST_TEXT_LIMITS["max_chars.title"]
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            result, output, error = self.command("update", "--id", item.id, "--title", "Fix: " + "x" * limit)
+            self.assertEqual((result, output), (1, ""))
+            self.assertIn(f"The limit is {limit}.", error)
+            self.assertEqual(list_records.load(MORTY.id, item.id), item)
+            self.assertEqual(self.command("update", "--id", item.id, "--title", title), (0, "", ""))
+        self.assertEqual(list_records.load(MORTY.id, item.id).title, title)
         self.assertEqual(self.notices, [])
 
     def test_producer_update_rejects_an_invalid_owner(self) -> None:

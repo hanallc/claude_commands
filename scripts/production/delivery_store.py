@@ -8,16 +8,16 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from functools import lru_cache
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
-from scripts.lib import unit_runs
+from scripts.lib import stamped_rows, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.file_stamps import FileStamp, file_stamp
 
 FOLDER = "merge_records"
 NO_VISIBLE_CHANGE = "No visible change"
@@ -117,7 +117,11 @@ def save(record: DeliveryRecord) -> None:
 
 
 def load(path: Path) -> DeliveryRecord:
-    saved = cast(_SavedRecord, json.loads(path.read_text(encoding="utf-8")))
+    return _decoded(path.read_text(encoding="utf-8"))
+
+
+def _decoded(text: str) -> DeliveryRecord:
+    saved = cast(_SavedRecord, json.loads(text))
     hidden = saved["no_visible_change"]
     return DeliveryRecord(saved["source"], saved["item"], DeliveryKind(saved["kind"]), saved["merge"], saved["branch"],
                           tuple((row["sha"], row["subject"]) for row in saved["commits"]), tuple(saved["review_lines"]),
@@ -141,27 +145,83 @@ def planned(added: Sequence[DeliveryRecord]) -> Generator[None]:
         _planned = before
 
 
+@dataclass(frozen=True)
+class _ReadFile:
+    """One readable record file. The text makes the record again after a restart."""
+
+    stamp: FileStamp
+    text: str
+    record: DeliveryRecord
+
+
+@dataclass(frozen=True)
+class _ReadFolder:
+    """The readable files of one folder, in the order of their names."""
+
+    root: Path
+    changed: int  # the time stamp of the folder before the read
+    files: Mapping[str, _ReadFile]
+
+
+_last_read = _ReadFolder(Path(), 0, {})
+# Increase this number when the form of the saved rows changes.
+_SAVED_HEAD: stamped_rows.RowsHead = {"version": 1}
+
+
+def _saved_file(root: Path) -> Path:
+    """The saved rows are beside the record folder, because each JSON file in that folder is a record."""
+    return root.with_name("delivery_records.json")
+
+
 def records() -> list[DeliveryRecord]:
-    """Every readable record, read again only when the folder changes (an atomic write renames into it)."""
+    """Every readable record. A changed folder (an atomic write renames into it) reads only its new and changed files."""
+    global _last_read
     root = folder()
     try:
-        stamp = root.stat().st_mtime_ns
+        changed = root.stat().st_mtime_ns
     except OSError:
-        stamp = 0
-    return [*_records_at(root, stamp), *_planned]
+        changed = 0
+    read = _last_read
+    if (read.root, read.changed) != (root, changed):
+        known = read.files if read.root == root else _saved_files(root)
+        read = _last_read = _ReadFolder(root, changed, _current_files(root, known))
+    return [*(file.record for file in read.files.values()), *_planned]
 
 
-@lru_cache(maxsize=1)
-def _records_at(root: Path, _stamp: int) -> tuple[DeliveryRecord, ...]:
-    # Only the newest folder stamp is kept (Opus read point 6: the cache grew with each write).
+def _current_files(root: Path, known: Mapping[str, _ReadFile]) -> dict[str, _ReadFile]:
     """A bad file is named on stderr and skipped, so one file cannot stop a scan."""
-    found: list[DeliveryRecord] = []
+    found: dict[str, _ReadFile] = {}
     for path in sorted(root.glob("*.json")) if root.is_dir() else ():
         try:
-            found.append(load(path))
-        except (OSError, ValueError, KeyError, TypeError) as error:
+            stamp = file_stamp(path)
+            file = known.get(path.name)
+            if file is None or file.stamp != stamp:
+                text = path.read_text(encoding="utf-8")
+                file = _ReadFile(stamp, text, _decoded(text))
+            found[path.name] = file
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             print(f"delivery record {path}: unreadable ({error}); skipped", file=sys.stderr)
-    return tuple(found)
+    return found
+
+
+def _saved_files(root: Path) -> dict[str, _ReadFile]:
+    """Give the files that the last server saved. The caller compares the stamp of each one with its file."""
+    files: dict[str, _ReadFile] = {}
+    for name, row in stamped_rows.read_folder(_saved_file(root), _SAVED_HEAD, root).items():
+        try:
+            if isinstance(row.value, str):
+                files[name] = _ReadFile(row.stamp, row.value, _decoded(row.value))
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+    return files
+
+
+def save_read_files() -> None:
+    """Save the text of each readable record file for the next start of the server."""
+    root, read = folder(), _last_read
+    if read.root == root and root.is_dir():
+        stamped_rows.save(_saved_file(root), _SAVED_HEAD, {
+            root: {name: stamped_rows.StampedRow(file.stamp, file.text) for name, file in read.files.items()}})
 
 
 def discard(source: str, merge: str) -> None:

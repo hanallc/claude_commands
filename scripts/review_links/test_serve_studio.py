@@ -2589,24 +2589,22 @@ window.fetch=(url,options)=>{
         review = origin + review_page.PAGE_PATH
         saved = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + "?type=for-you"})
         check = r"""
-const frame=document.querySelector('iframe[data-console-page="review"]');
-const doc=frame ? frame.contentDocument : document;
+const doc=document;
 return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribute('aria-pressed'),
  doc.querySelector('[data-review]')?.dataset.show,doc.querySelector('[data-review-notice]')?.textContent,
- !decodeURIComponent(location.href+doc.location.href).match(/for-you|rebuild\/mac|action\//),
- !frame || !frame.hidden];
+ !decodeURIComponent(location.href).match(/for-you|rebuild\/mac|action\//)];
 """
         with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
             with browser.page(review + "#type=for-you&show=all", 1440, 900, dark=True):
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True])
                 _ = browser.command("WebDriver:ExecuteAsyncScript", {
                     "script": """const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});
 location.hash='type=for-you&show=open';""", "args": []})
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True])
                 _ = browser.command("WebDriver:ExecuteAsyncScript", {
                     "script": """const done=arguments[1];addEventListener('hashchange',()=>done(true),{once:true});
 location.hash='type=for-you&show=all&filter-key='+encodeURIComponent(arguments[0]);""", "args": [question]})
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True])
                 _ = browser.script("window.consoleNavigate(arguments[0]);", ["?type=for-you&item=action%2F" + str(uuid4())])
                 browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
                 self.assertEqual(browser.script("return new URL(location.href).searchParams.get('page');", []), "studio")
@@ -2625,14 +2623,7 @@ return [new URL(location.href).searchParams.get('page'),
  [...document.querySelectorAll('iframe')].some(child=>child.contentDocument.querySelector('#console-shell'))];
 """, ["studio", "true", False])
             with browser.page(saved, 1440, 900, dark=True):
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
-                _ = browser.command("WebDriver:ExecuteAsyncScript", {
-                    "script": """const done=arguments[0],frame=document.querySelector('iframe[data-console-page=review]');
-delete frame.openNeedsMe;
-delete frame.dataset.reviewPath;
-frame.contentWindow.addEventListener('hashchange',()=>done(true),{once:true});
-frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True])
 
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:
         case = self.review_fixture()

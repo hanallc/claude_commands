@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
-from scripts.build_queue import admission_client, admission_records, admission_protocol as wire, admission_service as service, placement
+from scripts.build_queue import admission_records, admission_protocol as wire, admission_service as service
 
 import json
 import os
@@ -804,18 +804,13 @@ class VerifyMemoryRouteHolderTests(_RecordedHoldWaitFixture):
         isolate_run_sources(self.fixture.environment, self.fixture.root)
         _ = self.record_phase()
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
-        controls = caller_provider_controls(self.fixture, admission)
-        controls.set_host("mac", placement.TemporaryExclusion("busy"))
+        self.fixture.keep_mac_busy_until_memory_wait()
         handle_request = admission.server.handle_request
 
         def observe(request: wire.Request,
                     connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
             if isinstance(request, wire.PlacementRequest):
                 holds = tool_folders(Path(self.fixture.environment["TMPDIR"]), "verify", pid=request.owner.pid)
-                for path in (wait for hold in holds for wait in hold.glob("placement-*.json.wait")):
-                    notice = wire.parse_record(path.read_text(), admission_client.PlacementWaitNotice)
-                    if isinstance(notice.last_reply, wire.Wait):
-                        _ = controls.hosts.pop("mac", None)
                 first, = (hold / "first-queued-at" for hold in holds if (hold / "first-queued-at").exists())
                 with (self.fixture.root / "memory-joins.jsonl").open("a") as output:
                     _ = output.write(json.dumps({"since": str(request.since).removesuffix(".0"),

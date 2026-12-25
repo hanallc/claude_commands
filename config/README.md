@@ -53,7 +53,7 @@
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
    Use `CONF_DIR` as the only config path variable in tests.
    The gate uses the confsweep audit hook in `scripts/test_times/module_run.py` on main.
-   This hook alone fails tests that write to the live config folder.
+   This hook alone fails tests that write to the live config folder or read a file through its path.
 10. **Data files.** Keep the formats of lists, tables, and documents that people do not tune.
     Examples include `config/names.toml`, `config/cargo-fmt-allowlist.json`, `config/aws-build-tailscale.json`, and the `.md` prompts.
     Keep runtime state outside `config/`.
