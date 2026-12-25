@@ -4907,7 +4907,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_shows_only_the_latest_hidden_remove_notice(self) -> None:
+    def test_browser_shows_each_hidden_remove_notice(self) -> None:
         _ = self.add("Test List action retries", number=1)
         _ = self.add("Second List item", number=2)
         self.browser_action_sequence('''
@@ -4922,15 +4922,15 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  const status=document.querySelector('[data-hidden-action-status]');
  const message=number=>'Item '+number+': Fixture refuses Remove';
  const shows=number=>!status.hidden && status.textContent.includes(message(number));
- check(!shows(1) && shows(2),'only the latest hidden notice appears above the table');
+ check(shows(1) && shows(2),'Each hidden notice appears above the table.');
  row.querySelector('.list-toggle').click();
- check(!shows(1) && shows(2),'opening row one preserves the latest notice');
+ check(!shows(1) && shows(2),'Opening row one hides only its notice.');
  check(form.querySelector('[data-send-status]').textContent==='Fixture refuses Remove',
   'row one shows its notice inline');
  row.querySelector('.list-toggle').click();
- check(!shows(1) && shows(2),'Closing row one does not restore the older notice.');
+ check(shows(1) && shows(2),'Closing row one shows its notice again.');
  second.querySelector('.list-toggle').click();
- check(status.hidden,'opening the latest failed row hides the notice above the table');
+ check(shows(1) && !shows(2),'Opening row two hides only its notice.');
 ''', add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

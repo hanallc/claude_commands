@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import fcntl
+from io import StringIO
+from itertools import count
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -37,16 +42,79 @@ class VerifyTargetTests(unittest.TestCase):
                     self.assertGreater(stamp.stat().st_mtime, 1)
                 self.assertEqual(stamp.read_text(), assignment)
 
-    def test_assigned_output_without_a_stamp_stays_unstamped(self) -> None:
+    def test_assigned_output_without_a_stamp_gets_an_empty_one(self) -> None:
         folder = Path(self.enterContext(TemporaryDirectory())).resolve()
         root = folder / "build"
         checkout = folder / "checkout"
         checkout.mkdir()
-        output = root / "repo/unit/worktree"
-        output.mkdir(parents=True)
-        output.with_name(output.name + ".lock").touch()
+        for name, has_lock in (("repo/unit/worktree", True), ("repo/unit/unlocked", False), ("repo/main", False)):
+            with self.subTest(name=name):
+                output = root / name
+                output.mkdir(parents=True)
+                lock = output.with_name(output.name + ".lock")
+                if has_lock:
+                    lock.touch()
+                before = time.time()
 
-        with patch.dict(os.environ, {"HOME": str(folder), "CARGO_TARGET_DIR": str(output)}, clear=True):
-            self.assertEqual(verify_target.cargo_folders(checkout, root, None, os.getpid()), (output, output))
+                with patch.dict(os.environ, {"HOME": str(folder), "CARGO_TARGET_DIR": str(output)}, clear=True):
+                    self.assertEqual(verify_target.cargo_folders(checkout, root, None, os.getpid()), (output, output))
 
-        self.assertFalse((output / build_folders.COPY_USE_STAMP).exists())
+                stamp = output / build_folders.COPY_USE_STAMP
+                self.assertEqual(stamp.read_bytes(), b"")
+                # A file time can be one clock tick behind the clock of the test.
+                self.assertGreater(stamp.stat().st_mtime, before - 1)
+                self.assertTrue(lock.is_file())
+
+    def test_output_in_a_source_checkout_gets_no_lock_and_no_use(self) -> None:
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        root = folder / "build"
+        for name, checkout in (("copies-source-7/source/target", root / "copies-source-7/source"),
+                               ("repo/merges/search", root / "repo/merges/search")):
+            for marked in (False, True):
+                with self.subTest(name=name, marked=marked):
+                    output = root / name
+                    output.mkdir(parents=True, exist_ok=True)
+                    (checkout / ".git").mkdir(exist_ok=True)
+                    stamp = output / build_folders.COPY_USE_STAMP
+                    if marked:
+                        stamp.touch()
+                        os.utime(stamp, (1, 1))
+
+                    with patch.dict(os.environ, {"HOME": str(folder), "CARGO_TARGET_DIR": str(output)}, clear=True):
+                        self.assertEqual(verify_target.cargo_folders(checkout, root, None, os.getpid()), (output, output))
+
+                    self.assertFalse(output.with_name(output.name + ".lock").exists())
+                    self.assertEqual([stamp.stat().st_mtime] if stamp.exists() else [], [1] if marked else [])
+
+    def test_assigned_output_waits_until_its_lock_is_free(self) -> None:
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        root = folder / "build"
+        checkout = folder / "checkout"
+        checkout.mkdir()
+        # A holder that made the lock file, such as a worktree move, removes it before it releases the lock.
+        for name, removes_lock in (("held", False), ("moved", True)):
+            with self.subTest(name=name):
+                output = root / "repo/unit" / name
+                output.mkdir(parents=True)
+                lock = output.with_name(output.name + ".lock")
+                environment = {"HOME": str(folder), "CARGO_TARGET_DIR": str(output)}
+                with lock.open("w") as holder:
+                    fcntl.flock(holder, fcntl.LOCK_EX)
+                    waits = count(1)
+
+                    def release(_seconds: float) -> None:
+                        if next(waits) == 3:
+                            if removes_lock:
+                                lock.unlink()
+                            fcntl.flock(holder, fcntl.LOCK_UN)
+
+                    # Each look at the clock is 1000 seconds later, so a wait with a time limit ends too early.
+                    with (patch.dict(os.environ, environment, clear=True), redirect_stderr(StringIO()) as printed,
+                          patch.object(time, "monotonic", side_effect=count(step=1000)),
+                          patch.object(time, "sleep", side_effect=release)):
+                        self.assertEqual(verify_target.cargo_folders(checkout, root, None, os.getpid()), (output, output))
+
+                self.assertEqual(next(waits), 4)
+                self.assertEqual(printed.getvalue(), f"verify.sh: waiting for the lock of the build folder {output}\n")
+                self.assertEqual((output / build_folders.COPY_USE_STAMP).read_bytes(), b"")
+                self.assertTrue(lock.is_file())

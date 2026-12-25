@@ -449,14 +449,15 @@ def choice_list(choices: list[str]) -> str:
 
 def followup_sections(item: update_registration.OutstandingItem) -> str:
     """Show each follow-up the user sent and the asker's reply."""
-    return "".join('<h2>Follow-up</h2>' + change_page.review_text_html(each["followup"], inline=True)
+    return "".join('<h2>Follow-up</h2>' + pasted_image.render_joined_words(
+                       each["followup"], lambda words: change_page.review_text_html(words, inline=True))
                    + '<h2>Reply</h2>' + answer_html(each["reply"])
                    for each in item.get("followups", []))
 
 
 def answer_html(text: str) -> str:
     """Show a showrunner reply or answer with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    return question_paragraphs(text)
 
 
 def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
@@ -481,8 +482,8 @@ def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
 
 
 def question_paragraphs(text: str) -> str:
-    """Show question paragraphs with copy buttons for code blocks."""
-    return page_frame.render_code_blocks(text, paragraph_text_html)
+    """Show question paragraphs with pasted pictures and copy buttons for code blocks."""
+    return pasted_image.render_words(text, lambda words: page_frame.render_code_blocks(words, paragraph_text_html))
 
 
 def paragraph_text_html(text: str) -> str:
@@ -1016,7 +1017,7 @@ def save_question_record(production: update_registration.QuestionScope, question
             assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
             item['followup'] = update_registration.PendingFollowup(
-                text=reason, sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
+                text=words.strip(), sent=now.strftime('%Y-%m-%dT%H:%M'), recipient=recipient)
             item['waiting_why'] = reason
         else:
             raise change_page.AnswerRefused('choose an action on this card')

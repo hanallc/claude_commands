@@ -34,7 +34,7 @@ import zlib
 from typing import Final, Literal, TextIO, cast, final, get_args
 
 from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, gate_wait, key_refusal, launch_watch, ledger,
-    machines, run_cost, s3_presign)
+    machines, run_cost, s3_presign, style_tools)
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.s3_presign import AwsServiceFailure as AwsServiceFailure, aws_down as aws_down
 from scripts.aws_target.box_log import (BoxLog as BoxLog, BoxPage, ModuleProgress as ModuleProgress, log_box_use as log_box_use,
@@ -135,6 +135,17 @@ RESULT_READ_CHARACTERS = 256 * 1024
 GATE_SOURCE_UPLOAD_LOCK = 'cloud-gate-source-upload.lock'
 GATE_REQUEST_EXPIRED_BEFORE_LAUNCH = 'The gate request expired before launch'
 NO_SCALER_RESULT = 'The scaler service has no final result'
+
+
+@dataclass(frozen=True)
+class Upload:
+    key: str
+    path: Path
+    kind: Literal['input', 'cargo-style'] = 'input'
+
+
+class StylePackFailed(ValueError):
+    pass
 
 
 class LogUploadFailed(ValueError):
@@ -1144,13 +1155,18 @@ class GateWorker:
         """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
         _ = self.book.saved_charges(self.settings_path)
 
-    def upload(self, bucket: str, key: str, path: Path) -> None:
-        _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path), service='s3api')
+    def upload(self, bucket: str, item: Upload) -> None:
+        try:
+            _ = self.api.call('put-object', '--bucket', bucket, '--key', item.key, '--body', str(item.path), service='s3api')
+        except _GATE_ATTEMPT_ERRORS as error:
+            if item.kind == 'cargo-style':
+                raise StylePackFailed(f'cargo-style upload failed: {error}') from error
+            raise
 
-    def upload_all(self, bucket: str, uploads: Sequence[tuple[str, Path]]) -> None:
+    def upload_all(self, bucket: str, uploads: Sequence[Upload]) -> None:
         """Write the launch inputs at the same time; the box reads them only after run-instances."""
         with ThreadPoolExecutor(max_workers=max(1, len(uploads))) as pool:
-            writes = [pool.submit(self.upload, bucket, key, path) for key, path in uploads]
+            writes = [pool.submit(self.upload, bucket, item) for item in uploads]
         for write in writes:
             write.result()
 
@@ -1168,10 +1184,10 @@ class GateWorker:
                 if isinstance(permission, CloudDeclined):
                     raise _CargoUploadDeclined(permission)
 
-        def upload_input(key: str, path: Path) -> None:
+        def upload_input(item: Upload) -> None:
             with self._launch_access(request, deployment):
                 check_cargo_upload()
-                self.upload(bucket, key, path)
+                self.upload(bucket, item)
 
         def upload_pack(key: str, path: Path) -> bool:
             state = target_config.build_targets_state_root()
@@ -1192,16 +1208,14 @@ class GateWorker:
             return False
 
         def upload_packs() -> bool:
-            return all(upload_pack(key, path) for key, path in packs)
+            return all(upload_pack(item.key, item.path) for item in packs)
 
         with ThreadPoolExecutor(max_workers=1 + len(inputs)) as pool:
-            writes = [pool.submit(upload_input, *item) for item in inputs]
+            writes = [pool.submit(upload_input, item) for item in inputs]
             source = pool.submit(upload_packs)
-        if not source.result():
-            return False
         for write in writes:
             write.result()
-        return True
+        return source.result()
 
     def download(self, bucket: str, key: str, path: Path) -> bool:
         return self.artifacts.download(bucket, key, path)
@@ -2238,6 +2252,9 @@ class GateWorker:
                              request=url('GET', 'requests/' + ledger.text(request, 'attempt') + '.json'),
                              log=url('PUT', prefix + '/gate.log'), result=url('PUT', prefix + '/result.json'),
                              boot_error=url('PUT', prefix + '/boot-error.json'))
+                for style_name, item in self._style_inputs(request).items():
+                    links[style_name] = url('GET', item.key)
+                    links[style_name + '_sha256'] = gate_source.archive_sha256(item.path)
                 if private_source:
                     links['source'] = url('GET', gate_source.object_key(request))
                     links['source_sha256'] = gate_source.archive_sha256(gate_source.archive_path(folder, request))
@@ -2477,21 +2494,36 @@ class GateWorker:
     def _credentials(self) -> s3_presign.SigningKey:
         return s3_presign.signing_key(self.api.call('export-credentials', '--format', 'process', service='configure'))
 
-    @staticmethod
-    def _uploads(folder: Path, request: dict[str, object]) -> list[tuple[str, Path]]:
+    def _style_inputs(self, request: dict[str, object]) -> dict[str, Upload]:
+        if request.get('task') == 'cargo':
+            return {}
+        try:
+            pins = ledger.mapping(request['style_commits'])
+            allowed = style_tools.NAMES if request.get('task') == 'paired' else (style_tools.STYLE,)
+            if style_tools.STYLE not in pins or set(pins).difference(allowed):
+                raise ValueError('invalid pack names')
+            attempt = ledger.text(request, 'attempt')
+            return {name: Upload(f'source/{attempt}.{name}.tar.gz',
+                                 style_tools.path(self.book.directory, ledger.text(pins, name)), 'cargo-style')
+                    for name in pins}
+        except (KeyError, TypeError, ValueError) as error:
+            raise StylePackFailed(f'Invalid cargo-style request: {error}') from error
+
+    def _uploads(self, folder: Path, request: dict[str, object]) -> list[Upload]:
         attempt = ledger.text(request, 'attempt')
-        uploads: list[tuple[str, Path]] = []
+        uploads: list[Upload] = []
         if request.get('source_form') == gate_source.SOURCE_FORM:
-            uploads.append((gate_source.object_key(request), gate_source.archive_path(folder, request)))
+            uploads.append(Upload(gate_source.object_key(request), gate_source.archive_path(folder, request)))
             if request.get('task') == 'cargo':
-                uploads.append((gate_source.cargo_key(request), folder / 'cargo' / gate_source.SOURCE_ARCHIVE))
+                uploads.append(Upload(gate_source.cargo_key(request), folder / 'cargo' / gate_source.SOURCE_ARCHIVE))
         elif request['source_key']:
-            uploads.append((ledger.text(request, 'source_key'), folder / 'source.bundle'))
-        uploads += [('requests/' + attempt + '.json', folder / 'request.json'),
-                    ('requests/' + attempt + '.guest.py', folder / 'guest.py')]
+            uploads.append(Upload(ledger.text(request, 'source_key'), folder / 'source.bundle'))
+        uploads += [Upload('requests/' + attempt + '.json', folder / 'request.json'),
+                    Upload('requests/' + attempt + '.guest.py', folder / 'guest.py')]
         timings = folder / 'module_seconds.json'
         if timings.is_file():
-            uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
+            uploads.append(Upload('requests/' + attempt + '.module_seconds.json', timings))
+        uploads.extend(self._style_inputs(request).values())
         return uploads
 
     def _prepare_inputs(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
@@ -2638,6 +2670,11 @@ class GateWorker:
             if claim is not None and previous is not None and previous.placement_claim != claim:
                 return {'status': 'fallback', 'reason': 'The worker has no matching placement booking'}
             new_launch = not (folder / 'launch.json').exists()
+            # Only a box with a saved launch can still use the old request format.
+            if new_launch:
+                for item in self._style_inputs(request).values():
+                    if not item.path.is_file():
+                        raise StylePackFailed(f'Missing cargo-style pack: {item.path}')
             if self.cpu_trial_type and previous is None:
                 return {'status': 'fallback', 'reason': 'The CPU gate trial has no cost reservation'}
             owner_pid = os.getpid()
@@ -2715,6 +2752,8 @@ class GateWorker:
                 unreachable_wait_s=unreachable_wait_s, next_instance_check=now, last_answer=now), owner)
         except _GATE_ATTEMPT_ERRORS as error:
             self.settle_unlaunched(folder, request, start)
+            if isinstance(error, StylePackFailed):
+                return worker_declined(CloudDeclined(str(error), 'run_ends'))
             return {'status': 'fallback', 'reason': str(error)}
 
     def resume_poll(self, folder: Path, request: dict[str, object]) -> _GatePoll | None:
@@ -2849,6 +2888,8 @@ class GateWorker:
                             _ = self.publish_log(folder)
                     except subprocess.TimeoutExpired:
                         pass
+                if reason.startswith('The box failed at stage cargo-style '):
+                    return worker_declined(CloudDeclined(reason, 'run_ends'))
                 return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
             final_log = False
             if (not expired and result_key not in etags and log_changed

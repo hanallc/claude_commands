@@ -475,6 +475,12 @@ class PageFeedback:
         return self.typed_words or self.carries_action_words
 
     @property
+    def start_message(self) -> bool:
+        """Tell if Start now of the owner queue wrote this message. It holds no words of nate (List 6313)."""
+        return (self.action == "action-words" and self.origin is PageNoticeOrigin.STUDIO
+                and not self.has_user_words and not self.form_words)
+
+    @property
     def goes_to_producer(self) -> bool:
         """Tell if the message holds words of nate that the producer gets when a recipient left the staff."""
         return self.has_user_words or self.action in ("tell", "not-applied", "moved-form", "scheduled-assignee")
@@ -482,7 +488,7 @@ class PageFeedback:
     @property
     def retry_after_alert(self) -> bool:
         # A record without saved failures is older than the automatic retry.
-        return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)
+        return self.typed_words or self.studio_save_notice or self.start_message or bool(self.failed_recipients)
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -3713,7 +3719,7 @@ WORKING_CHANGE = FieldChange("Updated", {"state": ItemState.WORKING})
 
 
 def is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
-    """Find a state or mark change saved with Tell feedback."""
+    """Find a state or mark change saved with Tell feedback or the start message of Start now."""
     event = log[index].what
     if index + 1 == len(log) or not (
             event == WORKING_CHANGE or isinstance(event, FieldChange) and "marks" in event.fields
@@ -3721,7 +3727,8 @@ def is_tell_move(log: tuple[ItemChange, ...], index: int) -> bool:
         return False
     feedback = log[index + 1]
     return (is_page_source(feedback.source) and feedback.time == log[index].time
-            and isinstance(feedback.what, PageFeedback) and feedback.what.action == "tell")
+            and isinstance(feedback.what, PageFeedback)
+            and (feedback.what.action == "tell" or feedback.what.start_message))
 
 
 def staff_field_update(event: LogContent, source: str) -> bool:
@@ -3788,7 +3795,7 @@ def _late_answers(item: ListItem) -> frozenset[int]:
 
 
 def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Generator[ItemChange]:
-    """Give unread changes in reverse order. Exclude page feedback and its Tell state change.
+    """Give unread changes in reverse order. Exclude page feedback and the state or mark change saved with it.
 
     A read or a close ends the walk. A reopen is the last change that the walk gives.
     """

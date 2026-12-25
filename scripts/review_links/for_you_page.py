@@ -17,7 +17,7 @@ from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
-from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, review_items, staff_names, unapplied_saves
+from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, pasted_image, review_items, staff_names, unapplied_saves
 from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
@@ -130,16 +130,19 @@ def _refusal_body(text: str) -> LegacyRefusal:
     def prose(part: str) -> str:
         return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
 
+    def question(part: str) -> str:
+        return pasted_image.render_words(part, lambda words: page_frame.render_code_blocks(words, prose))
+
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     content: list[str] = []
     detail = ""
     if (refused := update_registration.refused_command_text(text, refusal=True)) is not None:
         if refused.before.strip():
-            content.append(page_frame.render_code_blocks(refused.before, prose))
+            content.append(question(refused.before))
         detail = page_frame.refused_command_detail(refused.command, tool=refused.tool)
         text = refused.after
     if text.strip():
-        content.append(page_frame.render_code_blocks(text, prose))
+        content.append(question(text))
     return LegacyRefusal('<div class="for-you-question">' + "".join(content) + '</div>', detail)
 
 

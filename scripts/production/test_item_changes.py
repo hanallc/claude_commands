@@ -19,14 +19,17 @@ from typing import cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.lib import urgency
+from scripts.lib import conf, urgency
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
 from scripts.production import list_exchange, list_records as records, list_settings, new_records, old_changes, record_store, the_list
+from scripts.production import staff, unrouted_alert
 from scripts.production.item_refs import Visible
+from scripts.production.staff_test_support import production_staff_record
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
 from scripts.review_links import change_page, image_store, review_actions, review_events, review_later
-from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
+from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, ListPageFixture
 
 
 class ItemWrites(ListPageFixture):
@@ -54,9 +57,9 @@ class ItemWrites(ListPageFixture):
     def saved(self) -> records.ListItem:
         return records.load(MORTY.id, self.identity)
 
-    def native(self) -> str:
+    def native(self, producer: str = OWNER.id) -> str:
         return item_changes.save(self.path, self.identity, "New switch.", {
-            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "bcdef123" + "0" * 32,
+            "check": delivery_store.ENTRY_CHECK, "producer": producer, "merge": "bcdef123" + "0" * 32,
             "listing": self.path.name, "live": "2026-12-21", "image": "", "production": "Studio",
             "from_record": True, "urgency": "", "request": "second"}, False)["#"]
 
@@ -301,6 +304,52 @@ class ItemWrites(ListPageFixture):
         self.assertNotIn("Verdict", result)
         events = review_events.decode(result["Review log"])
         self.assertEqual((events[0].who, events[-1].words), (OWNER.name, "Reopened: Try again."))
+
+    def test_link_moves_the_full_record(self) -> None:
+        """The key moved without its record, and a native key stayed on both items."""
+        native = self.native()
+        hana = item_changes.save(self.path.with_name("change-review - hana.md"), self.identity, "Old switch.", {
+            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "", "listing": "change-review - hana.md",
+            "live": "2026-11-14", "image": "", "production": "Studio", "from_record": False, "urgency": "",
+            "request": ""}, False, key="hana/D1")
+        self.assertEqual(hana["#"], "D1")
+        review.record_review_log(self.path, native, ASK.words, self.root, feedback_request_id=SLOT)
+        target = self.add("Check the other switch")
+        self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}))
+        for key in (KEY, native, "hana/D1"):
+            with self.subTest(key):
+                before = item_changes.cells(self.saved(), key)
+                arguments = ["link", target.id, "--review-key", key, "--source", "morty"]
+                self.assertEqual(the_list.main(arguments), 0)
+                source, after = self.saved(), records.load(MORTY.id, target.id)
+                self.assertNotIn(key, source.reviews)
+                self.assertEqual(item_changes.cells(source, key), {})
+                self.assertEqual(item_changes.cells(after, key), {**before, "Item": target.id})
+                self.assertEqual(item_changes.index().holders[key], target.id)
+                self.assertEqual(the_list.main(arguments), 0)
+                self.assertEqual((self.saved(), records.load(MORTY.id, target.id)), (source, after))
+
+    def test_link_finishes_an_interrupted_transfer(self) -> None:
+        native, target = self.native(), self.add("Check the other switch")
+        self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}))
+        arguments = ["link", target.id, "--review-key", KEY, "--review-key", native, "--source", "morty"]
+        save = the_list.save_change_text
+
+        def stop_at_source(store: record_store.NumberedRecords, item: records.ListItem, text: record_store.RecordText) -> None:
+            if item.id == self.identity:
+                raise InterruptedError
+            save(store, item, text)
+
+        with patch.object(the_list, "save_change_text", stop_at_source):
+            self.assertEqual(the_list.main(arguments), 1)
+        self.assertIn(KEY, self.saved().record_details)
+        self.assertIn(KEY, records.load(MORTY.id, target.id).record_details)
+        self.assertEqual(the_list.main(arguments), 0)
+        after = records.load(MORTY.id, target.id)
+        for key in (KEY, native):
+            self.assertEqual(item_changes.cells(self.saved(), key), {})
+            self.assertNotIn(key, self.saved().reviews)
+            self.assertEqual(item_changes.cells(after, key)["Item"], target.id)
 
     def test_transfer(self) -> None:
         native = self.native()
@@ -761,7 +810,7 @@ class ItemWrites(ListPageFixture):
                     saved = records.load(MORTY.id, item.id)
                     projected = item_changes.cells(saved, key)
                     self.assertEqual(review.current_verdict(projected),
-                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected))
+                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected, fault_pressed=True))
                     entry, = review_events.decode(projected["Review log"])
                     self.assertEqual(entry.words, expected)
                     if form == "item":
@@ -769,9 +818,9 @@ class ItemWrites(ListPageFixture):
                         row = {"Review log": review_events.encode((dated,)), "Verdict": "works"}
                         for day in ("2026-12-01", "", "unknown"):
                             self.assertEqual(review.current_verdict({**row, "Date": day}),
-                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words))
+                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words, fault_pressed=True))
                         self.assertEqual(review.current_verdict({**row, "Date": "2026-12-02"}),
-                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works"))
+                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works", fault_pressed=False))
                     self.assertEqual(len(records.change_verdicts(saved, key)), int(form == "item"))
                     self.assertEqual(records.item_reports(saved), records.item_reports(published))
                     self.assertEqual((saved.reviews, saved.producer), (published.reviews, published.producer))
@@ -832,6 +881,21 @@ class ItemWrites(ListPageFixture):
               patch.object(review, "end_row_scratch", return_value=[])):
             review.record_close_verdicts(MORTY.id, self.identity, [native])
         self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+
+    def test_close_tells_the_missing_agent_holder(self) -> None:
+        native = self.native(DWIGHT.id)
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, MORTY.id)
+        _ = staff.set_hold(DWIGHT.id, staff.Exited(MOMENT.isoformat(), "nate", "The work ended."))
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
+        with (production_staff_record(), patch.object(unrouted_alert, "send_message") as send,
+              patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            review.record_close_verdicts(MORTY.id, self.identity, [native])
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+        send.assert_called_once()
+        self.assertEqual(cast(str, send.call_args.args[0]), f"staff:{MORTY.id}",
+                         "Close sent the alert to the unrouted-alerts holder.")
 
     def test_close_completes_an_open_check(self) -> None:
         native = self.native()

@@ -198,7 +198,7 @@ class ProgramMemoryFeed:
             if len(entries) != 1:
                 continue
             reservation, entry = entries[0]
-            if (reservation["repo"] == "hana" and reservation["step"] == "nextest"
+            if (admission_records.is_hana(reservation["repo"]) and reservation["step"] == "nextest"
                     and reservation.get("scoped", False) and reservation.get("reservation_id")
                     and admission_records.execution_host(entry.step, local_host) == local_host
                     and not isinstance(entry.admitted_at, admission_records.AdmissionTimeNotRecorded)):

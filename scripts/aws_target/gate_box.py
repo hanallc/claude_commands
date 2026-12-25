@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 
+from scripts.aws_target import style_tools
 from scripts.aws_target.spot_notice import SPOT_NOTICE_PREFIX as SPOT_NOTICE_PREFIX
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
@@ -153,6 +154,7 @@ def paired_trial():
                     with tempfile.TemporaryDirectory(dir=root) as temporary:
                         work = Path(temporary)
                         environment = test_module_environment(work, dict(os.environ))
+                        environment = module_path(environment, Path('scripts') / gate_request['module'], variant)
                         if warming:
                             environment.pop('TEST_TIMES_OUT', None)
                         environment['CONF_DIR'] = str(repo / 'config')
@@ -381,6 +383,19 @@ def put(name, content=None, *, source=None):
 
 
 CANDIDATE_GUEST = r'''import contextlib, json, os, pathlib, subprocess, threading, time, traceback
+def run_test_suites(*args, **options):
+    # Import checks also use test_module_environment. Select the path at job launch.
+    start = gate_runner.start_gate_job
+    def launch(suite, path, argv, repo, environment, log, **job):
+        if job.get('kind', gate_runner.GateJobKind.TEST_MODULE) is gate_runner.GateJobKind.TEST_MODULE:
+            environment = module_path(environment, path.relative_to(repo))
+        return start(suite, path, argv, repo, environment, log, **job)
+    gate_runner.start_gate_job = launch
+    try:
+        return gate_runner.run_suites(*args, **options)
+    finally:
+        gate_runner.start_gate_job = start
+
 def busy_cpu_seconds():
     ticks = list(map(int, pathlib.Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
     return (sum(ticks) - ticks[3] - ticks[4] - ticks[7]) / os.sysconf('SC_CLK_TCK')
@@ -448,7 +463,7 @@ try:
             if 'imports' in gate_request:
                 from scripts.production.gate_modules import read_import_paths
                 import_options['imports'] = read_import_paths(gate_request['imports'])
-            gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
+            gate = run_test_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
                                         fail_fast=gate_request.get('fail_fast') is True,
@@ -466,7 +481,7 @@ try:
                 print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "
                       + f'of {len(measured)} modules', flush=True)
         else:
-            gate = gate_runner.run_suites(repo, full=True, machine=machine,
+            gate = run_test_suites(repo, full=True, machine=machine,
                                         suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
         result['max_running_jobs'] = getattr(gate, 'max_jobs', result['vcpus'])
@@ -516,11 +531,26 @@ finally:
 '''
 
 
+def module_path(root: Path, links: dict[str, object], request: dict[str, object],
+                environment: dict[str, str], module: Path, variant: str = 'changed') -> dict[str, str]:
+    if style_tools.STYLE not in links or (variant == 'base' and request.get('style_base_missing')):
+        return environment
+    name = style_tools.BASE if variant == 'base' and style_tools.BASE in links else style_tools.STYLE
+    folder = root / name
+    result = {**environment, 'PATH': str(folder) + os.pathsep + environment['PATH']}
+    if module.is_relative_to('scripts/style'):
+        binary = str(folder / style_tools.PROGRAM)
+        result.update(STYLE_READER_BINARY=binary, STYLE_TEST_FINDING_BINARY=binary)
+    return result
+
+
 def run_guest(root: Path, links: dict[str, object], result: dict[str, object]) -> None:
     """Run the verified candidate with its own suite and record code."""
     request = (cast(dict[str, object], json.loads((root / 'request.json').read_text()))
                if links.get('production') else {})
+    from functools import partial
     namespace: dict[str, object] = {
+        'module_path': partial(module_path, root, links, request),
         'root': root, 'links': links, 'result': result, 'log': root / 'gate.log', 'gate_request': request,
         'encode_run': encode_run, 'completion_record': completion_record,
     }
@@ -1501,6 +1531,14 @@ trap boot_failed EXIT
 GATE_IMAGE_OWNER_TAG = 'cloud-claude-gate-image'
 
 
+STYLE_INSTALL = r"""
+printf '%s  %s\n' "$2" "$1" | sha256sum -c - || { echo "cargo-style sha256 failed" >&2; exit 21; }
+rm -rf -- "$3" && mkdir "$3" && tar -xzf "$1" -C "$3" || exit 22
+nix-store --import < "$3/closure" >/dev/null || exit 23
+rm "$3/closure" "$1"
+"""
+
+
 def user_data(links: dict[str, str], revision: str, lifetime_minutes: int, log_push_s: float,
               module_time_limit_s: float, *, tool_paths: tuple[str, ...] = ()) -> str:
     """Run directly in amazon-init on each boot."""
@@ -1524,7 +1562,7 @@ fi
         cold = warm = 'boot_error' if 'boot_error' in links else 'result'
     else:
         cold, warm = 'ready-cold', 'ready-warm'
-    shell_links = {'log', 'guest', 'request', cold, warm}
+    shell_links = {'log', 'guest', 'request', *style_tools.NAMES, cold, warm}
     signed = set(signed_urls(links))
     link_rows = '\n'.join(
         f'{json.dumps(key)}\t{int(key in shell_links)}\t{int(value in signed)}\t{json.dumps(value)}'
@@ -1532,6 +1570,30 @@ fi
     def download(key: str, name: str) -> str:
         return (f"gate_curl 'GET {key}' --config \"$box_dir/{key}.curl\" {shlex.join(BOX_CURL_RETRY)} "
                 f'--max-time 60 -o "$box_dir/{name}"\n')
+    starts = ends = ''
+    for name in style_tools.NAMES:
+        if name not in links:
+            continue
+        archive = name + '.tar.gz'
+        digest = shlex.quote(links[name + '_sha256'])
+        starts += f'''(
+{download(name, archive).rstrip()} || exit 20
+bash -ec {shlex.quote(STYLE_INSTALL)} install "$box_dir/{archive}" {digest} "$box_dir/{name}"
+) &
+{name}_pid=$!
+'''
+        ends += f'''wait "${name}_pid" || {{
+    case $? in
+        20) cause=download ;;
+        21) cause=sha256 ;;
+        22) cause=unpack ;;
+        23) cause=import ;;
+        *) cause=setup ;;
+    esac
+    echo "$(date --utc +%FT%TZ) stage=cargo-style $cause failed"
+    exit 1
+}}
+'''
     downloads = download('guest', 'guest.py')
     if 'request' in links:
         downloads = (downloads.rstrip() + ' &\nguest_pid=$!\nrequest_status=0\n'
@@ -1557,10 +1619,10 @@ fi
     cpu_work_unavailable = shlex.join(f'box_start {key}=unavailable' for key in BOX_CPU_WORK_FIELDS)
     session = '''set +x +v
 umask 022
-''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+''' + SHELL_CURL + starts + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 ''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
     printf '%s\\n' {cpu_work_unavailable} >> "$box_dir/boot.log" || :
-''' + box_metadata_log() + downloads
+''' + box_metadata_log() + downloads + ends
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=
 tool_outputs=$(readlink -f /etc/gate-tools/profile) || tool_outputs=
