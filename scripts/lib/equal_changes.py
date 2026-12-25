@@ -24,7 +24,7 @@ PATCH_OPTIONS = ("--patch", "--binary", "--full-index", "--unified=10", "--inter
                  "--no-textconv", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/")
 
 # Git reads the attributes from this tree and not from the checkout. Each SHA-1 repository has the empty tree.
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+EMPTY_TREE_ATTRIBUTES = "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 class NoProof(ValueError):
@@ -123,7 +123,7 @@ class ProofGit:
         """Run one Git command that only reads. A message on stderr is a doubt."""
         result = subprocess.run(
             ["git", "-C", str(self.repository), "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs",
-             f"--attr-source={EMPTY_TREE}", "-c", f"core.attributesFile={os.devnull}", "-c", "core.quotePath=false", *arguments],
+             EMPTY_TREE_ATTRIBUTES, "-c", f"core.attributesFile={os.devnull}", "-c", "core.quotePath=false", *arguments],
             input="".join(f"{commit}\n" for commit in commits).encode(), env={**self.environment, **(environment or {})},
             capture_output=True, timeout=max(0.0, self.deadline - time.monotonic()), check=False)
         if result.returncode not in statuses or result.stderr:

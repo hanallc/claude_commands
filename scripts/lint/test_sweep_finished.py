@@ -2054,13 +2054,62 @@ class FinishedWorktreeTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_a_listed_worktree_that_is_no_longer_finished_stays_and_does_not_count(self) -> None:
         landed = self.pick_landed(built=True)
-        _ = (landed / "new.txt").write_text(CANARY)
-        for kind in sweep.FINISHED_WORKTREE_RULES:
-            with self.subTest(kind=kind.value):
+
+        def check(reason: str) -> None:
+            for kind in sweep.FINISHED_WORKTREE_RULES:
+                with self.subTest(kind=kind.value, reason=reason):
+                    lines, measured = self.first_run_of("landed", kind=kind)
+                    self.assertIn(f"\tstays: {reason}", lines)
+                    self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
+                    self.assertEqual(measured, [])
+
+        changed = landed / "new.txt"
+        _ = changed.write_text(CANARY)
+        check("it is no longer a finished worktree")
+        changed.unlink()
+        _ = self.unit_run().write_text('{"open_phases":[{"id":"landed"}]}')
+        check("it is no longer a finished worktree (open phase landed)")
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_listed_worktree_without_its_checkout_goes_only_with_a_started_end_of_its_kind(self) -> None:
+        plain, equal = removal_approval.RemovalKind.FINISHED_WORKTREE, removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL
+        landed = self.push_landed()
+        self.git(self.source, "worktree", "remove", str(landed))
+        _ = output(build_folders.build_root(), "landed")
+        self.assertEqual(self.parts(), (False, True, True, True))
+        marker = sweep.worktree_end_marker(landed)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        gone = "the checkout is gone, and no sweep started its removal"
+        for case, started, kind, reason in (
+            ("same kind", plain, plain, ""), ("same kind", equal, equal, ""),
+            ("other kind", plain, equal, f"a sweep started its removal as the kind {plain.value}"),
+            ("other kind", equal, plain, f"a sweep started its removal as the kind {equal.value}"),
+            ("no marker", None, plain, gone), ("no marker", None, equal, gone),
+        ):
+            with self.subTest(case=case, kind=kind.value):
+                if started is None:
+                    marker.unlink(missing_ok=True)
+                else:
+                    _ = marker.write_text(f"{landed}\n{started.value}")
                 lines, measured = self.first_run_of("landed", kind=kind)
-                self.assertIn("\tstays: it is no longer a finished worktree", lines)
-                self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
-                self.assertEqual(measured, [])
+                if reason:
+                    self.assertIn(f"\tstays: {reason}", lines)
+                    self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
+                else:
+                    self.assertIn("total: 1 rows, 1 go now and 0 stay, 1.50 GiB of build folders", lines)
+                self.assertEqual(measured, [] if reason else [str(self.output)])
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_first_run_names_an_unreadable_work_record_one_time_before_the_rows(self) -> None:
+        landed, synced = self.push_landed(), self.land_synced()
+        _ = self.unit_run().write_text("{")
+        lines, _measured = self.first_run_of("landed", "synced")
+        faults = [index for index, line in enumerate(lines)
+                  if line.startswith("cannot read the phase and worker task records of ")]
+        rows = [lines.index(f"{path}\tnot measured\tfinished worktree") for path in (landed, synced)]
+        self.assertEqual(len(faults), 1, lines)
+        self.assertLess(faults[0], min(rows))
+        self.assertIn("total: 2 rows, 0 go now and 2 stay, no build folders to remove", lines)
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     @unittest.skipIf(os.geteuid() == 0, "root can read each folder")

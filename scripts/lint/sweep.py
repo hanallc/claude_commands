@@ -6205,7 +6205,12 @@ class FirstRun:
         """The parts or the keep reason of each row at the time of the first read. That read measures the build folders."""
         if self.kind not in FINISHED_WORKTREE_RULES:
             return ()
-        return tuple(judge_finished_worktree(row.path, self.kind) for row in self.rows)
+        with redirect_stdout(io.StringIO()) as printed:
+            judged = tuple(judge_finished_worktree(row.path, self.kind) for row in self.rows)
+        # The check of each row reads the work records again and prints the same line for a record that it cannot read.
+        for line in dict.fromkeys(printed.getvalue().splitlines()):
+            print(line)
+        return judged
 
     @property
     def total(self) -> str:
@@ -6219,10 +6224,11 @@ class FirstRun:
 
     def show(self) -> None:
         print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
+        judged = self.finished_worktrees
         for index, row in enumerate(self.rows):
             print(f"{row.path}\t{size_text(row_size(row))}\t{row.reason}")
-            if self.finished_worktrees:
-                print(self.finished_worktrees[index].line)
+            if judged:
+                print(judged[index].line)
         print(f"total: {self.total}")
         print(f"first_run_sha256: {self.digest}")
 
@@ -6245,7 +6251,8 @@ MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMA
 def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> GoingWorktree | StayingWorktree:
     """Find the parts that go with the checkout, or the reason that the worktree stays.
 
-    A checkout that exists gets the check that the sweep runs before the removal.
+    A checkout that exists gets the check that the sweep runs before the removal. Without the checkout, the sweep
+    continues only an end that it started, with the kind in the marker.
     """
     try:
         record = worktree_records.checkout_record(path)
@@ -6255,6 +6262,13 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> G
             row = FinishedWorktree(Path(record.repo), listed_unit_folder(path), path, kind)
             if reason := worktrees.head_branch_change(path, record.branch) or WorktreeEndCheck(row).keep_reason():
                 return StayingWorktree(removal_guard.single_line(reason))
+        else:
+            try:
+                started = WorktreeEnd.read(worktree_end_marker(path)).kind
+            except FileNotFoundError:
+                return StayingWorktree("the checkout is gone, and no sweep started its removal")
+            if started is not kind:
+                return StayingWorktree(f"a sweep started its removal as the kind {started.value}")
         output = worktrees.output_folder(record)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, worktree_records.Refused,
             staff.StaffRefused) as error:
@@ -6873,6 +6887,26 @@ def worktree_end_marker(path: Path) -> Path:
     return cargo_output.sweep_state_dir() / "worktree-ends" / worktree_records.record_file(path).name
 
 
+@dataclass(frozen=True)
+class WorktreeEnd:
+    """A started end of a finished worktree, as its marker names it."""
+
+    path: Path
+    kind_name: str
+
+    @classmethod
+    def read(cls, marker: Path) -> WorktreeEnd:
+        name, _, kind_name = marker.read_text(encoding="utf-8").partition("\n")
+        return cls(Path(name), kind_name or removal_approval.RemovalKind.FINISHED_WORKTREE.value)
+
+    @property
+    def kind(self) -> removal_approval.RemovalKind:
+        kind = removal_approval.RemovalKind(self.kind_name)
+        if kind not in FINISHED_WORKTREE_RULES:
+            raise ValueError(f"unexpected removal kind {kind.value}")
+        return kind
+
+
 def registered_worktree(source: Path, path: Path) -> bool:
     """Tell if the path is a checkout that the repository registers. The rest of a broken removal is not.
 
@@ -6904,11 +6938,9 @@ def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.Lis
     for marker in sorted((cargo_output.sweep_state_dir() / "worktree-ends").glob("*.json")):
         path = None
         try:
-            name, _, kind_name = marker.read_text(encoding="utf-8").partition("\n")
-            path = Path(name)
-            kind = removal_approval.RemovalKind(kind_name or removal_approval.RemovalKind.FINISHED_WORKTREE.value)
-            if kind not in FINISHED_WORKTREE_RULES:
-                raise ValueError(f"unexpected removal kind {kind.value}")
+            end = WorktreeEnd.read(marker)
+            path = end.path
+            kind = end.kind
             record = worktree_records.read_record(worktree_records.record_file(path))
         except FileNotFoundError:
             # The end deletes the record last, so no part is left.
