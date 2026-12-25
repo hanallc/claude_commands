@@ -302,6 +302,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/message/send.py", "CLAUDE_RELAY_MAX_BYTES",
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
+    InternalLiteral(
+        "scripts/message/send.py", "POSITION_TAIL_BYTES",
+        "Bound the end of a line that identifies a saved transcript position.",
+    ),
     ExternalLiteral(
         "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
         "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
