@@ -1,4 +1,8 @@
-"""Compare the Python and Rust ticket writers on one private database."""
+"""Compare the Python and Rust ticket writers on one private database.
+
+A second pair can follow. Its one pass must match the first pass of the first pair.
+Exit codes: 0 is equal, 3 is wait and try again, 9 is a different result of the second pair.
+"""
 from __future__ import annotations
 
 import argparse
@@ -31,6 +35,8 @@ ROOT = Path(__file__).resolve().parents[1].parent
 CAPTURES = Path("/build/cargo-liner/style/captures")
 MEMORY = 16 << 30
 DISK = 30_000_000_000
+# The build disk must keep this much free space before a copy starts.
+FREE = 400 << 30
 SECONDS = 1200
 BINARY = "cargo-style"
 LIBRARY = "libcargo_style_ticket.so"
@@ -42,7 +48,9 @@ PUBLICATION = Path(".local/state/build-publication")
 # This folder holds the home, programs and fixture checkout of the new pair.
 NEW = Path("new")
 DIFFERENCES = Path("differences.txt")
+SKIPPED = Path("skipped.txt")
 DIFFERENT = 9
+TOOL = "ticket-live-trial"
 
 
 @dataclass(frozen=True)
@@ -81,8 +89,8 @@ def admit(pair: Pair) -> int:
                          before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
                          trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
             hold.wait_until_free()
-            with place.popen(worker_command(pair), cwd=ROOT, env=os.environ) as child:
-                return child.wait()
+            # The queue place stops the worker. A "with" block of Popen would first wait for its end.
+            return place.popen(worker_command(pair), cwd=ROOT, env=os.environ).wait()
     except QueuePlaceRefused as error:
         raise RuntimeError(f"Queue refused the trial. No copy started. {error}") from error
 
@@ -99,10 +107,13 @@ def pressure_ok(text: str) -> bool:
 
 
 @contextmanager
-def single_run(result: Path) -> Generator[None]:
-    result.parent.mkdir(parents=True, exist_ok=True)
-    with result.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+def single_run(lock_path: Path, result: Path) -> Generator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BlockingIOError(f"Another live trial holds {lock_path}. No copy started") from error
         if result.exists():
             raise FileExistsError(f"Trial already finished. See {result}")
         yield
@@ -358,7 +369,8 @@ def fixture(new: bool = False) -> Generator[Path]:
         return {**fixture_git_environment(directory), "GIT_AUTHOR_DATE": stamp(), "GIT_COMMITTER_DATE": stamp()}
 
     # Each pair makes this fixture. One folder name and one time give the same paths and commit IDs.
-    # The fixture stays below the sandbox folder, so it cannot move its temporary folders to /dev/shm.
+    # The configuration check accepts this folder only below the temporary folder.
+    # Keep the temporary folder in the sandbox.
     with (patch.object(tempfile, "mkdtemp", folder), patch.object(support, "fixture_git_environment", environment),
           patch.object(support, "fast_fixture_storage", nullcontext)):
         Case.setUpClass()
@@ -708,7 +720,8 @@ def passes(repo: Path | None, new: bool = False) -> bool:
             # Keep traffic for the pass of the new pair.
             reserve = extra // 2 if NEW.is_dir() else 0
             if extra >= 5_000_000_000 or extra + reserve + sum(before) >= DISK:
-                print("Skip the reverse pair to protect the disk budget")
+                _ = SKIPPED.write_text("Passes 3 and 4 were skipped to protect the disk budget.")
+                print(SKIPPED.read_text())
                 break
         following = "python" if index == 3 else writer
         started = time.monotonic()
@@ -752,7 +765,8 @@ def passes(repo: Path | None, new: bool = False) -> bool:
         print("Equal. The new pair matches the first pass." if equal else "Different. A person must judge the new pair.",
               flush=True)
     else:
-        print("Equal. All completed passes match Python.", flush=True)
+        print("Equal only in the completed passes." if SKIPPED.exists() else "Equal. All completed passes match Python.",
+              flush=True)
     return equal
 
 
@@ -784,10 +798,25 @@ def sandbox_main(action: str, new: bool = False) -> int:
 
 
 def capture_parent() -> Path:
+    # A cleanup can remove this folder when it is empty.
+    CAPTURES.mkdir(mode=0o700, exist_ok=True)
     device = CAPTURES.stat().st_dev
     if device != Path("/build").stat().st_dev or device == Path("/").stat().st_dev:
         raise RuntimeError("The capture parent must use the build disk")
     return CAPTURES
+
+
+class CaptureRefused(RuntimeError):
+    """The capture folder has no place for a safe new copy."""
+
+
+def remove_dead_copy(path: Path) -> bool:
+    """Remove a copy only if its lock is free and its lease names an ended run of this program."""
+    from scripts.lib import build_folders
+
+    return build_folders.remove_build_folder(path, wait=False, prepare_locked=lambda lease: (
+        lease.owner_state() is build_folders.LeaseOwnerState.ENDED
+        and build_folders.leftover_lease_fields(path).get("purpose") == TOOL))
 
 
 @contextmanager
@@ -795,9 +824,17 @@ def capture() -> Generator[Path]:
     from scripts.lib import build_folders
 
     parent = capture_parent()
+    for path in parent.glob(TOOL + "*"):
+        if path.is_dir() and not remove_dead_copy(path):
+            raise CaptureRefused(f"{path} is in use, or its lease does not prove a dead copy of this program. No copy started")
+    # The lease of an unfinished removal does not name its program. Do not remove such a folder here.
+    for path in parent.glob(".removing-*"):
+        if path.is_dir():
+            raise CaptureRefused(f"{path} is an unfinished removal and can hold a dead copy. "
+                                 + "No copy started. Check this folder if it stays")
     if sum(path.is_dir() for path in parent.iterdir()) >= 2:
-        raise RuntimeError("Two captures already exist")
-    with build_folders.tool_folder("ticket-live-trial", parent) as folder:
+        raise CaptureRefused(f"Two captures already exist in {parent}. No copy started")
+    with build_folders.tool_folder(TOOL, parent) as folder:
         yield folder
 
 
@@ -861,53 +898,81 @@ def check_scope(live: bool) -> Path:
         outer = admission_client.outer_reservation()
         if not isinstance(outer, admission_client.OuterReservation) or not admission_client.in_reservation(outer.reservation):
             raise PermissionError("A live trial requires a queue reservation")
-        _ = subprocess.run(["systemctl", "--user", "set-property", "--runtime", scope.name, "MemoryMax=16G"], check=True)
-        if int((scope / "memory.max").read_text()) != MEMORY:
-            raise RuntimeError("Cannot set the memory cap")
+        _ = subprocess.run(["systemctl", "--user", "set-property", "--runtime", scope.name,
+                            "MemoryMax=16G", "MemorySwapMax=0"], check=True)
+        if int((scope / "memory.max").read_text()) != MEMORY or int((scope / "memory.swap.max").read_text()):
+            raise RuntimeError("Cannot set the memory and swap caps")
     elif not scope.name.startswith("detached-python-tests-"):
         raise PermissionError("Start the fixture with detached_runs.py start --kind python-tests")
     return scope
 
 
-def execute(pair: Pair, live: bool, result: Path) -> int:
-    from scripts.buildlog.cgroup_capture import builds_path
-    from scripts.lib.atomic_file import write_text_atomic
-
-    scope = check_scope(live)
+def encrypted_devices() -> set[str]:
     devices = {path.parents[1].name for path in Path("/sys/dev/block").glob("*/dm/name")
                if path.read_text().strip() in ("cryptroot", "build")}
     if len(devices) != 2:
         raise RuntimeError("Cannot identify both encrypted devices")
-    if live:
-        try:
-            if not pressure_ok((builds_path() / "io.pressure").read_text()):
-                return 3
-        except OSError as error:
-            print("Cannot read pressure", error)
-            return 3
+    return devices
+
+
+def copy_allowed(folder: Path) -> bool:
+    """Check the pressure and the free space directly before the ledger copy."""
+    from scripts.buildlog.cgroup_capture import builds_path
+
+    try:
+        if not pressure_ok((builds_path() / "io.pressure").read_text()):
+            print("The pressure rule stopped the trial. No copy started. Wait and try again.", flush=True)
+            return False
+        free = shutil.disk_usage(folder).free
+    except OSError as error:
+        print("Cannot read the pressure or the free space. No copy started.", error, flush=True)
+        return False
+    if free < FREE:
+        print(f"The free space rule stopped the trial. {free} bytes are free and the rule needs {FREE}. "
+              + "No copy started. Wait and try again.", flush=True)
+        return False
+    return True
+
+
+def execute(pair: Pair, live: bool, result: Path) -> int:
+    from scripts.lib.atomic_file import write_text_atomic
+
+    scope = check_scope(live)
+    devices = encrypted_devices()
     start = time.monotonic()
     meter = Meter(scope / "io.stat", devices, start + SECONDS)
-    status = "Stopped"
+    status = "Not started"
+    started = False
+    skipped = ""
     action = "_compare" if live else "_fixture"
     try:
         with capture() as folder:
             meter.stage(folder, pair, live)
+            if live and not copy_allowed(folder):
+                return 3
+            status, started = "Stopped", True
             if live:
                 _ = meter.run(folder, "_snapshot")
             _ = meter.run(folder, action)
+            if (folder / SKIPPED).exists():
+                skipped = " " + (folder / SKIPPED).read_text()
             equal = pair.new is None or meter.run(folder, action, new=True)
             if live and not equal:
                 # The private folder goes away. A person reads the full list after the run.
                 _ = shutil.copy(folder / DIFFERENCES, result.with_suffix(".differences.txt"))
-        status = "Equal" if equal else "Different"
-        return 0 if equal else 1
+        status = "Different" if not equal else "Equal only in the completed passes" if skipped else "Equal"
+        return 0 if equal else DIFFERENT
+    except CaptureRefused as error:
+        print(error, flush=True)
+        return 3
     finally:
         read, written = traffic(meter.path, devices)
         peak = int((scope / "memory.peak").read_text())
-        summary = (f"{status}. Read {read} bytes. Wrote {written} bytes. "
+        summary = (f"{status}.{skipped} Read {read} bytes. Wrote {written} bytes. "
                    f"Peak memory {peak} bytes. Seconds {time.monotonic()-start:.3f}")
         print(summary, flush=True)
-        if live:
+        # A refusal before the ledger copy does not use up the pair.
+        if live and started:
             write_text_atomic(result, f"{pair}\n{summary}\n")
 
 
@@ -920,6 +985,8 @@ def read_pair(parser: argparse.ArgumentParser, values: Sequence[str], new: Pair 
 
 
 def main() -> int:
+    from scripts.lib.cancellation import exit_on_signal
+
     parser = argparse.ArgumentParser(description=__doc__)
     names = ("python_commit", "rust_commit", "build_folder", "binary_sha256", "library_sha256")
     for name in names:
@@ -931,16 +998,18 @@ def main() -> int:
     values = cast(list[str] | None, args["new_pair"])
     pair = read_pair(parser, [str(args[name]) for name in names], read_pair(parser, values) if values else None)
     print(pair, flush=True)
-    result = Path.home() / ".local/state/ticket-live-trial" / (pair.key() + ".txt")
-    if not args["live"]:
-        return execute(pair, False, result)
-    if args["admitted"]:
-        with single_run(result):
-            return execute(pair, True, result)
-    with single_run(result.with_suffix(".request.txt")):
-        if result.exists():
-            raise FileExistsError(result)
-        return admit(pair)
+    state = Path.home() / ".local/state" / TOOL
+    result = state / (pair.key() + ".txt")
+    # A stop signal ends the block, so the run removes its copy.
+    with exit_on_signal():
+        if not args["live"]:
+            return execute(pair, False, result)
+        # All pairs share these locks. The request holds one while its worker holds the other.
+        if args["admitted"]:
+            with single_run(state / "live.lock", result):
+                return execute(pair, True, result)
+        with single_run(state / "request.lock", result):
+            return admit(pair)
 
 
 if __name__ == "__main__":
