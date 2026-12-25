@@ -2384,6 +2384,11 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         # A repeat checks the old session against the settings that this start gives it.
         journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, rollback_owner=expected, source_settings=original)
         journal.save(path)
+    elif journal.source_settings != original and isinstance(
+            herdr.read_conversation(source.current_session, original.kind), herdr.StoppedConversation):
+        # The earlier start failed, and this start uses other settings.
+        journal = replace(journal, source_settings=original)
+        journal.save(path)
     client = herdr.Herdr(herdr.shared_session())
     expected = journal.rollback_owner if isinstance(journal.rollback_owner, staff.StaffRow) else source
     rollback_target: ProfileRollbackTarget | None = None
@@ -4205,6 +4210,9 @@ def _open_worker_switch(row: StaffRow, request: moves.MemberMoveRequest, journal
         original = models_registry.LaunchSettings(configured.account.tool, "", "", "")
     if journal.step in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK):
         # The switch failed before this move. It ends as failed, as a switch with a saved request does.
+        if isinstance(herdr.read_conversation(journal.source.current_session, original.kind), herdr.StoppedConversation):
+            # The old session starts with the present settings of its program. A session that runs keeps its own settings.
+            original = _move_to_model_row(row, original, request, configured).original
         failed = models_registry.LaunchSettings("claude" if original.kind == "codex" else "codex", "", "", "")
         move = OpenProfileMove(request, original, failed, lambda: None, partial(_restore_model_row, row, original))
     else:
