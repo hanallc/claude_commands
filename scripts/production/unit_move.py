@@ -576,7 +576,7 @@ def _report_stopped_members(members: Iterable[staff.StaffRow], live: set[staff.S
             print(f"info: {member.name}: was already stopped; agents restart --only {member.id}")
     if idle:
         noun = "worker" if idle == 1 else "workers"
-        print(f"info: {idle} idle {noun} not running; a dispatch resumes them")
+        print(f"info: {idle} idle {noun} not running; a dispatch starts them")
 
 
 def _check_move_deadline() -> None:

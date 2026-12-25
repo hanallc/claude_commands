@@ -130,10 +130,14 @@ The list uses `worker_panes.observe` for open, stopped, closed, unknown, and inc
 An unknown pane outside this parent's tabs does not make its absent workers uncertain.
 An unknown pane in a parent's tab, or an unreadable parent pane, can leave absence unproved.
 Use `worker.py end <name>` only for permanent removal.
-The worker command selects idle workers and resumes a stopped worker in its same pane.
-Assign without `--to`. The selector gives the next task to a free worker and skips a held worker.
+Each new item or phase starts an empty conversation for the worker, on Claude and on Codex.
+The worker keeps its staff ID and its name. It knows nothing of its earlier work.
+An assign in the same run and phase continues the conversation, for each role. A repair is such an assign.
+Assign without `--to`. The selector sees only workers of the assigned role, and it skips a held worker.
+It first takes a free worker of this phase, then a free worker whose last phase is not open, then the first free worker.
 It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
 Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
+A repair with `--role fix` is such work: use `--to` with the name of the worker that wrote the code.
 Keep every busy or unknown worker unchanged.
 Successful prompt delivery returns the launcher.
 The transcript prevents replay and proves completion with the matching `DONE <dispatch id>` reply.
@@ -141,7 +145,7 @@ Exit 0 means submitted. The pass stays active until the turn hook proves complet
 The launcher returns at once. End the director turn after the assigned synchronous review.
 The hook message names the worker, phase, outcome, and reply path.
 Read that reply before the next workflow step.
-A completed pass closes its pane and keeps its staff row and native conversation.
+A completed pass closes its pane and keeps its staff row and native conversation for a repair in the same phase.
 A live detached run keeps the pass active. Its completion uses the same receipt rule.
 A finished run with an absent transcript result permits DONE completion and adds one anomaly line.
 Send no recovery prompt while a run result remains pending.
@@ -163,11 +167,12 @@ Restore resumes only conversations with active dispatches through `worker.py res
 Restore reads the role and active pass from the recorder, then reruns the saved launcher command with `--retry-pass <pass id>`.
 It reads the transcript before input and never submits the same dispatch twice.
 An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
-An idle worker's next assign opens its conversation on the current role account.
+An idle worker's next assign starts it on the current role account.
 A closed worker with no active dispatch has nothing to move.
 `agents set-model workers MODEL EFFORT --member <worker>` changes a running worker between Claude and Codex.
 The worker keeps its staff ID, its pane and its open pass. The new session gets the saved task again.
 A worker with no open pass changes its program at its next assign.
+If the last pass of a worker is unreadable, the assign refuses with one line and starts no conversation.
 An unknown worker supplies no stopped proof. Inspect its named pane.
 Unrelated proved moves can continue.
 A completed restore or move rerun prints `unchanged` and exits 0 without a restart notice.
@@ -281,6 +286,7 @@ The closed list:
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   Put reads for different questions in separate commands.
+  Use no form of `git stash`, also not `git stash list`: the permission rules refuse it and the complete command with it.
   Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   It opens the root cause case and sends no push: the user gets nothing while work continues.
   If you have no showrunner and a refusal stops work, file the For you question.

@@ -79,6 +79,7 @@ from scripts.list_stop import admission
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
+from scripts.lib.socket_test_support import checkout_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import rebuild_row, counts_row
 from scripts.whoami import github_unlock, run_out, usage_store
@@ -823,6 +824,40 @@ class ReviewLinksServerFixture(unittest.TestCase):
             yield
         finally:
             admission.write(admission.StopRecord("test", admission.StopState.RELEASED, folder / "backup"))
+
+    def press_during_undo_write(self, hold_id: str, press: Callable[[], tuple[int, str, dict[str, object]]]
+                                ) -> tuple[int, str, dict[str, object]]:
+        """Press while the disk still writes the Undo of this hold. Return the reply to that press."""
+        holds = self.server.send_holds
+        write = holds._write  # pyright: ignore[reportPrivateUsage]
+        turn = holds._turn  # pyright: ignore[reportPrivateUsage]
+        undoing, waits, finish = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(key: str, saved: send_hold.HoldFile) -> None:
+            if saved["state"] == "undone":
+                undoing.set()
+                self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
+            write(key, saved)
+
+        @contextmanager
+        def observed(key: str) -> Generator[None]:
+            if key == hold_id and undoing.is_set():
+                waits.set()
+            with turn(key):
+                yield
+
+        with (patch.object(holds, "_write", slow), patch.object(holds, "_turn", observed),
+              ThreadPoolExecutor(2) as threads):
+            undo = threads.submit(self.held_http, "POST", f"{send_hold.HOLD_PATH}/{hold_id}/undo")
+            try:
+                self.assertTrue(undoing.wait(TEST_HANG_GUARD_SECS))
+                second = threads.submit(press)
+                second.add_done_callback(lambda _: waits.set())
+                self.assertTrue(waits.wait(TEST_HANG_GUARD_SECS))
+            finally:
+                finish.set()
+            self.assertEqual(undo.result(TEST_HANG_GUARD_SECS)[::2], (200, {"outcome": "undone"}))
+            return second.result(TEST_HANG_GUARD_SECS)
 
     def hold_states(self) -> list[str]:
         """Return the state of each saved hold file."""
@@ -2854,7 +2889,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
         _ = (config / "set_model.conf").write_text(
             "default_effort=high\n# range: 0..\nscreen_wait_seconds=0.01\n"
             + "# range: 0.01..\npane_timeout_seconds=1\n", encoding="utf-8")
-        system = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="account-", dir="/tmp")))
+        system = Path(self.enterContext(checkout_socket_directory()))
         with (config / "build_folders.conf").open("a", encoding="utf-8") as settings:
             _ = settings.write(
                 f"\nroots.system={system}\n"
@@ -2993,7 +3028,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return code, output.getvalue()
 
         with ExitStack() as switch_fixture:
-            _ = switch_fixture.enter_context(patch.object(output_sweep_request, "submit_unused_folder_sweep"))
+            _ = switch_fixture.enter_context(patch.object(output_sweep_request, "submit_merged_worktree_sweep"))
             _ = switch_fixture.enter_context(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_status", return_value=reading))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_authoritative_role_map", return_value=routes))
@@ -3496,8 +3531,8 @@ SAVE_STAGE_MARKS = {
         'const pendingSaves=new Map(),recovering=new Map();'
         + 'window.fixtureSavePage=()=>({saves:pendingSaves.size,rowMotion:view.hasActiveRowAnimations});',
     'await saved(result);': "traceFixtureSave('saved start');await saved(result);traceFixtureSave('saved end');",
-    'await finished(conflict);':
-        "traceFixtureSave('finished start');await finished(conflict);traceFixtureSave('finished end');",
+    'await finished(conflict,result);':
+        "traceFixtureSave('finished start');await finished(conflict,result);traceFixtureSave('finished end');",
     "if(outcome==='later') await afterRowAnimations(applySaved);":
         "if(outcome==='later'){traceFixtureSave('later wait');await afterRowAnimations(applySaved);"
         + "traceFixtureSave('later applied');}",

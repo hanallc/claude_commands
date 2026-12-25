@@ -620,6 +620,14 @@ class AllMachineSweepTests(unittest.TestCase):
             self.assertEqual(exit_result.exception.code, 2)
             both.assert_not_called()
 
+    def test_a_merged_branch_without_its_repository_starts_no_sweep(self) -> None:
+        with (redirect_stderr(io.StringIO()) as errors, mock.patch.object(sweep, "sweep_unused_folders") as started,
+              self.assertRaises(SystemExit) as exit_result):
+            _ = sweep.main(["--unused-folders", "--branch", "landed"])
+        self.assertEqual(exit_result.exception.code, 2)
+        self.assertIn("--branch requires --repo", errors.getvalue())
+        started.assert_not_called()
+
 
 class MacSweepProofTests(unittest.TestCase):
     def test_proof_enables_the_configured_removal_mode(self) -> None:
@@ -766,7 +774,7 @@ class SweepTests(SweepCase):
             with self.assertRaisesRegex(ValueError, "expected the configured main checkout"):
                 _ = finished_output.RepositorySweep(source.with_name("elsewhere"))
         self.assertEqual(rows, [sweep.FinishedWorktree(source, unit, finished)])
-        assess.assert_called_once_with(source, unit, "unit", snapshot,
+        assess.assert_called_once_with(source, unit, "unit", snapshot, paths=None,
                                        keep_unfinished_work=finished_worktrees.OpenWork(frozenset()))
 
     def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
@@ -780,7 +788,8 @@ class SweepTests(SweepCase):
         failure = "cannot remove worktree: Permission denied"
         with (build_folders.independent_publications(),
               mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
-              mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
+              mock.patch.object(finished_worktrees, "assess_unit_worktrees",
+                                return_value=(finished_worktrees.FinishedWorktree(path),)),
               mock.patch.object(finished_worktrees, "check_finish",
                                 return_value=finished_worktrees.CheckedFinish(staff.StaffSnapshot(()))),
               mock.patch.object(worktrees, "head_branch_change", return_value=""),

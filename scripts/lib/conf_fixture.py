@@ -854,10 +854,8 @@ TEST_CONFIG_DEFAULTS = {
         "account.claude6=#beffdb\n"
     ),
     "style_reader.conf": (
-        "cargo_style_commit=affdcd5a30ae4c105c9efeaad4d8a42d0c78a43e\n"
-        "reader=rust\n"
-        "selection=python\n"
-        "membership=python\n"
+        "cargo_style_commit=088ba3f3d7637af83542af43b8bc4dff80cef793\n"
+        "protocol=1\n"
         "minimum_version=0.1.0\n"
     ),
     "test_times.conf": (

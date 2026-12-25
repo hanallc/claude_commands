@@ -2212,7 +2212,7 @@ class WorkerGroupPendingTests(StaffTestCase):
                     result = accounts.move_workers(target, dry_run=True)
                     assert isinstance(result, accounts.GroupMoveDryRun)
                     same_family = target.startswith(family)
-                    preview = f"would close its idle pane; the next assign resumes it on {target}"
+                    preview = f"would close its idle pane; the next assign starts it on {target}"
                     self.assertEqual(result.lines, (f"{row.name} ({row.id}): {preview}",) if same_family else ())
                     if same_family:
                         self.assertIn(str(row.id), "\n".join(result.lines))
@@ -4320,8 +4320,8 @@ class NativeGroupAdmissionTests(unittest.TestCase):
             self.assertEqual((payload["group"], payload["target"]), ("units", "claude5"))
         with self.subTest(evidence="staff reads"):
             self.assertEqual([caller for kind, caller in trace.staff_reads if kind == "local"],
-                             ["move_member", "move_member", "configured_launch", "move_member", "move_member",
-                              "move_member", "move_member", "configured_launch", "move_member"])
+                             ["move_member", "move_member", "configured_launch", "move_member", "pane_move_worker",
+                              "move_member", "move_member", "move_member", "configured_launch", "move_member"])
             self.assertEqual(sum(kind == "initial" for kind, _ in trace.staff_reads), 25, trace.staff_reads)
         with self.subTest(evidence="latest requests"):
             group_request, hand_request = trace.requests

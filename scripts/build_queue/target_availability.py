@@ -101,7 +101,7 @@ def availability_rows(snapshots: Snapshots, labels: Mapping[str, unit_labels.Uni
                 rows.append({"target": name, "state": "Kept", "reason": reason,
                              "holder": identity.session if identity else "",
                              "unit": identity.unit if identity else "", "showrunner": identity.showrunner if identity else "",
-                             "since": "since " + targets.kept_since_text(kept.since, zone), "until": ""})
+                             "since": "since " + targets.since_text(kept.since, zone), "until": ""})
     return rows
 
 

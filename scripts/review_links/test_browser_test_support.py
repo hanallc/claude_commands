@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
+from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory, shared_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import browser_test_support, page_chrome
@@ -321,7 +321,7 @@ class FirefoxNavigationTests(unittest.TestCase):
 
 class BrowserCleanupTests(unittest.TestCase):
     def test_interrupt_ends_ownership_before_the_socket_folder_is_removed(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as temporary, ExitStack() as fixture:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as fixture:
             root = Path(temporary)
             config = root / "config"
             _ = write_config_fixture(config / "build_folders.conf")
@@ -401,7 +401,7 @@ class ChromeSharedMemoryTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("google-chrome"), "The test needs Chrome")
 class SharedChromeLifetimeTests(unittest.TestCase):
     def test_chrome_starts_when_the_session_bus_does_not_answer(self) -> None:
-        with (tempfile.TemporaryDirectory(dir="/tmp") as temporary,
+        with (shared_socket_directory() as temporary,
               socket.socket(socket.AF_UNIX) as bus, ExitStack() as cleanup):
             root = Path(temporary)
             address = root / "bus"
@@ -419,7 +419,7 @@ class SharedChromeLifetimeTests(unittest.TestCase):
             config = root / "config"
             _ = write_config_fixture(config / "build_folders.conf")
             cleanup.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
-            with tempfile.TemporaryDirectory(dir="/tmp", prefix="move-") as fixture:
+            with tempfile.TemporaryDirectory(prefix="move-") as fixture:
                 source = Path(fixture)
                 first_config = source / "config"
                 _ = write_config_fixture(first_config / "build_folders.conf", f"roots.system={source}\n")

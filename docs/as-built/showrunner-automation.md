@@ -1122,6 +1122,9 @@ A page request reads the saved index without a check of the stamps, and it reads
 It starts no rebuild and waits for no index lock. An open item gets the new handoffs at the refresh after the next Review build.
 If a rebuild fails, the server log gives the reason, and the next Review build tries again.
 A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
+A search of all List rows for a key (`scan_list_records` with `naming`) reads the text of each row and parses its header.
+It decodes only the rows that hold the key and the rows with damaged links. A key that the row text can escape selects every row.
+The text reads and the header parses are the 1.6 s that such a search took on December 22, 2026 (List 5980).
 The sequence is per machine, and the List's machine is the one source.
 The List for Go pushes is on natedev.
 The Mac forwards the Go push request before natedev reads the item and selects the ask.
@@ -1719,7 +1722,7 @@ After conversion, the unit row identifies the parent. A retry continues at the f
     `style_units.table` sums `FamilyCounts` across those families for each unit row.
     Findings built counts all built findings; Last 24 h counts findings first built in the last 24 hours.
     These columns and Findings left align right; text columns align left.
-    The recent count uses `built_at`, with `style_ledger.legacy_built_at_sql` for ledgers before schema 25 (`style-showrunner.md`).
+    The recent count uses `built_at`, which the Rust operation `unit_report` returns (`style-showrunner.md`).
     Findings left (`left_cell(approved, filed, split, now)`) counts filed findings with approved decisions.
     `FamilyCounts.filed` counts every filed finding in one family.
     Equal counts show `<approved>`; unequal counts show `<approved> approved of <filed> filed`.
@@ -1736,7 +1739,11 @@ After conversion, the unit row identifies the parent. A retry continues at the f
     The date is now plus `approved / r` days.
     Zero recent builds gives `no ETA: nothing built in 24 h`.
     Numbers use thousands commas; times and the date use the production zone.
-  - **Style reads and tests:** `unit_phases.main` passes each unit's staff worktree to `style_ledger.ledger_location`. A missing plan folder does not affect this lookup. A worktree that cannot be resolved supplies no ledger data for that row. It passes the explicit unit-to-database map to the renderer even when phase records are unavailable. One read-only SQLite connection serves each distinct database; missing databases or tables supply no data. No ledger lock or migration runs. The command overlaps independent reads. `display_cells.py` owns the shared step and escaping helpers used by both tables. `style_units.table` requires the keyword argument `ledger_paths` (unit id to database path); it never reads ledger paths from phase records. It also accepts `now`, `zone`, and `decision_folder` for fixed test inputs. Relative proposal paths use that folder; absolute paths stay absolute.
+    A ledger that cannot be read gives `unavailable` in Ticket and the three finding cells.
+    SQLite errors and reader errors stop the read of that ledger only. The other rows keep their data.
+    Step then shows the open step from the run records, or `unavailable`.
+    The total line is `All families: unavailable`. An anomaly line gives the cause of a failed ledger read.
+  - **Style reads and tests:** `unit_phases.main` passes each unit's staff worktree to `style_ledger.ledger_location`. A missing plan folder does not affect this lookup. A unit has no ledger path when its worktree is absent, is on another machine or cannot be resolved. Its row shows no ticket and zero counts, and the total line does not change. It passes the explicit unit-to-database map to the renderer even when phase records are unavailable. One read-only SQLite connection serves each distinct database; a missing database file gives an idle row with zero counts. No ledger lock or migration runs. The command overlaps independent reads. `display_cells.py` owns the shared step and escaping helpers used by both tables. `style_units.table` requires the keyword argument `ledger_paths` (unit id to database path); it never reads ledger paths from phase records. It also accepts `now`, `zone`, and `decision_folder` for fixed test inputs. Relative proposal paths use that folder; absolute paths stay absolute.
 
 - **Open proposals table (`proposals_table.py [--production <showrunner name>]`, `/showrunner:proposals`, user 2026-10-12).** The command prints a table of open proposals with the columns Proposed by, Proposal, Date, and State.
   It resolves the production document through staff and reads these three sources.
@@ -1751,7 +1758,7 @@ After conversion, the unit row identifies the parent. A retry continues at the f
   The configured values are 110 and 140 characters.
   With no rows, it prints `no open proposals`.
 
-- **Nightly list (`scripts/nightly_review/candidates.py`, `/showrunner:nightly`, user 2026-10-12).** Prints one Markdown table, `| Pick | Night | Area | Candidate | Gain per week | State |`, of every nightly-review candidate still open. The ledger (`nightly-review/ledger.md` under `XDG_STATE_HOME`, else `~/.local/state`) is the one record. A night's proposal and each of its Also found and Noted items is a line of its own, `- <night> <scope>[, also found|, noted]: <title> [gain/week: <gain>] [by: <staff id>] — <state>`, open while it ends `proposed` or `deferred`. `record()` writes the ` [by: <staff id>]` tag only when the caller is a unit director. Printing changes no file but the vault note below.
+- **Nightly list (`scripts/nightly_review/candidates.py`, user 2026-10-12).** Prints one Markdown table, `| Pick | Night | Area | Candidate | Gain per week | State |`, of every nightly-review candidate still open. The ledger (`nightly-review/ledger.md` under `XDG_STATE_HOME`, else `~/.local/state`) is the one record. A night's proposal and each of its Also found and Noted items is a line of its own, `- <night> <scope>[, also found|, noted]: <title> [gain/week: <gain>] [by: <staff id>] — <state>`, open while it ends `proposed` or `deferred`. `record()` writes the ` [by: <staff id>]` tag only when the caller is a unit director. Printing changes no file but the vault note below.
   The fast Console text check reads each new candidate's title, target, and gain.
   A failed draft leaves the ledger and note unchanged. A deferral also checks its reason before saving.
   Recording prints and flushes new entries before it publishes the complete ledger atomically. An interrupted print leaves them available on retry. A partial final candidate from an interrupted append is replaced on rerun; proposed, deferred, accepted, declined, done and relayed states count as recorded, including the dated outcomes written by `/next`.

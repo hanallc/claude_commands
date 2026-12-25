@@ -29,7 +29,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from scripts.lib import build_folders, git_files, main_push_lock, output_sweep_request, public_items
+from scripts.lib import build_folders, git_files, main_push_lock, output_sweep_request, public_items, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -159,14 +159,27 @@ def checked_git(checkout: Path, *arguments: str,
                       arguments[0]).strip()
 
 
+def _commits_to_merge(checkout: Path, source: str) -> output_sweep_request.MergedCommits | output_sweep_request.UnknownMerge:
+    """Read before a push which commits it adds to main."""
+    revisions = [f"{revision}^{{commit}}" for revision in ("refs/remotes/origin/main", source)]
+    try:
+        before, after = checked_git(checkout, "rev-parse", *revisions).splitlines()
+    except (LandError, OSError, ValueError) as error:
+        return output_sweep_request.UnknownMerge(removal_guard.single_line(error))
+    return output_sweep_request.MergedCommits(before, after)
+
+
 def push_to_origin(checkout: Path, refspec: str, run_push: Callable[[Path, str, str, str], str]) -> str:
-    """Submit the sweep after a successful push to main."""
+    """Submit the sweep of the merged branches after a successful push to main."""
     if refspec == "main":
         refspec = "main:refs/heads/main"
-    output = run_push(checkout, "push", "origin", refspec)
     source, separator, destination = refspec.removeprefix("+").partition(":")
-    if source and (destination if separator else source) in ("main", "refs/heads/main"):
-        output_sweep_request.submit_unused_folder_sweep(checkout)
+    if not source or (destination if separator else source) not in ("main", "refs/heads/main"):
+        return run_push(checkout, "push", "origin", refspec)
+    # The push moves origin/main, so the old tip is read first.
+    merged = _commits_to_merge(checkout, source)
+    output = run_push(checkout, "push", "origin", refspec)
+    output_sweep_request.submit_merged_worktree_sweep(checkout, merged)
     return output
 
 
@@ -444,7 +457,6 @@ def retry_hook(source: Path, sha: str, branch: str, hook_digest: str, *,
                 return HookSkipped()
             if order == CommitOrder.REQUESTED_ANCESTOR:
                 raise LandError(f"the hook completion record has a newer commit {completed}; hook retry for {sha} refused")
-
         with exact_hook_checkout(source, sha, hook_digest=hook_digest, environment=environment) as exact:
             hook = exact / HOOK_PATH
             if not hook.is_file():

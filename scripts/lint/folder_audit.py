@@ -310,12 +310,8 @@ def bound_sockets(table: str = UNIX_SOCKETS) -> frozenset[str] | None:
     return frozenset(parts[7] for line in lines if len(parts := line.split()) >= 8 and parts[7].startswith("/"))
 
 
-def live_socket(path: Path, bound: frozenset[str] | None) -> bool:
-    """Check whether a socket is live. All sockets count when the table is unavailable."""
-    return _live_socket(path, bound, folder_scan_limits())
-
-
 def _live_socket(path: Path, bound: frozenset[str] | None, limits: FolderScanLimits) -> bool:
+    """Check whether a socket is live. All sockets count when the table is unavailable."""
     for entry in _walk(path, limits):
         try:
             if stat.S_ISSOCK(entry.stat(follow_symlinks=False).st_mode):

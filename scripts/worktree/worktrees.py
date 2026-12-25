@@ -40,8 +40,8 @@ from uuid import uuid4
 
 from scripts.buildlog.repository import checkout_git_environment
 from scripts.lib import (
-    build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, file_lock,
-    finished_output, git_exclude, git_files, merged_branch, origin_branches, process_group, session_folder,
+    build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, equal_changes,
+    file_lock, finished_output, git_exclude, git_files, merged_branch, origin_branches, process_group, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
@@ -135,6 +135,7 @@ class PendingWorktreeEnd:
     record_path: Path
     revision: tuple[int, int, int]
     discard_line: str = ""
+    accept_equal_changes: bool = False
 
     def record_change(self) -> str:
         try:
@@ -996,7 +997,8 @@ def head_branch_change(path: Path, branch: str) -> str:
     return ""
 
 
-def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = False) -> WorktreeRecord | Kept:
+def adopt_head_branch(path: Path, record: WorktreeRecord, *, accept_equal_changes: bool,
+                      discard: bool = False) -> WorktreeRecord | Kept:
     """Return the proposed record for a clean checkout without writing it.
 
     An explicit discard can adopt a round branch with work outside main.
@@ -1020,7 +1022,7 @@ def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = Fal
         if log.returncode or move not in log.stdout.splitlines():
             return record
     else:
-        found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
+        found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads(), accept_equal_changes=accept_equal_changes)
         if isinstance(found, (NotOnMain, Kept)):
             return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
     return adopted
@@ -1197,9 +1199,12 @@ def tips_git(repo: Path, heads: merged_branch.AdvertisedHeads) -> git_merge_tree
     return run
 
 
-def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHeads,
+def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHeads, *, accept_equal_changes: bool,
                       ) -> tuple[git_merge_tree.GitRunner, merged_branch.CleanupTips] | NotOnMain | Kept:
-    """Read the local and origin tips of the branch and require each one on main."""
+    """Read the local and origin tips of the branch and require each one on main.
+
+    The end of a finished worktree also accepts a tip whose changes are on main in other commits.
+    """
     path, branch = Path(record.path), record.branch
     run = tips_git(Path(record.repo), heads)
     try:
@@ -1207,7 +1212,11 @@ def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHea
         try:
             merged_branch.require_on_main(run, evidence, heads=heads)
         except merged_branch.NotReached as error:
-            return NotOnMain(path, f"{branch}: {error}", isinstance(evidence.push_tip, merged_branch.PresentTip))
+            proved = {tip for tip in dict(error.tips).values()
+                      if accept_equal_changes and equal_changes.on_main(Path(record.repo), tip, error.target)}
+            if tips := [(side, tip) for side, tip in error.tips if tip not in proved]:
+                left = merged_branch.NotReached(error.label, tips, error.target)
+                return NotOnMain(path, f"{branch}: {left}", isinstance(evidence.push_tip, merged_branch.PresentTip))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         unread = OriginTimedOut if heads.timed_out else CleanupTipsUnread
         return unread(path, f"{branch}: {' '.join(str(error).splitlines())}")
@@ -1292,7 +1301,8 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
         return kept
     branch = record.branch
     ref = f"refs/heads/{branch}"
-    found = discard_cleanup_tips(record, heads) if discard else main_cleanup_tips(record, heads)
+    found = discard_cleanup_tips(record, heads) if discard else main_cleanup_tips(
+        record, heads, accept_equal_changes=pending.accept_equal_changes)
     if isinstance(found, NotOnMain):
         return Kept(path, found.reason)
     if isinstance(found, Kept):

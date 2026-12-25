@@ -92,8 +92,8 @@ class ApprovalPlaceTests(unittest.TestCase):
                              ApprovalPlace(home / removal_approval.SANDBOX_APPROVALS, os.getuid(), home))
 
 
-def row(path: str, reason: str, size: int) -> str:
-    return removal_guard.ListedEntry(removal_guard.Tool.BUILD, Path(path), Path(path).parent, size,
+def row(path: str, reason: str, size: int, tool: removal_guard.Tool = removal_guard.Tool.BUILD) -> str:
+    return removal_guard.ListedEntry(tool, Path(path), Path(path).parent, size,
                                      removal_guard.UnknownMaker.NO_EVIDENCE, reason, "", 1).line()
 
 
@@ -126,9 +126,9 @@ class FirstRunTests(unittest.TestCase):
         code, out = self.first_run("old-unit")
         self.assertEqual(code, 0)
         self.assertIn("/build/a/target/debug/deps/x-1\t1.00 GiB\t", out)
-        self.assertIn("/build/a/target/debug/deps/y-2\tnot measured\t", out)
+        self.assertIn("/build/a/target/debug/deps/y-2\t0.00 GiB\t", out)
         self.assertNotIn("/session/s1", out)
-        self.assertIn("total: 2 rows, 1.00 GiB measured", out)
+        self.assertIn("total: 2 rows, 1.00 GiB\n", out)
         digest = hashlib.sha256("".join(f"{line}\n" for line in old).encode()).hexdigest()
         self.assertIn(f"first_run_sha256: {digest}", out)
         retired = row("/build/proof/gone/work", finished_output.RETIRED_BUILD_REASON, 1)
@@ -138,6 +138,34 @@ class FirstRunTests(unittest.TestCase):
                 code, out = self.first_run(kind.value)
                 self.assertEqual(code, 0, out)
                 self.assertIn("/build/proof/gone/work\t", out)
+
+    def test_the_list_line_tells_a_measured_size_from_a_row_that_was_not_measured(self) -> None:
+        """A size of 0 is a measured size for an empty scratch folder. For a copy, it means that nothing measured the row."""
+        scratch, retired = tmp_sweep.ENDED_SCRATCH_REASON, finished_output.RETIRED_BUILD_REASON
+        copy, stage = "saved numbered copy removal", sweep.BERTH_STAGE_REASON
+        berth = finished_output.FINISHED_BERTH_REASON
+        cases: tuple[tuple[RemovalKind, tuple[tuple[str, int], ...], str], ...] = (
+            (RemovalKind.SCRATCH, ((scratch, 0), (scratch, 0)), "2 rows, 0.00 GiB"),
+            (RemovalKind.SCRATCH, ((scratch, 0), (scratch, 2**30)), "2 rows, 1.00 GiB"),
+            (RemovalKind.RETIRED_UNIT_BUILD, ((retired, 0), (retired, 0)), "2 rows, size not measured"),
+            (RemovalKind.RETIRED_UNIT_BUILD, ((retired, 2**30), (retired, 0), (retired, 2**31)),
+             "3 rows, 3.00 GiB, 1 rows not measured"),
+            (RemovalKind.RETIRED_UNIT_BUILD, ((retired, 2**30), (retired, 2**31)), "2 rows, 3.00 GiB"),
+            (RemovalKind.IDLE_COPY, ((copy, 0), ("expired build folder", 0)), "2 rows, size not measured"),
+            (RemovalKind.CARGO_BERTH_OUTPUT, ((berth, 2**30), (stage, 0)), "2 rows, 1.00 GiB, 1 rows not measured"),
+        )
+        for kind, sizes, total in cases:
+            with self.subTest(kind=kind, sizes=sizes), mock.patch.object(sys, "platform", "linux"):
+                tool = removal_guard.Tool.TEMPORARY if kind is RemovalKind.SCRATCH else removal_guard.Tool.BUILD
+                lines = [row(f"/build/p/u/{index}", reason, size, tool) for index, (reason, size) in enumerate(sizes)]
+                write_full_report(self.lists / f"{tool.value}-1a.jsonl", lines)
+                code, out = self.first_run(kind.value)
+                self.assertEqual(code, 0, out)
+                mark = hashlib.sha256("".join(f"{line}\n" for line in lines).encode()).hexdigest()[:12]
+                self.assertIn(f"\ntotal: {total}\n", out)
+                self.assertEqual(out.splitlines()[-1], f"{kind.words}: {total} ({kind.value} {mark})")
+                self.assertEqual(out.count("\tnot measured\t"),
+                                 0 if kind is RemovalKind.SCRATCH else sum(size == 0 for _, size in sizes))
 
     def test_the_newest_full_list_is_read(self) -> None:
         older, newer = self.lists / "sweep-1.jsonl", self.lists / "sweep-2.jsonl"
@@ -188,7 +216,9 @@ class FirstRunTests(unittest.TestCase):
                              (finished_output.IDLE_WORKTREE_OUTPUT_REASON, RemovalKind.IDLE_WORKTREE_OUTPUT),
                              (finished_output.FINISHED_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
                              (finished_output.IDLE_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
-                             (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT)):
+                             (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (sweep.FINISHED_WORKTREE_REASON, RemovalKind.FINISHED_WORKTREE),
+                             (sweep.FINISHED_WORKTREE_EQUAL_REASON, RemovalKind.FINISHED_WORKTREE_EQUAL)):
             with self.subTest(reason=reason), mock.patch.object(sys, "platform", "linux"):
                 self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(row("/build/a/target", reason, 1))), kind)
         # nate approved build-output for its reasons only.
@@ -237,7 +267,7 @@ class ApproveTests(unittest.TestCase):
     def test_yes_and_words_write_a_record_that_names_the_first_run_digest(self) -> None:
         code, out = self.approve("old-unit", "yes", "Start removal of old build parts.")
         self.assertEqual(code, 0, out)
-        self.assertIn("total: 1 rows, 1.00 GiB measured", out)
+        self.assertIn("total: 1 rows, 1.00 GiB\n", out)
         record = cast(dict[str, object], json.loads((self.place.folder / "old-unit.json").read_text()))
         digest = hashlib.sha256(f"{self.old_unit_row}\n".encode()).hexdigest()
         self.assertEqual(record, record | {"kind": "old-unit", "words": "Start removal of old build parts.",

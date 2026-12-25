@@ -226,19 +226,57 @@ def add(name: str, *, job: str = "") -> int:
         return 0
 
 
+def _creation_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
+    if "staff" in saved:
+        return saved["staff"] == row.id
+    # The start saves the conversation before add-producer saves the staff ID.
+    return saved.get("opening_confirmed") in (row.id, row.current_session)
+
+
+def _cast_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
+    return (saved.get("staff") == row.id
+            or (saved.get("stage") == "started" and saved.get("identity") in (row.id, row.current_session)))
+
+
+def _clone_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
+    return saved.get("native") in (row.id, row.current_session)
+
+
+def _owns_no_rename(_row: staff.StaffRow, _saved: Mapping[str, object]) -> bool:
+    """The producer's own rename records go before its staff row, so a readable one has another owner."""
+    return False
+
+
+def _name_is_free(name: str, record: staff.StaffSnapshot) -> bool:
+    """Tell if no staff row and no open creation has the name."""
+    held = {held.casefold() for row in record.all_rows for held in row.current_and_former_names}
+    return (name.casefold() not in held
+            and staff.producer_creation_registry("read", name) is staff.ProducerCreationRegistryStatus.ABSENT)
+
+
 def _forget_producer_creation(row: staff.StaffRow) -> None:
-    for name in dict.fromkeys((row.name, _document_folder(row).name)):
-        path = producer_creation.record_path(name)
+    """Remove the producer's own start records, so another producer can use its names."""
+    for name in dict.fromkeys((*row.current_and_former_names, _document_folder(row).name)):
         with staff.slot_operation("producer-first-" + name, name):
-            if producer_creation.read_record(path).get("staff") == row.id:
-                path.unlink(missing_ok=True)
-            journal = producer_creation.cast_path(name)
-            if not journal.exists():
-                continue
-            saved = producer_creation.read_record(journal)
-            if (saved.get("staff") == row.id
-                    or (saved.get("stage") == "started" and saved.get("identity") == row.current_session)):
-                journal.unlink(missing_ok=True)
+            for path, is_own in ((producer_creation.record_path(name), _creation_is_of),
+                                 (producer_creation.cast_path(name), _cast_is_of),
+                                 (producer_creation.clone_path(name), _clone_is_of),
+                                 (_path("rename", name), _owns_no_rename)):
+                if not path.exists():
+                    continue
+                try:
+                    remove = is_own(row, producer_creation.read_record(path))
+                except ValueError as error:
+                    # A damaged record names no owner. No start can use it.
+                    record = staff.authority_snapshot()
+                    if record.completeness is not staff.StaffCompleteness.COMPLETE:
+                        raise ValueError(f"{path}: incomplete staff record. Run agents retire {row.id} again.") from error
+                    remove = _name_is_free(name, record)
+                    result = ("removed a damaged record: " + " ".join(str(error).splitlines()) if remove
+                              else "kept a damaged record: the name is in use")
+                    print(f"anomaly: {path}: {result}", file=sys.stderr)
+                if remove:
+                    path.unlink(missing_ok=True)
 
 
 def _list_keeper_id(record: staff.StaffSnapshot, action: str) -> staff.StaffId:
@@ -507,6 +545,51 @@ def _require_no_old_path(folder: Path, destination: Path, command: str) -> None:
                                     f"Run {command} again.")))
 
 
+def _complete_stopped_renames(row: staff.StaffRow) -> None:
+    """Complete the vault lines of each stopped rename of the producer, and remove its record.
+
+    The staff row holds the old name until its removal, so no other producer can own the old folder now.
+    """
+    # A rename command can give an ID as the old name, so the content names the owner, not the file name.
+    for path in sorted(pane_record.record_directory().glob(".producer-rename-*")):
+        try:
+            saved = producer_creation.read_record(path)
+        except (OSError, ValueError):
+            continue
+        if saved.get("staff") != row.id:
+            continue
+        try:
+            _complete_vault_lines(row, path, saved)
+            path.unlink(missing_ok=True)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{error}. Run agents retire {row.id} again.") from error
+
+
+def _complete_vault_lines(row: staff.StaffRow, path: Path, saved: Mapping[str, object]) -> None:
+    """Change the old folder path to the present folder. The folder of the staff row follows a later rename."""
+    if not isinstance(old := saved.get("folder"), str):
+        print(f"anomaly: {path}: the vault lines are not checked: the saved rename lacks folder", file=sys.stderr)
+        return
+    if not isinstance(new := saved.get("destination"), str) or new == old:
+        return
+    folder, destination, present = Path(old), Path(new), _document_folder(row)
+    old_stays = present == folder and os.path.lexists(folder)
+    if old_stays and not os.path.lexists(destination):
+        return
+    if not old_stays and os.path.lexists(present):
+        destination = present
+    # Both folders can exist: the session made the old one again, or another producer has the new one.
+    moved = not old_stays and os.path.lexists(destination)
+    if moved and (lines := rewrite_old_paths(folder, destination)):
+        print(f"{destination.name}: {lines} vault lines have the new folder path")
+    if remaining := _old_path_files(folder, destination):
+        text = f"These vault files still have {_full_path_text(folder)}: {', '.join(map(str, remaining))}"
+        if moved:
+            raise ValueError(text)
+        print(f"anomaly: {row.name}: the document folder is not certain. The stopped rename was from {folder} "
+              + f"to {destination}. {text}", file=sys.stderr)
+
+
 def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:
     """Send the old-name and old-folder file lists to the renamed session, then tell each live session the new name."""
     notice = _text(saved, "notice")
@@ -599,7 +682,7 @@ def _remove_test_documents(row: staff.StaffRow) -> None:
     except session_move.MoveRefused as error:
         print(f"Keeping {folder}. {error}")
     except (OSError, ValueError, staff.StaffRefused) as error:
-        raise ValueError(f"{folder}: {error}. Run agents retire {row.name} again.") from error
+        raise ValueError(f"{folder}: {error}. Run agents retire {row.id} again.") from error
 
 
 def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path,
@@ -714,6 +797,7 @@ def requires_handoff(row: staff.StaffRow) -> bool:
 
 
 def _record_and_remove_producer(row: staff.StaffRow) -> None:
+    _complete_stopped_renames(row)
     path = _path("retire", row.id)
     _write(path, {**_read(path), "completed_row": row.to_json()})
     completion = _retirement_completion_path(row)

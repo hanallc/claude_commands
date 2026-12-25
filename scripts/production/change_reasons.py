@@ -26,8 +26,8 @@ _STARTED = frozenset({list_records.ItemState.WORKING, list_records.ItemState.ANS
 def kind(item: list_records.ListItem) -> str:
     """The item's type, or the type of its report when the item has none."""
     found = item.item_type
-    if isinstance(item.report, list_records.ListReport) and found is list_records.NoItemType.ABSENT:
-        found = list_records.TYPE_BY_REPORT[item.report.kind]
+    if found is list_records.NoItemType.ABSENT and isinstance(report := list_records.ask_report(item), list_records.ListReport):
+        found = list_records.TYPE_BY_REPORT[report.kind]
     return str(found.value)
 
 
