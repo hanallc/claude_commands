@@ -1307,8 +1307,6 @@ PY
         self.assertEqual(collected.stdout.splitlines()[-1], f"--ci-green {tip}")
         self.assertEqual(json.loads((self.state / "ci_points.json").read_text()),
                          {"count": 5, "tip": tip})
-        self.assertTrue(any(call[:2] == ["run", "watch"] for call in self.calls("gh")),
-                        self.calls("gh"))
         recorded = self.run_ci("due", "--state-dir", str(self.state))
         self.assert_step(recorded, "due", True)
         self.assertIn("0 of 5 code merges", recorded.stdout)
@@ -1346,6 +1344,8 @@ PY
             _ = self.merge(number)
         tip = self.merge(5)
         self.ci_result(tip)
+        _ = (self.stub_state / "ci-result.json").rename(self.stub_state / "after-watch.json")
+        self.ci_result(tip, status="in_progress", conclusion="", test_suite="")
         _ = self.start_point()
         hook = self.stub_state / "merge-during-watch.py"
         self.write(hook, textwrap.dedent('''\
@@ -1366,6 +1366,8 @@ PY
             git("switch", "production")
             git("merge", "--no-ff", "-m", f"Merge alpha phase 6 ({unit_tip[:7]}) into production", "unit-6")
             git("push", "origin", "production")
+            state = Path(os.environ["CI_POINTS_TEST_STATE"])
+            _ = (state / "after-watch.json").replace(state / "ci-result.json")
             '''))
         self.env["CI_POINTS_TEST_WATCH_HOOK"] = str(hook)
         collected = self.collect_point()
@@ -1456,7 +1458,7 @@ PY
 
     def collect_beside(self, recorded: tuple[CiJobResult, ...], other: tuple[CiJobResult, ...] = GREEN_JOBS, *,
                        status: str = "completed", conclusion: str = "failure", cargo_liner: bool = False,
-                       other_status: str = "completed", other_conclusion: str = "success", workflow: int = 7,
+                       other_status: str = "completed", other_conclusion: str = "success",
                        later: tuple[tuple[CiJobResult, ...], ...] = (),
                        **other_fields: object) -> subprocess.CompletedProcess[str]:
         """Collect recorded run 123, in attempt 2, while run 456 and the later runs of the same commit exist."""
@@ -1469,7 +1471,7 @@ PY
         run: dict[str, object] = {"headSha": tip, "event": "push", "workflowDatabaseId": 7}
         green: dict[str, object] = {**run, "status": "completed", "conclusion": "success"}
         self.write(self.stub_state / "ci-result.json", json.dumps({
-            **run, "databaseId": 123, "attempt": 2, "workflowDatabaseId": workflow, "status": status,
+            **run, "databaseId": 123, "attempt": 2, "status": status,
             "conclusion": conclusion if status == "completed" else "", "jobs": recorded}))
         self.write(self.stub_state / "other-runs.json", json.dumps([{
             **run, "databaseId": 456, "status": other_status, "conclusion": other_conclusion, "jobs": other,
@@ -1520,67 +1522,57 @@ PY
     def test_collect_accepts_another_run_after_a_cancelled_job(self) -> None:
         self.assert_accepted(self.collect_beside(CANCELLED_JOBS), "(macOS cancelled)")
         self.assertEqual(json.loads((self.state / "ci_points.json").read_text()),
-                         {"count": 0, "tip": self.git("rev-parse", "production")})
+                         {"count": 0, "tip": self.git("rev-parse", "production"),
+                          "accepted_run": "456", "recorded_run": "123"})
         self.assertEqual(self.gh_steps(), ["view", "list", "view"])
 
-    def test_collect_accepts_another_run_while_the_recorded_run_is_open(self) -> None:
+    def test_collect_waits_for_an_open_run_and_then_accepts_another_run(self) -> None:
+        self.end_during_watch(*CANCELLED_JOBS)
         recorded = replace_job(GREEN_JOBS, ci_job("macOS", ""))
-        self.assert_accepted(self.collect_beside(recorded, status="queued"), "(macOS unfinished)")
-        self.assertNotIn("watch", self.gh_steps())
+        self.assert_accepted(self.collect_beside(recorded, status="in_progress"), "(macOS cancelled)")
+        self.assertEqual(self.gh_steps(), ["view", "watch", "view", "list", "view"])
+
+    def test_collect_refuses_a_run_that_is_open_after_the_wait(self) -> None:
+        self.assert_refused_without_a_search(self.collect_beside(CANCELLED_JOBS, status="in_progress"),
+                                             "is unfinished", "only a completed run with a cancelled job")
+        self.assertEqual(self.gh_steps(), ["view", "watch", "view"])
+
+    def test_collect_refuses_a_completed_run_with_no_cancelled_job(self) -> None:
+        self.assert_refused_without_a_search(self.collect_beside(GREEN_JOBS),
+                                             "only a completed run with a cancelled job")
+        self.assertEqual(self.gh_steps(), ["view"])
 
     def test_collect_accepts_another_run_for_cargo_liner(self) -> None:
         result = self.collect_beside(CARGO_CANCELLED_JOBS, CARGO_GREEN_JOBS, cargo_liner=True)
         self.assert_accepted(result, "(macOS cargo-tile cancelled)")
         self.assertEqual(json.loads((self.state / "cargo-liner/ci_points.json").read_text()),
-                         {"count": 0, "tip": self.git("rev-parse", "production"), "policy": "cargo-liner"})
-
-    def test_collect_without_detect_changes_waits_for_the_recorded_run(self) -> None:
-        self.end_during_watch(*without_job(CANCELLED_JOBS, "Detect Changes"))
-        jobs = without_job(GREEN_JOBS, "Detect Changes")
-        result = self.collect_beside(replace_job(jobs, ci_job("macOS", "")), jobs, status="in_progress")
-        self.assert_accepted(result, "(macOS cancelled)")
-        self.assertEqual(self.gh_steps(), ["view", "watch", "view", "list", "view"])
-
-    def test_collect_waits_when_detect_changes_is_open(self) -> None:
-        self.end_during_watch(*CANCELLED_JOBS)
-        recorded = replace_job(GREEN_JOBS, ci_job("Detect Changes", ""), ci_job("macOS", ""))
-        self.assert_accepted(self.collect_beside(recorded, status="in_progress"), "(macOS cancelled)")
-        self.assertEqual(self.gh_steps(), ["view", "watch", "view", "list", "view"])
-
-    def test_collect_accepts_another_run_when_an_earlier_failure_is_green_now(self) -> None:
-        self.earlier_attempt(ci_job("Test Suite", "failure", test_step="failure"))
-        self.assert_accepted(self.collect_beside(CANCELLED_JOBS), "(macOS cancelled)")
+                         {"count": 0, "tip": self.git("rev-parse", "production"), "policy": "cargo-liner",
+                          "accepted_run": "456", "recorded_run": "123"})
 
     def test_collect_accepts_the_second_run_when_the_first_is_refused(self) -> None:
         result = self.collect_beside(CANCELLED_JOBS, CANCELLED_JOBS, later=(GREEN_JOBS,))
         self.assert_accepted(result, run_id=457)
 
-    def test_collect_makes_no_search_when_the_recorded_run_is_green(self) -> None:
+    def test_collect_accepts_a_completed_green_run_without_a_wait_or_a_search(self) -> None:
         result = self.collect_beside(GREEN_JOBS, conclusion="success")
         self.assert_step(result, "ci collect", True)
         tip = self.git("rev-parse", "production")
         self.assertEqual(result.stdout.splitlines(), [
             f"ci collect: ok — run 123 green on {tip}; 0 code merges recorded", f"--ci-green {tip}"])
-        self.assertEqual(self.gh_steps(), ["view", "watch", "view"])
+        self.assertEqual(self.gh_steps(), ["view"])
 
     def test_collect_refuses_a_failed_job_of_the_recorded_run_without_a_search(self) -> None:
         recorded = replace_job(CANCELLED_JOBS, ci_job("Test Suite", "failure"))
         self.assert_refused_without_a_search(self.collect_beside(recorded), "Test Suite (attempt 2: failure)")
 
-    def test_collect_refuses_a_timed_out_job_of_the_recorded_run_without_a_search(self) -> None:
-        recorded = replace_job(GREEN_JOBS, ci_job("macOS", "timed_out"))
-        self.assert_refused_without_a_search(self.collect_beside(recorded), "macOS (attempt 2: timed_out)")
+    def test_collect_refuses_a_failure_in_an_earlier_attempt(self) -> None:
+        self.earlier_attempt(ci_job("Test Suite", "failure"))
+        self.assert_refused_without_a_search(self.collect_beside(CANCELLED_JOBS), "Test Suite (attempt 1: failure)")
 
-    def test_collect_refuses_a_failure_in_an_earlier_attempt_of_an_open_job(self) -> None:
-        self.earlier_attempt(ci_job("macOS", "failure"))
-        recorded = replace_job(GREEN_JOBS, ci_job("macOS", ""))
-        self.assert_refused_without_a_search(self.collect_beside(recorded, status="queued"),
-                                             "macOS (attempt 1: failure)")
-
-    def test_collect_refuses_a_failed_step_in_an_open_job(self) -> None:
-        recorded = replace_job(GREEN_JOBS, ci_job("macOS", "", test_step="failure"))
-        self.assert_refused_without_a_search(self.collect_beside(recorded, status="in_progress"),
-                                             "macOS (attempt 2: step Run tests failure)")
+    def test_collect_refuses_a_completed_job_with_no_conclusion(self) -> None:
+        no_conclusion: CiJobResult = {**ci_job("Test Suite", ""), "status": "completed"}
+        self.assert_refused_without_a_search(self.collect_beside(replace_job(CANCELLED_JOBS, no_conclusion)),
+                                             "Test Suite (attempt 2: no conclusion)")
 
     def test_collect_refuses_a_failed_step_in_a_cancelled_job(self) -> None:
         recorded = replace_job(GREEN_JOBS, ci_job("macOS", "cancelled", CANCELLED_AT, test_step="timed_out"))
@@ -1595,26 +1587,6 @@ PY
     def test_collect_refuses_when_the_attempts_do_not_list_the_jobs(self) -> None:
         _ = (self.stub_state / "no-attempts").touch()
         self.assert_refused_without_a_search(self.collect_beside(CANCELLED_JOBS), "the attempts of run 123 do not list")
-
-    def test_collect_refuses_a_recorded_run_with_no_jobs(self) -> None:
-        self.assert_refused_without_a_search(self.collect_beside(()), "run 123 has no job results")
-
-    def test_collect_refuses_a_recorded_run_with_no_workflow_id(self) -> None:
-        self.assert_refused_without_a_search(self.collect_beside(CANCELLED_JOBS, workflow=0),
-                                             "run 123 names no workflow")
-
-    def test_collect_refuses_a_cargo_liner_run_with_no_detect_changes(self) -> None:
-        result = self.collect_beside(without_job(CARGO_CANCELLED_JOBS, "Detect Changes"), CARGO_GREEN_JOBS,
-                                     cargo_liner=True)
-        self.assert_refused_without_a_search(result, "Detect Changes of run 123 is not green")
-
-    def test_collect_refuses_when_detect_changes_is_not_green(self) -> None:
-        recorded = replace_job(CANCELLED_JOBS, ci_job("Detect Changes", "cancelled"))
-        self.assert_refused(self.collect_beside(recorded), "Detect Changes of run 123 is not green")
-
-    def test_collect_refuses_when_only_the_other_run_has_detect_changes(self) -> None:
-        recorded = without_job(CANCELLED_JOBS, "Detect Changes")
-        self.assert_refused(self.collect_beside(recorded), "run 456: run 123 has no Detect Changes job")
 
     def test_collect_refuses_a_double_job_name_in_the_recorded_run(self) -> None:
         self.assert_refused(self.collect_beside((*CANCELLED_JOBS, ci_job("Docs"))),
@@ -1631,10 +1603,6 @@ PY
     def test_collect_refuses_a_job_that_the_other_run_does_not_list(self) -> None:
         self.assert_refused(self.collect_beside(CANCELLED_JOBS, without_job(GREEN_JOBS, "macOS")),
                             "run 456: no success for macOS (missing)")
-
-    def test_collect_refuses_a_skip_after_a_cancelled_needed_job(self) -> None:
-        recorded = replace_job(CANCELLED_JOBS, ci_job("Docs", "skipped", "2026-12-24T16:43:30Z"))
-        self.assert_refused(self.collect_beside(recorded), "run 456: no success for Docs (skipped)")
 
     def test_collect_refuses_a_skip_in_the_second_of_a_cancelled_job(self) -> None:
         recorded = replace_job(CANCELLED_JOBS, ci_job("Docs", "skipped", CANCELLED_AT))
@@ -1661,6 +1629,10 @@ PY
         _ = (self.stub_state / "fail-view-456").touch()
         self.assert_refused(self.collect_beside(CANCELLED_JOBS), "rerun macOS on",
                             "run 456: cannot read the run: ", "Could not read the run")
+
+    def test_collect_refuses_an_invalid_job_result_in_the_other_run(self) -> None:
+        self.assert_refused(self.collect_beside(CANCELLED_JOBS, jobs=[*GREEN_JOBS, "invalid"]),
+                            "run 456: CI: invalid job result on")
 
     def test_collect_refuses_another_run_on_a_different_commit(self) -> None:
         self.assert_refused(self.collect_beside(CANCELLED_JOBS, headSha="f" * 40), f"run 456: ran on {'f' * 40}")

@@ -1482,21 +1482,19 @@ The 2026-11-24 change removed the review watch and its push.
   - A failed run still runs the `--cancel-prior` step before `ci start` exits with the failure.
   - An `ssh.github.com` (SSH over 443) remote uses `github.com` for GitHub API calls and run links.
 - `ci collect`: takes the tip and its code-merge count, then reads the recorded run with `gh run view`.
-  - Wait: it does not wait when the recorded run is completed and not green, or when a different run replaces it. Otherwise it waits with `gh run watch --exit-status` and reads the run again.
+  - Wait: when the recorded run is open, it waits with `gh run watch --exit-status` and reads the run again. It does not wait for a completed run. It decides one time, after the last read.
   - Commit: `headSha` must equal the validated tip and the current tip. A missing or empty `headSha` is never a pass.
   - Green run: the run is `completed` and concluded `success`. Job `Test Suite` succeeded, and every other job succeeded or was skipped.
   - Green cargo-liner run: each required job succeeded, and each conditional job succeeded or was skipped. A job with an unknown name must succeed. No job name can be missing or double.
-  - Other run: when the recorded run is not green, it looks for another push run. That run has the same repository, workflow and commit. All of these conditions apply:
-    1. No job of the recorded run failed. A job failed when it ended other than `success`, `skipped` or `cancelled`, or when one of its steps failed or timed out.
-    2. Condition 1 applies to every attempt, because `gh run view` shows only the newest attempt. A job that is `success` in the newest attempt is not a failed job. Rerun a flaky test.
-    3. A failed job refuses before the search for other runs. The output names the job, the attempt and the end. A GitHub error in the read of the attempts is also a refusal.
-    4. `Detect Changes` of the recorded run is green. For cargo-liner, a missing `Detect Changes` is a refusal. It is also a refusal when only the other run has that job.
-    5. A repository without `Detect Changes` waits for the end of the recorded run.
-    6. The other run is a green run by the rules above.
-    7. Each job of the two runs has `success` in the other run, unless the recorded run skipped that job.
-    8. A skip counts only when it ended before the first cancelled job ended. GitHub also skips a job when a job that it needs is cancelled. In a run that concluded `cancelled`, no skip counts.
-    9. No job name is double in one of the two runs.
-  - Pass: it records `{count, tip}` in `ci_points.json`, and for cargo-liner also `policy`. It names the run that it accepted and why. The last line is `--ci-green <tip>`, which `promote-main` and `wrap` take as is.
+  - Other run: when the recorded run is not green, another push run can replace it. That run has the same repository, workflow and commit. All of these conditions apply:
+    1. The recorded run is completed, and at least one of its jobs was cancelled.
+    2. No job failed in any attempt of the recorded run. A job failed when it ended other than `success`, `skipped` or `cancelled`, or has no conclusion. It also failed when one of its steps failed or timed out.
+    3. The other run is a green run by the rules above.
+    4. Each job of the two runs has `success` in the other run, unless the recorded run skipped that job.
+    5. A skip counts only when it ended before the first cancelled job ended. GitHub also skips a job when a job that it needs is cancelled. In a run that concluded `cancelled`, no skip counts.
+    6. No job name is double in one of the two runs.
+  - Search: conditions 1 and 2 apply before the search for other runs. A GitHub error in the read of the attempts is a refusal. An attempt list without a job of the recorded run is also a refusal.
+  - Pass: it records `{count, tip}` in `ci_points.json`, and for cargo-liner also `policy`. For another run it also records `accepted_run` and `recorded_run`. The output names the run that it accepted and why. The last line is `--ci-green <tip>`, which `promote-main` and `wrap` take as is.
   - Refusal: it prints `ci collect: failed — rerun <check> on <tip>: …` with no flag. The line gives the reason for each other run that it read.
 - `notice clear <gate>` requires the code merge.
   It drafts `send <waiting unit>: <gate> clear — <unit> phase <N> is on <merge branch> as <merge hash>. Merge <merge branch> and continue.`
