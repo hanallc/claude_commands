@@ -4176,6 +4176,13 @@ The existing report refresh publishes the timeline in `report.json`.
 It uses three systemctl calls for timer inventory, timer and service properties, and active path units.
 The feed streams invocation boundaries from the journal and keeps seven days of results.
 It reads seven days of journal records for each new service. It reads retained services from the previous refresh time.
+The read for retained services opens only the user's journal files that can hold a newer entry.
+`scripts/lib/journal_files.py` finds these files. The steve token read uses the same rules for the files of all owners. The rules are:
+
+- An open file always counts, because journald can move the file times after it writes an entry.
+- An archived file or a `*.journal~` file counts when its inode change time is not older than the read start, less 60 seconds. A rotation renames the file after its last entry, and the rename sets this time.
+- journalctl finds the files itself when no file is found, a named file fails, or a rotation occurs during the read.
+
 `report_refresh_seconds` sets the refresh interval and the timeout for each systemctl and journalctl call.
 Its default is 300 seconds. A timed-out refresh shows an error in the card.
 If the next refresh is due, it starts when the feed receives the previous result.
