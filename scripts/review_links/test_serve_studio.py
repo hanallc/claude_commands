@@ -1,7 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
 from scripts.build_queue import kill_action, memory_files
-from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, unapplied_saves
+from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, sequence_view, unapplied_saves
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_settings, plan_approval, plan_press, list_exchange, change_review, change_routing, investigation, new_records, record_store,
@@ -267,10 +267,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         folder = self.root / "list"
         target = sequence_unlinks.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
         held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time() + 30)
-        sequence = list_page.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc))
+        sequence = sequence_view.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc), {}, {})
 
         def render(_root: Path, *, held_unlinks: sequence_unlinks.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
-            shown = replace(sequence, held_unlinks=held_unlinks.get(folder, ()))
+            holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until)
+                          for unlink in held_unlinks.get(folder, ()))
+            shown = replace(sequence, held_unlinks=holds)
             return shown.version.encode()
 
         def build(query: str) -> bytes:
@@ -1658,12 +1660,15 @@ window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([me
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
 const listRequestSeconds=()=>1, startListSave=()=>{saving++;}, refreshAfterListSave=()=>{};
 let saving=0;
+const readAnswer=()=>({repeat(){},undo(){},end(){}});
 """ + list_page.TAG_SCRIPT + """
 const key='keeper/L1', replies={red:Promise.withResolvers(),blue:Promise.withResolvers(),read:Promise.withResolvers()};
 const reading=Promise.withResolvers();
 tagRequests.set(key,{request:'request',token:'token'});
+let signings=0;
 window.fetch=(url,options)=>{
  if(options.method==='POST') return replies[options.body.get('words')].promise;
+ if(String(url).includes('?tag-fields=')){signings++;return Promise.resolve(Response.json({request:'request',token:'token'}));}
  reading.resolve();
  return replies.read.promise;
 };
@@ -1688,11 +1693,11 @@ window.fetch=(url,options)=>{
  await quick;
  replies.red.resolve(Response.json({tags:['blue','red']}));
  await slow;
- await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size])});
+ await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size,signings])});
 })().catch(error=>submit('/results',{method:'POST',body:JSON.stringify([String(error)])}));
 </script>"""
         self.assertEqual(firefox_probe_results(probe.encode()),
-                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0]])
+                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0, 2]])
 
     def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
         for legacy in (False, True):

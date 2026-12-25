@@ -776,6 +776,7 @@ class NewProposal:
     title: str
     words: str
     details: new_records.ProposalDetails
+    item_type: list_records.ItemType
     route: new_records.ListFilingRoute | None = None
     submission: new_item_dialog.ReviewSubmission | None = None
     before_write: Callable[[str, Path], None] = lambda _id, _path: None
@@ -815,7 +816,8 @@ def _publish_list_draft(path: Path, draft_file: Path, selected_text: str, today:
         fields = proposal_details(draft.text)
         fields["requested_path"] = str(path)
         fields["draft_digest"] = digest
-        return NewProposal(draft.owner, " ".join(path.stem.split()), body, fields).file().value(NUMBER_FIELD)
+        return NewProposal(draft.owner, " ".join(path.stem.split()), body, fields,
+                           list_records.ItemType.PROPOSAL).file().value(NUMBER_FIELD)
 
 
 def _file_list_report(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId) -> None:
@@ -931,7 +933,8 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                     return saved
             facts: new_records.ProposalDetails = {"fields": {"proposed_by": [recipient]}, "waiting_why": why,
                                                    "review_submission": new_item_dialog.stored_submission(details)}
-            return NewProposal(recipient, title, words, facts, route, details, before_write).file()
+            return NewProposal(recipient, title, words, facts, list_records.ItemType.PROPOSAL,
+                               route, details, before_write).file()
     with _folder_lock(folder), proposal_numbers() as numbers:
         folders = _proposal_folders(folder, recipient, strict=True, require_existing_document=True)
         names = {path.name for path in record_store.stored_paths(folders, strict=True)}
@@ -1773,7 +1776,7 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             words = draft[len(header.opening) + sum(map(len, header.lines)) + len(header.closing):]
             approved = header.decoded_fields().get("stage") == [IN_PROGRESS_STAGE]
             saved = NewProposal(decision_owner, " ".join(path.stem.split()), words, proposal_details(draft),
-                                result_file=result_file, approved=approved).file()
+                                list_records.ItemType.ENHANCEMENT, result_file=result_file, approved=approved).file()
             filed_at(saved.path)
             return True
         names = {record.name for record in records}

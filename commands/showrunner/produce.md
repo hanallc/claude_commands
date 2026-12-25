@@ -309,10 +309,9 @@ When you have no text for nate, end the turn with `—` alone.
     For these add-ons, give each number `current`, `next` or `drop`: build it in
     this run, save it for later, or drop it. An add-on that fixes a wrong
     result is `current`.
-  - Do not settle an add-on of a moved owner. Nate answers its found-work question.
+  - Do not settle an add-on of a moved owner. Its owner follows “Found work” in `docs/direct_plan_format.md`.
     An owner has moved when `~/.local/state/unit-queue/<staff id>.list.json` exists. It then takes its work from the List.
-    Ask your own found-work question under “Found work” in `docs/direct_plan_format.md`.
-    Do not create the item or give the work before nate answers.
+    Use the same section for work that you find. Give no such work to a unit before nate approves it.
     When an old add-on of a moved owner gets a late answer, send the answer to its director.
     The director records it under the same section.
   - Style tools file one decision per rule and crate under one rule text.
@@ -675,7 +674,7 @@ For each distinct user-visible result:
 
 1. Check the project's live log for entries it replaces.
 2. Read every `change review: ok` line from `merge_checkpoint.py`.
-   Identify each `C<n>` row by the list path on its report line.
+   Identify each `C<n>` row by the list path on its report line. A name that starts with `change/` is complete.
    The script checks the `Change-Review:` line on each incoming non-merge commit.
    A commit can omit the line if every changed file is Markdown or matches a test path.
    On a `change review: failed` line, add the missing rows to the named list.
@@ -749,6 +748,7 @@ returns it to its unit.
    projects close out through `/validate_and_push`, so skip to step 2. The
    feature-log review ID remains bare `C<n>` on hana's list.
    Other lists retain `<list>/C<n>`, using the list filename's showrunner.
+   A new change retains its full `change/` name.
    Use that stored ID even when the page displays a different responsible showrunner.
    A row with no proposal skips this step.
    - A landing row runs `add --review <id>`, or `supersede --review <id>` when

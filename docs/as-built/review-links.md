@@ -195,7 +195,7 @@ It uses the same end as `github-warm-status`. The end is unknown for a warm cach
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Feature, Task, and Scheduled.
-Enhancement changes an existing thing. Feature adds a new thing.
+For the meaning of each type, see "Type" in `commands/new_item.md`.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
 The **To** row offers chips for all eligible producers and showrunners in the staff record.
@@ -1161,9 +1161,10 @@ If the request fails, the row slides back into view and the current card stays s
 Review and The List read both settings when they render.
 If the fade is still in progress, the return starts at the copy's current height and opacity.
 The animation updates when the user opens or closes a card during the transition.
-The status region above the table shows a failure only for the most recent submission.
+On Review, the status region above the table shows a failure only for the most recent submission.
 It shows that failure when the row or its details are hidden.
 The next save attempt or reload clears this notice.
+On the List, the region shows the reason of each failed item action while that item is not open. A new action on that item or a reload ends the reason.
 Filter and sort changes apply at once.
 The Age column sorts by age: the down arrow puts the largest age first, and the up arrow the smallest age first.
 The page opens in the server order until the user selects a column.
@@ -2054,6 +2055,7 @@ A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
+A group move that does not start or does not finish is not in this watch. It sends alert 82 to the `move-faults` duty holder.
 The first alert requires a continuous fault for `fault_bug.after_minutes` minutes.
 If the usage service is busy, refuses the read, or the read fails, the watch also requires a later failed attempt.
 A read in progress keeps the hold but does not confirm another failure.
@@ -2424,7 +2426,7 @@ On the Mac, the page shows the data of the Mac:
 
 - **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
   No Mac job reads account use. Only a command that you type can save a Mac reading.
-- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
+- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes readings to that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
 
@@ -2528,9 +2530,18 @@ The row and the linked card show the same words in "Question to you" while the u
 In the Sequence section, the shown detail stays while the cursor is in the add box or the custom wait, or while the "Starts" menu is open.
 The page shows the new detail as soon as the user finishes. This applies to an old detail, an open row and a linked card.
 A new Sequence section keeps the open add box with its words and its cursor, and the text of a refusal.
+The add box stays in its step. If the step completes, the stack opens to show it.
+The frame then scrolls to keep the box at its place on the screen, as far as the frame can scroll.
+If the step is gone, the add box opens in the last step.
 A linked card that opens as a copy of the open row starts with a closed, empty add box.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
+The line also gives the load of the machine.
+After a read that finds the item, the line gives the seconds and the CPU seconds of each step, in order (`item_details.py`).
+The other lines have no steps. A step with little CPU time waited.
+A high CPU time of the other threads shows that the read possibly waited for them. "Before the read" is the time until the read starts. If the read starts again, this time includes the earlier read, and the line gives only the steps of the last read.
+"After the read" is the time from the end of the read to this line. For a request that continues a read, it can include the time until the browser asks again.
+A short request that continues a slow read also writes this line.
 A read gets the kept page while these inputs stay the same.
 - Studio checks the stamps of the files and folders that the render reads.
   For the state root, Studio compares the names of owners with List folders. It ignores temporary files in the root.
@@ -2821,9 +2832,13 @@ A question item has the type Question or comes from a saved question exchange (i
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
 1. Question holds items with an open question from an agent to nate, unless he waits for the answer to a later question.
-2. Answering holds items that wait for the producer's answer.
+2. Answering holds items that wait for the producer's answer. A saved Tell puts an item there before its delivery.
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
+A read answer does not keep an item in Answered. The item then shows under its state (List 6338).
+A Closed item has each answer from before its close as read, also when the log gets the answer line later.
+At equal times the log order decides. A later answer is unread.
+Mark read, a read of a linked Change and a picture answer do not read an answer line that the log gets later.
 The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its sort value unchanged.
 A search for New answer finds each row that shows it, also beside a reply pill.
@@ -2947,11 +2962,13 @@ An ambiguous shown ID refuses the command and lists the matching keys and their 
 The link command refuses unknown IDs and keys.
 The unlink command refuses unknown shown IDs and shown IDs that the item does not hold.
 Use `--review-key` to remove a saved key when Review cannot resolve its shown ID.
-Closed items refuse `link`.
+After the move of the changes to the List, `link` moves a change with its full record. Then only the new item holds the change.
+If a stop interrupts the move, repeat the same `link` command.
+A Closed item accepts `link` only if no other item holds the key. It stays Closed.
 On a Closed item, `unlink --review-key` removes the review link and keeps the item Closed.
 On a Closed item, `unlink --review` refuses the request and names `--review-key`.
 Repeated links and unlink requests for absent exact keys cause no write or log entry.
-Each changed record gets one log entry with the resolved keys.
+Each changed record gets one log entry with the resolved keys. A command that only moves changes adds no link entry. The log entries of a change move with it.
 Old records without the reviews field load with no links.
 
 Use `change_review.py clear-item --list PATH --row C3 --item L42` to clear a wrong Item cell.
@@ -3296,6 +3313,7 @@ The item stays while it has a different question with no answer. A refresh durin
 If the save fails, the item returns to its place with the words, and the reason shows in the question box.
 If the item is not open, the reason also shows above the rows.
 If the server saves the words of the answer but refuses the answer, the reason shows and the box does not offer the words again.
+That box does not keep the item in Questions to me when nate answers its last open question.
 A question that is still open then returns with the next refresh.
 **Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
@@ -3309,7 +3327,8 @@ Escape and **Cancel** close the box and keep the words as a draft. The item has 
 `item_links.ASK_LINK` marks a link that opens the box. If the item has no question form, the full item opens.
 The row shows a waiting note when each unanswered question has a live sender or confirmed acceptance.
 Acceptance includes a confirmed place in the transport queue.
-The List changes the search results, chip counts, and totals as soon as the browser receives the save result.
+At the press, a row that leaves the List also leaves the search results, the chip counts and the totals.
+The save result supplies a new state, type or mark that the page cannot know.
 The console updates its unread indicator on its own news refresh.
 The shared question renderer shows one “Question not delivered.” line for each confirmed failure.
 Mockups and Review use this renderer. Studio keeps delivery errors off saved rows.
@@ -3358,7 +3377,7 @@ Close the linked item or change a filter to dismiss the section.
 An open question adds a Producer answering note below the saved state.
 After Tell words reach their recipient, the row shows `<recipient> has your words since <time>` below the saved state.
 When the recipient left the staff, the row names the producer who has the words.
-The item is in the Answering chip, also when it is Blocked or Paused, and the Answering chip counts it.
+From the save of the words, the item is in the Answering chip, also when it is Blocked or Paused.
 The note and the chip end when a writer other than the Studio adds a log entry, or when the item closes.
 The saved recipient, the record keeper, or morty can answer an open question.
 The message supplies the command `the_list.py answer L<N> --keeper <keeper> --question <id> --text "<answer>"`.
@@ -3396,54 +3415,43 @@ That request moves the item to the chip for its state and shows its confirmation
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
 The ETA column fits `No ETA yet` on one line.
-The row, the Sequence box, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
+The row, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
 A Paused item shows a dash in each of these places.
 
-The **Sequence** follows the full chain of After links from the open item (List 2257).
-It shows the Related links saved on the open item.
-Each step has a left line and a **Step N** header.
-A step with two or more items adds **In parallel** to its header.
-A box shows the type icon, number, title, state, ETA, and owner.
-In every state, a Blocked or Paused mark hides the state pill in a Sequence box (List 2341).
-The box keeps its marks, wait line, and check line.
+[List pages](the-list.md#list-pages) describes the **Sequence** of the open item: its layout, stack, cards and + buttons.
+In every state, a Blocked or Paused mark hides the state pill on a Sequence card (List 2341).
+The card keeps its marks, wait line, and check line.
 The state pill returns when both marks are absent.
 The State box of the List row shows the New answer indicator for unread replies.
-The Sequence box shows the saved New answer mark as a pill.
-The current box shows **This item**.
-The number in another box opens its detail.
+The Sequence card shows the saved New answer mark as a pill.
+The current card has an outline and the label **this item**.
+The number on another card opens its detail.
 A missing record shows `#N not found`.
-On a narrow page, the steps go down the page.
 
-The plus at the right adds After links from the selected item to the selected step.
-The plus below saves a Related link from a readable member of the step to the selected item.
-The List uses the open item when it is in the step.
-The List checks that the selected item will share the step with all its members.
-Open the member that owns the new link to see the selected item.
-Both controls open a search field for item numbers or words.
+An add in parallel saves the Related link on the open item when that item is in the step.
+Both + buttons open a search field for item numbers or words.
 The field searches page rows and excludes items in the group.
-The Unlink control hides a box at once.
+The Unlink control hides a card at once.
 The page sends the unlink to the server at once.
 The server holds it for `undo_seconds.remove`, which is five seconds by default.
 The general Undo setting does not change this time.
-Each item page that shows a link affected by the unlink hides the box until the server answers.
-A second tab joins the existing hold when both requests remove the same box and make the same link changes.
+Each item page that shows a link affected by the unlink hides the card until the server answers.
+A second tab joins the existing hold when both requests remove the same card and make the same link changes.
 The server refuses the second request when its replacement links differ.
-Undo in either tab cancels the hold and restores the box.
+Undo in either tab cancels the hold and restores the card.
 A retry with the same request ID reads the same result after Undo.
 The page shows the reason if the server refuses the unlink.
 The server saves the unlink after the hold ends, even if the page reloads.
-If the replay connection closes during the write, the box stays hidden until the write handler finishes.
-The step headers update when their item counts change.
+If the replay connection closes during the write, the card stays hidden until the write handler finishes.
+The step numbers, the “now” label and the stack count update when a card hides or returns.
 
-The start delay control appears in the current box when it has After links and is open.
-The control and the other boxes' delay notes name only the items they still wait for.
+The start delay control and the delay notes on other cards name only the items they still wait for.
 The delay choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later, and Custom.
 Custom accepts a number in hours, days, or weeks.
 A change saves through `start-delay`.
-The Sequence shows **After item 531** or **After items 371 and 372** for New, Queued and open Blocked items.
 
 The Links section shows other blockers and URLs.
-A full snapshot replaces the whole Sequence when its links or any box change.
+A full snapshot replaces the whole Sequence when its links, any card or the closed count of the Plan change.
 An open Sequence refreshes when one of its check lines becomes overdue.
 A Closed item can open outside the results with its Sequence and read-only detail.
 The snapshot keeps the Closed row summary of a linked item.
@@ -3834,7 +3842,7 @@ After a Park refusal, the page can return focus to **Park**.
 The document body must have focus.
 The button must be visible and enabled.
 Each row keeps its own inline failure notice.
-The List uses the same rules as Review for notices above the table.
+Above the table, the List shows the notice of each item that is not open. A new action on an item ends the notice of that item.
 If Close loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
 If a Park retry fails, the List checks the original receipt and reads the current row.
 The List shows the shared failure line if the receipt cannot confirm Park.
@@ -3976,19 +3984,48 @@ Closed items show no check text in the page or CLI.
 #### Immediate List actions (List 3134)
 
 The page changes the item on the press. The request continues in the background.
-A failed request restores the item with the failure message and the draft.
+A failed or refused request restores the item, the counts, the draft and the reason.
+If the item is not open, the reason shows above the rows as “Item <n>: <reason>”.
+If an action fails after a later action on the item, its reason also shows. This applies to a Tell that the server saves but does not apply.
+After a later action, the page does not start a second try of a failed Park or schedule change. The row keeps the state of the later action.
+`holdCard` hides the row at the press. The row stays away during a filter change and the Undo time, until the save ends.
+If two actions hold the same row, the later action shows it again.
+The row leaves only when it has no other reason to stay in the List.
+An open question keeps the row only in a filter that shows the item for that question:
+All and Question for an agent question, and also Needs me for a second Studio question.
+This also applies to a Tell and to an answer. The words or the answered question then leave, and the row shows Answering.
+Words that the action does not send also keep the row. A row that stays keeps its counts until the save ends.
 
+- In Answered, these actions take the row out at the press: each form action, tag change, Go, question card,
+  verdict on a linked Change, title or description save, Sequence change and picture deletion (List 6338).
+  An open editor without a save keeps the row. The Undo of a title keeps the answer read.
+  The save reads the answers that the page showed, also those of linked Changes. A later answer stays unread.
+  The Go box in Needs me shows no linked Changes, so its Go and No read only the answers of the item.
+  A tag removal reads the answers when its Undo time ends. Undo brings the row back unread.
+  If the page closes before that Undo time ends, the answer stays unread.
+  Words in the row do not keep it in Answered. The draft stays saved.
+  Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
+  A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
-  The item stays in its place under each filter until the save result arrives. The priority button stays available.
+  The item stays in its place under each other filter until the save result arrives. The priority button stays available.
   Undo or a refused send restores the previous state and the words (List 5921).
-- Words for an item in Needs me hide the item.
+- Words for an item in Needs me hide the item in Needs me and Question if no other question keeps it. In All, the item stays,
+  and its Needs me mark and the total stay until the save ends.
 - Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
-- Works, Unpause and conversion to a work item hide the item.
-- Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
+- Works, schedule changes and Start now hide the item, also when it has an open question.
+- Unpause, Turn into, Work on now and Add to queue hide the item. If a question or unsent words keep the item, it stays.
+- The save result brings a hidden item back under its new Show chip. Thus, Turn into Task also leaves All during the save.
+- If the item stays, Turn into Task shows Working at once.
+- A mockup choice changes only its button. The item stays in New.
+- Mark read, Close item and Park hide the item, also when it has an open question. If Undo is off, the row in the List shows its new state at once.
+- An action in the item window also hides or changes the row of that item in the List.
+  When the save ends, the row shows the saved state behind the open window. The window itself always shows its item when it opens.
+  After Turn into, the type icon, the Owner and the Producer of the row change at the refresh after the window closes.
 - A verdict or a check request on a linked change shows its result and the closed count at once. The change stays in its place.
   Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
 - A question or feedback on a linked change also leaves the change in its place.
-- An answer, a question or Later hides the Studio question.
+- An answer, a question or Later hides the Studio question. In the item window, this also changes the row in the List.
+  After a saved Later in the item window, the row stays away until the refresh after the window closes.
 - Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
 - Retry hides the failure message while Studio reads the List or the linked Review records.
 - Title and description edits show the new text. A failure opens the editor with the draft.
@@ -4060,7 +4097,8 @@ Each row shows:
 7. The Go and No buttons on one line, an “Ask a question” link that opens the question box of the item, and the note “Go sends your go to <agent>.”
 
 Page actions must update the view immediately. Save and send in the background.
-A Go or No press removes the row and updates the count before the server answers.
+A Go, No or choice press removes the request and updates the count before the server answers.
+In Needs me, the row leaves with its last request. Under a different filter, the row stays and only the count changes.
 The rows use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the row and shows “Not sent: <reason>” on it.
 A failed delivery shows a notice. The saved request stays closed.
@@ -4548,6 +4586,7 @@ The right end of each Scheduled row shows the start time or the repeat rule and 
 The chart hides empty parts. An unreadable order file stops only that owner's queue from opening.
 
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
+  New answer shows one time, in the color of `list_page.MARK_TONES`, also when it is the state mark.
 - A blue bar runs along the left side of the whole open queue.
 - A Working row shows its ETA. Marks show with the row in its saved queue part.
 - In the new model, a Queued Plan follows the other Queued rows. It has no grip or place.
@@ -4785,7 +4824,7 @@ A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
 **Mark read** clears a reply mark. An answer from Nate also clears the mark of each earlier reply.
-An answered question leaves the page at once and stays hidden until the next refresh brings its saved state.
+An answered question leaves the page and the counts at once and stays hidden until the next refresh brings its saved state.
 The reply mark stays when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
@@ -5523,15 +5562,17 @@ The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
 The studio icon stays blue until a verdict ends the check.
 The Review card shows the question and answer between the Review log and **Your words**.
-A new question keeps the previous answer unread.
+A new question on a Change keeps the previous answer unread. The item moves to **Answering**.
 The open or closed List detail shows each unread reply before the folded Log.
 The unread reply block includes linked Change replies before you expand a Change.
 The **Answered** filter and **New answer** mark use the same unread replies as the block.
 **Mark read** clears replies through the newest reply time in the block.
 Replies with a later time stay unread.
 If the detail did not show an unread reply at or before that time, **Mark read** reloads the detail and clears no replies.
-Giving a Go keeps unread replies unread.
-If the Change receipt saves before a List write fails, the detail shows the copy saved in the List.
+Giving a Go reads the answers of the item that the page showed.
+**Mark read** saves a receipt for each linked Change. The receipt has the time of the newest reply that the block showed.
+The item holds the receipt of a moved Change and saves it with the same List write. If the write fails, the replies stay unread.
+The review list holds the receipt of a Change that is not moved. That receipt saves before the List write and stays if the List write fails.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.
@@ -5887,7 +5928,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The server prints `review-links: code changed: <path>` and calls `os.execve(sys.executable, sys.orig_argv, …)`.
   Before that call, it writes two files, so that the first List item after the restart reads only the changed files (List 5924).
   - `<showrunner state>/counts/list-links.json` holds the link rows of each live List folder.
-    A row holds the item number, After numbers, Related numbers, tags, dependencies and the answers that name a new item.
+    A row holds the item number, After numbers, Related numbers, tags, dependencies, the Plan number, the state and the answers that name a new item.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
@@ -6136,7 +6177,7 @@ The toast stays clear for the first half of the time and then fades out. The bar
 Mockups, Review, and List usually hide the item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row stays in its place during the Tell Undo time.
+A Studio row stays in its place during the Tell Undo time, except in Answered.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.

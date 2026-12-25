@@ -4350,7 +4350,17 @@ const until=async(test,message)=>{
             _ = self.request_detail(key)
             _ = self.request_detail(key, copy=True)
         lines = [line for line in errors.getvalue().splitlines() if "Studio detail" in line]
-        self.assertEqual([line.rpartition(", ")[2] for line in lines], ["disk", "kept copy"])
+        self.assertEqual(len(lines), 2, lines)
+        read, copied = lines
+        self.assertRegex(copied, r": \d+\.\d s, kept copy, load \d+$")
+        head, before, steps, others, after = re.split(r": before the read |, (?=access)|; ", read)
+        self.assertRegex(head, r": \d+\.\d s, disk, load \d+$")
+        self.assertRegex(before, r"^\d+\.\d\d$")
+        self.assertEqual(re.sub(r" \d+\.\d\d \(CPU \d+\.\d\d\)", "", steps),
+                         "access, item file, kept records, names, changes, reviews, question, settings, links, plan,"
+                         + " progress, sequence, change rows, text, page, release")
+        self.assertRegex(others, r"^CPU of the other threads \d+\.\d\d$")
+        self.assertRegex(after, r"^after the read \d+\.\d\d$")
 
     def test_a_go_from_an_old_detail_copy_on_a_withdrawn_ask_is_refused(self) -> None:
         morty, unit, item, _, _ = self.go_fixture()

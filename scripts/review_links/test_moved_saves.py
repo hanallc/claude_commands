@@ -21,7 +21,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.feature_log import feature_log
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
@@ -191,7 +191,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(path.read_bytes(), original)
 
     def test_verdicts_on_each_change_name_reach_the_feature_log(self) -> None:
-        """The feature log reads the name of a new change, of a moved change and of a change that made its item."""
+        """Works reaches the feature log with each form of a change name. Not works saves without it."""
         case, row, keys = self.filed_changes(2)
         path, unit = case.fixture.review_list, case.fixture.unit.id
         self.move_change(case, self.link_changes(case, row, keys), keys)
@@ -2458,6 +2458,82 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertFalse(self.question_is_late(identity, keeper))
                 shutil.rmtree(list_records.folder(keeper) / ".question-reminders")
                 self.assertEqual(receivers(600), [])
+
+    def studio_row(self, identity: str, keeper: staff.StaffId) -> tuple[str, bool, bool]:
+        """Return the chip, the Late mark and the New answer mark. The published row must agree with the record."""
+        _ = the_list.refresh_list_projections()
+
+        def shown(rows: list_page.StudioRows) -> tuple[str, bool, bool]:
+            page = list_page.render(review_link.review_root(), include_counts=False, rows_from=rows).decode()
+            row, = (part for part in page.split("data-list-item")[1:]
+                    if f' data-number="{identity[1:]}"' in part.split(">", 1)[0])
+            row = row.split("data-list-item", 1)[0].split("</tr>", 1)[0]
+            return (row.split('data-reply-chip="', 1)[1].split('"', 1)[0], "data-question-late" in row,
+                    "<small data-new-answer>" in row)
+
+        published = shown(list_page.StudioRows.PUBLISHED)
+        self.assertEqual(shown(list_page.StudioRows.RECORDS), published)
+        self.assertEqual(list_page.saved_action_state(keeper, identity)["reply_chip"], published[0])
+        return published
+
+    def make_old_row(self, identity: str, keeper: staff.StaffId, version: int) -> None:
+        """Save the row as a version that did not name the waiting reports."""
+        entry, = list_records.item_store(keeper).folder().parent.glob(f".*-projection/{identity}.json.z")
+        row = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+        del cast(dict[str, str], row["studio_fields"])["waiting_question_ids"]
+        _ = entry.write_bytes(zlib.compress(json.dumps({**row, "version": version}).encode()))
+
+    def test_the_studio_row_of_a_report_shows_each_state(self) -> None:
+        """The chip follows the answer and its read. The Late mark follows the wait for the first answer."""
+        state, late, new = list_page.ListChip, True, True
+        own_state = the_list.OrdinaryStateChip.FROM_ITEM_STATE
+        for form in (form for form in SENT_FORMS if form.kind is not new_item_dialog.SubmissionKind.QUESTION):
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                first, second, *_ = self.route_agents(saved)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                rows = {"waiting": self.studio_row(identity, keeper)}
+                self.assertEqual((receivers(10), receivers(20)), ([first.id], [second.id]))
+                rows["Late"] = self.studio_row(identity, keeper)
+                for version in (12, 13):
+                    self.make_old_row(identity, keeper, version)
+                    self.assertEqual(self.studio_row(identity, keeper), rows["Late"])
+                report = new_item_dialog.read_submission_key(saved.key).item_id
+                self.assertEqual(self.answer_as(second, identity, report, "The label was wrong."), "")
+                rows["answered"] = self.studio_row(identity, keeper)
+                _ = the_list.mark_read_after_action(keeper, identity, list_records.load(keeper, identity))
+                rows["read"] = self.studio_row(identity, keeper)
+                key = (review_items.proposal_key(proposal_issue.read_proposal(saved.path))
+                       if form.kind is new_item_dialog.SubmissionKind.PROPOSAL else f"investigation/{saved.owner}/{saved.id}")
+                _ = list_question_delivery.ask_work(keeper, identity, key, first.id, "Which label was wrong?",
+                                                    change_page.DeliveryStatus(review_link.review_root()))
+                rows["follow-up"] = self.studio_row(identity, keeper)
+                asked, = list_records.load(keeper, identity).questions
+                self.assertEqual(self.answer_as(first, identity, asked.question_id, "The top label."), "")
+                rows["follow-up answered"] = self.studio_row(identity, keeper)
+                # The first answer of a Bug or a Proposal stays in its report. It is not a New answer of the item.
+                answers = form.kind is new_item_dialog.SubmissionKind.INVESTIGATION
+                expected = {"waiting": (own_state, not late, not new), "Late": (own_state, late, not new),
+                            "answered": (state.ANSWERED if answers else own_state, not late, answers),
+                            "read": (own_state, not late, not new), "follow-up": (state.ANSWERING, not late, not new),
+                            "follow-up answered": (state.ANSWERED, not late, new)}
+                for name, row in rows.items():
+                    self.assertEqual(row, expected[name], name)
+
+    def test_an_answer_to_a_new_item_never_waits_for_a_delivery(self) -> None:
+        """A close takes the delivery lock before the owner lock. The save of an answer has the owner lock."""
+        delivery = review_link.review_root().resolve() / ".review-link-delivery.lock"
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, identity, _ = self.runner_item(form, "Find why the label moved.")
+                asked, *_ = self.route_agents(saved)
+                question = (saved.id if form.kind is new_item_dialog.SubmissionKind.QUESTION
+                            else new_item_dialog.read_submission_key(saved.key).item_id)
+                # The limit makes a wait for the delivery lock fail.
+                with file_lock.exclusive(delivery), file_lock.wait_limit(1):
+                    self.assertEqual(self.answer_as(asked, identity, question, "The label was wrong."), "")
+                self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                 review_submissions.SavedAnswer(asked.id, "The label was wrong."))
 
     def test_each_agent_of_the_route_can_answer_each_kind(self) -> None:
         for form in (form for form in SENT_FORMS if not form.to_producer):

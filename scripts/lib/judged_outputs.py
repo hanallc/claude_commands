@@ -17,7 +17,7 @@ from typing import cast
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.cargo_output import sweep_state_dir
 
-# Give this a new number when a rule of target_leftovers or the form of folder_times changes.
+# Give this a new number when a rule of target_leftovers or target_units, or the form of folder_times, changes.
 RULE_VERSION = 1
 NANOSECONDS = 1_000_000_000
 

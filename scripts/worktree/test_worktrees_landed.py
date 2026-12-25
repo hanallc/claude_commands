@@ -587,6 +587,8 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"{output} kept: the checkout is removed; its build output stays: busy", result.stdout)
         self.assertFalse(tree.exists())
+        self.assertFalse(tree.with_name(tree.name + ".lock").exists())
+        self.assertFalse(tree.with_name(tree.name + ".lease.json").exists())
         self.assertTrue(self.record_path(tree).is_file())
         self.assertTrue((output / "artifact").is_file())
 

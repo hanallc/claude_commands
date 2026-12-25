@@ -83,6 +83,8 @@ The command removes the pending file after all required steps succeed.
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
+The unused-folder sweep ends each finished worktree with the same function. [Build folders](build-folders.md) gives the rule and the approval.
+The sweep keeps a checkout whose HEAD is detached or on another branch than the record names.
 Before it removes the checkout, it checks these conditions.
 
 - the checkout has no uncommitted or untracked file;
@@ -104,7 +106,7 @@ In `lint.conf`, `disk_cleanup.lock_wait_seconds` sets one limit for the command.
 At the limit, the command reports `<path> kept: another worktree command held the move lock for 600 seconds`.
 If only the output removal is blocked, the reason starts with `the checkout is removed; its build output stays: `.
 
-Before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
+Under the checkout lock and before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
 This includes reservations that only the Berth board lists.
 A release error keeps the checkout and its branches. The refusal names the reservation and gives the Berth message.
 
@@ -114,7 +116,10 @@ If a process holds a lease lock, `finish` reports `the folder or a child holds a
 When both conditions apply, `finish` reports the first refusal that it finds.
 In each case, `finish` exits with code 1 and keeps the checkout and its output.
 
-After the checks pass, `finish` runs `git worktree remove` under the checkout publication names and the move lock.
+After the checks pass, `finish` takes the checkout publication names and the checkout lock, and releases the reservations.
+Then it takes the move lock and runs `git worktree remove` under all three. It waits for none of these locks while it holds another one.
+When the checkout is gone, it deletes `<checkout>.lease.json` and `<checkout>.lock` before it removes the build output.
+If the checkout stays, the record names its first branch again.
 `finished_output.remove_finished_output` removes the build output.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.
