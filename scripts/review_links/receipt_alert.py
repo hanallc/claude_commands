@@ -176,8 +176,50 @@ def _failed_save(late: _OpenSave, first: send_hold.FirstSave) -> _OpenSave:
         "The save is stored. The server repeats it.")))
 
 
+def _check_pictures(holds: send_hold.Holds) -> None:
+    """Give one alert for each applied save that still waits for a picture."""
+    find_owner = cast(Callable[[Path, send_hold.PictureDestination], tuple[_AlertOwner, str]],
+                      import_module("scripts.review_links.picture_saves").alert_owner)
+    for key, since in holds.picture_waits().items():
+        try:
+            if not _late(since):
+                continue
+            batch = holds.waiting_pictures(key)
+            if batch is None:
+                continue
+            owner, item = find_owner(holds.root, batch["target"])
+            alert = batch.get("alert", send_hold.PictureAlert(since=since))
+            route = alert.get("route")
+            if route is None:
+                route = _route(owner, review_delivery_key(holds.root, "", key, purpose="picture"))
+                if route is None:
+                    continue
+                alert["route"] = route
+                if not holds.update_picture_alert(key, alert):
+                    continue
+            text = "\n".join((
+                "A picture of a save did not arrive", f"Item: {item}",
+                f"Pictures that arrived: {len(batch['results'])} of {batch['count']}",
+                "Last error: The browser has not sent each picture.", "The words are saved."))
+            try:
+                if _notify(route, text):
+                    alert["sent"] = route["key"]
+                    _ = holds.update_picture_alert(key, alert)
+            except change_page.FinalSendFailure:
+                following = _next_route(route)
+                _ = holds.update_picture_alert(
+                    key, send_hold.PictureAlert(since=since, route=following) if following
+                    else send_hold.PictureAlert(since=time.time()))
+                raise
+        except Exception as error:
+            print(f"review-links pictures of send hold {key}: {error}", file=sys.stderr)
+
+
 def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
-    """Give one alert for the oldest open save of each order group. The time limit starts again when a List stop ends."""
+    """Give one alert for the oldest open save of each order group, and one for each applied save without its pictures.
+
+    The time limits start again when a List stop ends.
+    """
     with _checks:
         if stopped:
             holds.list_stopped = True
@@ -189,7 +231,13 @@ def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
                     _ = holds.update_approval(key, saved)
                 except OSError as error:
                     print(f"review-links open save {key}: {error}", file=sys.stderr)
+            for key in holds.picture_waits():
+                try:
+                    _ = holds.update_picture_alert(key, send_hold.PictureAlert(since=time.time()))
+                except OSError as error:
+                    print(f"review-links pictures of send hold {key}: {error}", file=sys.stderr)
             holds.list_stopped = False
+        _check_pictures(holds)
         for key, first in holds.first_saves().items():
             saved, failed_since = first.saved, first.failed_since
             try:

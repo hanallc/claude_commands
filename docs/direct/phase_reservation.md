@@ -198,6 +198,12 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The unit's next checkpoint in that checkout ends the ad hoc work.
    When Berth released the ad hoc reservation first, `clear --released <checkpoint>` ends the record.
    Berth's protected tip must be that checkpoint or contain it.
+   When the ad hoc record waits for its release confirmation, the next edit reads that reservation from Berth.
+   An active reservation keeps the record.
+   When the reservation is released, outstanding or unknown to Berth, the record names a new claim.
+   If the saved work name already holds another active reservation, the record names that one.
+   The files list stays, so the next release also checks the earlier files.
+   For any other answer, Berth gets no claim and the record stays.
    The edit hook records its reservation as `Active`.
    A path a sibling phase holds can produce `left_unmapped`.
    The hook allows that edit without recording the sibling's reservation.
