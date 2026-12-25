@@ -5080,7 +5080,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       stored_weekly_reset=reset, resets_at=accounts.StatusUnavailable(), fable_left_percent=45,
                       read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
-        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginProbeRefused("refused"))
+        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginRenewalFailed("refused"))
         with patch.object(accounts, "login_renewal_attempts", return_value={row.label: attempt}):
             markup = accounts_page.board(reading)
         first, second = [part.split("</tr>", 1)[0] for part in markup.split('data-account-row="claude1"')[1:]]
@@ -7182,6 +7182,18 @@ const queuedProfiles=[], timedSaves=new Set();
 let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={};
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
+let accountReplyGate=null, releaseAccountReply;
+const holdAccountReply=()=>{accountReplyGate=new Promise(resolve=>{releaseAccountReply=resolve;});};
+// The page ignores Next and Move until an account save ends. It then removes aria-busy from the move form.
+const accountSaveEnd=()=>new Promise(resolve=>{
+ const form=document.querySelector('[data-move-dialog] form');
+ if(!form.hasAttribute('aria-busy')){resolve();return;}
+ const watch=new MutationObserver(()=>{
+  if(form.hasAttribute('aria-busy')) return;
+  watch.disconnect();resolve();
+ });
+ watch.observe(form,{attributes:true,attributeFilter:['aria-busy']});
+});
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
  const rows=(scope.role ? members.filter(member=>(!NORMAL_PAGE || member.live) && (scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
@@ -7209,6 +7221,7 @@ window.fetch=async(path,options)=>{
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
  if(new Headers(options.headers).get('Content-Type')==='application/x-www-form-urlencoded'){
   accountPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
+  await accountReplyGate;
   return Response.json({state:'saved'});
  }
  const request=JSON.parse(options.body);
@@ -7780,7 +7793,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   if(!dialog.open || dialog.hasAttribute('data-profile-mode'))
    failures.push('Next opens the account form before pilot data loads.');
   field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-  field('[data-move-submit]').click();await flush();
+  field('[data-move-submit]').click();await accountSaveEnd();await flush();
   if(dialog.open || JSON.stringify(accountPosts.at(-1))!==JSON.stringify({group:'units',move_now:'claude2'}) || requests.length)
    failures.push('Next sends the account request.');
   releaseMoveData();await flush();
@@ -7837,6 +7850,12 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
  const dialog=document.querySelector('[data-move-dialog]');
  const field=selector=>dialog.querySelector(selector);
  const next=group=>document.querySelector('[data-next-button][data-move-group='+group+']');
+ // Hold each reply past two frames, as a slow machine does.
+ const save=async()=>{
+  holdAccountReply();
+  field('[data-move-submit]').click();
+  const ended=accountSaveEnd();await flush();releaseAccountReply();await ended;
+ };
  try{
   for(const failed of [false,true]){
    for(const group of ['showrunners','workers']){
@@ -7844,7 +7863,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     check(dialog.open && !dialog.hasAttribute('data-profile-mode') &&
      field('#move-title').textContent==='Next move of '+group,'Live Next opens the account form at once.');
     field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-    field('[data-move-submit]').click();await flush();
+    await save();
     check(!dialog.open && JSON.stringify(accountPosts.at(-1))===JSON.stringify({group,move_now:'claude2'}) &&
      !requests.length,'Live Next uses the existing account request.');
    }
@@ -7855,7 +7874,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     check(dialog.open && !error.hidden && error.textContent==='The Accounts move data could not be read.',
      'The dialog shows the pilot read error.');
     field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-    field('[data-move-submit]').click();await flush();
+    await save();
     check(!dialog.open && accountPosts.at(-1)?.group==='units' && accountPosts.at(-1)?.move_now==='claude2' &&
      !requests.length,'The account controls still save the move.');
    }
@@ -8062,7 +8081,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   check(!dialog.open && accountPosts.length===posts,'Save preserves the unchanged legacy choice.');
   workers.click();
   field('[name=target][value=codex2]').click();when('now').click();
-  submit.click();await flush();
+  submit.click();await accountSaveEnd();await flush();
   check(accountPosts.length===posts+1 && accountPosts.at(-1).group==='workers' &&
    accountPosts.at(-1).move_now==='codex2' && requests.length===profileRequests,
    'Move now sends the workers account request.');
