@@ -323,13 +323,13 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 | Spec | State |
 | --- | --- |
 | 1 | Done: migration `2aafce623a`. natedev and the Mac have the same `config/models.conf` as main. Spec 7 holds the refusal of stale writes. |
-| 2 | Partly done: `bacab69be0`, `e462b9f5b8`. `[service_tiers]` replaced `[role_service_tiers]`. Not done: the migration receipt code (`scripts/lib/models_registry.py:2443-2530`), its two commands (`:3013`) and the check of the removed section `production.codex` (`scripts/agents/models_config.sh:282`). |
+| 2 | Partly done: `bacab69be0`, `e462b9f5b8`. `[service_tiers]` replaced `[role_service_tiers]`. Not on main: List 6249 (`b6eb990902`) removes the migration receipt code (`scripts/lib/models_registry.py:2443-2530`) and its two commands (`:3013`). List 2400 removes the check of the removed section `production.codex` (`scripts/agents/models_config.sh:282`). |
 | 3 | Done: `bacab69be0`. Pass records use the internal task names in `docs/as-built/agent-registry.md`. These replaced the worker key. |
 | 4 | Done: `bacab69be0`. The internal name `direct.impl` replaced `worker.implement` in the verification fixtures. |
 | 5 | Done: `bfd286025f`. The refusal is at `scripts/lib/registry_rows.py:132`. |
-| 6 | Not done: no code removes a completed receipt from `staff.json-profiles`. |
-| 7 | Not done: no refusal and no test for a Mac write that is older than a rename. |
-| 8 | Replaced by the normal merges to main, which deploy to both machines. The two cutover receipts of pugsley phase 5 are not checked. |
+| 6 | Closed without code (brain, December 24). The two complete receipts in `staff.json-profiles` stay. They stop no staff write, and a retry or a transfer can still read them. |
+| 7 | Dropped by brain (December 24): a new refusal for a brief case, a Mac with old code after a rename. nate did not ask for it. |
+| 8 | Replaced by the normal merges to main, which deploy to both machines. The two cutover receipts of pugsley phase 5 do not exist, and none is owed: brain dropped them on December 16 (`item1716-plan-pugsley.md`, Phase 5b). |
 
 #### Work Order
 
@@ -487,7 +487,7 @@ Phase 5 connects the endpoint and its recovery. This phase changes the live page
 | Spec | State |
 | --- | --- |
 | 1 | Partly done: parts 5 to 5i (cover `3b723eebfb`) and List 2400 step 2 (`b1b21c1a9d`). One dialog has one submit label, **Save**, which replaced Move. Not done: the words Eligible, Ineligible, Source key, Revision and Operation (`scripts/review_links/accounts_page.py:4621,4636,4691`), and a caller for `NextJobProfileRevision` (`:2577,2652`). |
-| 2 | Partly done: the new form replaced the Add override label, the Change and Remove group and the "Override for" text. "The peer is stale" is only in test data. The adapter comment is gone. Not done: the capitals of "Move to" (`:2983`), the Cancel outline at 1.36:1 (`:3003`), the word "Current" in a receipt (`:4626`), the control table, and two finding IDs (`scripts/review_links/test_accounts_page.py:8850,8868`). |
+| 2 | Partly done: the new form replaced the Add override label, the Change and Remove group and the "Override for" text. "The peer is stale" is only in test data. The adapter comment is gone. Not done: the capitals of "Move to" (`:2983`), the Cancel outline at 1.36:1 (`:3003`), the word "Current" in a receipt (`:4626`), and two finding IDs (`scripts/review_links/test_accounts_page.py:8850,8868`). List 6250 holds the finding IDs and `NextJobProfileRevision` of spec 1. The control table is dropped by brain (December 24). |
 | 3 | Done: `scripts/review_links/test_serve.py:1109,1112`. |
 
 #### Work Order
