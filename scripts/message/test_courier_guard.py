@@ -9,11 +9,13 @@ import sys
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.agents import shutdown
+from scripts.lib import process_start
 from scripts.message import mailbox_guard, review_hold, send, sessions
 from scripts.message.send_test_support import SendFixture, local_options, setUpModule as setUpModule
 from scripts.message.test_review_hold import FakeProducerTimers, write_legacy_hold
@@ -28,12 +30,14 @@ UNKNOWN = "other-program"
 BODY = "Saved report."
 NAME = "Recipient (recipient)"
 RECEIPT = "0123456789abcdef0123456789abcdef"
+WAKES = [[PROGRAM, "wake", "--mailbox", name] for name in ("staff-recipient", "session-recipient")]
 
 
 class CourierGuardTests(SendFixture):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.wakes: list[list[str]] = []
+        self.start_program: mock.Mock = mock.Mock()
 
     @override
     def setUp(self) -> None:
@@ -41,7 +45,8 @@ class CourierGuardTests(SendFixture):
         self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(self.root / "staff.json")}))
         _ = self.enterContext(mock.patch.object(courier_index, "find_courier", return_value=PROGRAM))
         programs = self.enterContext(mock.patch.object(courier_index, "subprocess"))
-        cast(mock.Mock, programs.Popen).side_effect = self.record_wake
+        self.start_program = cast(mock.Mock, programs.Popen)
+        self.start_program.side_effect = self.record_wake
         _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         self.write_record()
 
@@ -68,6 +73,17 @@ class CourierGuardTests(SendFixture):
         found = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file() and path.name != "log.jsonl"}
         return {path: raw for path, raw in found.items() if text.encode() in raw}
 
+    def add_reader(self, duty: staff.Duty = staff.Duty.MESSAGE_OWNER_NOTICES) -> staff.StaffId:
+        """Give the duty to a new member."""
+        reader = duty_holder_fixture(duty, duty.value)
+        self.staff_rows[reader.id] = reader
+        self.write_record()
+        return reader.id
+
+    def queued(self, identity: str) -> list[send.QueuedMessage]:
+        path = send.queue_path(send.staff_queue_key(staff.StaffId(identity)))
+        return send.read_queue(path) if path.exists() else []
+
     def message(self) -> send.Message:
         return send.Message(OWNER_KEY, "fixture", "", BODY, None)
 
@@ -89,7 +105,7 @@ class CourierGuardTests(SendFixture):
         self.assertEqual(self.saved(), {})
 
     def assert_left(self, saved: dict[Path, bytes], release: Callable[[], object]) -> None:
-        """A release leaves the saved bytes and the timers, and starts one wake."""
+        """A release leaves the saved bytes and the timers, and starts one wake for each mailbox of the member."""
         self.assertTrue(saved)
         timers = self.root / "producer-timers"
         started = timers.read_bytes() if timers.exists() else b""
@@ -97,7 +113,7 @@ class CourierGuardTests(SendFixture):
             _ = release()
         self.assertEqual(self.saved(), saved)
         self.assertEqual(self.relayed, [])
-        self.assertEqual(self.wakes, [[PROGRAM, "wake", "--mailbox", "staff-recipient"]])
+        self.assertEqual(self.wakes, WAKES)
         self.assertEqual(timers.read_bytes() if timers.exists() else b"", started)
         line, = errors.getvalue().splitlines()
         self.assertIn(f"{NAME}: the mailbox is transferred to cargo-courier", line)
@@ -297,19 +313,235 @@ class CourierGuardTests(SendFixture):
     def test_an_absent_program_gives_one_line(self) -> None:
         with (mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")),
               redirect_stderr(io.StringIO()) as errors):
-            courier_index.start_wake(MEMBER)
-        self.assertEqual(errors.getvalue(), "cargo-courier has no wake for staff-recipient: no program\n")
+            courier_index.start_wake(self.root / "staff.json", ["staff-recipient", "session-recipient"])
+        self.assertEqual(errors.getvalue(), "cargo-courier has no wake for staff-recipient, session-recipient: no program\n")
+
+    def test_a_failed_wake_does_not_stop_the_other_wake(self) -> None:
+        logs: list[str] = []
+
+        def start(command: list[str], **options: object) -> None:
+            logs.append(cast(io.TextIOWrapper, options["stderr"]).name)
+            if command == WAKES[0]:
+                raise OSError("no process")
+            self.record_wake(command, **options)
+
+        self.start_program.side_effect = start
+        with redirect_stderr(io.StringIO()) as errors:
+            courier_index.start_wake(self.root / "staff.json", ["staff-recipient", "session-recipient"])
+        self.assertEqual(self.wakes, WAKES[1:])
+        self.assertEqual(errors.getvalue(), "cargo-courier has no wake for staff-recipient: no process\n")
+        self.assertEqual(logs, [str(self.root / courier_index.COURIER_LOG)] * 2)
 
     def test_a_run_result_goes_to_the_reader(self) -> None:
-        reader = duty_holder_fixture(staff.Duty.MESSAGE_OWNER_NOTICES)
-        self.staff_rows[reader.id] = reader
+        reader = self.add_reader()
         self.set_mailbox()
+        log = "Log: /fixture/run.log"
         with redirect_stderr(io.StringIO()) as errors:
-            send.queue_run_result(MEMBER, "fixture-run", BODY)
+            send.queue_run_result(MEMBER, "fixture-run", f"{BODY}\n{log}", result_details=f"Result: exit 3\n{log}")
         self.assertIn("transferred", errors.getvalue())
         self.assertFalse(send.queue_path(OWNER_KEY).exists())
-        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
-        self.assertIn(BODY, notice["text"])
+        notice, = self.queued(reader)
+        self.assertTrue(notice["text"].endswith(f"\nResult: exit 3\n{BODY}\n{log}"), notice["text"])
+
+    def test_a_result_of_a_transferred_worker_goes_to_its_director(self) -> None:
+        reader = self.add_reader()
+        worker = replace(self.staff_rows["id-1"], kind="worker", parent=staff.ReportsTo(MEMBER))
+        self.staff_rows[worker.id] = worker
+        self.set_mailbox(identity=worker.id)
+        log = "Log: /fixture/run.log"
+
+        def finish(after_stop: bool) -> None:
+            for _ in range(2):
+                with redirect_stderr(io.StringIO()):
+                    send.queue_run_result(worker.id, f"fixture-run-{after_stop}", f"{BODY}\n{log}", after_stop=after_stop,
+                                          result_details=f"Result: exit 3\n{log}")
+
+        for transferred, (receiver, other) in ((False, (MEMBER, reader)), (True, (reader, MEMBER))):
+            if transferred:
+                self.set_mailbox()
+            for after_stop in (True, False):
+                with self.subTest(transferred_director=transferred, after_stop=after_stop):
+                    finish(after_stop)
+                    notice, = self.queued(receiver)
+                    self.assertTrue(notice["text"].endswith(f"\nResult: exit 3\n{BODY}\n{log}"), notice["text"])
+                    self.assertEqual((self.queued(other), self.queued(worker.id)), ([], []))
+                    send.queue_path(send.staff_queue_key(receiver)).unlink()
+
+    def test_an_undeliverable_group_of_a_transferred_author_settles(self) -> None:
+        self.session("fixture", "fixture")
+        reader = self.add_reader()
+        del self.staff_rows[MEMBER]
+        self.set_mailbox(identity="fixture")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        _ = review_hold.keep_producer_message(
+            key, review_hold.DirectorReviewMessage("fixture", 1, BODY, "session:fixture", sender_staff_id=staff.StaffId("fixture")),
+            urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+            generation=review_hold.DirectorBatchGeneration(12345678, "original process"), director_owner=MEMBER)
+        outcomes: list[str] = []
+        for _ in range(2):
+            with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
+                  redirect_stderr(io.StringIO())):
+                outcomes.append(send.release_director_batch("recipient", force=True).outcome)
+            notice, = self.queued(reader)
+            self.assertIn("Your grouped message is undeliverable.", notice["text"])
+            self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual((outcomes, self.queued("fixture"), self.relayed), (["failed", "skipped"], [], []))
+
+    def test_an_archived_group_gives_each_author_its_notice(self) -> None:
+        at = self.producer_batch()
+        reader = self.add_reader()
+        self.staff_rows["later"] = replace(self.staff_rows["id-1"], id=staff.StaffId("later"), name="later",
+                                           current_session=staff.StaffId("later"))
+        self.set_mailbox(identity="id-1")
+        key = review_hold.BatchRecipientKey(MEMBER)
+
+        def keep(author: str, text: str) -> None:
+            _ = review_hold.keep_producer_message(key, review_hold.DirectorReviewMessage(
+                author, at.timestamp(), text, f"session:{author}", sender_staff_id=staff.StaffId(author)), urgent=False)
+
+        def release(when: datetime) -> str:
+            with mock.patch.object(send, "now", return_value=when), redirect_stderr(io.StringIO()) as errors:
+                _ = send.release_producer_batch(key)
+            return errors.getvalue()
+
+        keep("id-1", "First report.")
+        keep("later", "Second report.")
+        with mock.patch.object(send, "send", return_value=send.ProducerCopiesExhausted("pending", "no receipt")):
+            errors = release(at + timedelta(minutes=2))
+        self.assertIn("(id-1): the mailbox is transferred", errors)
+        self.assertEqual((review_hold.reservation_snapshot(key).reservations, self.queued("id-1")), ((), []))
+        copy, = self.queued(reader)
+        self.assertIn("First report.", copy["text"])
+        notice, = self.queued("later")
+        self.assertIn("Second report.", notice["text"])
+        self.assertNotIn("First report.", notice["text"])
+        keep("later", "Third report.")
+        _ = release(at + timedelta(minutes=4))
+        delivery, = self.relayed
+        self.assertIn("Third report.", self.batch_text(delivery))
+
+    def test_a_socket_queue_stays_in_its_file(self) -> None:
+        _ = self.pause_recipient()
+        paused = self.staff_rows[MEMBER]
+        address = f"uds:{self.root / 'recipient.sock'}"
+        for name, row, age in (("paused", paused, 0), ("not paused", replace(paused, paused=staff.Active()), 0),
+                               ("old", replace(paused, paused=staff.Active()), 48)):
+            with self.subTest(member=name):
+                self.staff_rows[MEMBER] = row
+                path = self.socket_queue(address, (send.now() - timedelta(hours=age), BODY), conversation="recipient")
+                self.set_mailbox()
+                saved = self.saved()
+                code, lines = self.drain()
+                line, = lines
+                self.assertIn(f"{path}: {NAME}: the mailbox is transferred to cargo-courier; left in place", line)
+                self.assertEqual((code, self.saved(), self.relayed), (0, saved, []))
+        self.staff_rows[MEMBER] = replace(paused, paused=staff.Active())
+        path = self.socket_queue(address, (send.now(), BODY), conversation="recipient")
+        self.clear_mailbox()
+        self.assertEqual(self.drain()[0], 0)
+        self.assertEqual((len(self.relayed), path.exists()), (1, False))
+
+    def test_a_reply_to_a_live_relay_stays_in_its_file(self) -> None:
+        self.session("recipient", "Recipient")
+        self.set_mailbox()
+        address = self.relay_record(os.getpid(), "recipient", stale=True)
+        held = self.root / "unresolved-replies" / f"{RECEIPT}.jsonl"
+        held.parent.mkdir()
+        _ = held.write_text(json.dumps({
+            "to": address, "relay_sender": "recipient", "from": "fixture", "summary": "", "text": BODY,
+            "time": send.now().isoformat(), "key": None, "reason": "relay ended"}) + "\n")
+        saved = self.saved()
+        with redirect_stderr(io.StringIO()) as errors:
+            send._recover_relay_replies(send.now(), sessions.read_registry())  # pyright: ignore[reportPrivateUsage]
+        self.assertIn("transferred", errors.getvalue())
+        self.assertEqual((self.saved(), self.relayed), (saved, []))
+        self.clear_mailbox()
+        send._recover_relay_replies(send.now(), sessions.read_registry())  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(([message.to for message in self.relayed], held.exists()), ([address], False))
+
+    def waiting_entry(self, author: str) -> send.QueuedMessage:
+        """Save one late message for an ordinary member."""
+        key = send.staff_queue_key(staff.StaffId("id-1"))
+        path = send.queue_path(key)
+        path.unlink(missing_ok=True)
+        native = author.removeprefix("session:")
+        stamp = send.ClaudeSender(native) if native != author else send.UnavailableSender()
+        message = send.Message(key, author, "", BODY, None, stamp=stamp)
+        send.enqueue(message, "busy", send.now() - timedelta(days=1), recipient=send.StableRecipient(key), kept_after_busy=True)
+        entry, = send.read_queue(path)
+        return entry
+
+    def test_a_notice_for_a_transferred_author_goes_to_the_reader(self) -> None:
+        self.session("recipient", "Recipient")
+        reader = self.add_reader()
+        self.set_mailbox()
+        cases: dict[str, Callable[[send.QueuedMessage], object]] = {
+            "late": lambda entry: send.report_late_kept(self.staff_rows["id-1"], [entry]),
+            "undeliverable": lambda entry: send.queue_delivery_notice(entry, staff.snapshot(), "no longer exists"),
+        }
+        for name, report in cases.items():
+            with self.subTest(notice=name):
+                entry = self.waiting_entry("session:recipient")
+                with redirect_stderr(io.StringIO()) as errors:
+                    for _ in range(2):
+                        _ = report(entry)
+                self.assertIn(f"no delivery notice: {NAME}: the mailbox is transferred", errors.getvalue())
+                notice, = self.queued(reader)
+                self.assertIn(BODY, notice["text"])
+                send.queue_path(send.staff_queue_key(reader)).unlink()
+        self.assertEqual((self.queued(MEMBER), self.relayed), ([], []))
+
+    def test_a_late_message_of_a_transferred_member_gives_no_notice(self) -> None:
+        reader = self.add_reader()
+        with mock.patch.object(send, "now", return_value=send.now() - timedelta(days=1)):
+            self.keep()
+        self.set_mailbox()
+        saved = self.saved()
+        self.assertIsNone(send.check_kept_notices(send.kept_member(MEMBER)))
+        self.assertEqual((self.saved(), self.queued(reader)), (saved, []))
+
+    def test_a_transferred_holder_reads_no_notice(self) -> None:
+        holder, second = self.add_reader(), self.add_reader(staff.Duty.UNROUTED_ALERTS)
+        self.set_mailbox(identity=holder)
+        snapshot = staff.snapshot()
+        self.assertEqual(send.message_notice_holder(snapshot).id, second)
+        other = send.second_notice_reader(snapshot, OWNER_KEY)
+        self.assertIsNotNone(other)
+        self.assertEqual(other and other.id, second)
+        self.assertIsNone(send.second_notice_reader(snapshot, send.staff_queue_key(second)))
+        entry = self.waiting_entry("unlisted")
+        notices: dict[str, Callable[[], object]] = {
+            "undeliverable": lambda: send.queue_delivery_notice(entry, snapshot, "no longer exists"),
+            "unowned group": lambda: shutdown.report_unowned_group(
+                "session:gone", RECEIPT, BODY, self.root / "group.json", snapshot),
+        }
+        for name, report in notices.items():
+            with self.subTest(notice=name), redirect_stderr(io.StringIO()):
+                for _ in range(2):
+                    _ = report()
+                notice, = self.queued(second)
+                self.assertIn(BODY, notice["text"])
+                send.queue_path(send.staff_queue_key(second)).unlink()
+        self.assertEqual(self.queued(holder), [])
+        self.set_mailbox(identity=second)
+        with redirect_stderr(io.StringIO()):
+            kept = send.keep_for_reader(OWNER_KEY, "fixture", BODY, "Offline.", RECEIPT, staff.snapshot(),
+                                        context=send.OrdinaryMessage.ORDINARY)
+        self.assertIn("Archived the message in", kept.detail)
+        self.assertEqual((self.queued(holder), self.queued(second), len(self.queued(send.PENDING_READER))), ([], [], 1))
+
+    def test_a_result_for_a_transferred_director_stays_in_its_queue(self) -> None:
+        worker = replace(self.staff_rows["id-1"], kind="worker", parent=staff.ReportsTo(MEMBER))
+        self.staff_rows[worker.id] = worker
+        self.write_record()
+        send.queue_run_result(worker.id, "fixture-run", BODY)
+        entry, = self.queued(worker.id)
+        self.set_mailbox()
+        with redirect_stderr(io.StringIO()) as errors:
+            send.queue_result_staff_error(entry, staff.StaffUnreadable("no answer"))
+        self.assertIn(f"no result queued: recipient ({MEMBER}): the mailbox is transferred", errors.getvalue())
+        kept, = self.queued(worker.id)
+        self.assertEqual((kept["text"], kept["reason"], self.queued(MEMBER)), (BODY, send.RUN_RESULT, []))
 
     def answer_as_peer(self, command: list[str], text: str, _timeout: float) -> tuple[int, str, str]:
         """Run the receiver of another machine in its own state folder."""

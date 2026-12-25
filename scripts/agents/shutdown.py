@@ -3887,7 +3887,7 @@ def report_unowned_group(target: str, receipt: str, reason: str, saved: Path, re
     key = f"missing-recipient:owner:director-group:{target}:{receipt}"
     if send.once_accepted(key):
         return
-    reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+    reader = send.message_notice_holder(record)
     _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
                                  f"Check the saved group in {saved} and restore its delivery route.")
     print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)
