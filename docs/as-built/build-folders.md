@@ -997,8 +997,10 @@ The bubblewrap proofs write these records (`removal_bwrap_test_support`). The li
 The sweep does not measure each row. Such a row has size 0 in the list, and `first-run` prints `not measured`.
 `sweep.UNMEASURED_ZERO_REASONS` holds the reasons of these rows. For each other reason, 0 is a measured size, for example of an empty scratch folder.
 For `finished-worktree` and `finished-worktree-equal`, it also prints the build folder with its size and the branch below each checkout, or the reason that the worktree stays.
+For a checkout that exists, `first-run` runs the check that the sweep runs before the removal (`sweep.WorktreeEndCheck.keep_reason`).
+A worktree that is now of the other kind, or that is no longer finished, gets the line `stays: <reason>`. It does not count in the worktrees that go or in the size.
 Only these two kinds measure at `first-run`: they measure the build folder of each worktree that goes. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
-The sweep checks each worktree again before the removal and can keep it.
+The sweep checks each worktree again before the removal, with more checks on origin, and can keep it.
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
 `A yes also covers later rows of this kind.` and `<kind words>: <total> (<kind> <first 12 characters of the digest>)`.

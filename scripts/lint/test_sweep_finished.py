@@ -18,9 +18,9 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -1380,17 +1380,22 @@ class FinishedWorktreeTests(unittest.TestCase):
                                 check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def sweep(self, mode: str, *, status: int = 0, dry_run: bool = False) -> str:
+    @contextmanager
+    def fixed_machine(self, mode: str) -> Generator[None]:
+        """Give the sweep code the settings of the fixture and a fixed process scan."""
         settings = (f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n",
                     f"removal.mode={mode}\n")
         _ = write_config_fixture(self.config, "".join(settings))
-        text = io.StringIO()
-        # A fixed process scan: on a busy machine a thread in exit can make the live scan unreadable.
+        # On a busy machine a thread in exit can make the live scan unreadable.
         scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
         with (mock.patch.object(checkout_safety, "linux_process_directories", return_value=scan),
               mock.patch.object(checkout_safety, "mac_process_directories", return_value=scan),
-              private_mac_process_reads(),
-              redirect_stdout(text)):
+              private_mac_process_reads()):
+            yield
+
+    def sweep(self, mode: str, *, status: int = 0, dry_run: bool = False) -> str:
+        text = io.StringIO()
+        with self.fixed_machine(mode), redirect_stdout(text):
             result = sweep.sweep_unused_folders(dry_run, now=time.time(), lint_settings=conf.read("lint"))
         self.assertEqual(result, status, text.getvalue())
         return text.getvalue()
@@ -1442,6 +1447,15 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.git(self.source, "cherry-pick", "landed")
         self.git(self.source, "push", "-q", "origin", "main")
         return landed
+
+    def land_synced(self) -> Path:
+        """Put a commit of the synced worktree on main."""
+        synced = self.workspace / "proof/unit/synced"
+        self.git(synced, "fetch", "-q", "origin")
+        self.git(synced, "merge", "-q", "--ff-only", "origin/main")
+        self.git(synced, "commit", "-q", "--allow-empty", "-m", "Land more work")
+        self.git(synced, "push", "-q", "origin", "HEAD:main")
+        return synced
 
     def refuse_pushes(self) -> Path:
         """Make origin refuse each push and each deletion until the hook is removed."""
@@ -1960,7 +1974,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         _ = self.sweep("report")
         for kind, shown in ((removal_approval.RemovalKind.FINISHED_WORKTREE, False),
                             (removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL, True)):
-            with self.subTest(kind=kind.value), redirect_stdout(printed := io.StringIO()):
+            with self.subTest(kind=kind.value), self.fixed_machine("report"), redirect_stdout(printed := io.StringIO()):
                 self.assertEqual(sweep.first_run_main([kind.value]), 0)
                 self.assertEqual(f"{landed}\tnot measured\tfinished worktree, its changes are on main in other commits\n"
                                  in printed.getvalue(), shown)
@@ -1970,7 +1984,7 @@ class FinishedWorktreeTests(unittest.TestCase):
     def test_the_first_run_list_names_the_four_parts_of_each_finished_worktree(self) -> None:
         landed = self.push_landed(built=True)
         _ = self.sweep("report")
-        with redirect_stdout(printed := io.StringIO()):
+        with self.fixed_machine("report"), redirect_stdout(printed := io.StringIO()):
             self.assertEqual(sweep.first_run_main(["finished-worktree"]), 0)
         self.assertIn("(finished worktrees: the checkout, the build folder, the local branch and the branch on origin)",
                       printed.getvalue())
@@ -1994,7 +2008,8 @@ class FinishedWorktreeTests(unittest.TestCase):
             measured.append(directory)
             return 3 * 2**29 if measure(directory, on_error=on_error) else 0
 
-        with mock.patch.object(sweep, "directory_blocks", blocks), redirect_stdout(printed := io.StringIO()):
+        with (self.fixed_machine("report"), mock.patch.object(sweep, "directory_blocks", blocks),
+              redirect_stdout(printed := io.StringIO())):
             self.assertEqual(sweep.first_run_main([kind.value]), 0)
         lines = printed.getvalue().splitlines()
         mark = hashlib.sha256(listing.read_bytes()).hexdigest()[:12]
@@ -2004,6 +2019,7 @@ class FinishedWorktreeTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_the_list_line_counts_the_worktrees_that_go_and_the_size_of_their_build_folders(self) -> None:
         _ = self.push_landed(built=True)
+        _ = self.land_synced()
         # home has no worktree record, so it stays. synced goes and has no build folder.
         stays = output(build_folders.build_root(), "home")
         lines, measured = self.first_run_of("landed", "synced", "home")
@@ -2021,22 +2037,36 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertIn("total: 1 rows, 1 go now and 0 stay, 0.00 GiB of build folders", self.first_run_of("synced")[0])
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
-    def test_the_list_of_worktrees_with_equal_changes_has_the_same_parts_and_total(self) -> None:
-        kind = removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL
+    def test_a_listed_worktree_that_is_now_of_the_other_kind_stays_and_does_not_count(self) -> None:
+        plain, equal = removal_approval.RemovalKind.FINISHED_WORKTREE, removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL
+        landed, synced = self.pick_landed(built=True), self.land_synced()
+        closed = output(build_folders.build_root(), "synced")
+        for kind, goes, folder, other in ((equal, landed, self.output, plain), (plain, synced, closed, equal)):
+            with self.subTest(kind=kind.value):
+                lines, measured = self.first_run_of("landed", "synced", kind=kind)
+                total = "2 rows, 1 go now and 1 stay, 1.50 GiB of build folders"
+                self.assertIn(f"total: {total}", lines)
+                self.assertTrue(lines[-1].startswith(f"{kind.words}: {total} ("), lines[-1])
+                self.assertIn(f"\tbranch here and on origin: {goes.name}", lines)
+                self.assertIn(f"\tstays: it is now of the kind {other.value}", lines)
+                self.assertEqual(measured, [str(folder)])
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_listed_worktree_that_is_no_longer_finished_stays_and_does_not_count(self) -> None:
         landed = self.pick_landed(built=True)
-        lines, measured = self.first_run_of("landed", "synced", "home", kind=kind)
-        total = "3 rows, 2 go now and 1 stay, 1.50 GiB of build folders"
-        self.assertIn(f"total: {total}", lines)
-        self.assertTrue(lines[-1].startswith(f"{kind.words}: {total} ("), lines[-1])
-        self.assertIn(f"{landed}\tnot measured\t{sweep.FINISHED_WORKTREE_EQUAL_REASON}", lines)
-        self.assertIn(f"\tbuild folder: {self.output}\t1.50 GiB", lines)
-        self.assertIn("\tstays: the worktree has no record from worktrees.py make", lines)
-        self.assertEqual(measured, [str(self.output)])
+        _ = (landed / "new.txt").write_text(CANARY)
+        for kind in sweep.FINISHED_WORKTREE_RULES:
+            with self.subTest(kind=kind.value):
+                lines, measured = self.first_run_of("landed", kind=kind)
+                self.assertIn("\tstays: it is no longer a finished worktree", lines)
+                self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
+                self.assertEqual(measured, [])
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     @unittest.skipIf(os.geteuid() == 0, "root can read each folder")
     def test_a_build_folder_that_cannot_be_read_has_no_measured_size(self) -> None:
         _ = self.push_landed(built=True)
+        _ = self.land_synced()
         closed = output(build_folders.build_root(), "synced")
         part = closed / "debug"
         part.chmod(0)

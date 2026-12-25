@@ -6205,7 +6205,7 @@ class FirstRun:
         """The parts or the keep reason of each row at the time of the first read. That read measures the build folders."""
         if self.kind not in FINISHED_WORKTREE_RULES:
             return ()
-        return tuple(judge_finished_worktree(row.path) for row in self.rows)
+        return tuple(judge_finished_worktree(row.path, self.kind) for row in self.rows)
 
     @property
     def total(self) -> str:
@@ -6242,19 +6242,35 @@ class FirstRun:
 MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMAND} approve mac"
 
 
-def judge_finished_worktree(path: Path) -> GoingWorktree | StayingWorktree:
-    """Find the parts that go with the checkout, or the reason that the worktree stays."""
+def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> GoingWorktree | StayingWorktree:
+    """Find the parts that go with the checkout, or the reason that the worktree stays.
+
+    A checkout that exists gets the check that the sweep runs before the removal.
+    """
     try:
         record = worktree_records.checkout_record(path)
         if record is None:
             return StayingWorktree("the worktree has no record from worktrees.py make")
-        if os.path.lexists(path) and (reason := worktrees.head_branch_change(path, record.branch)):
-            return StayingWorktree(removal_guard.single_line(reason))
+        if os.path.lexists(path):
+            row = FinishedWorktree(Path(record.repo), listed_unit_folder(path), path, kind)
+            if reason := worktrees.head_branch_change(path, record.branch) or WorktreeEndCheck(row).keep_reason():
+                return StayingWorktree(removal_guard.single_line(reason))
         output = worktrees.output_folder(record)
-    except (OSError, ValueError, KeyError, TypeError, worktree_records.Refused) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, worktree_records.Refused,
+            staff.StaffRefused) as error:
         return StayingWorktree(removal_guard.single_line(error))
     folder = BuildFolder(output, build_folder_size(output)) if output is not None else NoBuildFolder.ABSENT
     return GoingWorktree(folder, record.branch)
+
+
+def listed_unit_folder(path: Path) -> Path:
+    """Find the unit folder that lists the worktree. After a unit gets a new name, it can be a different folder."""
+    snapshot = staff.snapshot()
+    units = {row.name for row in snapshot.rows if row.kind == "unit"}
+    for folder in sorted(path.parent.parent.iterdir()):
+        if folder.name in units and finished_worktrees.belongs_to_unit(path, folder, folder.name, snapshot):
+            return folder
+    raise ValueError("no unit owns the worktree")
 
 
 def build_folder_size(path: Path) -> DiskSize:
