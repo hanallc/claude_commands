@@ -52,7 +52,7 @@ START_STEPS = start_steps.StartSteps.begin(STARTED_NS)
 LOADED_REVISION = loaded_revision.read(Path(__file__).resolve().parents[2], STARTED_NS)
 START_STEPS.end("code revision")
 
-from scripts.production import item_changes, list_records, unrouted_alert, update_registration, workflow
+from scripts.production import delivery_store, item_changes, list_records, unrouted_alert, update_registration, workflow
 from scripts.production.production_doc import Production
 from scripts.review_links import review_events
 from scripts.accounts import accounts, moves, next_moves
@@ -1927,10 +1927,20 @@ def inherit_studio_page(cache: studio_cache.StudioPageCache) -> None:
         print(f"review-links Studio page of the last server: {error!r}", file=sys.stderr)
 
 
+def save_read_rows() -> None:
+    """Save the rows that the first item needs, so that the new server reads only the changed files (List 5924)."""
+    for name, save in (("link rows", the_list.save_link_rows), ("delivery records", delivery_store.save_read_files)):
+        try:
+            save()
+        except Exception as error:  # A saved file only saves time, so no fault of it can stop the restart.
+            journal_line(f"{name} not saved: {' '.join(str(error).split()) or type(error).__name__}")
+
+
 def restart(server: ReviewLinksServer) -> None:
     """Run the changed code in this process. Pass on the listening socket, so no request is refused, and the Studio page."""
     for line in full_cleanup.PAGE_SERVER.short_lines():
         journal_line(line)
+    save_read_rows()
     descriptor = server.socket.fileno()
     os.set_inheritable(descriptor, True)
     with server.studio_cache.page_for_restart() as page:
