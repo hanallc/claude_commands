@@ -4409,7 +4409,8 @@ The shared card save checks the token and revision before it writes the native r
 Studio shows the saved replies in the exchange.
 Studio and Review use the same Waiting reason label and style.
 New item saves the reason `<producer> answers this`.
-While a Bug, an Investigation or a Proposal can get orders for a first answer, its card names the present agent of the orders in this reason. After the order goes to the next agent, the reason names that agent. Each report of an item has its own agent.
+While a Bug, an Investigation or a Proposal can get orders for a first answer, its card names the present agent of the orders in this reason. After the order goes to the next agent, the reason names that agent. Each report of an item has its own agent. If the order receipt of a report is unreadable, its card shows the saved reason.
+The linked card of a report shows the reason with the same agent. It has no line `<name> will answer.`, so it also shows the reason while the List card hides it. When nate asks a List question on the report, the question replaces the report. The reason then names the recipient of the newest open List question. A Proposal shows the words of that question as its reason.
 A card of a Question, a Bug, an Investigation or a Proposal hides this reason while it shows the line `<name> will answer.`
 Each other reason stays. The List row and the Needs me row show no Waiting reason.
 Staff commands still read and write the native records.

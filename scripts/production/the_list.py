@@ -8063,18 +8063,36 @@ def _open_new_item_question(item: ListItem) -> NativeQuestion | None:
 
 
 def new_item_question_agent(item: ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> staff.StaffId | None:
-    """Return the agent that must answer the open question from New item now, or None when no such question is open."""
+    """Return the agent that must answer the open question from New item now, or None when no such question is open.
+
+    With an unreadable receipt, return the first agent of the route.
+    """
     native = _open_new_item_question(item)
-    return _present_agent(item, native, keeper, members) if native is not None else None
+    if native is None:
+        return None
+    try:
+        return _present_agent(item, native, keeper, members)
+    except (ValueError, OSError) as error:
+        print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+        route = [row.id for row in _native_route(native, members, keeper)]
+        return native.owner if native.owner in route else next(iter(route), None)
 
 
 def new_item_report_agents(item: ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> dict[str, staff.StaffId]:
     """Return the agent that must answer each report that waits for a first answer, by the key of its native record.
 
-    A report that can get no order has no entry.
+    A report that can get no order has no entry. A report with an unreadable receipt also has none, and never stops the others.
     """
-    return {native.record_key: agent for native in _waiting_reports(keeper, item, save=False)
-            if (agent := _present_agent(item, native, keeper, members)) is not None}
+    agents: dict[str, staff.StaffId] = {}
+    for native in _waiting_reports(keeper, item, save=False):
+        try:
+            agent = _present_agent(item, native, keeper, members)
+        except (ValueError, OSError) as error:
+            print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+            continue
+        if agent is not None:
+            agents[native.record_key] = agent
+    return agents
 
 
 def _present_agent(item: ListItem, native: NativeQuestion, keeper: staff.StaffId, members: staff.StaffSnapshot

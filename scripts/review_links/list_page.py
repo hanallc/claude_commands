@@ -1914,9 +1914,10 @@ class NewItemReasons:
 SAVED_REASONS = NewItemReasons()
 
 
-def open_question_recipients(entry: ListRecord) -> tuple[staff.StaffId, ...]:
+def open_question_recipients(entry: ListRecord, *, newest_first: bool = False) -> tuple[staff.StaffId, ...]:
     """Return the recipient of each open List question one time."""
-    return tuple(dict.fromkeys(question.recipient_id(entry.keeper) for question in entry.item.questions if question.answer is None))
+    questions = reversed(entry.item.questions) if newest_first else entry.item.questions
+    return tuple(dict.fromkeys(question.recipient_id(entry.keeper) for question in questions if question.answer is None))
 
 
 def waiting_note(entry: ListRecord, names: staff_names.StaffNames, *, hidden: bool = False) -> str:
@@ -3535,6 +3536,30 @@ def shown_reason(reason: str, origin: new_item_dialog.SubmissionOrigin, key: str
     if reason not in reasons.saved or not isinstance(origin, new_item_dialog.ReviewSubmission):
         return reason
     return "" if reasons.line_shown else reasons.by_record.get(key, reason)
+
+
+def linked_card_reason(review: review_items.ReviewItem, members: staff.StaffSnapshot) -> str:
+    """Return the waiting reason for the linked card of a record. That card has no line that names who will answer.
+
+    A report with no orders names the recipient of the newest open List question, because that question replaces the report.
+    A record with no List item, or one that cannot be read, keeps its saved reason.
+    """
+    source, origin = review.source, review_items.submission_origin(review)
+    if (review.state is not review_items.ReviewState.WAITING or not isinstance(origin, new_item_dialog.ReviewSubmission)
+            or not isinstance(source, (review_items.InvestigationSource, review_items.ProposalSource))):
+        return review.waiting_why
+    try:
+        if (place := review_submissions.record_place(review_items.source_path(review), source.record, origin)) is None:
+            return review.waiting_why
+        keeper, identity = place
+        entry = ListRecord(keeper, list_records.load(keeper, identity))
+        reasons = new_item_reasons(entry, list_question_delivery.QuestionAttention(), members)
+        if review.key not in reasons.by_record and (asked := open_question_recipients(entry, newest_first=True)):
+            reasons = replace(reasons, by_record={review.key: review_submissions.answer_reason(owner_name(members, asked[0]))})
+    except (ValueError, OSError) as error:
+        print(f"list_page: {review.key}: waiting reason: {error}", file=sys.stderr)
+        return review.waiting_why
+    return shown_reason(review.waiting_why, origin, review.key, reasons)
 
 
 def investigation_history(entry: ListRecord, today: datetime, names: staff_names.StaffNames,

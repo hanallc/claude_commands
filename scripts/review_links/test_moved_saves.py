@@ -2788,6 +2788,31 @@ class MovedSaveTests(ReviewLinksServerFixture):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(self.shown_agent(identity, keeper, after_days=0)[0], assignee.name)
 
+    def test_an_unreadable_receipt_of_a_question_stops_no_other_item(self) -> None:
+        for damage in ("bytes", "folder"):
+            with self.subTest(damage=damage):
+                # One fixture gives the two items.
+                filed = self.filed_studio_team_question()
+                with patch.object(self, "filed_studio_team_question", return_value=filed):
+                    saved, identity, keeper, (assignee, producer, _) = self.assigned_item(QUESTION_FORM)
+                    second, other, _, _ = self.assigned_item(QUESTION_FORM)
+                self.assertNotEqual(identity, other)
+                folder = list_records.folder(keeper) / ".question-reminders"
+                folder.mkdir()
+                for order in ("route", "owner"):
+                    path = folder / f"{identity}-{saved.id}-{order}"
+                    if damage == "folder":
+                        path.mkdir()
+                    else:
+                        _ = path.write_bytes(b"\xff")
+                # An old receipt says that the producer of the other item has its order.
+                _ = (folder / f"{other}-{second.id}-owner").write_text(datetime.now(UTC).isoformat())
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.shown_agent(identity, keeper)[0], assignee.name)
+                    self.assertEqual(self.shown_agent(other, keeper)[0], producer.name)
+                self.assertIn(f"the_list: {identity}: question reminder: ", errors.getvalue())
+                self.assertNotIn(f"the_list: {other}:", errors.getvalue())
+
     def test_the_page_names_the_next_agent_when_the_present_one_leaves_the_route(self) -> None:
         """The page does not wait for the next order. A Parked item has no next order."""
         for name in ("owner change", "parked", "left the staff"):
@@ -2867,6 +2892,99 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertEqual(self.later_reasons(identity, keeper), (False, self.card_reasons(form, agent)))
                     # A read of the card writes nothing.
                     self.assertEqual({path: path.read_bytes() for path in folder.iterdir()}, before)
+
+    def test_an_unreadable_receipt_of_a_report_stops_no_other_item(self) -> None:
+        for damage in ("bytes", "folder"):
+            with self.subTest(damage=damage):
+                # One fixture gives the two items.
+                filed = self.filed_studio_team_question()
+                with patch.object(self, "filed_studio_team_question", return_value=filed):
+                    saved, identity, keeper, (assignee, producer, _) = self.assigned_item(SENT_FORMS[1])
+                    _, other, _, _ = self.assigned_item(SENT_FORMS[2])
+                self.assertLess(int(identity[1:]), int(other[1:]))
+                receipt = list_records.folder(keeper) / ".question-reminders" / f"{identity}-{self.first_wait(saved)}-owner"
+                receipt.parent.mkdir()
+                if damage == "folder":
+                    receipt.mkdir()
+                else:
+                    _ = receipt.write_bytes(b"\xff")
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.shown_reasons(identity, keeper), (False, self.card_reasons(SENT_FORMS[1], producer)))
+                    self.assertEqual(self.linked_reasons(saved), self.card_reasons(SENT_FORMS[1], producer))
+                    self.assertEqual(self.shown_reasons(other, keeper), (False, self.card_reasons(SENT_FORMS[2], assignee)))
+                self.assertIn(f"the_list: {identity}: question reminder: ", errors.getvalue())
+                self.assertNotIn(f"the_list: {other}:", errors.getvalue())
+                # The reminder job also sends the order of the other item.
+                start = self.asked_time(saved, identity, keeper)
+                with (patch.object(the_list, "now", return_value=start + timedelta(minutes=11)),
+                      patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                      patch.object(the_list, "_session_stopped", return_value=False),
+                      patch.object(the_list, "_send_assignment_notice") as send, redirect_stderr(io.StringIO()) as errors):
+                    the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+                order, = send.call_args_list
+                self.assertIn(f" on List item {other[1:]} ", cast(str, order.args[1]))
+                self.assertIn(f"the_list: {identity}: question reminder: ", errors.getvalue())
+
+    def linked_reasons(self, saved: review_submissions.SavedSubmission) -> list[str]:
+        """Open the linked card of a report, and return its Waiting reason."""
+        key = review_submissions.sent_item(saved.key).record_key
+        cache = review_page.ReviewSnapshotCache(review_link.review_root(), start_worker=False)
+        self.addCleanup(cache.close)
+        with patch.object(self.server, "review_cache", cache):
+            reply = self.request(review_actions.studio_card_url(key) + "&"
+                                 + urlencode({"list-copy": review_page.list_review_copy_at(key, saved.path)}))
+        self.assertEqual(reply.status, 200)
+        shown = re.search(r"<div data-card-settings hidden>(.*?)</div>", reply.body.decode(), re.DOTALL)
+        assert shown is not None
+        entry = cast(dict[str, dict[str, str]], json.loads(html.unescape(shown[1])))["entry"]
+        return [entry["waitingWhy"]] if "waitingWhy" in entry else []
+
+    def test_the_linked_card_of_a_report_names_the_agent_that_has_its_order(self) -> None:
+        for form in SENT_FORMS[1:4]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, assignee))
+                folder = list_records.folder(keeper) / ".question-reminders"
+                for minutes, agent in ((10, assignee), (20, producer)):
+                    self.assertEqual(receivers(minutes), [agent.id])
+                    before = {path: path.read_bytes() for path in folder.iterdir()}
+                    with patch.object(the_list, "now", return_value=datetime.now(UTC) + timedelta(days=1)):
+                        self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, agent))
+                    # A read of the card writes nothing.
+                    self.assertEqual({path: path.read_bytes() for path in folder.iterdir()}, before)
+                # A List question of nate replaces the report. The newest open one names its recipient.
+                key, proposal = review_submissions.sent_item(saved.key).record_key, form.kind is new_item_dialog.SubmissionKind.PROPOSAL
+                for words, agent in (("Which label?", assignee), ("Which page?", producer), ("Which text?", assignee)):
+                    _ = list_question_delivery.ask_work(keeper, identity, key, agent.id, words,
+                                                        self.server.delivery_status)
+                    # The question becomes the reason of a Proposal. That is not a reason of New item, so it stays.
+                    self.assertEqual(self.linked_reasons(saved), [words] if proposal else self.card_reasons(form, agent))
+                for question in list_records.load(keeper, identity).questions:
+                    self.assertEqual(self.answer_as(producer, identity, question.question_id, "The top label."), "")
+                self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, producer))
+
+    def test_the_linked_card_of_a_report_with_no_orders_keeps_its_reason(self) -> None:
+        for form in SENT_FORMS[1:4]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                kept, item = self.card_reasons(form, producer), list_records.load(keeper, identity)
+                assert isinstance(item.opened, datetime)
+                self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, assignee))
+                with patch.object(the_list, "_REPORT_ROUTE_START", item.opened + timedelta(microseconds=1)):
+                    self.assertEqual(self.linked_reasons(saved), kept)
+                with patch.object(review_submissions, "record_place", return_value=None):
+                    self.assertEqual(self.linked_reasons(saved), kept)
+                store = list_records.item_store(keeper)
+                with store.locked():
+                    the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING))
+                self.assertEqual(self.linked_reasons(saved), kept)
+                with store.locked():
+                    the_list.save_item(store, item)
+                reason = "The build must end first."
+                _ = saved.path.write_text(saved.path.read_text(encoding="utf-8").replace(
+                    review_submissions.answer_reason(producer.name), reason), encoding="utf-8")
+                self.assertEqual(self.linked_reasons(saved), [reason])
 
     def test_the_card_of_a_report_with_no_orders_keeps_its_reason(self) -> None:
         for form in SENT_FORMS[1:-1]:

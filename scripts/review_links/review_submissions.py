@@ -3220,7 +3220,11 @@ def sent_item(key: str) -> SentItem:
 def list_place(key: str) -> tuple[staff.StaffId, str] | None:
     """Return the List producer and the item ID of a New item. With no active List producer it has no List item."""
     located = _located_reply(key)
-    path, record = located.destination.path, located.record
+    return record_place(located.destination.path, located.record, located.details)
+
+
+def record_place(path: Path, record: NativeSubmittedRecord, details: ReviewSubmission) -> tuple[staff.StaffId, str] | None:
+    """Return the List producer and the item ID of the native record of a New item."""
     if isinstance(record, update_registration.QuestionRecord):
         if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
             return None
@@ -3232,7 +3236,7 @@ def list_place(key: str) -> tuple[staff.StaffId, str] | None:
         return row.keeper, row.item.id
     else:
         reservation = cast(Callable[[Path], object], import_module("scripts.production.the_list").review_reservation)
-        place = reservation(list_filing_reservation(located.details))
+        place = reservation(list_filing_reservation(details))
     return (place.keeper, f"L{place.number}") if isinstance(place, list_destination.ListDestination) else None
 
 
