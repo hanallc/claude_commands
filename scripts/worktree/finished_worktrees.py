@@ -1,7 +1,7 @@
 """Make a worktree after checking for finished worktrees."""
 
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import fcntl
@@ -419,14 +419,28 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
 
 def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
                     discard: bool = False) -> worktrees.Kept | None:
-    """Remove the checkout under its publication names; Git refuses a checkout with changes unless discard."""
-    names = worktrees.checkout_publication_names(path, record.layout)
+    """Remove the checkout of a worktree record."""
+    return remove_linked_checkout(path, Path(record.repo), record.layout, discard=discard)
+
+
+def remove_linked_checkout(path: Path, repo: Path,
+                           layout: worktree_records.RecordedWorktreeOutput | worktree_records.UnassignedOutput, *,
+                           discard: bool = False,
+                           ready: Callable[[], AbstractContextManager[str]] = lambda: nullcontext(""),
+                           ) -> worktrees.Kept | None:
+    """Remove the checkout under its publication names; Git refuses a checkout with changes unless discard.
+
+    The ready context runs under all locks, around the removal. It gives the reason to keep the checkout, or "".
+    """
+    names = worktrees.checkout_publication_names(path, layout)
     with build_folders.hold_publication_names(names), worktrees.move_lock():
         if reason := build_folders.publication_removal_use(names):
             return worktrees.Kept(path, reason)
         try:
-            with hold_checkout_lock(path):
-                result = worktrees.git(Path(record.repo), "worktree", "remove", *(("--force",) if discard else ()),
+            with hold_checkout_lock(path), ready() as reason:
+                if reason:
+                    return worktrees.Kept(path, reason)
+                result = worktrees.git(repo, "worktree", "remove", *(("--force",) if discard else ()),
                                        str(path), check=False)
         except BlockingIOError:
             return worktrees.Kept(path, WorktreeKeepReason.LOCK_HELD.value)
@@ -552,23 +566,26 @@ def try_finish(path: Path, discard: bool) -> worktrees.Ended | RemovedOutput | w
         return CheckoutWaitingForMove(path, str(error))
 
 
+def wait_for_move(deadline: float) -> bool:
+    """Wait until no worktree command holds the move lock. Give False at the deadline."""
+    remaining = deadline - time.monotonic()
+    retry = conf.read("lint").whole("disk_cleanup.lock_retry_seconds")
+    with (worktrees.move_folder() / "move.lock").open("a") as lock:
+        return remaining > 0 and build_folder_lock.take_lock(
+            lock.fileno(), fcntl.LOCK_EX, build_folder_lock.ProbeTiming(remaining, retry))
+
+
 def finish_command(path: Path, *, discard: bool = False) -> int:
     """Retry the full check after a move. Never hold the move lock across checks."""
     try:
         started = time.monotonic()
         result = try_finish(path, discard)
         if isinstance(result, (CheckoutWaitingForMove, CheckoutOutputWaitingForMove)):
-            settings = conf.read("lint")
-            limit = settings.whole("disk_cleanup.lock_wait_seconds")
-            retry = settings.whole("disk_cleanup.lock_retry_seconds")
+            limit = conf.read("lint").whole("disk_cleanup.lock_wait_seconds")
             print(f"{removal_guard.single_line(str(path))}: waits for another worktree command, at most {limit} seconds",
                   flush=True)
             while isinstance(result, (CheckoutWaitingForMove, CheckoutOutputWaitingForMove)):
-                remaining = started + limit - time.monotonic()
-                with (worktrees.move_folder() / "move.lock").open("a") as lock:
-                    acquired = remaining > 0 and build_folder_lock.take_lock(
-                        lock.fileno(), fcntl.LOCK_EX, build_folder_lock.ProbeTiming(remaining, retry))
-                if not acquired:
+                if not wait_for_move(started + limit):
                     prefix = "the checkout is removed; its build output stays: " if isinstance(result, CheckoutOutputWaitingForMove) else ""
                     result = worktrees.Kept(result.path, f"{prefix}another worktree command held the move lock for {limit} seconds")
                     break

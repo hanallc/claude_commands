@@ -39,7 +39,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
-from itertools import groupby
+from itertools import count, groupby
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
 from typing import IO, Literal, NamedTuple, Never, cast, overload, override
@@ -205,7 +205,7 @@ from scripts.lib.atomic_file import (
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, VerifyCommand, verify_command
 from scripts.production import (behavior_check, change_record_alert, change_review, checkpoint_gate, land_queue,
                                 land_runs, merge_bisect)
-from scripts.production import merge_group_record, production_log, promotion, the_list
+from scripts.production import merge_group_record, production_log, promotion, search_checkouts, the_list
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.gate_modules import GateRefused
 from scripts.production.list_destination import ListDestination
@@ -5251,59 +5251,107 @@ def _group_gate_ref(run_id: str) -> str:
     return f"refs/checkpoint-groups/{run_id}"
 
 
-def _search_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
-    """Give the retained private checkout of one search slot, in the merge unit's folder on /build.
-
-    Slot 0 is the shared checkout where search runs merge and select. A fixture gate root keeps the checkout beside
-    the gate checkout.
-    """
+def _search_parent(batch: _GroupBatch) -> Path:
+    """Give the merge unit's folder on /build. A fixture gate root keeps the search checkouts beside the gate checkout."""
     gate_checkout = batch.production.checkout
-    name = f"{gate_checkout.name}-search{slot}"
-    path = (gate_checkout.with_name(name) if os.environ.get("MERGE_CHECKPOINT_GATE_ROOT") else build_folders.unit_folder(
-        build_folders.repo_word(batch.production.showrunner.checkout), gate_checkout.parent.name) / name)
+    return (gate_checkout.parent if os.environ.get("MERGE_CHECKPOINT_GATE_ROOT") else build_folders.unit_folder(
+        build_folders.repo_word(batch.production.showrunner.checkout), gate_checkout.parent.name))
+
+
+def _search_path(batch: _GroupBatch, slot: int) -> Path:
+    return search_checkouts.checkout_path(_search_parent(batch), batch.production.checkout.name, slot)
+
+
+def _search_checkout(batch: _GroupBatch, group_id: str, slot: int, base: str) -> Path:
+    """Give the private checkout of one search slot. Make it when it does not exist."""
+    path = _search_path(batch, slot)
     if not path.exists():
-        _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
-            path, batch.production.showrunner.checkout,
-            build_folders.DetachedWorktreeCommit(base, f"checkpoint-gate-level:{os.urandom(16).hex()}"),
-            allow_empty=True))
+        search_checkouts.make_checkout(path, batch.production.showrunner.checkout, group_id, base)
     # A search run that stopped can leave a merge or changed files. The checkout holds nothing else.
     _ = git(path, "merge", "--abort")
     _ = good(git(path, "reset", "-q", "--hard"), "search checkout")
     return path
 
 
+def _end_search_checkouts(batch: _GroupBatch, group: merge_group_record.GroupRecord, *, wait: bool) -> None:
+    """End the search checkouts that the group made.
+
+    The checkouts of a fixture gate root stay, because a test removes a checkout only in bubblewrap.
+    """
+    try:
+        if not os.environ.get("MERGE_CHECKPOINT_GATE_ROOT"):
+            search_checkouts.end_group_checkouts(
+                _search_parent(batch), batch.production.checkout.name, batch.production.showrunner.checkout,
+                group.group_id, frozenset(member.row.commit for member in group.members), wait=wait)
+    except Exception as error:  # A failed cleanup must never change the result of the group.
+        print(f"The search checkouts stay: {' '.join(str(error).split())}", file=sys.stderr)
+
+
 class _SearchFolders:
     """The checkouts of one group search (List 2714).
 
-    A run merges and selects in the shared slot 0 checkout, one run at a time. It takes a numbered test folder only
+    The search uses only checkouts that it made. A slot whose path existed before is not free.
+    A run merges and selects in the shared checkout, one run at a time. It takes a numbered test folder only
     when the queue admits its first verify step, so memory admission and the /build free space floor bound the
     folders. A run with no verify step first takes its folder at once.
     """
 
-    def __init__(self, batch: _GroupBatch) -> None:
+    def __init__(self, batch: _GroupBatch, group_id: str) -> None:
         self.batch: _GroupBatch = batch
+        self.group_id: str = group_id
         self.prepare: threading.Lock = threading.Lock()
         self.leaving: threading.Event = threading.Event()
         self._lock: threading.Lock = threading.Lock()
         # Git can refuse two worktree adds of one repository at the same time.
         self.creating: threading.Lock = threading.Lock()
+        self._made: set[int] = set()
         self._taken: set[int] = set()
+        self.shared: int = self._take(0)
+
+    def _take(self, first: int) -> int:
+        slot = next(slot for slot in count(first) if slot not in self._taken
+                    and (slot in self._made or not os.path.lexists(_search_path(self.batch, slot))))
+        self._made.add(slot)
+        self._taken.add(slot)
+        return slot
+
+    def idle(self) -> bool:
+        """Tell if no run uses a checkout."""
+        with self._lock:
+            return not self.prepare.locked() and self._taken == {self.shared}
 
     @contextmanager
     def folder(self, tip: str, log: Path) -> Generator[Path]:
         """Hold the lowest free numbered folder at tip while the run tests in it."""
         with self._lock:
-            slot = min(set(range(1, len(self._taken) + 2)).difference(self._taken))
-            self._taken.add(slot)
+            slot = self._take(1)
         try:
             with self.creating:
-                path = _search_checkout(self.batch, slot, tip)
+                path = _search_checkout(self.batch, self.group_id, slot, tip)
             _ = good(git(path, "switch", "--detach", "--no-overwrite-ignore", tip), "search checkout")
             checkpoint_gate.restore_test_tree(path, tip, log, "Checkout before the search run")
             yield path
         finally:
             with self._lock:
                 self._taken.discard(slot)
+
+
+@contextmanager
+def _search_folders(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> Generator[_SearchFolders]:
+    """End the checkouts that the group made: first those of a killed search, then those of this search."""
+    with cancellation.deferred_stops():
+        _end_search_checkouts(batch, group, wait=False)
+    folders = _SearchFolders(batch, group.group_id)
+    completed = False
+    try:
+        yield folders
+        completed = True
+    finally:
+        with cancellation.deferred_stops():
+            if folders.idle():
+                _end_search_checkouts(batch, group, wait=completed)
+            else:
+                print("The search checkouts stay: a search run did not end", file=sys.stderr)
 
 
 def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merge_bisect.Run, scope: frozenset[str],
@@ -5318,7 +5366,7 @@ def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merg
     with ExitStack() as stack:
         with folders.prepare:
             with folders.creating:
-                prepare = _search_checkout(folders.batch, 0, run.base_commit)
+                prepare = _search_checkout(folders.batch, folders.group_id, folders.shared, run.base_commit)
             merged = _merge_group_run(run, prepare, log, plan.row_commits, None)
             if not isinstance(merged, _MergedRun):
                 return merged
@@ -5409,8 +5457,8 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
     assert plan is not None
     # A level has at most one part for each row, plus the main check, the joint run and the second runs.
     most = 2 * len(plan.rows) + 2
-    folders = _SearchFolders(batch)
-    with ThreadPoolExecutor(max_workers=most, thread_name_prefix="search") as executor:
+    with (_search_folders(batch, group) as folders,
+          ThreadPoolExecutor(max_workers=most, thread_name_prefix="search") as executor):
         def start(run: merge_bisect.Run, attempt: int) -> None:
             plan = group.plan
             assert plan is not None
