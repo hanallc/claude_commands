@@ -82,6 +82,15 @@ def find_courier() -> str:
     return program
 
 
+def start_wake(member_id: str) -> None:
+    """Tell cargo-courier about mail for a transferred member. A failed start gives one line and stops no caller."""
+    try:
+        _ = subprocess.Popen([find_courier(), "wake", "--mailbox", f"staff-{member_id}"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, conf.Unusable) as error:
+        print(f"cargo-courier has no wake for staff-{member_id}: {_one_line(error)}", file=sys.stderr)
+
+
 def refresh(record: Path) -> None:
     """Give cargo-courier the index of the new record. A failure leaves the staff write complete.
 
