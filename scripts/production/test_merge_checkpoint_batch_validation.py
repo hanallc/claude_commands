@@ -19,7 +19,6 @@ from scripts.build_queue import first_step, placement
 from scripts.lib import code_pin, main_push_lock
 from scripts.production import (
     checkpoint_gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, promotion,
-    search_checkouts,
 )
 from scripts.production.checkpoint_run_test_support import (
     GROUP_GATE, GROUP_MAIN, GROUP_X, GROUP_Y, GroupGateCall, GroupRow, MergeGroupBatchFixture,
@@ -284,19 +283,18 @@ if not changed.exists():
         # The folders that existed at each admission came from earlier admissions only.
         self.assertTrue(all(count <= index for index, count in enumerate(sorted(admitted))), admitted)
 
-    def search_with_recorded_ends(self) -> list[tuple[bool, list[str]]]:
-        """Run a search with no removal. Record the wait and the search checkouts at each end call."""
+    def search_with_recorded_ends(self) -> list[list[str]]:
+        """Run a search with no removal. Record the checkouts that each end call gets."""
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)
-        gate = self.gate_checkout
-        ends: list[tuple[bool, list[str]]] = []
+        ends: list[list[str]] = []
 
-        def end(_batch: object, _group: object, *, wait: bool) -> None:
-            ends.append((wait, sorted(path.name.removeprefix(gate.name) for path in
-                                      gate.parent.glob(f"{gate.name}-search*") if path.is_dir())))
+        def end(folders: merge_checkpoint._SearchFolders, _rows: object) -> None:  # pyright: ignore[reportPrivateUsage]
+            ends.append([path.name.removeprefix(self.gate_checkout.name) for path in folders.made])
 
         with (self.gate(lambda call: self.red(GROUP_X) if "beta" in call.present else self.red()),
-              patch.object(merge_checkpoint, "_end_search_checkouts", side_effect=end)):
+              patch.object(merge_checkpoint._SearchFolders, "end", autospec=True,  # pyright: ignore[reportPrivateUsage]
+                           side_effect=end)):
             _ = self.batch(alpha, beta)
         return ends
 
@@ -308,50 +306,20 @@ if not changed.exists():
         link.symlink_to("no-such-folder")
         ends = self.search_with_recorded_ends()
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
-        # Each search ends the rest of a killed search with no wait. Its own end can wait for a worktree move.
-        self.assertEqual([wait for wait, _ in ends], [False, True] * (len(ends) // 2))
-        self.assertEqual(ends[0][1], ["-search0"])
-        self.assertLessEqual({"-search1", "-search3"}, set(ends[-1][1]))
+        self.assertEqual(ends[0][:2], ["-search1", "-search3"])
+        # The fixture removes no checkout, so each later run of the search makes others.
+        made = [name for names in ends for name in names]
+        self.assertEqual(len(made), len(set(made)), ends)
+        self.assertTrue({"-search0", "-search2"}.isdisjoint(made), ends)
         self.assertEqual([path.name for path in old.iterdir()], ["keep"])
         self.assertEqual(link.readlink(), Path("no-such-folder"))
 
-    def test_a_search_that_stops_with_a_fault_ends_its_checkouts_with_no_wait(self) -> None:
+    def test_a_search_that_stops_with_a_fault_ends_its_checkouts(self) -> None:
         stop = checkpoint_gate.Stop("batch", "failed", "The fixture stops the search.", "Repair the fixture.")
         with patch.object(merge_checkpoint, "_record_search_result", side_effect=stop):
             ends = self.search_with_recorded_ends()
-        self.assertEqual([wait for wait, _ in ends], [False, False], self.last_batch_output)
-        self.assertIn("-search0", ends[-1][1])
+        self.assertEqual([names[0] for names in ends], ["-search0"], self.last_batch_output)
         self.assertIn("The fixture stops the search.", self.last_batch_output)
-
-    def test_a_fault_in_the_cleanup_does_not_change_the_result_of_the_group(self) -> None:
-        alpha = self.row("alpha", 1)
-        beta = self.row("beta", 2)
-        end = merge_checkpoint._end_search_checkouts  # pyright: ignore[reportPrivateUsage]
-
-        def end_with_fault(batch: merge_checkpoint._GroupBatch,  # pyright: ignore[reportPrivateUsage]
-                           group: merge_group_record.GroupRecord, *, wait: bool) -> None:
-            # The gate root of the fixture turns the cleanup off. No other thread runs at an end call.
-            with (patch.dict(os.environ),
-                  patch.object(merge_checkpoint, "_search_parent", return_value=self.gate_checkout.parent),
-                  patch.object(search_checkouts, "end_group_checkouts", side_effect=RuntimeError("The cleanup\nfails."))):
-                del os.environ["MERGE_CHECKPOINT_GATE_ROOT"]
-                end(batch, group, wait=wait)
-
-        with (self.gate(lambda call: self.red(GROUP_X) if "beta" in call.present else self.red()),
-              patch.object(merge_checkpoint, "_end_search_checkouts", side_effect=end_with_fault)):
-            _ = self.batch(alpha, beta)
-        self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
-        self.assertIn("The search checkouts stay: The cleanup fails.\n", self.last_batch_output)
-
-    def test_the_search_is_idle_only_when_no_run_holds_a_folder(self) -> None:
-        with (patch.object(merge_checkpoint, "_search_path", return_value=self.root / "no-folder"),
-              patch.object(merge_checkpoint, "_search_checkout", return_value=self.unit),
-              patch.object(checkpoint_gate, "restore_test_tree")):
-            folders = merge_checkpoint._SearchFolders(Mock(), "g-fixture")  # pyright: ignore[reportPrivateUsage]
-            self.assertTrue(folders.idle())
-            with folders.folder(self.start, self.root / "search.log"):
-                self.assertFalse(folders.idle())
-            self.assertTrue(folders.idle())
 
     def test_green_group_with_a_filing_failure_does_not_push(self) -> None:
         alpha = self.row("alpha", 1)
