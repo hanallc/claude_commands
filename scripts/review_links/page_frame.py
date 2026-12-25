@@ -73,6 +73,10 @@ COUNTED_FOLD_STYLE = '''
 .list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 '''
 
+# The save line of a closed text box stands between the box and its buttons, in the style of the help line of a box.
+ANSWER_HELP_STYLE = '.answer-help{margin:4px 0 8px;font-size:14px;opacity:.8}'
+SAVE_WAIT = '<p class="answer-help" role="status" data-save-wait hidden></p>'
+
 COUNTED_FOLD_SCRIPT = r'''function createCountedFolds(keyFor) {
  const openFolds = new Set();
  function show(button, open) {

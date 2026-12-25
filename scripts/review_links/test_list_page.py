@@ -872,7 +872,7 @@ class ListPageTests(ListPageFixture):
  for(const action of ['answer-question','question']){
   submit(action,reply);
   check(!reply.getClientRects().length,'immediate response');
-  check(reply.querySelector('[role=alert]').hidden,'A stored save shows no status.');
+  check(reply.querySelector('[role=alert]').hidden && reply.querySelector('[data-save-wait]').hidden,'A stored save shows no status.');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
   await waitForAction(()=>reply.getClientRects().length);
@@ -884,14 +884,17 @@ class ListPageTests(ListPageFixture):
  check(reply.getClientRects().length && field.value==='Use blue.','Unsaved words stay visible.');
  const posts=requests.length;
  check(field.readOnly,'The words cannot change while the save waits.');
- const notice=reply.querySelector('[role=alert]');
- const closed=()=>!notice.hidden && notice.textContent==='Saving your words. Keep this page open.';
+ const notice=reply.querySelector('[role=alert]'),wait=reply.querySelector('[data-save-wait]');
+ const closed=()=>notice.hidden && !wait.hidden && wait.textContent==='Saving your words. Keep this page open.';
  check(closed(),'The closed box says why.');
+ const [boxPlace,linePlace,buttonPlace]=[field,wait,reply.querySelector('button[value]')].map(node=>node.getBoundingClientRect());
+ check(linePlace.top>=boxPlace.bottom && buttonPlace.top>=linePlace.bottom,'The line stands between the box and the buttons.');
  check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
  reply.querySelector('[value="answer-question"]').click();
  check(requests.length===posts,'One press sends one save.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>reply.querySelector('[role=alert]').textContent==='Storage unavailable.');
+ check(wait.hidden && !wait.textContent,'The line goes away at a refusal.');
  check(!field.readOnly && field.value==='Use blue.','A refusal opens the box with the same words.');
  check([...reply.querySelectorAll('button[value]')].every(button=>!button.disabled),'A refusal gives the buttons back.');
  field.value='Use dark blue.';
@@ -904,7 +907,7 @@ class ListPageTests(ListPageFixture):
  check(closed(),'Each wait says why the box is closed.');
  finishPost({});
  await waitForAction(()=>!reply.isConnected);
- check(notice.hidden && !notice.textContent,'The reason goes away at the reply.');
+ check(notice.hidden && wait.hidden && !wait.textContent,'The line goes away at the reply.');
 """, add_item=False, open_number=item.number)
 
     def test_browser_answer_without_a_reply_waits_under_the_outage_page(self) -> None:

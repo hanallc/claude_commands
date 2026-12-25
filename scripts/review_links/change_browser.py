@@ -322,10 +322,6 @@ def change_receivers(owner: change_routing.ChangeOwner,
     return {**dict.fromkeys(change_page.CHANGE_HANDOFFS, handoff), **verdict_receivers(owner, members)}
 
 
-# The save state of a closed answer box stands between the box and its buttons, in the style of its help line.
-SAVE_WAIT = '<p class="answer-help" role="status" data-save-wait hidden></p>'
-
-
 def change_receiver_controls(receivers: Mapping[str, page_frame.SendReceiver]) -> str:
     """Supply receiver names for the legacy change form."""
     return ''.join(
@@ -354,7 +350,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
-        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1).replace('</textarea>', '</textarea>' + SAVE_WAIT, 1)
+        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1).replace('</textarea>', '</textarea>' + page_frame.SAVE_WAIT, 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -623,7 +619,7 @@ def question_section(question: WaitingQuestion, browser: ReviewBrowser, feedback
 <input type="hidden" name="question_revision" value="{revision}">{choices}
 <label for="answer-{key}">Your answer</label>
 <p class="answer-help" id="answer-help-{key}">{ANSWER_HELP}</p>
-<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>{SAVE_WAIT}
+<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>{page_frame.SAVE_WAIT}
 <div class="question-actions">{answer}
 {followup}
 {skip}</div></form>'''
@@ -789,7 +785,7 @@ section+section{border:0;margin:0;padding:0}
 .question-choices label{display:flex;gap:10px;align-items:flex-start;line-height:1.5;padding:10px 12px;border:1px solid #8886;border-radius:6px;cursor:pointer}
 .question-choices label:has(:checked){border-color:Highlight;outline:1px solid Highlight}
 .question-choices input{font:inherit;width:1em;height:1em;margin:.25em 0 0;flex:none}.question-choices label:has(:disabled){cursor:default}
-.answer-help{margin:4px 0 8px;font-size:14px;opacity:.8}
+""" + page_frame.ANSWER_HELP_STYLE + """
 [data-type="questions"] textarea{width:100%;box-sizing:border-box;font:inherit}
 .question-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.question-actions button{margin:0}
 :is(.question-actions,.answer-actions) button:disabled{opacity:.45;cursor:default}
