@@ -1000,6 +1000,23 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertIsInstance(memory_feed.token_holders("1763270011.0 natedev steve[1304]: Device closed by PID 5\n"),
                               memory_feed.TokenHoldersUnknown)
 
+    def test_a_systemd_line_inside_a_steve_dump_does_not_hide_its_holders(self) -> None:
+        steve_lines = (
+            "1763270010.000000 natedev steve[1304]: steve: currently 26 tokens available out of 31\n",
+            "1763270010.000001 natedev steve[1304]:   PID 60 (cargo build) holds 3 tokens:\n",
+            "1763270010.000003 natedev steve[1304]:   PID 61 holds 2 tokens:\n",
+        )
+        systemd_line = "1763270010.000002 natedev systemd[1]: Reloaded Share build slots among every cargo on the machine.\n"
+
+        def journalctl(command: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
+            lines = steve_lines if "--identifier=steve" in command else (*steve_lines[:2], systemd_line, *steve_lines[2:])
+            return subprocess.CompletedProcess(command, 0, "".join(lines), "")
+
+        with (mock.patch.object(subprocess, "run", side_effect=journalctl),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ()),
+              mock.patch.object(memory_feed, "steve_journal", STEVE_JOURNAL)):
+            self.assertEqual(memory_feed.newest_token_holders(10), memory_feed.TokenHolders({60: 3, 61: 2}))
+
     def test_an_incomplete_steve_dump_gives_way_to_the_complete_one_before_it(self) -> None:
         complete = textwrap.dedent("""\
             1763270000.000000 natedev steve[1304]: steve: currently 25 tokens available out of 31
@@ -4931,19 +4948,20 @@ class BuildsMergeGroupTests(unittest.TestCase):
                     [["All 3 changes", "failed", "fail", False], ["main, without the changes", "passed", "pass", True],
                      ["Changes 1 to 2", "in test", "run", True]], 1, "this row", "No action is needed from you."])
 
-    def test_the_merge_tree_has_no_search_heading_before_a_test_fails(self) -> None:
+    def test_the_merge_tree_has_a_search_heading_only_while_a_search_runs(self) -> None:
         browser = self.merge_group_browser()
         self.assertEqual(self.evaluate(browser, """(() => {
           const group = fixtureReading.walk.find(row => row.merge_group).merge_group;
-          const heading = tests => {
+          const heading = (tests, hold = '') => {
             const box = document.createElement('div');
-            box.innerHTML = tipRowsHtml(mergeGroupFields({...group, tests}, fixtureReading.read_at));
+            box.innerHTML = tipRowsHtml(mergeGroupFields({...group, tests, hold}, fixtureReading.read_at));
             return [box.querySelector('.merge-tree strong')?.textContent ?? null, box.querySelectorAll('.merge-node').length];
           };
           const root = {label: 'All 3 changes', parent: null, current: true, state: 'in test', description: ''};
-          return [heading([root]), heading([{...root, state: 'failed', current: false},
-            {...root, label: 'Changes 1 to 2', parent: 0}])];
-        })()"""), [[None, 1], ["Search for the change that fails", 2]])
+          const failed = {...root, state: 'failed', current: false};
+          return [heading([root]), heading([failed, {...root, label: 'Changes 1 to 2', parent: 0}]),
+            heading([failed, {...failed, label: 'main', parent: 0}], 'main fails its tests')];
+        })()"""), [[None, 1], ["Search for the change that fails", 2], [None, 2]])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()

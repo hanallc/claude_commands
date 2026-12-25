@@ -9,6 +9,7 @@ from unittest import mock
 
 from scripts.claude_to_codex import sync
 from scripts.lib.rerun_test_support import SCRIPTS, ScriptRepositoryTestCase
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 class SyncRerunTests(ScriptRepositoryTestCase):
@@ -114,23 +115,69 @@ runpy.run_path(script, run_name="__main__")
             self.assertEqual(sync.main(), 0)
             self.assertEqual(skill.read_bytes(), before)
 
-    def test_a_sync_runner_killed_after_lock_acquisition_does_not_block_a_rerun(self) -> None:
-        source = self.home / ".claude/commands"
-        source.mkdir(parents=True)
-        log_dir = self.root / "sync-state"
+    def runner_copy(self, trim_log: Path = SCRIPTS / "lib/trim_log.py") -> tuple[Path, str]:
+        """Give the path and the text of a runner that uses the real lock and a stub sync program."""
+        (self.home / ".claude/commands").mkdir(parents=True)
         copy = self.root / "sync-scripts/run_sync.sh"
         content = (SCRIPTS / "claude_to_codex/run_sync.sh").read_text()
-        content = content.replace('PY="$SCRIPT_DIR/../lib/py"', f'PY="{sys.executable}"')
-        content = content.replace('LOG_DIR="/tmp/claude-to-codex-sync"', f'LOG_DIR="{log_dir}"')
-        content = content.replace('"$SCRIPT_DIR/../prioritize/runner_lock.py"', f'"{SCRIPTS / "prioritize/runner_lock.py"}"')
+        for original, replacement in (
+            ('PY="$SCRIPT_DIR/../lib/py"', f'PY="{sys.executable}"'),
+            ('"$SCRIPT_DIR/../prioritize/runner_lock.py"', f'"{SCRIPTS / "prioritize/runner_lock.py"}"'),
+            ('TRIM_LOG_TOOL="$SCRIPT_DIR/../lib/trim_log.py"', f'TRIM_LOG_TOOL="{trim_log}"'),
+        ):
+            self.assertIn(original, content)
+            content = content.replace(original, replacement)
+        _ = self.write(copy.with_name("sync.py"),
+                       f'from pathlib import Path\nPath({str(self.log_dir / "converted")!r}).touch()\n')
+        _ = self.stub("sleep", "pass\n")
+        return copy, content
+
+    @property
+    def log_dir(self) -> Path:
+        return self.home / ".local/state/claude-to-codex-sync"
+
+    def test_setup_and_a_run_in_a_plain_home_keep_their_state_in_the_state_folder(self) -> None:
+        del self.environment["XDG_STATE_HOME"]
+        _ = self.stub("launchctl", "pass\n")
+        setup = self.script("claude_to_codex/setup.sh")
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        self.assertEqual(list(self.log_dir.iterdir()), [])
+        result = self.run_in_repo("bash", str(self.write(*self.runner_copy())))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path.name for path in self.log_dir.iterdir()},
+                         {"converted", "events.log", "last-status", "runner.lock"})
+
+    def test_a_run_trims_a_large_event_log_before_its_first_line(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "watcher_logs.conf", "events_log_max_mib=1\n")
+        self.environment["CONF_DIR"] = str(config)
+        log = self.write(self.log_dir / "events.log", "old line\n" * 200_000)
+        result = self.run_in_repo("bash", str(self.write(*self.runner_copy())))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = log.read_text()
+        self.assertLess(len(text), 600_000)
+        self.assertTrue(text.startswith("old line\n"))
+        self.assertIn("sync run finished", text)
+        self.assertNotIn("trim failed", text)
+
+    def test_a_failed_trim_writes_one_warning_and_the_sync_completes(self) -> None:
+        broken = self.write(self.root / "broken_trim.py", 'raise SystemExit("first line\\nno limit")\n')
+        result = self.run_in_repo("bash", str(self.write(*self.runner_copy(broken))))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = (self.log_dir / "events.log").read_text()
+        self.assertEqual(text.count("warning: event log trim failed: no limit\n"), 1)
+        self.assertNotIn("first line", text)
+        self.assertIn("sync run finished", text)
+
+    def test_a_sync_runner_killed_after_lock_acquisition_does_not_block_a_rerun(self) -> None:
+        log_dir = self.log_dir
+        copy, content = self.runner_copy()
         content = content.replace('log "starting sync run"', '''if [[ ! -e "$LOG_DIR/stopped" ]]; then
     touch "$LOG_DIR/stopped"
     kill -KILL "$$"
 fi
 log "starting sync run"''')
         _ = self.write(copy, content)
-        _ = self.write(copy.with_name("sync.py"), f'from pathlib import Path\nPath({str(log_dir / "converted")!r}).touch()\n')
-        _ = self.stub("sleep", "pass\n")
         # A leftover directory from the old implementation has no authority.
         (log_dir / "lock").mkdir(parents=True)
         stopped = self.run_in_repo("bash", str(copy))

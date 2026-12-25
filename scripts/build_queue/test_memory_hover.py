@@ -61,7 +61,7 @@ def header_name(cell: ElementTree.Element) -> str | None:
 
 
 def step_text(element: ElementTree.Element, path: str) -> str:
-    """Return the whole text of the Step cell at path; a waiting step keeps each word in its own span."""
+    """Return the whole text of the element at path, with the text of each element in it."""
     cell = element.find(path)
     assert cell is not None
     return "".join(cell.itertext())

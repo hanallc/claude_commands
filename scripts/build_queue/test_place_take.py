@@ -1121,6 +1121,29 @@ class WithdrawTests(unittest.TestCase):
                 fixture.end_run(run)
                 self.assertFalse(held(fixture))
 
+    def test_a_withdrawn_step_that_waits_for_an_absent_mac_does_not_come_back(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart), PlacementFixture() as fixture:
+                run = fixture.run_owner()
+                step = mac_step(fixture, run)
+                step = replace(step, constraints=replace(step.constraints, selection=placement.PinnedHost("mac")))
+                _ = publish_candidate(fixture, step, placement.TemporaryExclusion("unreachable"))
+                reply, = fixture.server.handle_request(step)
+                assert isinstance(reply, wire.PlacementWait), reply
+                _ = fixture.run_pass()
+                path = fixture.state_dir / "episodes" / step.episode
+                self.assertEqual(path.read_text(), "waiting mac\n")
+                if restart:
+                    fixture.restart()
+                self.assertEqual(fixture.server.handle_request(wire.RunWithdrawRequest("withdraw-mac", run, UNIT)), [wire.Ok()])
+                self.assertFalse(path.exists())
+                _ = publish_candidate(fixture, step)
+                for _index in range(2):
+                    _ = fixture.run_pass()
+                    self.assertEqual(fixture.server.handle_request(step), [WITHDRAWN])
+                self.assertNotIn(step.episode, fixture.server.placement_requests)
+                self.assertNotIn(step.episode, fixture.server.current_assignments)
+
     def test_withdraw_refuses_a_running_run_a_run_of_another_unit_and_an_unknown_run(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)

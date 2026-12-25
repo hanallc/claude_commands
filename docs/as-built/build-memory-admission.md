@@ -2289,6 +2289,8 @@ The head keeps its place for natedev.
 A local run limit lets the head check its other candidates while the local token check or reading is pending.
 The wait reply shows a known Mac resource wait before the natedev run limit.
 It also shows that Mac wait when the capped local candidate needs a reading.
+When the Mac is the only machine left for the step, the reply names the Mac also while it is absent or blocked. The episode line is then `waiting mac`.
+The run log names each cause of that wait one time, with the words of `placement.machine_wait_text`.
 If no other candidate can take the step or has a resource wait, the reply can show the natedev run limit.
 Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
@@ -3730,7 +3732,8 @@ A pane still too narrow for the chart and the table scrolls the Running and Queu
 The card never scrolls down, and its axis labels fit their 16 px row.
 The fit measures and places the table half the cap line plus a gap after the cap.
 The gap starts at 12 px and can decrease to 4 px before the card needs to scroll.
-The label column is as wide as the widest row title or small line, running or waiting, so each memory bar starts right after the unit names.
+The label column is as wide as the widest row title or showrunner line, running or waiting, so each memory bar starts right after the unit names.
+The `Free <amount>` label sets its smallest width. A waiting note never sets its width: the note uses the free space on its row.
 The reorder handle of a waiting row is beside its place number in the table. The Running and Waiting titles share one left edge.
 A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives the full text.
 A small line under a title shows the showrunner, the repository, or a waiting note. The line stays on one line and ends in an ellipsis when space is short.

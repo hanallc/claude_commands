@@ -3834,7 +3834,8 @@ def steve_journal(since_seconds: int) -> str:
     limit = waits.read(waits.WaitSize.FAST)
 
     def read(files: list[str]) -> str:
-        result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
+        result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--identifier=steve",
+                                 "--output", "short-unix", "--no-pager", "--quiet",
                                  "--since", f"-{since_seconds}s", *files), capture_output=True, text=True,
                                 timeout=limit.seconds, check=False)
         if result.returncode != 0:
