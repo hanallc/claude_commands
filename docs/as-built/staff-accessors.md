@@ -530,7 +530,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
-| `scripts/message/refused_send.py` | read | snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. |
+| `scripts/message/mailbox_guard.py` | read | MailboxOwner, UnknownMailboxOwner, StaffRow, StaffRefused, record_path, local_snapshot and local_recipient decide if send.py owns the mailbox of a member. |
 | `scripts/message/review_hold.py` | read | StaffRow, StaffId; director_pause reads the pause and resume fields of a row |
 | `scripts/message/list_keeper_identity.py` | read | snapshot; holder returns the current_session of the List producer row (`staff.list_keeper_id()`) |
 | `scripts/message/mailbox_guard.py` | read | StaffRow.mailbox_owner, local_recipient, local_snapshot, record_path, session_member |

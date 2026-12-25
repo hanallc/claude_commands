@@ -24,11 +24,13 @@ import unittest
 
 
 from scripts.mac_test import command_capture, offload_folder_record
-from scripts.build_queue import admission_state
+from scripts.build_queue import admission_client, admission_protocol, admission_records, admission_state
+from scripts.build_queue.queue_fixture import queue_read_fixture
+from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_targets import build_targets
-from scripts.lib import process_start as process_identity
+from scripts.lib import conf, machines, process_start as process_identity
 
 from scripts.build_hold import build_hold, override_guard
 from scripts.build_hold import owning_session as session_owner
@@ -44,8 +46,8 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.buildlog import record, store
 from scripts.build_targets.test_targets import END, NOW, SINCE, IsolatedTargetTest, fixture_mac_mirror
-from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment,
-                                              write_config_fixture)
+from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS,
+                                              admission_policy_fixture, config_environment, write_config_fixture)
 from scripts.lib import test_hang_guard
 from scripts.copies import copies
 
@@ -412,6 +414,18 @@ class IsolatedBuildTargetTest(NotificationGuardedTestCase, IsolatedTargetTest):
         _ = path.write_text(json.dumps(record))
 
 
+def queue_running(pid: int, step: str, since: datetime) -> admission_records.RunningStep:
+    return admission_records.RunningStep(f"session-{pid}", "praxis", step, "/fixture/hana", 0, admission_records.MeasuredMemory(0),
+                                         pid=pid, run=LiveBuildRun(pid, "start", since.timestamp()),
+                                         started_at=since.timestamp(), unit="praxis", project="hana")
+
+
+def queue_waiting(pid: int) -> admission_records.WaitingStep:
+    return admission_records.WaitingStep(pid, f"session-{pid}", "praxis", "nextest", "/fixture/hana", SINCE.timestamp(), 0,
+                                         admission_records.NeedsMemory(), "praxis", "hana",
+                                         run=LiveBuildRun(pid, "start", SINCE.timestamp()))
+
+
 KEPT_HANA = "kept for cleanup: hana nextest hana since 13:05 PDT"
 
 
@@ -422,6 +436,109 @@ class StatusTests(IsolatedBuildTargetTest):
         _ = self.enterContext(pacific_zone())
         _ = self.enterContext(mock.patch.object(targets, "utc_now", return_value=NOW))
         _ = self.enterContext(mock.patch.object(roster, "unit_labels_for", return_value={}))
+        # These tests can run on the Mac. Status runs as on natedev, which has the queue.
+        _ = self.enterContext(mock.patch.object(machines, "_platform", return_value="linux"))
+        self.show_queue()
+
+    def show_queue(self, *, running: tuple[admission_records.RunningStep, ...] = (),
+                   waiting: tuple[admission_records.WaitingStep, ...] = ()) -> None:
+        """Give status this queue reading. Status never asks the live service in these tests."""
+        empty = admission_records.QueueView((), (), 0, 0, 0, NOW.timestamp())
+        reading = replace(queue_read_fixture(empty, admission_policy_fixture()),
+                          view=replace(empty, running=running, waiting=waiting))
+        _ = self.enterContext(mock.patch.object(admission_client, "view", return_value=reading))
+
+    def natedev_status(self, enabled: str = "on") -> str:
+        config = self.write_config(f"targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev={enabled}\n")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}):
+            code, output, errors = self.capture_status()
+        self.assertEqual((code, errors), (0, ""))
+        return output
+
+    def test_natedev_line_shows_the_runs_of_the_queue(self) -> None:
+        clippy = queue_running(1, "clippy", SINCE)
+        later = queue_running(2, "nextest", SINCE + timedelta(minutes=5))
+        second_step = replace(queue_running(3, "doc", SINCE + timedelta(minutes=1)), run=clippy.run)
+        yesterday = queue_running(6, "clippy", SINCE - timedelta(days=1))
+        between_steps = replace(queue_running(4, "between steps", SINCE - timedelta(hours=1)),
+                                measured=admission_records.UnownedSliceMemory(0, pid=4))
+        on_mac = replace(queue_running(5, "nextest", SINCE - timedelta(hours=1)), assignment_host="mac",
+                         measured=admission_records.RemoteMemoryUnavailable("remote memory is unavailable"))
+        waits = (queue_waiting(11), queue_waiting(12))
+        work = "clippy (hana, unit praxis) since 13:05 PDT"
+        for case, running, waiting, expected in (
+            ("one run at work", (clippy,), waits, f"running {work}; 2 runs wait"),
+            ("one run waits", (clippy,), waits[:1], f"running {work}; 1 run waits"),
+            ("no run waits", (clippy,), (), f"running {work}"),
+            ("two runs at work", (later, clippy), waits, f"2 runs at work, the oldest is {work}; 2 runs wait"),
+            ("one run with two steps", (second_step, clippy), waits, f"running {work}; 2 runs wait"),
+            ("a run at work with a step in the line", (clippy,), (replace(waits[0], run=clippy.run),), f"running {work}"),
+            ("two waiting steps of one run", (), (waits[0], replace(waits[1], run=waits[0].run)), "no run at work; 1 run waits"),
+            ("no run at work", (between_steps, on_mac), waits, "no run at work; 2 runs wait"),
+            ("only a run between two steps", (between_steps,), (), "no run at work"),
+            ("work outside the queue", (replace(between_steps, run=NoLiveBuildRun()),), (), "free"),
+            ("only a run on the Mac", (on_mac,), (), "free"),
+            ("no run", (), (), "free"),
+            ("start on an earlier day", (yesterday,), (),
+             "running clippy (hana, unit praxis) since Oct 10, 2026, 13:05 PDT"),
+            ("unknown unit", (replace(clippy, unit=""),), (), "running clippy (hana) since 13:05 PDT"),
+            ("unknown repository", (replace(clippy, project=""),), (), "running clippy (unit praxis) since 13:05 PDT"),
+            ("no known name", (replace(clippy, project="", unit="—"),), (), "running clippy since 13:05 PDT"),
+            ("CI runner", (replace(clippy, unit="hana-linux-1", ci_runner="hana-linux-1"),), (),
+             "running clippy (hana) since 13:05 PDT"),
+        ):
+            with self.subTest(case=case):
+                self.show_queue(running=running, waiting=waiting)
+                self.assertEqual(self.natedev_status(), f"natedev: {expected}\n")
+
+    def test_natedev_line_counts_only_waiting_runs_that_natedev_can_take(self) -> None:
+        def candidate(target: str, eligibility: placement.HostEligibility) -> placement.CandidateEligibility:
+            return placement.CandidateEligibility(
+                placement.PlacementDestination("local", target, target, claim_state.RepositoryScope("hana")), eligibility)
+
+        mac = candidate("mac", placement.AllowedHost())
+        step = queue_waiting(11)
+        for case, waiting, expected in (
+            ("Mac only", replace(step, route=target_config.MacOnly()), "free"),
+            ("pinned to the Mac", replace(step, route=target_config.PinnedTarget("mac")), "free"),
+            ("only the Mac is a candidate", replace(step, placement_candidates=(mac,)), "free"),
+            ("natedev excluded", replace(step, placement_candidates=(
+                mac, candidate("natedev", placement.FixedExclusion("the step needs a Mac")))), "free"),
+            ("AWS comes first", replace(step, placement_candidates=(
+                candidate("natedev", placement.TemporaryExclusion(placement.AWS_FIRST_REASON)),)), "free"),
+            ("closed lane", replace(step, placement_candidates=(
+                candidate("natedev", placement.TemporaryExclusion(placement.LANE_CLOSED)),)), "free"),
+            ("closed lane with an error text", replace(step, placement_candidates=(
+                candidate("natedev", placement.TemporaryExclusion(f"{placement.LANE_CLOSED}. bad lane")),)), "free"),
+            ("natedev full now", replace(step, placement_candidates=(
+                mac, candidate("natedev", placement.TemporaryExclusion("no memory")))), "no run at work; 1 run waits"),
+            ("pinned to natedev", replace(step, route=target_config.PinnedTarget("natedev")), "no run at work; 1 run waits"),
+        ):
+            with self.subTest(case=case):
+                self.show_queue(waiting=(waiting,))
+                self.assertEqual(self.natedev_status(), f"natedev: {expected}\n")
+
+    def test_natedev_line_is_not_free_when_the_queue_does_not_answer(self) -> None:
+        for error in (admission_protocol.AdmissionUnavailable("no socket"), conf.Unusable("no usable committed value")):
+            with self.subTest(error=error), mock.patch.object(admission_client, "view", side_effect=error):
+                self.assertEqual(self.natedev_status(), "natedev: the queue did not answer\n")
+
+    def test_natedev_line_on_the_mac_names_the_place_of_the_queue(self) -> None:
+        with mock.patch.object(machines, "_platform", return_value="darwin"), \
+             mock.patch.object(admission_client, "view", side_effect=AssertionError("The queue is not read")):
+            for enabled in ("on", "off"):
+                with self.subTest(enabled=enabled):
+                    self.assertEqual(self.natedev_status(enabled), "natedev: the queue is on natedev; read it there\n")
+
+    def test_switched_off_natedev_shows_the_runs_of_the_queue(self) -> None:
+        self.show_queue(running=(queue_running(1, "clippy", SINCE),))
+        self.assertEqual(self.natedev_status(enabled="off"), "natedev: running clippy (hana, unit praxis) since 13:05 PDT\n")
+
+    def test_held_natedev_keeps_its_line(self) -> None:
+        self.write_holder()
+        with mock.patch.object(admission_client, "view", side_effect=AssertionError("The queue is not read")):
+            for enabled in ("on", "off"):
+                self.assertEqual(self.natedev_status(enabled), "natedev: held by hana since 13:05 PDT — render checks\n")
 
     def capture_status(self, probe: bool = False) -> tuple[int, str, str]:
         output = io.StringIO()

@@ -79,6 +79,7 @@ class SaveOrderTests(ListPageFixture):
         if "unpark" in (first, second):
             _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=60), source="nate")
         received: list[str] = []
+        configure = self.configure
         lost = threading.Semaphore(0)
         second_saved, second_pressed, outage_ended = threading.Event(), threading.Event(), threading.Event()
 
@@ -142,6 +143,9 @@ class SaveOrderTests(ListPageFixture):
                     return
                 if action in (first, second, "send", "undo"):
                     received.append(action)
+                if action == "send" and undo and fault == "503":
+                    # Only the older save gets the long Undo time.
+                    configure(1)
                 connection, self.rfile = self.rfile, io.BytesIO(body)
                 try:
                     super().do_POST()
@@ -168,6 +172,9 @@ class SaveOrderTests(ListPageFixture):
                     self.configure(1)
                 else:
                     self.assertTrue(lost.acquire(timeout=TEST_HANG_GUARD_SECS))
+                if fault in ("503", "refused", "damaged"):
+                    # The second tab repeats the older save. The newer save waits for that repeat only if the entry has a failure.
+                    self.wait_for("saveOutbox.waiting()[0].failedAt")
                 if fault == "outage":
                     self.reload_studio()
                     # The older save now waits longer for its next repeat than a new save does.
@@ -245,7 +252,7 @@ class SaveOrderTests(ListPageFixture):
         self.assertEqual(self.check_parked("outage"), ["unpark", "park"])
 
     def test_newer_save_ends_the_undo_time_of_a_lost_save(self) -> None:
-        self.assertEqual(self.check_parked("503", undo=1), ["unpark", "send", "park"])
+        self.assertEqual(self.check_parked("503", undo=60), ["unpark", "send", "park"])
 
     def test_newer_save_ends_a_shown_undo(self) -> None:
         self.assertEqual(self.check_parked("none", undo=60), ["unpark", "send", "park", "undo"])

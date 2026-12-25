@@ -46,6 +46,27 @@ REAL_SEND_ROUTE = send._send  # pyright: ignore[reportPrivateUsage]
 
 
 class NativeHookEntryTests(unittest.TestCase):
+    def test_program_starts_and_refuses_a_bad_payload(self) -> None:
+        """A failed import prints a traceback in place of the last message, also an import inside the Stop handler."""
+        scripts = Path(turn_end.__file__).resolve().parents[1]
+        with TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            job = home / "missing-job"
+            environment = {"HOME": str(home), "PATH": os.environ["PATH"], "CLAUDE_PYTHON": sys.executable,
+                           "STAFF_FILE": str(home / "staff.json"), "XDG_STATE_HOME": str(home / "state"),
+                           "PYTHONDONTWRITEBYTECODE": "1", "DOCUMENT_JOB": str(job)}
+            for options, payload, message in (
+                ([], "not JSON", "Expecting value: line 1 column 1 (char 0)"),
+                (["--handle-hook"], json.dumps({"hook_event_name": "Stop"}),
+                 f"[Errno 2] No such file or directory: '{job / 'document-job.lock'}'"),
+            ):
+                with self.subTest(options=options):
+                    result = subprocess.run([str(scripts / "lib/py"), str(scripts / "herdr/turn_end.py"), *options], cwd=home,
+                                            env=environment, input=payload, capture_output=True, text=True,
+                                            timeout=TEST_HANG_GUARD_SECS, check=False)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr.splitlines()[-1:]),
+                                     (1, "", [f"turn_end: {message}"]))
+
     def test_native_entry_starts_a_separate_handler_without_calling_handle(self) -> None:
         real_popen = subprocess.Popen
         for family, size in (("codex", 1), ("claude", 1), ("codex", 5_000)):
@@ -188,6 +209,32 @@ class NativeHookEntryTests(unittest.TestCase):
         options = cast(send.Options, sent.call_args.args[0])
         self.assertIn("director-id", repr(options.selection))
         self.assertEqual(options.text, "test211b: turn hook failed: HerdrFailure: agent_not_found")
+
+    def test_a_kept_notice_is_not_a_failure(self) -> None:
+        unit = SimpleNamespace(kind="unit")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner-id"), "showrunner", "test211", staff.StaffRoot(),
+                                    current_session=staff.native_id(fixture_runtime_id("showrunner-session")))
+        event = turn_end.WorkerEvent("native-thread", reply="The work is complete.", cwd="/fixture",
+                                     source_event_id="native-thread:turn-1")
+
+        def by_worktree(*_arguments: object) -> SimpleNamespace:
+            return unit
+
+        missing = cast(staff.StaffSnapshot, cast(object, SimpleNamespace(by_worktree=by_worktree)))
+        cases: tuple[tuple[send.Outcome, int], ...] = (("kept", 0), ("failed", 1))
+        for outcome, failures in cases:
+            with (self.subTest(outcome=outcome), patch.object(staff, "snapshot", return_value=self.failure_record()),
+                  patch.object(turn_end, "_log_hook_event") as log,
+                  patch.object(unit_runs, "environ", return_value=""),
+                  patch.object(worker_panes, "worker_run"), patch.object(worker_panes, "run_state"),
+                  patch.object(progress_history, "submitted_worker_thread", return_value=True),
+                  patch.object(unit_runs, "run_owner", return_value=showrunner),
+                  patch.object(send, "send", return_value=send.Result(outcome, "saved")) as sent):
+                turn_end._report_hook_failure(event, OSError("disk full"))  # pyright: ignore[reportPrivateUsage]
+                turn_end._report_missing_worker(event, missing)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(sent.call_count, 2)
+            texts = [cast(str, call.args[1]) for call in log.call_args_list]
+            self.assertEqual(len([text for text in texts if "notice failed" in text]), 2 * failures)
 
 
 @final
