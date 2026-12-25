@@ -16,7 +16,8 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from scripts.production import (
-    list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff, the_list, unrouted_alert,
+    list_destination, list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff, the_list,
+    unrouted_alert, update_registration,
 )
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf
@@ -369,6 +370,18 @@ class ListPageTests(ListPageFixture):
  check(!row.getClientRects().length,'The item leaves Needs me before the reply.');
  finishPost({reason:'Disk full.'});
  await changed(()=>row.getClientRects().length && row.textContent.includes('Disk full.'));
+ await openItem();
+ submit('tell');
+ check(!row.getClientRects().length,'A Tell also leaves Needs me before the reply.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>row.getClientRects().length && !form.dataset.sending);
+ show('all');
+ await openItem();
+ submit('tell');
+ check(row.getClientRects().length && row.dataset.replyChip==='answering','A Tell keeps the item in All and shows Answering.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>!form.dataset.sending);
+ check(row.dataset.replyChip!=='answering','The failed Tell removes Answering.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -450,10 +463,12 @@ class ListPageTests(ListPageFixture):
  words.value='Use the wide layout.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
  answer().click();
- check(posts===1 && !item.getClientRects().length,'The answer leaves before the reply.');
+ const count=()=>document.querySelector('#filter-show-question').dataset.filterCount;
+ check(posts===1 && item.hidden,'The answer leaves before the reply.');
+ check(count()==='0','The answer changes the count before the reply.');
  reply();
  await until(()=>item.getClientRects().length && item.textContent.includes('Disk full.'));
- check(words.value==='Use the wide layout.','The failed answer keeps the draft.');
+ check(count()==='1' && words.value==='Use the wide layout.','The failed answer returns the count and the draft.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -557,6 +572,8 @@ class ListPageTests(ListPageFixture):
  const overlay=document.querySelector('[data-list-linked-overlay]');
  await changed(()=>overlay.querySelector('[data-feedback-form]'));
  const item=overlay.querySelector('[data-list-item]');
+ const listed=document.querySelector('[data-list-item][data-number="2"]'),status=document.querySelector('[data-hidden-action-status]');
+ const state=()=>listed.querySelector('[data-label="State"]').textContent.trim(),before=state();
  for(const action of ['read','remove','park']){
   const target=overlay.querySelector('[data-feedback-form]');
   target.elements.words.value='Keep my words.';
@@ -564,11 +581,275 @@ class ListPageTests(ListPageFixture):
   target.elements.until.value='2099-12-03';
   submit(action,target);
   check(!item.getClientRects().length,action+' hides the overlay item before the reply.');
+  check(listed.dataset.replyChip===item.dataset.replyChip && listed.dataset.unread===item.dataset.unread &&
+   listed.dataset.state===item.dataset.state && !('sendHeld' in listed.dataset),action+' shows the new state in the List row.');
+  check(action==='read' || state()!==before,action+' changes the State of the List row: '+state());
   finishPost({reason:'Disk full.'});
   await changed(()=>item.getClientRects().length && item.textContent.includes('Disk full.') && !target.dataset.sending);
+  check(!listed.hidden && state()===before && status.textContent.includes('Item 2: Disk full.'),
+   action+' returns the List row with the reason.');
   check(target.elements.words.value==='Keep my words.',action+' keeps the draft.');
  }
 """, add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_item_window_action_changes_the_list_row(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        source = self.add("Open the related item", number=1)
+        study = self.add("Study the page", list_records.ItemState.DELIVERED, item_type=list_records.ItemType.INVESTIGATION,
+                         marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        task = self.add("Fix the page", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        self.add_after(source, study.number, task.number)
+        self.browser_action_sequence(f"const number={study.number},task={task.number};" + r"""
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const listed=document.querySelector('[data-list-item][data-number="'+number+'"]'),status=document.querySelector('[data-hidden-action-status]');
+ const link=(root,to)=>recordDetails(root).querySelector('[data-sequence-number="'+to+'"] [data-list-linked-card]').click();
+ const shown=async to=>{
+  await waitForAction(()=>overlay.querySelector('[data-list-item][data-number="'+to+'"] [data-feedback-form]'));
+  return overlay.querySelector('[data-list-item]');
+ };
+ const press=(item,button)=>{
+  const target=recordDetails(item).querySelector('[data-feedback-form]');
+  target.requestSubmit(target.querySelector(button));
+  return finishPost;
+ };
+ const visible=item=>item.getClientRects().length>0;
+ const state=()=>listed.querySelector('[data-label="State"]').textContent.trim(),before=state();
+ // A failed Turn into returns the List row.
+ link(row,number);
+ let item=await shown(number);
+ press(item,'[data-target="Bug"]');
+ check(listed.hidden,'Turn into hides the List row before the reply.');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>visible(item) && !listed.hidden);
+ check(state()===before && status.textContent.includes('Item '+number+': Disk full.'),'The failed Turn into returns the List row.');
+ // A copy of a row that waits for its save shows the item.
+ press(item,'[data-target="Bug"]');
+ link(item,1);
+ link(await shown(1),number);
+ item=await shown(number);
+ check(visible(item),'The window shows the item again during the save.');
+ finishPost({item_state:'Working',item_marks:'[]',needs_me:'false',reply_chip:'',reply_pill:'',unread:'false'});
+ await waitForAction(()=>!listed.hidden);
+ check(overlay.isConnected && !overlay.hidden && listed.dataset.state==='Working' && state()!==before,
+  'The List row shows the saved state behind the open window: '+state());
+ link(item,1);
+ link(await shown(1),number);
+ item=await shown(number);
+ check(visible(item) && item.dataset.state==='Working','The window shows the item again after the save.');
+ // A failed Make top priority returns the state of the List row.
+ const taskRow=document.querySelector('[data-list-item][data-number="'+task+'"]');
+ const news=()=>document.querySelector('#filter-show-new').dataset.filterCount;
+ link(item,1);
+ link(await shown(1),task);
+ item=await shown(task);
+ const newCount=news();
+ press(item,'[value="top"]');
+ finishPost({reason:'Disk full.'});
+ await waitForAction(()=>item.dataset.state==='New');
+ await flush();
+ check(taskRow.dataset.state==='New' && news()===newCount,'The failed Make top priority returns the List row: '+taskRow.dataset.state);
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_failed_tell_shows_its_reason_after_a_later_action(self) -> None:
+        source = self.add("Open the related item", number=1, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        review = self.add("Check the view", number=2,
+                          marks=frozenset({list_records.ItemMark.NEEDS_ME, list_records.ItemMark.PAUSED}))
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (review.number,)}, source="morty")
+        self.browser_action_sequence("const number=" + str(review.number) + r""";
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const listed=document.querySelector('[data-list-item][data-number="'+number+'"]'),status=document.querySelector('[data-hidden-action-status]');
+ show('needs-me');
+ check(!listed.hidden && !row.hidden,'The two items need an answer.');
+ if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
+ await waitForAction(()=>recordIsOpen(row) && recordDetails(row).querySelector('[data-list-linked-card]'));
+ const openWindow=async()=>{
+  recordDetails(row).querySelector('[data-list-linked-card]').click();
+  await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+  return overlay.querySelector('[data-feedback-form]');
+ };
+ const box=await openWindow();
+ box.elements.words.value='Use the wide layout.';
+ box.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ box.requestSubmit(box.querySelector('[value="tell"]'));
+ const failTell=finishPost;
+ check(listed.hidden,'The Tell leaves the list.');
+ document.querySelector('[data-list-review-dialog] [data-close]').click();
+ const later=await openWindow();
+ later.elements.words.value='';
+ later.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ later.requestSubmit(later.querySelector('[value="unpause"]'));
+ const failUnpause=finishPost;
+ check(requests.length===2 && listed.hidden,'The later action holds the row.');
+ failTell({reason:'The Tell failed.'});
+ await waitForAction(()=>status.textContent.includes('Item '+number+': The Tell failed.'));
+ check(listed.hidden,'The failed Tell does not return the row during the later save.');
+ failUnpause({reason:'The Unpause failed.'});
+ await waitForAction(()=>!listed.hidden);
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_older_action_shows_its_reason_and_is_not_sent_again(self) -> None:
+        source = self.add("Open the related item", number=1)
+        review = self.add("Check the view", number=2, marks=frozenset({list_records.ItemMark.PAUSED}))
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (review.number,)}, source="morty")
+        for action in ("park", "tell"):
+            with self.subTest(action=action):
+                self.browser_action_sequence("const number=" + str(review.number) + ",action='" + action + r"""';
+ const overlay=document.querySelector('[data-list-linked-overlay]'),status=document.querySelector('[data-hidden-action-status]');
+ await waitForAction(()=>recordDetails(row).querySelector('[data-list-linked-card]'));
+ const openWindow=async()=>{
+  recordDetails(row).querySelector('[data-list-linked-card]').click();
+  await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+  return overlay.querySelector('[data-feedback-form]');
+ };
+ const older=await openWindow();
+ if(action==='park') older.elements.until.value='2030-01-02';
+ else older.elements.words.value='Use the wide layout.';
+ older.requestSubmit(older.querySelector('[value="'+action+'"]'));
+ const lose=losePost,refuse=finishPost;
+ document.querySelector('[data-list-review-dialog] [data-close]').click();
+ const later=await openWindow();
+ later.elements.words.value='';
+ later.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ later.requestSubmit(later.querySelector('[value="unpause"]'));
+ const finishLater=finishPost,reason='Item '+number+': '+(action==='park' ? 'HTTP 404' : 'The item is closed.');
+ if(action==='park') lose();
+ else refuse({status:200,applied:false,reason:'The item is closed.'});
+ await waitForAction(()=>requests.length>2 || status.textContent.includes(reason));
+ check(requests.length===2,'The older action is not sent again.');
+ check(status.textContent.includes(reason),'The older action shows its reason: '+status.textContent);
+ finishLater({item_state:'Working',item_marks:'[]',needs_me:'false',reply_chip:'',reply_pill:'',unread:'false'});
+ await waitForAction(()=>!later.dataset.sending);
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_older_failure_keeps_the_state_of_a_later_action(self) -> None:
+        source = self.add("Open the related item", number=1)
+        review = self.add("Check the view", number=2, marks=frozenset({list_records.ItemMark.PAUSED}))
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (review.number,)}, source="morty")
+        for action in ("park", "question"):
+            with self.subTest(action=action):
+                self.browser_action_sequence("const number=" + str(review.number) + ",action='" + action + r"""';
+ const overlay=document.querySelector('[data-list-linked-overlay]'),status=document.querySelector('[data-hidden-action-status]');
+ const listed=document.querySelector('[data-list-item][data-number="'+number+'"]');
+ show('all');
+ await waitForAction(()=>recordDetails(row).querySelector('[data-list-linked-card]'));
+ const openWindow=async()=>{
+  recordDetails(row).querySelector('[data-list-linked-card]').click();
+  await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+  return overlay.querySelector('[data-feedback-form]');
+ };
+ const older=await openWindow();
+ if(action==='park') older.elements.until.value='2030-01-02';
+ else older.elements.words.value='Which width?';
+ older.requestSubmit(older.querySelector('[value="'+action+'"]'));
+ let refuse=finishPost,answerCheck;
+ if(action==='park'){
+  // The page now checks if the server has the Park.
+  readback=()=>new Promise(resolve=>{answerCheck=resolve;});
+  await loseParkPost();
+  losePost();
+  await waitForAction(()=>answerCheck);
+  refuse=()=>answerCheck({park_request_saved:false});
+ }
+ if(document.querySelector('[data-list-review-dialog]').open) document.querySelector('[data-list-review-dialog] [data-close]').click();
+ const later=await openWindow(),count=requests.length;
+ later.elements.words.value='';
+ later.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ later.requestSubmit(later.querySelector('[value="unpause"]'));
+ check(requests.length===count+1,'The later action starts.');
+ finishPost({item_state:'Working',item_marks:'[]',needs_me:'false',reply_chip:'',reply_pill:'',unread:'false'});
+ await waitForAction(()=>!later.dataset.sending);
+ const state=()=>listed.dataset.state+' '+listed.dataset.marks,saved=state();
+ check(!saved.includes('Paused'),'The later action resumes the item: '+saved);
+ refuse({reason:'Disk full.'});
+ await waitForAction(()=>status.textContent.includes('Item '+number+': '));
+ check(state()===saved,'The older failure keeps the saved state: '+state());
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_later_in_the_item_window_changes_the_list_row(self) -> None:
+        # Only the question of a refused command has Later.
+        question = self.studio_team_question(refusal=update_registration.RefusalCard(
+            "The draft is old.", "The move needs approval.", "Bash", "mv draft.md archive/", 0,
+            (update_registration.RefusalAnswer("Approve the move", "The draft moves to the archive."),
+             update_registration.RefusalAnswer("Keep the draft", "The draft stays in its folder."))))
+        source = self.add("Open the related item", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (question.number,)}, source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(REFUSE_REVIEW + r"""
+ const count=()=>document.querySelector('#filter-show-question').dataset.filterCount;
+ (await openRow(row(2))).querySelector('[data-list-linked-card]').click();
+ const overlay=dialog.querySelector('[data-list-linked-overlay]');
+ const later=()=>overlay.querySelector('[data-studio-question-card] [data-later-preset="soon"]');
+ await until(later);
+ check(count()==='1','The question waits.');
+ overlay.querySelector('[data-studio-question-card] [data-later-toggle]').click();
+ later().click();
+ check(posts===1 && row(1).hidden && count()==='0','Later hides the List row and changes the count before the reply.');
+ reply();
+ await until(()=>!row(1).hidden && count()==='1');
+ await until(()=>later() && !later().disabled);
+ window.fetch=original;
+ overlay.querySelector('[data-studio-question-card] [data-later-toggle]').click();
+ later().click();
+ const old=row(1);
+ check(old.hidden,'The second Later hides the List row.');
+ await until(()=>later() && !later().disabled);
+ check(dialog.open && old.hidden && count()==='0','The List row stays away after the save behind the open window.');
+ close();
+ await until(()=>row(1)!==old);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_answer_keeps_the_item_for_its_other_studio_question(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.studio_team_question()
+        other = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"staff/{DWIGHT.id}/other", "question",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which color?", NOW, DWIGHT.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(other.source_key) as source:
+            _ = the_list.file_exchanges(source, (other,), item.title, owner=DWIGHT.id, members=staff.snapshot(),
+                                        linked=list_destination.ListDestination(MORTY.id, item.number))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=question")
+            self.studio_review_check(REFUSE_REVIEW + r"""
+ const item=row(1);
+ await openRow(item);
+ const answer=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
+ await until(answer);
+ const card=answer().closest('[data-studio-question-card]'),words=answer().form.elements.feedback;
+ const pill=()=>item.querySelector('[data-label="State"] .list-state').textContent,before=pill();
+ const count=()=>document.querySelector('#filter-show-question').dataset.filterCount;
+ check(recordDetails(item).querySelectorAll('[data-studio-question-card]').length===2,'The item has two questions.');
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ answer().click();
+ check(posts===1 && !item.hidden && count()==='1','The item stays for its other question.');
+ check(!card.getClientRects().length && pill()==='Answering','The answer leaves and Answering shows: '+pill());
+ reply();
+ await until(()=>card.getClientRects().length && item.textContent.includes('Disk full.'));
+ check(pill()===before && words.value==='Use the wide layout.','The failed answer returns the question and the draft: '+pill());
+ // A draft also keeps the item, so the next check starts with no draft.
+ words.value='';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+""")
+            _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="morty")
+            self.reload_studio()
+            self.studio_review_check(REFUSE_REVIEW + r"""
+ const item=row(1);
+ const button=()=>recordDetails(item).querySelector('[data-feedback-form] [value="unpause"]');
+ await openRow(item);
+ await until(()=>button() && recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]'));
+ button().click();
+ const count=document.querySelector('#filter-show-question').dataset.filterCount;
+ check(posts===1 && !item.hidden && count==='1','The item stays for its questions after Unpause: '+posts+' '+item.hidden+' '+count);
+ reply();
+ await until(()=>item.textContent.includes('Disk full.'));
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_delivered_press_removes_the_mark_and_failure_restores_it(self) -> None:

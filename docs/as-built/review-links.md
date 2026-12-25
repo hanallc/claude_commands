@@ -1144,9 +1144,10 @@ If the request fails, the row slides back into view and the current card stays s
 Review and The List read both settings when they render.
 If the fade is still in progress, the return starts at the copy's current height and opacity.
 The animation updates when the user opens or closes a card during the transition.
-The status region above the table shows a failure only for the most recent submission.
+On Review, the status region above the table shows a failure only for the most recent submission.
 It shows that failure when the row or its details are hidden.
 The next save attempt or reload clears this notice.
+On the List, the region shows the reason of each failed item action while that item is not open. A new action on that item or a reload ends the reason.
 Filter and sort changes apply at once.
 The Age column sorts by age: the down arrow puts the largest age first, and the up arrow the smallest age first.
 The page opens in the server order until the user selects a column.
@@ -3260,6 +3261,7 @@ The item stays while it has a different question with no answer. A refresh durin
 If the save fails, the item returns to its place with the words, and the reason shows in the question box.
 If the item is not open, the reason also shows above the rows.
 If the server saves the words of the answer but refuses the answer, the reason shows and the box does not offer the words again.
+That box does not keep the item in Questions to me when nate answers its last open question.
 A question that is still open then returns with the next refresh.
 **Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
@@ -3273,7 +3275,8 @@ Escape and **Cancel** close the box and keep the words as a draft. The item has 
 `item_links.ASK_LINK` marks a link that opens the box. If the item has no question form, the full item opens.
 The row shows a waiting note when each unanswered question has a live sender or confirmed acceptance.
 Acceptance includes a confirmed place in the transport queue.
-The List changes the search results, chip counts, and totals as soon as the browser receives the save result.
+At the press, a row that leaves the List also leaves the search results, the chip counts and the totals.
+The save result supplies a new state, type or mark that the page cannot know.
 The console updates its unread indicator on its own news refresh.
 The shared question renderer shows one “Question not delivered.” line for each confirmed failure.
 Mockups and Review use this renderer. Studio keeps delivery errors off saved rows.
@@ -3798,7 +3801,7 @@ After a Park refusal, the page can return focus to **Park**.
 The document body must have focus.
 The button must be visible and enabled.
 Each row keeps its own inline failure notice.
-The List uses the same rules as Review for notices above the table.
+Above the table, the List shows the notice of each item that is not open. A new action on an item ends the notice of that item.
 If Close loses its response, the page restores the confirmed row and reports that the save is unconfirmed.
 If a Park retry fails, the List checks the original receipt and reads the current row.
 The List shows the shared failure line if the receipt cannot confirm Park.
@@ -3940,19 +3943,38 @@ Closed items show no check text in the page or CLI.
 #### Immediate List actions (List 3134)
 
 The page changes the item on the press. The request continues in the background.
-A failed request restores the item with the failure message and the draft.
+A failed or refused request restores the item, the counts, the draft and the reason.
+If the item is not open, the reason shows above the rows as “Item <n>: <reason>”.
+If an action fails after a later action on the item, its reason also shows. This applies to a Tell that the server saves but does not apply.
+After a later action, the page does not start a second try of a failed Park or schedule change. The row keeps the state of the later action.
+`holdCard` hides the row at the press. The row stays away during a filter change and the Undo time, until the save ends.
+If two actions hold the same row, the later action shows it again.
+The row leaves only when it has no other reason to stay in the List.
+An open question keeps the row only in a filter that shows the item for that question:
+All and Question for an agent question, and also Needs me for a second Studio question.
+This also applies to a Tell and to an answer. The words or the answered question then leave, and the row shows Answering.
+Words that the action does not send also keep the row. A row that stays keeps its counts until the save ends.
 
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
   The item stays in its place under each filter until the save result arrives. The priority button stays available.
   Undo or a refused send restores the previous state and the words (List 5921).
-- Words for an item in Needs me hide the item.
+- Words for an item in Needs me hide the item in Needs me and Question if no other question keeps it. In All, the item stays,
+  and its Needs me mark and the total stay until the save ends.
 - Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
-- Works, Unpause and conversion to a work item hide the item.
-- Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
+- Works, schedule changes and Start now hide the item, also when it has an open question.
+- Unpause, Turn into, Work on now and Add to queue hide the item. If a question or unsent words keep the item, it stays.
+- The save result brings a hidden item back under its new Show chip. Thus, Turn into Task also leaves All during the save.
+- If the item stays, Turn into Task shows Working at once.
+- A mockup choice changes only its button. The item stays in New.
+- Mark read, Close item and Park hide the item, also when it has an open question. If Undo is off, the row in the List shows its new state at once.
+- An action in the item window also hides or changes the row of that item in the List.
+  When the save ends, the row shows the saved state behind the open window. The window itself always shows its item when it opens.
+  After Turn into, the type icon, the Owner and the Producer of the row change at the refresh after the window closes.
 - A verdict or a check request on a linked change shows its result and the closed count at once. The change stays in its place.
   Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
 - A question or feedback on a linked change also leaves the change in its place.
-- An answer, a question or Later hides the Studio question.
+- An answer, a question or Later hides the Studio question. In the item window, this also changes the row in the List.
+  After a saved Later in the item window, the row stays away until the refresh after the window closes.
 - Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
 - Retry hides the failure message while Studio reads the List or the linked Review records.
 - Title and description edits show the new text. A failure opens the editor with the draft.
@@ -4024,7 +4046,8 @@ Each row shows:
 7. The Go and No buttons on one line, an “Ask a question” link that opens the question box of the item, and the note “Go sends your go to <agent>.”
 
 Page actions must update the view immediately. Save and send in the background.
-A Go or No press removes the row and updates the count before the server answers.
+A Go, No or choice press removes the request and updates the count before the server answers.
+In Needs me, the row leaves with its last request. Under a different filter, the row stays and only the count changes.
 The rows use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the row and shows “Not sent: <reason>” on it.
 A failed delivery shows a notice. The saved request stays closed.
@@ -4745,7 +4768,7 @@ A closed staff question with an open follow-up files in **Working**.
 An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
 **Mark read** clears a reply mark. An answer from Nate also clears the mark of each earlier reply.
-An answered question leaves the page at once and stays hidden until the next refresh brings its saved state.
+An answered question leaves the page and the counts at once and stays hidden until the next refresh brings its saved state.
 The reply mark stays when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.

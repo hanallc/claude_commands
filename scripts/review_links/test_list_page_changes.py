@@ -3031,9 +3031,7 @@ class ListPageTests(ListPageFixture):
     ? new Promise(resolve=>{refuse=()=>resolve(new Response(JSON.stringify({reason:'Disk full.'}),{status:400}));})
     : fetch(path,options);
    send.click();
-   check(!panel.matches(':popover-open') && current().dataset.state==='Working' &&
-    current().querySelector('[data-label="Item"] [data-item-type]').dataset.itemType==='task',
-    'The row shows the Task before the reply.');
+   check(!panel.matches(':popover-open') && !current().getClientRects().length,'The question leaves before the reply.');
    window.fetch=fetch;
    refuse();
    await until(()=>current().getClientRects().length && current().textContent.includes('Disk full.'));
@@ -3420,8 +3418,10 @@ class ListPageTests(ListPageFixture):
  check(choices[1].checked && form.elements.feedback.value==='','The checked choice leaves Your words blank.');
  show('question').click();await paint();
  form.querySelector('[value="answer"]').click();
- await until(()=>row(1)?.hidden);
+ await until(()=>item.hidden);
  check(!dialog.open,'Answer leaves Questions without opening a window.');
+ // The refresh after the save replaces the row.
+ await until(()=>!item.isConnected);
 """)
         saved = list_records.load(MORTY.id, item.id)
         self.assertEqual(saved.state, list_records.ItemState.CLOSED)
