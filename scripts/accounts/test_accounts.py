@@ -10852,7 +10852,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
                              overrides="# whole: 1..300\nmove.stop_margin_seconds=10\n",
                              settings=conf.settings, decimal=conf.decimal, explicit=True)
         _ = account_file.write_text("\n".join(lines) + "\n")
-        system_root = Path(self.enterContext(short_socket_directory()))
+        # The configuration of the caller can lack the folder settings. The repository configuration has them.
+        with patch.dict(os.environ):
+            _ = os.environ.pop("CONF_DIR", None)
+            system_root = Path(self.enterContext(short_socket_directory()))
         _ = write_pane_move_staff_settings(config, system_root=system_root)
         _ = (config / "detached_runs.conf").write_text(
             "# whole: 1..\nprocess_check_seconds=5\n"
