@@ -20,6 +20,7 @@ from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.feature_log import feature_log
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -167,6 +168,59 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(send.call_count, count)
                 self.assertEqual(list_records.load(row.keeper, row.item.id), saved)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_verdicts_on_each_change_name_reach_the_feature_log(self) -> None:
+        """The feature log reads the name of a new change, of a moved change and of a change that made its item."""
+        case, row, keys = self.filed_changes(2)
+        path, unit = case.fixture.review_list, case.fixture.unit.id
+        self.move_change(case, self.link_changes(case, row, keys), keys)
+        made: dict[str, str] = dict.fromkeys(keys, row.item.id)
+        for number in range(2):
+            details = item_changes.mapping().details(path, {"Change": "Keep the title."}, {})
+            details["merge"] = f"{number}2345678"
+            for identity in (row.item.id, ""):
+                cells = item_changes.save(path, identity, "Keep the title.", details.copy(), False, owner=unit)
+                made[cells["#"]] = cells["#"].split("/")[2]
+        details = item_changes.mapping().details(path, {"Change": "Keep the title."}, {})
+        details["merge"] = "02345678"
+        for key, listing in (("", path), ("hana/D1", change_review.list_file("hana"))):
+            details["listing"] = listing.name
+            cells = item_changes.save(listing, row.item.id, "Keep the title.", details.copy(), False, key=key)
+            made[key or cells["#"]] = row.item.id
+        self.assertEqual((len(made), len(set(made.values()))), (8, 3))
+        proposed = f"change/{unit}/{row.item.id}/02345678"
+        self.assertLessEqual({proposed, f"{proposed}-2"}, made.keys())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(feature_log.main([
+                "propose", "--review", proposed, "--project", "claude", "--title", "Keep the title", "--kind", "feature",
+                "--summary", "The page keeps the title.", "--behavior", "The title stays.", "--see", "Open the page.",
+                "--link", "a" * 40, "--evidence", "The page test passes.", "--completed", "2026-12-01"]), 0)
+        with (patch.object(feature_log, "project_of", return_value="claude"),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+            for index, (key, identity) in enumerate(made.items(), 1):
+                outcome = "not works" if index in (2, 5, 6) else "works"
+                with self.subTest(key=key, outcome=outcome):
+                    self.build_snapshot(case)
+                    change = review_page.read_linked_changes(case.root, {key}, staff.snapshot(), zone=user_zone())[key]
+                    target = review_actions.read_linked_change_target(f"{row.keeper}/{identity}", change)
+                    card = review_page.linked_change_fields(change, target, self.server.review_cache.get().browser)
+                    words = "" if outcome == "works" else "The title is wrong."
+                    status, body = self.post(review_page.PAGE_PATH, urlencode({**card, "outcome": outcome, "feedback": words}),
+                                             headers={review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}",
+                                                      send_hold.REQUEST_HEADER: send_hold.new_hold_id()})
+                    self.assertIn(status, (200, 202), body)
+                    if status == 202:
+                        hold = cast(dict[str, str], json.loads(body))["hold"]
+                        _ = self.server.send_holds.send_now(hold)
+                        status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                        self.assertEqual(status, 200, result)
+                    saved = list_records.load(row.keeper, identity)
+                    self.assertEqual(change_review.current_verdict(item_changes.cells(saved, key)).words,
+                                     outcome + (": " + words if words else ""))
+        proposal = cast(dict[str, object], json.loads(
+            (feature_log.state_dir() / "proposals" / f"{proposed}.json").read_text(encoding="utf-8")))
+        self.assertEqual((proposal["status"], proposal["note"]), ("landed", "keep the title"))
+        self.assertTrue((feature_log.vault_dir() / "feature-log/claude/keep the title.md").is_file())
 
     def test_recovery_of_a_moved_change_sends_the_item_words_until_an_answer(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)

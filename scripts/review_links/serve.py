@@ -7399,7 +7399,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except OSError as error:
                 self.browser_failure(503, "The server could not confirm the result.", error)
                 return
-            self.json_response(200, {})
+            # The page sends its pictures after this reply. It stops the tries after this time.
+            self.json_response(200, {"keep_seconds": send_hold.result_keep_seconds()})
             return
         if action == "send":
             try:
@@ -9071,7 +9072,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     self._pending_action_words.add(path)
 
     def check_review_words(self) -> None:
-        """A List stop starts the time limit of each open save again."""
+        """A List stop starts the time limit of each open save and each missing picture again."""
         with self.list_operation(wait=False) as entered:
             if entered is list_admission.Admission.STOPPED:
                 receipt_alert.check_saves(self.send_holds, stopped=True)
@@ -9761,7 +9762,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             with self._item_delivery_lock:
                 review_words_pending = bool(self._unapplied_retries or self._pending_action_words)
             if ((review_words_pending or self.delivery_status.has_first_messages()
-                 or receipt_alert.has_pending(self.delivery_status) or self.send_holds.open_saves())
+                 or receipt_alert.has_pending(self.delivery_status) or self.send_holds.open_saves()
+                 or self.send_holds.picture_waits())
                     and (self.review_words_recovery is None or not self.review_words_recovery.is_alive())):
                 self.review_words_recovery = self.start_recovery_thread("Review words recovery", self.check_review_words)
 

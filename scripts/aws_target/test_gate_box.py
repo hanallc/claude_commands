@@ -46,6 +46,25 @@ TRANSFER_MARKER = 'fixture-transfer-query-marker'
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_module_path_limits_binary_settings_to_style_tests_with_a_pack(self) -> None:
+        environment = {'PATH': '/tools'}
+        links: dict[str, object] = {'style': 'fixture'}
+        request: dict[str, object] = {'style_base_missing': True}
+        root = Path('/box')
+        style = Path('scripts/style/test_reader.py')
+        other = Path('scripts/lib/test_reader.py')
+        self.assertEqual(gate_box.module_path(root, links, request, environment, style, 'base'), environment)
+        self.assertEqual(gate_box.module_path(root, {}, {}, environment, style), environment)
+        self.assertEqual(gate_box.module_path(root, links, request, environment, other), {'PATH': '/box/style:/tools'})
+        self.assertEqual(gate_box.module_path(root, links, {}, environment, other, 'base'), {'PATH': '/box/style:/tools'})
+        self.assertEqual(gate_box.module_path(root, links, request, environment, style), {
+            'PATH': '/box/style:/tools', 'STYLE_READER_BINARY': '/box/style/cargo-style',
+            'STYLE_TEST_FINDING_BINARY': '/box/style/cargo-style'})
+        links['style_base'] = 'base fixture'
+        self.assertEqual(gate_box.module_path(root, links, {}, environment, style, 'base'), {
+            'PATH': '/box/style_base:/tools', 'STYLE_READER_BINARY': '/box/style_base/cargo-style',
+            'STYLE_TEST_FINDING_BINARY': '/box/style_base/cargo-style'})
+
     def test_redaction_handles_large_records_and_matches_across_blocks(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         secrets = root / 'transfer-secrets'
@@ -155,8 +174,8 @@ subprocess.run = check_transfer
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        guest = gate_box.GUEST.replace('        entry(root, links, result)\n',
-                                      '        candidate.log_box_end = lambda root: None\n        entry(root, links, result)\n')
+        guest = gate_box.GUEST.replace('            entry(root, links, result)\n',
+                                      '            candidate.log_box_end = lambda root: None\n            entry(root, links, result)\n')
         with mock.patch.object(gate_box, 'GUEST', guest):
             reply, _ = fixture.guest()
         self.assertEqual(reply['verdict'], 'pass', reply)
@@ -641,6 +660,7 @@ with mock.patch.object(Path, 'open', never_ends):
         self.assertIn('stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial', script)
         objects = {
             'source': 'source/' + 'a' * 64 + '.bundle',
+            'style': 'source/attempt.style.tar.gz',
             'guest': 'requests/attempt.guest.py',
             'request': 'requests/attempt.json',
             'log': 'artifacts/attempt/gate.log',
@@ -657,10 +677,13 @@ with mock.patch.object(Path, 'open', never_ends):
                 full = {**links, **signed, 'attempt': 'a' * 32, 'region': 'us-west-2', 'mode': 'gate',
                         'commit': 'a' * 40, 'tree': 'b' * 40, 'instance_type': 'c7a.4xlarge',
                         'origin': 'https://example.invalid/team/project.git'}
+                full['style_sha256'] = 'b' * 64
                 parallel = gate_box.user_data(full, 'f' * 40, 20, 5, 1800)
                 self.assertLessEqual(len(parallel.encode()), 16384)
                 _, parallel = unpack_boot_script(parallel)
                 self.assertIn('gate_profile() {', trial_tests.boot_session(parallel))
+                self.assertIn('nix-store --import', parallel)
+                self.assertNotIn('PATH="$box_dir/style:', parallel)
                 self.assertIn('sys.exit(boot_with_source(bootstrap, image_tools=False))', parallel)
                 serial = gate_box.user_data({**full, 'paired': 'true'}, 'f' * 40, 20, 5, 1800)
                 self.assertLessEqual(len(serial.encode()), 16384)
@@ -1023,6 +1046,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + 'SelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
                     + 'def box_type_dirs(requested, checker): return (*requested, checker)\n'
+                    + 'start_gate_job = None\n'
                     + 'def run_suites(*args, **kwargs):\n'
                     + '    if os.environ["FAIL_STAGE"] == "tests start": raise RuntimeError("fixture tests start failure")\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-types", "w") as output: output.write(" ".join(args[1]))\n'
@@ -1046,6 +1070,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + f'GUEST_TRANSFERS = {gate_box.GUEST_TRANSFERS!r}\n'
                     + f'PAIRED_GUEST = {gate_box.PAIRED_GUEST!r}\n'
                     + f'CANDIDATE_GUEST = {candidate_guest!r}\n'
+                    + 'import os\nfrom types import SimpleNamespace\nstyle_tools = SimpleNamespace(STYLE="style", BASE="style_base", PROGRAM="cargo-style")\n'
+                    + inspect.getsource(gate_box.module_path)
                     + inspect.getsource(gate_box.run_guest)
                     + '\ndef encode_run(run): return {"passed": run.passed}\n'
                     + 'def completion_record(*args, **kwargs): return {"kind": "gate_run"}\n')

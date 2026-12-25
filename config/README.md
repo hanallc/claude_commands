@@ -53,7 +53,7 @@
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
    Use `CONF_DIR` as the only config path variable in tests.
    The gate uses the confsweep audit hook in `scripts/test_times/module_run.py` on main.
-   This hook alone fails tests that write to the live config folder.
+   This hook alone fails tests that write to the live config folder or read a file through its path.
 10. **Data files.** Keep the formats of lists, tables, and documents that people do not tune.
     Examples include `config/names.toml`, `config/cargo-fmt-allowlist.json`, `config/aws-build-tailscale.json`, and the `.md` prompts.
     Keep runtime state outside `config/`.
@@ -1211,3 +1211,8 @@ It runs the affected modules in that copy.
 `build_steps.conf` defines `names.gate`, `names.test-affected`, and `prose.gate`.
 `build_admission.conf` defines `program_first_peak_gib.gate` and `program_first_peak_gib.test-affected`.
 It also defines `peak_hold_seconds.gate` and `peak_hold_seconds.test-affected`.
+
+## AWS Python gates
+
+`style_reader.cargo_style_commit` names the full cargo-liner commit for cargo-style and its ticket extension.
+The style unit changes the key in the same commit as its Python part.

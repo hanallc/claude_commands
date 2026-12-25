@@ -99,6 +99,20 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.assertEqual(result.returncode, 0, self.last_batch_output)
         self.assertEqual(sorted(item for item, _ in self.entries()), ["L1", "L3"], self.last_batch_output)
 
+    def test_a_merge_commit_of_main_gives_no_entry(self) -> None:
+        # List 6262: the row joined main, and the merge commit names L3, an item that main already has.
+        fixture_list_items(self.env, 1, 3)
+        main = self.push_main_change("docs/main-part.md", "Main part\n")
+        _ = self.git("fetch", "origin", "refs/heads/main", cwd=self.unit)
+        _ = self.git("merge", "--no-ff", main, "-m",
+                     "Merge main\n\nChange-Review-Item: L3\nChange-Review: none — a merge of main",
+                     cwd=self.unit, fixture_trailer=False)
+        alpha = self.row("alpha", 1)
+        with self.gate(lambda _: self.red()):
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertEqual(sorted(item for item, _ in self.entries()), ["L1"], self.last_batch_output)
+
     def test_a_carried_line_whose_image_fails_still_gets_an_entry(self) -> None:
         # astra round 4 P1-5 (List 2467 rule 1): a ready line counts only when its row is written.
         fixture_list_items(self.env, 1)
