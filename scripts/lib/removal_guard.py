@@ -1020,8 +1020,8 @@ class Survey:
     """What one walk of an entry records (List 2901).
 
     size is the allocated bytes of the entries below the root, with each hard-linked file one time. newest is the
-    newest change time of the root and its entries, in nanoseconds. newest_file is the same for the files only, without
-    the empty files: a cleanup changes the times of folders and makes lock files. A walk with no checked entry also records the
+    newest change time of the root and its entries, in nanoseconds. newest_file is the newest modification time of the files
+    that are not empty: a cleanup changes the times of folders and makes lock files. A walk with no checked entry also records the
     device and mount of each folder and any Git metadata, so accept_survey can check the entry later with no second
     walk. test_repositories tells that only TEST_REPOSITORIES holds Git data that would keep the entry.
     """

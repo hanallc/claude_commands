@@ -230,8 +230,8 @@ def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable
 def open_work_keep_reason(path: Path, unit: str, work: UnfinishedWorkCheck) -> WorktreeKeepReason | OpenPhase | None:
     """Return the open work that keeps a worktree of the unit.
 
-    An open phase that names no worktree can use each worktree of its unit, or of each unit below its showrunner or
-    producer. Nothing proves which one, so all of them stay.
+    An open phase that names no worktree can use each worktree of its unit, or of each unit below its showrunner. A
+    phase of a producer can use each worktree. Nothing proves which one, so all of them stay.
     """
     if isinstance(work, WorkRecordsUnreadable):
         return WorktreeKeepReason.WORK_UNREADABLE
@@ -525,7 +525,7 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, accept_
     if copy := worktree_lint_copy_keep(path):
         return worktrees.Kept(path, copy)
     if output is not None and (reason := finished_output.unknown_names_keep(output)):
-        return worktrees.Kept(path, output_next_step(f"the build output {output} stays: {reason}", path))
+        return worktrees.Kept(path, output_next_step(f"the build output {output} stays: {reason}", path, discard=discard))
     if discard:
         return CheckedFinish(snapshot, worktrees.save_discard(record, found[1]))
     return CheckedFinish(snapshot)
@@ -636,11 +636,12 @@ def remove_output(output: Path, approval: finished_output.UnitNameApproval = fin
     return result.reason if isinstance(result, removal_guard.Kept) else ""
 
 
-def output_next_step(reason: str, path: Path) -> str:
+def output_next_step(reason: str, path: Path, *, discard: bool = False) -> str:
     """Tell a person what to do about files that keep a build output. The path is the one that finish got."""
     if finished_output.UNKNOWN_NAMES_REASON not in reason:
         return reason
-    return f"{reason}. Move them out of the build output, then run worktrees.py finish {path} again."
+    command = f"worktrees.py finish {'--discard ' if discard else ''}{path}"
+    return f"{reason}. Move them out of the build output, then run {command} again."
 
 
 @dataclass(frozen=True)
@@ -725,8 +726,8 @@ def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
         if reason:
-            return worktrees.Kept(
-                output, output_next_step(f"the checkout is removed; its build output stays: {reason}", path))
+            return worktrees.Kept(output, output_next_step(
+                f"the checkout is removed; its build output stays: {reason}", path, discard=discard))
     pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes)
     return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)

@@ -2360,8 +2360,11 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
         self.assertEqual(measured, [])
         self.assertIn(f"kept {str(landed)!r}: {reason}\n", self.sweep("remove"))
-        self.assertEqual(finished_worktrees.finish(landed, accept_equal_changes=True), worktrees.Kept(landed, reason))
-        self.assertEqual(self.parts(), (True, True, True, True))
+        for discard, line in ((False, reason), (True, reason.replace("finish ", "finish --discard "))):
+            with self.subTest(discard=discard):
+                self.assertEqual(finished_worktrees.finish(landed, accept_equal_changes=True, discard=discard),
+                                 worktrees.Kept(landed, line))
+                self.assertEqual(self.parts(), (True, True, True, True))
         self.assertEqual((self.output / "times.txt").read_text(), CANARY)
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
