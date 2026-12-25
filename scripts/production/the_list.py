@@ -532,19 +532,8 @@ def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
         _write_projected_list_item(store, before.id, fields, body)
 
 
-def _sender_name(sender: staff.StaffId | list_exchange.Nate | list_exchange.RecordedAnswerer) -> str:
-    match sender:
-        case list_exchange.Nate():
-            return sender.value
-        case list_exchange.RecordedAnswerer(name):
-            return name
-        case _:
-            member = staff.snapshot().by_id(sender)
-            return member.name if member is not None else sender
-
-
-def _close_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem, closer: str = "") -> ListItem:
-    """Give Works to each open change when this write closes the item. Each write that can close an item uses this step.
+def _close_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem, closer: str) -> ListItem:
+    """Give Works to each open change when this write closes the item. A write of a question asks for the answer first.
 
     The caller holds the List lock and saves the result. The cleanup waits for locks that come before the List lock,
     so it runs after the last lock ends. It reads the change again, so a write that failed changes no check.
@@ -569,6 +558,18 @@ def _close_changes(store: record_store.NumberedRecords, before: ListItem, after:
 
     after_locks.run_after_locks(record_in_the_tables)
     return after
+
+
+def _close_answered_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem) -> ListItem:
+    """Give Works only when an answer of nate closes the question. A withdrawn question leaves its changes open."""
+    origin = after.native_question
+    native = tuple(exchange for exchange in displayed_exchanges(after)
+                   if isinstance(origin, NativeQuestionItem) and exchange.source_key == origin.source_key)
+    prompt = _native_prompt(native) if native else None
+    if (prompt is None or prompt.answerer != list_exchange.Nate.USER
+            or not isinstance(prompt.answer, list_exchange.ExchangeAnswer)):
+        return after
+    return _close_changes(store, before, after, list_exchange.Nate.USER.value)
 
 
 def open_question_ids(item: ListItem) -> frozenset[str]:
@@ -685,7 +686,7 @@ def save_message(
                 elif item.question_kind is NoQuestionItem.ORDINARY and changed.state in MARKABLE_STATES:
                     changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, log_source or str(sender))
         changed = _work_change(store, item, changed, moment, log_source or str(sender))
-        changed = _close_changes(store, item, changed, log_source or _sender_name(sender))
+        changed = _close_answered_changes(store, item, changed)
         try:
             _save_ask_changes(store, item, changed)
         except AtomicDurabilityUnconfirmed:
@@ -5046,7 +5047,7 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
             ids -= guarded
         with _question_locks(path, ids, wait=False), _keep_list_projection_on_error(store, path):
             changed = _work_change(store, item, changed, now(), PAGE_SOURCE)
-            changed = _close_changes(store, item, changed)
+            changed = _close_answered_changes(store, item, changed)
             _save(store, changed)
     else:
         sync_folder(store.folder())
@@ -5296,7 +5297,7 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
         if record.status == "closed" and item.state is not ItemState.CLOSED:
             with _question_locks(record.path, open_question_ids(item), wait=False):
                 closed = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
-                closed = _close_changes(store, item, closed, record.item.get("closed_by", "the List"))
+                closed = _close_answered_changes(store, item, closed)
                 _save(store, replace(closed, question_registration=update_registration.question_metadata(record)))
             return
         elif pending is not None and item.conversation is not None and (record.supersedes or not any(
@@ -5436,9 +5437,7 @@ def allocate_saved_question(record: update_registration.QuestionRecord, members:
                         if public is not existing:
                             if existing is not None:
                                 public = _work_change(store, existing, public, now(), PAGE_SOURCE)
-                                assert public.conversation is not None
-                                public = _close_changes(store, existing, public,
-                                                        _sender_name(public.conversation.messages[-1].sender))
+                                public = _close_answered_changes(store, existing, public)
                             _save(store, public)
                         lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
                         write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)
@@ -5521,7 +5520,7 @@ def migrate_question_item(keeper: staff.StaffId, identity: str, origin: NativeQu
         changed = project_question_migration(item, model=list_settings.read_model(store.folder()), submission_question=origin)
         if changed != item:
             with _keep_list_projection_on_error(store, store.path(identity)):
-                _save(store, _close_changes(store, item, changed))
+                _save(store, _close_answered_changes(store, item, changed))
 
 
 def investigation_report_kind(record: investigation.Investigation) -> ReportKind | NoListReport:

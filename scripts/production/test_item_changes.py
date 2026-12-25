@@ -1346,12 +1346,18 @@ class ItemWrites(ListPageFixture):
             yield
         self.assertEqual(ended, [self.identity])
 
-    def assert_works_at_close(self, native: str, delivery: Path, who: str) -> None:
+    def assert_no_verdict_at_close(self, native: str, delivery: Path) -> None:
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        self.assertFalse(item_changes.cells(saved, native).get("Verdict"))
+        self.assertEqual(json.loads(delivery.read_text())["validation"]["attempt"], SLOT)
+
+    def assert_works_at_close(self, native: str, delivery: Path) -> None:
         saved = self.saved()
         self.assertIs(saved.state, records.ItemState.CLOSED)
         cells = item_changes.cells(saved, native)
         self.assertEqual(cells.get("Verdict"), "works")
-        self.assertEqual(review_events.decode(cells["Review log"])[-1].who, who)
+        self.assertEqual(review_events.decode(cells["Review log"])[-1].who, "nate")
         self.assertEqual(json.loads(delivery.read_text()), {"validation": None, "completed_validation": SLOT})
 
     def open_staff_question(self) -> tuple[update_registration.QuestionRecord, str, Path]:
@@ -1366,36 +1372,35 @@ class ItemWrites(ListPageFixture):
         return record, native, self.open_check(native)
 
     def test_an_answer_in_a_question_gives_works_to_its_open_change(self) -> None:
-        for sender, who in ((list_exchange.Nate.USER, "nate"), (OWNER.id, OWNER.name)):
-            with self.subTest(who=who):
-                _, native, delivery = self.open_staff_question()
-                conversation = self.saved().conversation
-                assert conversation is not None
-                with self.cleanup_without_locks():
-                    _ = the_list.save_message(MORTY.id, self.identity, sender=sender, words="The blue switch.",
-                                              action=list_exchange.ConversationAction.ANSWER, reply_to=conversation.first,
-                                              request="answer")
-                self.assert_works_at_close(native, delivery, who)
+        _, native, delivery = self.open_staff_question()
+        conversation = self.saved().conversation
+        assert conversation is not None
+        with self.cleanup_without_locks():
+            _ = the_list.save_message(MORTY.id, self.identity, sender=list_exchange.Nate.USER, words="The blue switch.",
+                                      action=list_exchange.ConversationAction.ANSWER, reply_to=conversation.first,
+                                      request="answer")
+        self.assert_works_at_close(native, delivery)
 
-    def test_a_closed_question_registration_gives_works_to_its_open_change(self) -> None:
-        for words, who in (("", OWNER.name), ("The blue switch.", "nate")):
-            with self.subTest(words=words):
-                record, native, delivery = self.open_staff_question()
-                record.item["closed_by"] = OWNER.name
-                with self.cleanup_without_locks():
-                    the_list.save_question_registration(replace(record, status="closed", answer_words=words))
-                self.assert_works_at_close(native, delivery, who)
+    def test_only_an_answer_in_a_closed_registration_gives_works(self) -> None:
+        record, native, delivery = self.open_staff_question()
+        with self.cleanup_without_locks():
+            the_list.save_question_registration(replace(record, status="closed", answer_words="The blue switch."))
+        self.assert_works_at_close(native, delivery)
+        record, native, delivery = self.open_staff_question()
+        record.item["closed_by"] = OWNER.name
+        the_list.save_question_registration(replace(record, status="closed"))
+        self.assert_no_verdict_at_close(native, delivery)
 
-    def test_a_filed_question_that_ended_gives_works_to_its_open_change(self) -> None:
+    def test_a_filed_question_that_ended_with_no_answer_gives_no_verdict(self) -> None:
         linked, _ = self.answered_staff_question()
         native = self.native()
         delivery = self.open_check(native)
         exchange, = linked.filed_exchanges
-        with self.cleanup_without_locks(), the_list.lock_exchange_source(exchange.source_key) as source:
+        with the_list.lock_exchange_source(exchange.source_key) as source:
             _ = the_list.file_exchanges(source, (replace(exchange, answer=list_exchange.QuestionWithoutAnswer.CLOSED),),
                                         exchange.question, linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id,
                                         members=staff.snapshot())
-        self.assert_works_at_close(native, delivery, "the List")
+        self.assert_no_verdict_at_close(native, delivery)
 
     def test_an_answer_in_the_private_copy_gives_works_to_the_open_change(self) -> None:
         members = staff.snapshot()
@@ -1419,7 +1424,7 @@ class ItemWrites(ListPageFixture):
         _ = update_registration.question_link(record).write_text(f"{record.owner}/{record.path.name}\n")
         with self.cleanup_without_locks():
             the_list.allocate_saved_question(record, members)
-        self.assert_works_at_close(native, delivery, "nate")
+        self.assert_works_at_close(native, delivery)
 
     def test_a_migrated_question_gives_works_to_its_open_change(self) -> None:
         native = self.native()
@@ -1434,7 +1439,7 @@ class ItemWrites(ListPageFixture):
         with self.cleanup_without_locks():
             the_list.migrate_question_item(MORTY.id, self.identity,
                                            records.NativeQuestionItem(records.QuestionItemKind.TO_NATE, key))
-        self.assert_works_at_close(native, delivery, "the List")
+        self.assert_works_at_close(native, delivery)
 
     def test_an_old_row_with_a_wrong_value_does_not_stop_the_close(self) -> None:
         native = self.native()
