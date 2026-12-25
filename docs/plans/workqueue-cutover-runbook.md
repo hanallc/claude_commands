@@ -396,12 +396,16 @@ Keep the owner if the producer does not answer. Correct it after release.
 nate can change a setting or a role model on a page at any time. Nobody asks him to wait. Such a change makes a config commit on main.
 Use these steps directly before row 2 and directly before the release in row 7. Wait until no run of this row is active.
 
-1. Read main and the checkout. If both print R, continue with the row.
+1. Read main, the checkout and the live config files. A saved setting is live before its commit, and only the third command shows it.
 
    ```sh
    git -C ~/.claude ls-remote origin refs/heads/main
    git -C ~/.claude rev-parse HEAD
+   git --no-optional-locks -C ~/.claude diff --name-only "$R" -- config
    ```
+
+   Apply the lists of step 3 to each file that the third command prints. For a file of step 5, stop and tell workqueue.
+   If main and the checkout print R and no such file shows, continue with the row.
 
 2. If main is not R, wait until both print the same commit. Then find the changed files. The command only reads:
 
@@ -472,14 +476,16 @@ With such a file, a save of the List can wait for its own lock (List 6380).
 Write the start time of this row in the report. Row 7 has a limit of 15 minutes from this time.
 The director waits for the message of simone: "start on commit <hash>". The hash must be the current R. With another hash, or without the message, do not start. Tell simone and workqueue.
 A saved setting is live at once, but its commit comes later: from a job that runs about each 2 minutes, or with a merge.
-So directly before the start, compare main with R again. Both commands must print R:
+So directly before the start, compare again. The first two commands must print R:
 
 ```sh
 git -C ~/.claude ls-remote origin refs/heads/main
 git -C ~/.claude rev-parse HEAD
+git --no-optional-locks -C ~/.claude diff --name-only "$R" -- config
 ```
 
-If one prints another commit, do not start. Do the steps in "If main moved".
+If one of the first two prints another commit, do not start. Do the steps in "If main moved".
+The third command also shows a setting that has no commit yet. If it prints a file, use the lists in "If main moved" before the start.
 Then the director sends the message to nate and starts one command for rows 2 through 6.
 Run it once. Use the commands in rows 3 through 6 to inspect the result.
 
@@ -580,9 +586,11 @@ The page server loads a later commit by itself, and nothing restores the data. S
 
 ```sh
 git ls-remote origin refs/heads/main
+git --no-optional-locks -C ~/.claude diff --name-only "$R" -- config
 scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
 ```
 
+The second command shows each changed setting, also before its commit. If it prints a file, use the lists in "If main moved" before the release.
 The commit of main, the `checkout` and the `loaded` revision of the server on natedev must be R.
 If main moved, do the steps "If main moved" at the end of row 1B. After them, `loaded` can be the R of the run.
 In each other case, do not release. Tell simone and workqueue at once. simone decides.
