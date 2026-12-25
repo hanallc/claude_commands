@@ -44,7 +44,7 @@ from scripts.build_queue import (
     queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import ci_runs, kill_action, memory_trace, rustc_cpu
+from scripts.build_queue import ci_runs, kill_action, memory_trace, program_memory_feed, rustc_cpu
 from scripts.build_queue.memory_files import PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
@@ -61,7 +61,7 @@ from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
-from scripts.lib import conf, journal_files, process_start, process_stop, test_hang_guard, waits
+from scripts.lib import build_folders, conf, journal_files, process_start, process_stop, socket_test_support, test_hang_guard, waits
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -96,6 +96,8 @@ STEVE_JOURNAL = memory_feed.steve_journal
 
 
 STEVIE = Path("/fixture/bin/stevie")
+CHART_STARTED = 10 * 86_400 - 600
+CHART_POLICY = replace(TRACE_POLICY, max_samples_per_run=512, max_bytes_per_run=65_536, points_per_phase=128)
 
 
 def set_outside_cpu(root: Path, pid: int, cpu: tuple[int, int, int, int], *, parent: int | None = None) -> None:
@@ -1067,32 +1069,74 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual({row["pid"]: row["tokens"] for row in rows(idle) if "tokens" in row}, {pid: 0})
         self.assertTrue(all("tokens" not in row for row in rows(known) if not local(row)))
 
-    def test_program_memory_main_publishes_a_single_reservation(self) -> None:
-        now = 10 * 86_400
-        started = now - 8
-        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", TRACE_POLICY)
-        writer = store.start(memory_trace.TraceHeader("live-trace", "a" * 64, (now - 6) * 1000, 2000, 10))
-        _ = writer.append(memory_trace.CompileSample(2000, 7, memory_trace.CargoProgress(1, 2), "hana"))
-        reservation: admission_records.Reservation = {
-            **fixture_reservation(101, 10, step="nextest"), "repo": "hana", "reservation_id": "live-trace",
-            "scoped": True, "admitted_at": datetime.fromtimestamp(started, UTC).isoformat(),
-        }
-        memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
-        step = admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
-            pid=101, run=LiveBuildRun(101, "live-trace", started), started_at=started)
-        inputs = admission_records.QueueInputs([], (step,), (reservation,),
+    def start_chart_trace(self, name: str) -> memory_trace.TraceWriter:
+        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        writer = store.start(memory_trace.TraceHeader(name, "a" * 64, CHART_STARTED * 1000, 2000, 10))
+        _ = writer.append(memory_trace.CompileSample(0, 7 * admission_records.GIB, memory_trace.CargoProgress(1, 2), "hana"))
+        return writer
+
+    def publish_charts(self, *running: str) -> dict[str, Path]:
+        """Publish one reading with these runs. Return the chart file that each row names."""
+        reservations: list[admission_records.Reservation] = []
+        steps: list[admission_records.RunningStep] = []
+        for pid, name in enumerate(running, 101):
+            reservations.append({
+                **fixture_reservation(pid, 10, step="nextest"), "repo": "hana", "reservation_id": name,
+                "scoped": True, "admitted_at": datetime.fromtimestamp(CHART_STARTED, UTC).isoformat()})
+            memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
+            steps.append(admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
+                pid=pid, run=LiveBuildRun(pid, name, CHART_STARTED), started_at=CHART_STARTED))
+        queue = gate.queue_read_from(admission_records.QueueInputs([], tuple(steps), tuple(reservations),
             admission_records.HostMemory(30 * admission_records.GIB, 60 * admission_records.GIB),
-            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), now)
-        queue = gate.queue_read_from(inputs, admission_policy_fixture())
-        with (mock.patch.object(memory_trace, "read_policy", return_value=TRACE_POLICY),
+            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), CHART_STARTED + 600), admission_policy_fixture())
+        with (mock.patch.object(memory_trace, "read_policy", return_value=CHART_POLICY),
               mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queue))):
             self.assertEqual(memory_feed.main(["--once"]), 0)
         page = cast(memory_feed.MemoryPage, json.loads((self.output / "memory.json").read_text()))
-        row = next(cast(memory_feed.RunRow, row) for row in page["walk"] if row["pid"] == 101)
-        view = row.get("program_memory")
-        assert view is not None
-        self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
-        self.assertEqual(view["live"]["compile"]["peak"], [2000, 7])
+        self.assertTrue(page["ok"])
+        self.assertNotIn("read_error", page)
+        charts = [self.output / row["program_memory"] for row in page["walk"] if "program_memory" in row]
+        return {path.stem: path for path in charts}
+
+    def test_each_running_row_names_its_own_chart_file(self) -> None:
+        writer = self.start_chart_trace("run-0")
+        for index in range(1, 128):
+            _ = writer.append(memory_trace.CompileSample(index * 2000, 7 * admission_records.GIB + index,
+                                                         memory_trace.CargoProgress(1, 2), "hana"))
+        _ = writer.append(memory_trace.TestStarted(256_000, 10))
+        for index in range(128):
+            _ = writer.append(memory_trace.TestSample(256_000 + index * 2000, 7 * admission_records.GIB + index))
+        names = [f"run-{index}" for index in range(12)]
+        for name in names[1:]:
+            _ = writer.path.with_stem(name).write_text(writer.path.read_text().replace("run-0", name))
+        folder = self.output / "program_memory"
+        charts = self.publish_charts(*names)
+        self.assertEqual(set(charts), set(names))
+        self.assertEqual(set(folder.iterdir()), set(charts.values()))
+        for name, path in charts.items():
+            with self.subTest(name=name):
+                view = cast(program_memory_feed.ProgramMemoryView, json.loads(path.read_text()))
+                self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
+                self.assertEqual(view["live"]["compile"]["peak"], [254_000, 7 * admission_records.GIB + 127])
+        written = charts["run-0"].stat()
+        # The other runs ended. The chart of the last run did not change, so the feed does not write it.
+        kept = self.publish_charts("run-0")["run-0"].stat()
+        self.assertEqual((kept.st_ino, kept.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
+        self.assertEqual(list(folder.iterdir()), [charts["run-0"]])
+
+    def test_a_chart_that_cannot_be_written_costs_only_its_own_row(self) -> None:
+        for name in ("damaged", "blocked"):
+            _ = self.start_chart_trace(name)
+        folder = self.output / "program_memory"
+        (folder / "blocked.json").mkdir(parents=True)
+        _ = (folder / "damaged.json").write_bytes(b"\xff")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            charts = self.publish_charts("damaged", "blocked")
+        self.assertEqual(charts, {"damaged": folder / "damaged.json"})
+        self.assertIn("live", cast(dict[str, object], json.loads((folder / "damaged.json").read_text())))
+        for action in ("write", "remove"):
+            self.assertEqual(errors.getvalue().count(f"builds: cannot {action} a program memory chart:"), 1)
 
     def test_the_feed_shows_why_token_counts_are_unknown_when_steve_refuses_a_dump(self) -> None:
         reading = reservation_reading()
@@ -1713,8 +1757,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         ):
             with self.subTest(cause=cause, local=local, guest=guest):
                 host, mac, scaler = gate_candidates(guest)
-                hosts = tuple(replace(host, eligibility=state, destination=replace(host.destination, slot=slot))
-                              for slot, state in enumerate(local))
+                hosts = tuple(replace(host, eligibility=state) for state in local)
                 candidates = (*hosts, mac, replace(scaler, eligibility=aws))
                 row, = self.placement_wait_page("/fixture/claude_commands", candidates, reason=cause)["waiters"]
                 self.assertEqual(row.get("because"), because)
@@ -4305,19 +4348,19 @@ process.stdout.write($("leftover-rows").innerHTML);
                 del payload["fresh_until"]
                 assert_status_states(self, page, seconds, payload)
 
-    def test_page_proof_removes_chrome_files_after_exit_and_a_killed_child(self) -> None:
+    def test_page_proof_removes_chrome_files_after_exit_a_killed_child_and_a_killed_proof(self) -> None:
         executable = node_executable()
         chrome = self.root / "chrome"
         report = self.root / "chrome-report.json"
         _ = chrome.write_text(f"#!{sys.executable}\n" + textwrap.dedent(r"""
-            import base64, hashlib, json, os, signal, socket, sys, tempfile
+            import base64, hashlib, json, os, signal, socket, subprocess, sys, tempfile
             from pathlib import Path
             profile = next(argument.split('=', 1)[1] for argument in sys.argv if argument.startswith('--user-data-dir='))
             allocated = tempfile.mkdtemp(prefix='url_fetcher_')
             record = {'profile': profile, 'temporary': os.environ['TMPDIR'], 'allocated': allocated}
             report = Path(os.environ['CHROME_REPORT'])
             report.write_text(json.dumps(record))
-            if os.environ['CHROME_END'] in ('request', 'hold'):
+            if os.environ['CHROME_END'] in ('request', 'hold', 'killed proof'):
                 with socket.socket() as server:
                     server.bind(('127.0.0.1', 0))
                     server.listen(1)
@@ -4340,10 +4383,16 @@ process.stdout.write($("leftover-rows").innerHTML);
                         payload = bytes(value ^ mask[index % 4] for index, value in enumerate(stream.read(size)))
                         record['request'] = json.loads(payload)['method']
                         report.write_text(json.dumps(record))
-                        if os.environ['CHROME_END'] == 'hold':
-                            # Chrome holds its answer; the stop comes as the hang guard sends it.
-                            os.kill(os.getppid(), signal.SIGTERM)
+                        # Chrome holds its answer; the stop comes as the hang guard sends it.
+                        stops = {'hold': signal.SIGTERM, 'killed proof': signal.SIGKILL}
+                        if os.environ['CHROME_END'] in stops:
+                            # The proof is the parent of the process that holds Chrome.
+                            proof = subprocess.check_output(['ps', '-o', 'ppid=', '-p', str(os.getppid())], text=True)
+                            os.kill(int(proof), stops[os.environ['CHROME_END']])
                             stream.read()
+                        if os.environ['CHROME_END'] == 'killed proof':
+                            # The run folder goes only after this process ends.
+                            signal.pause()
                         os.kill(os.getpid(), signal.SIGKILL)
             if os.environ['CHROME_END'] == 'kill':
                 os.kill(os.getpid(), signal.SIGKILL)
@@ -4351,7 +4400,8 @@ process.stdout.write($("leftover-rows").innerHTML);
         """))
         chrome.chmod(0o755)
         proof = self.root / "proof"
-        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ())):
+        for ending, options in (("exit", ()), ("kill", ("--kill-control",)), ("request", ()), ("hold", ()),
+                                ("killed proof", ())):
             with self.subTest(ending=ending), tempfile.TemporaryDirectory(dir=self.root) as directory:
                 caller = Path(directory)
                 environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": sys.executable,
@@ -4368,20 +4418,27 @@ process.stdout.write($("leftover-rows").innerHTML);
                     # No proof tab is attached, so the stop names the stub's moves and reads no page state.
                     self.assertIn("\nqueue move posts to the stub: 0, last none\n", result.stderr)
                     self.assertNotIn("page state", result.stderr)
+                elif ending == 'killed proof':
+                    self.assertEqual(result.returncode, -signal.SIGKILL)
                 else:
                     self.assertIn("Chrome closed before its debugger started", result.stderr)
                 record = cast(dict[str, str], json.loads(report.read_text()))
-                if ending in ('request', 'hold'):
+                if ending in ('request', 'hold', 'killed proof'):
                     self.assertEqual(record['request'], 'Target.createTarget')
                 profile, temporary, allocated = (Path(record[key]) for key in ("profile", "temporary", "allocated"))
                 with mock.patch.dict(os.environ, {"TMPDIR": str(caller)}):
                     system_root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser()
-                self.assertEqual(profile.parent, system_root)
-                self.assertFalse(profile.is_relative_to(caller))
-                self.assertTrue(temporary.is_relative_to(profile))
+                # The fixture has its own build root, so the run folder of the proof is below the caller's TMPDIR.
+                run = profile.parents[1]
+                self.assertEqual(run.parent, caller / build_folders.TEST_RUNS_NAME)
+                self.assertEqual(temporary.parent, system_root / socket_test_support.PARENT)
                 self.assertTrue(allocated.is_relative_to(temporary))
-                self.assertFalse(profile.exists())
-                self.assertEqual(list(caller.iterdir()), [])
+                # A killed proof leaves the removal to the process that holds Chrome.
+                deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+                while (list(caller.rglob("*")) != [run.parent] or temporary.exists()) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(list(caller.rglob("*")), [run.parent])
+                self.assertFalse(temporary.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "the parent death signal is Linux only")
     def test_a_stopped_test_process_ends_its_shared_chrome_and_keeps_its_profile_in_its_temporary_folder(self) -> None:
@@ -4391,7 +4448,7 @@ process.stdout.write($("leftover-rows").innerHTML);
             from scripts.build_queue.test_memory_feed_render import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
-            address = shared_chrome_debugger(Holder)
+            address = shared_chrome_debugger(Holder).address
             signal.signal(signal.SIGTERM, lambda *_: None)
             print(address, flush=True)
             sys.stdin.read()
@@ -4623,20 +4680,26 @@ process.stdout.write($("leftover-rows").innerHTML);
         _ = (source / "memory_live.html").write_text("<html></html>")
         _ = (source / "memory.json").write_text("{}")
         _ = (source / "report.json").write_text("{}")
-        python = self.root / "unexpected-python"
-        _ = python.write_text('#!/bin/sh\ntouch "$PYTHON_REPORT"\nexit 1\n')
+        python = self.root / "python"
+        _ = python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "$PYTHON_REPORT"\nexec {sys.executable} "$@"\n')
         python.chmod(0o755)
         chrome = self.root / "chrome"
         _ = chrome.write_text('#!/bin/sh\ntouch "$CHROME_REPORT"\nexit 1\n')
         chrome.chmod(0o755)
         python_report = self.root / "python-started"
         chrome_report = self.root / "chrome-started"
-        environment = {**os.environ, "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
+        caller = self.root / "caller"
+        caller.mkdir()
+        environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
                        "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
         result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
                                     str(self.root / "proof"), "--aws-cost-shots", str(source)],
                                    env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        self.assertFalse(python_report.exists())
+        # The only Python program is the one that holds Chrome.
+        self.assertEqual(python_report.read_text(), textwrap.dedent("""\
+            -c
+            from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
+            """))
         self.assertTrue(chrome_report.is_file(), result.stderr)
         self.assertIn("Chrome closed before its debugger started", result.stderr)
 

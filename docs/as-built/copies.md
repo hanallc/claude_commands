@@ -74,7 +74,6 @@ The command refuses a folder name that a worktree of the same repo and unit has.
 The clone and its `target/` stay together, even when the caller has a session folder.
 The maker uses the `scratch` pattern. Each clone has one task hold.
 `scratch.py end` records the end in the hold and the task record. It keeps the folder for the manual removal list.
-The folder audit only lists task clones in the unit folders and directly in the build root. It keeps the clone and its `target/` even when the Mac needs space.
 `scratch.py new` still uses the session folder when the caller has one.
 Its Git children inherit the destination lease and busy lock.
 A Git child that only reads the source checkout takes no exclusive hold on it.
@@ -269,7 +268,7 @@ The output must pass the process use and removal guard checks.
 The guard recognizes `claude` as a build repository and checks its output against the configured path templates.
 The guard reserves the unit name `scratch` and refuses legacy `claude/scratch` paths.
 The command records finished output removal in the build log.
-In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
+In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim. It needs the approval and the proof record of the kind `idle-copy`.
 The numbered copy check and removal use the same held parent and checkout identity.
 The command releases the remaining lock and lease through the mount-checked walk.
 The second prune uses the unit identity from the first prune.

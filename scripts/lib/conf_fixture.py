@@ -580,7 +580,6 @@ TEST_CONFIG_DEFAULTS = {
         "doc=on\n"
         "fmt=on\n"
         "sweep=off\n"
-        "folder_state_dir=~/.local/state/folder-sweep\n"
         "sweep_floor_roots=~/rust ~/.local/state ~/.cache /tmp\n"
         "sweep_ci_targets=/build/hana/ci/1 /build/hana/ci/2\n"
     ),

@@ -32,7 +32,6 @@ import selectors
 import signal
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import threading
 import time
@@ -157,6 +156,18 @@ class SavedRun(TypedDict):
     host: str
 
 
+def remove_run(directory: Path, made: os.stat_result) -> None:
+    """Remove the run folder with this identity. An error keeps the folder and never stops the queue."""
+    try:
+        with build_folders.authorized_removal_parent(directory, root=directory.parent) as parent:
+            # The next run finds a partial removal by its lock file.
+            build_folders.CheckedRemovalTree(directory, parent, made).remove(repair_access=True, metadata_last=("lock",))
+    except FileNotFoundError:
+        pass
+    except Exception as error:
+        print(f"mac queue: kept {directory}: {error}", file=sys.stderr)
+
+
 @contextlib.contextmanager
 def run_directory(episode: str, *receipts: Path) -> Generator[Path]:
     """Hold this run's state folder. Its lock ends with the process, so a later run finds a run that a signal ended."""
@@ -166,6 +177,7 @@ def run_directory(episode: str, *receipts: Path) -> Generator[Path]:
     with build_folders.hold_path_changes((starting, directory, *receipts)):
         runs.mkdir(parents=True, exist_ok=True, mode=0o700)
         starting.mkdir(mode=0o700)
+        made = starting.lstat()
         descriptor = os.open(starting / "lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -174,7 +186,7 @@ def run_directory(episode: str, *receipts: Path) -> Generator[Path]:
                 yield directory
             finally:
                 if not (directory / "run.json").exists():
-                    shutil.rmtree(directory, ignore_errors=True)
+                    remove_run(directory, made)
         finally:
             os.close(descriptor)
 
@@ -189,7 +201,10 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
         with contextlib.ExitStack() as held:
             try:
                 _ = held.enter_context(build_folders.hold_path_changes((directory, receipt)))
-                descriptor = os.open(directory / "lock", os.O_RDWR)
+                folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                _ = held.callback(os.close, folder)
+                made = os.fstat(folder)
+                descriptor = os.open("lock", os.O_RDWR, dir_fd=folder)
             except OSError:
                 continue
             _ = held.callback(os.close, descriptor)
@@ -197,9 +212,12 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 continue
-            record = directory / "run.json"
-            if record.exists():
-                saved = cast(SavedRun, json.loads(record.read_text()))
+            try:
+                with os.fdopen(os.open("run.json", os.O_RDONLY, dir_fd=folder), encoding="utf-8") as record:
+                    saved = cast(SavedRun, json.load(record))
+            except FileNotFoundError:
+                pass
+            else:
                 try:
                     script = ended_run_callback(saved["lifecycle_script"])
                     argv_file = directory / "argv.json"
@@ -213,7 +231,7 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
                     print(f"mac queue: cleanup of an ended run failed ({status}); kept {directory}", file=sys.stderr)
                     continue
             receipt.unlink(missing_ok=True)
-            shutil.rmtree(directory, ignore_errors=True)
+            remove_run(directory, made)
 
 
 def ended_run_callback(saved_script: str) -> Path:

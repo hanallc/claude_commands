@@ -33,7 +33,9 @@ RECEIPT = "0123456789abcdef0123456789abcdef"
 WAKES = [[PROGRAM, "wake", "--mailbox", name] for name in ("staff-recipient", "session-recipient")]
 
 
-class CourierGuardTests(SendFixture):
+class CourierGuardFixture(SendFixture):
+    """A record in which each test can transfer a mailbox."""
+
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.wakes: list[list[str]] = []
@@ -84,6 +86,16 @@ class CourierGuardTests(SendFixture):
         path = send.queue_path(send.staff_queue_key(staff.StaffId(identity)))
         return send.read_queue(path) if path.exists() else []
 
+    def take(self, identity: str) -> list[send.QueuedMessage]:
+        """Return the messages of a queue and remove the queue."""
+        found = self.queued(identity)
+        send.queue_path(send.staff_queue_key(staff.StaffId(identity))).unlink(missing_ok=True)
+        return found
+
+    def outbox(self, identity: str = MEMBER) -> list[send.QueuedMessage]:
+        """Return the messages that wait for cargo-courier."""
+        return self.queued(send.outbox_identity(identity))
+
     def message(self) -> send.Message:
         return send.Message(OWNER_KEY, "fixture", "", BODY, None)
 
@@ -104,6 +116,16 @@ class CourierGuardTests(SendFixture):
         self.assertEqual(self.relayed, [])
         self.assertEqual(self.saved(), {})
 
+    def assert_handed_over(self) -> None:
+        """A new send starts cargo-courier one time and saves nothing in the old mailbox."""
+        answer = "KEPT: saved\nSEND_ID: 0199\nSEND_STATE: saved\n"
+        with mock.patch.object(send, "run", return_value=(0, answer, "")) as run:
+            result = self.send_report()
+        self.assertEqual(result.outcome, "kept", result.detail)
+        run.assert_called_once()
+        self.assertEqual(cast(list[str], run.call_args.args[0])[:4], [PROGRAM, "send", "--to", OWNER_KEY])
+        self.assertEqual((self.relayed, self.saved()), ([], {}))
+
     def assert_left(self, saved: dict[Path, bytes], release: Callable[[], object]) -> None:
         """A release leaves the saved bytes and the timers, and starts one wake for each mailbox of the member."""
         self.assertTrue(saved)
@@ -118,6 +140,8 @@ class CourierGuardTests(SendFixture):
         line, = errors.getvalue().splitlines()
         self.assertIn(f"{NAME}: the mailbox is transferred to cargo-courier", line)
 
+
+class CourierGuardTests(CourierGuardFixture):
     def test_each_address_of_a_transferred_member_is_refused(self) -> None:
         self.session("recipient", "Recipient")
         self.set_mailbox()
@@ -177,7 +201,7 @@ class CourierGuardTests(SendFixture):
                 write()
             self.assertEqual(self.saved(), {}, name)
         self.assertEqual(self.relayed, [])
-        self.assert_refused(self.send_report())
+        self.assert_handed_over()
 
     def test_a_relay_reply_stays_in_its_file(self) -> None:
         self.session("recipient", "Recipient")
@@ -227,23 +251,22 @@ class CourierGuardTests(SendFixture):
                 _ = prepare()
                 self.write_record()
                 with mock.patch.object(mailbox_guard, "require_old_mailbox", side_effect=transfer_after_check):
-                    self.assert_refused(self.send_report())
+                    self.assert_handed_over()
                 self.clear_mailbox()
 
-    def test_a_refused_send_leaves_its_key_free(self) -> None:
+    def test_a_refused_send_waits_in_the_outbox(self) -> None:
         self.session("recipient", "Recipient")
         for name, flags in (("once", ["--key", "once", "--once-per-key"]),
                             ("repeat", ["--key", "repeat", "--repeat-minutes", "60"])):
             with self.subTest(key=name):
-                self.relayed.clear()
-                saved = self.saved()
                 self.set_mailbox()
-                self.assertEqual(self.send_report(*flags).outcome, "refused")
-                self.assertEqual(self.relayed, [])
-                self.assertEqual(self.saved(), saved)
+                with mock.patch.object(send, "run", return_value=(2, "REFUSED: a reason\nSEND_ID: 0199\n", "")) as run:
+                    # The outbox has the message, so a repeat makes no second copy.
+                    self.assertEqual([self.send_report(*flags).outcome for _ in range(2)], ["kept", "skipped"])
+                run.assert_called_once()
+                self.assertEqual([entry["text"] for entry in self.take(send.outbox_identity(MEMBER))], [BODY])
+                self.assertEqual((self.relayed, self.queued(MEMBER)), ([], []))
                 self.clear_mailbox()
-                self.assertEqual(self.send_report(*flags).outcome, "sent")
-                self.assertEqual(len(self.relayed), 1)
 
     def test_a_scan_delivers_to_the_ordinary_member(self) -> None:
         for identity in ("recipient", "id-1"):
@@ -303,12 +326,19 @@ class CourierGuardTests(SendFixture):
         self.set_mailbox()
         self.assert_left(self.saved(), lambda: send.main(["release-legacy-review", "recipient"]))
 
-    def test_the_unread_recovery_ends_without_a_search(self) -> None:
+    def test_the_unread_recovery_gives_each_message_to_the_reader_one_time(self) -> None:
         self.set_mailbox()
-        with (mock.patch.object(send, "unread_peers") as search, redirect_stderr(io.StringIO())):
-            self.assertTrue(send.recover_unread(MEMBER, ["deliver-kept", MEMBER, "--unread", fixture_runtime_id("previous")],
-                                                [], self.root))
-        search.assert_not_called()
+        reader = self.add_reader()
+        found = send.UnreadSearch([self.message()], {})
+        with (mock.patch.object(send, "unread_peers", return_value=found), redirect_stderr(io.StringIO()),
+              mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
+            for _ in range(2):
+                self.assertTrue(send.recover_unread(
+                    MEMBER, ["deliver-kept", MEMBER, "--unread", fixture_runtime_id("previous")], [], self.root))
+        notice, = self.queued(reader)
+        self.assertIn(BODY, notice["text"])
+        self.assertIn("The mailbox is transferred to cargo-courier", notice["text"])
+        self.assertEqual(self.queued(MEMBER), [])
 
     def test_an_absent_program_gives_one_line(self) -> None:
         with (mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")),
@@ -332,16 +362,16 @@ class CourierGuardTests(SendFixture):
         self.assertEqual(errors.getvalue(), "cargo-courier has no wake for staff-recipient: no process\n")
         self.assertEqual(logs, [str(self.root / courier_index.COURIER_LOG)] * 2)
 
-    def test_a_run_result_goes_to_the_reader(self) -> None:
+    def test_a_run_result_waits_in_the_outbox(self) -> None:
         reader = self.add_reader()
         self.set_mailbox()
         log = "Log: /fixture/run.log"
         with redirect_stderr(io.StringIO()) as errors:
-            send.queue_run_result(MEMBER, "fixture-run", f"{BODY}\n{log}", result_details=f"Result: exit 3\n{log}")
-        self.assertIn("transferred", errors.getvalue())
-        self.assertFalse(send.queue_path(OWNER_KEY).exists())
-        notice, = self.queued(reader)
-        self.assertTrue(notice["text"].endswith(f"\nResult: exit 3\n{BODY}\n{log}"), notice["text"])
+            for _ in range(2):
+                send.queue_run_result(MEMBER, "fixture-run", f"{BODY}\n{log}", result_details=f"Result: exit 3\n{log}")
+        result, = self.outbox()
+        self.assertEqual((result["text"], errors.getvalue()), (f"Result: exit 3\n{BODY}\n{log}", ""))
+        self.assertEqual((self.queued(MEMBER), self.queued(reader)), ([], []))
 
     def test_a_result_of_a_transferred_worker_goes_to_its_director(self) -> None:
         reader = self.add_reader()
@@ -361,13 +391,13 @@ class CourierGuardTests(SendFixture):
             if transferred:
                 self.set_mailbox()
             for after_stop, run_stopped in ((True, False), (False, False), (False, True), (True, True)):
-                receiver, other = (reader, MEMBER) if transferred or run_stopped else (MEMBER, reader)
+                director = send.outbox_identity(MEMBER) if transferred else MEMBER
+                receiver, other = (reader, director) if run_stopped else (director, reader)
                 with self.subTest(transferred_director=transferred, after_stop=after_stop, run_stopped=run_stopped):
                     finish(transferred, after_stop, run_stopped)
-                    notice, = self.queued(receiver)
+                    notice, = self.take(receiver)
                     self.assertTrue(notice["text"].endswith(f"\nResult: exit 3\n{BODY}\n{log}"), notice["text"])
-                    self.assertEqual((self.queued(other), self.queued(worker.id)), ([], []))
-                    send.queue_path(send.staff_queue_key(receiver)).unlink()
+                    self.assertEqual((self.queued(other), self.queued(worker.id), self.outbox(worker.id)), ([], [], []))
 
     def test_an_undeliverable_group_of_a_transferred_author_settles(self) -> None:
         self.session("fixture", "fixture")
@@ -382,12 +412,14 @@ class CourierGuardTests(SendFixture):
         outcomes: list[str] = []
         for _ in range(2):
             with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-                  redirect_stderr(io.StringIO())):
+                  mock.patch.object(send, "run") as run, redirect_stderr(io.StringIO())):
                 outcomes.append(send.release_director_batch("recipient", force=True).outcome)
-            notice, = self.queued(reader)
+            run.assert_not_called()
+            notice, = self.outbox("fixture")
             self.assertIn("Your grouped message is undeliverable.", notice["text"])
             self.assertFalse(review_hold.has_producer_batch(key))
-        self.assertEqual((outcomes, self.queued("fixture"), self.relayed), (["failed", "skipped"], [], []))
+        self.assertEqual(outcomes, ["failed", "skipped"])
+        self.assertEqual((self.queued("fixture"), self.queued(reader), self.relayed), ([], [], []))
 
     def test_an_archived_group_gives_each_author_its_notice(self) -> None:
         at = self.producer_batch()
@@ -410,9 +442,9 @@ class CourierGuardTests(SendFixture):
         keep("later", "Second report.")
         with mock.patch.object(send, "send", return_value=send.ProducerCopiesExhausted("pending", "no receipt")):
             errors = release(at + timedelta(minutes=2))
-        self.assertIn("(id-1): the mailbox is transferred", errors)
-        self.assertEqual((review_hold.reservation_snapshot(key).reservations, self.queued("id-1")), ((), []))
-        copy, = self.queued(reader)
+        self.assertEqual(errors, "")
+        self.assertEqual((review_hold.reservation_snapshot(key).reservations, self.queued("id-1"), self.queued(reader)), ((), [], []))
+        copy, = self.outbox("id-1")
         self.assertIn("First report.", copy["text"])
         notice, = self.queued("later")
         self.assertIn("Second report.", notice["text"])
@@ -473,7 +505,7 @@ class CourierGuardTests(SendFixture):
         entry, = send.read_queue(path)
         return entry
 
-    def test_a_notice_for_a_transferred_author_goes_to_the_reader(self) -> None:
+    def test_a_notice_for_a_transferred_author_waits_in_the_outbox(self) -> None:
         self.session("recipient", "Recipient")
         reader = self.add_reader()
         self.set_mailbox()
@@ -487,11 +519,10 @@ class CourierGuardTests(SendFixture):
                 with redirect_stderr(io.StringIO()) as errors:
                     for _ in range(2):
                         _ = report(entry)
-                self.assertIn(f"no delivery notice: {NAME}: the mailbox is transferred", errors.getvalue())
-                notice, = self.queued(reader)
+                self.assertEqual(errors.getvalue(), "")
+                notice, = self.take(send.outbox_identity(MEMBER))
                 self.assertIn(BODY, notice["text"])
-                send.queue_path(send.staff_queue_key(reader)).unlink()
-        self.assertEqual((self.queued(MEMBER), self.relayed), ([], []))
+        self.assertEqual((self.queued(MEMBER), self.queued(reader), self.relayed), ([], [], []))
 
     def test_a_late_message_of_a_transferred_member_gives_no_notice(self) -> None:
         reader = self.add_reader()
@@ -502,15 +533,16 @@ class CourierGuardTests(SendFixture):
         self.assertIsNone(send.check_kept_notices(send.kept_member(MEMBER)))
         self.assertEqual((self.saved(), self.queued(reader)), (saved, []))
 
-    def test_a_transferred_holder_reads_no_notice(self) -> None:
+    def test_a_transferred_holder_reads_its_notices(self) -> None:
         holder, second = self.add_reader(), self.add_reader(staff.Duty.UNROUTED_ALERTS)
         self.set_mailbox(identity=holder)
         snapshot = staff.snapshot()
-        self.assertEqual(send.message_notice_holder(snapshot).id, second)
+        self.assertEqual(send.message_notice_holder(snapshot).id, holder)
         other = send.second_notice_reader(snapshot, OWNER_KEY)
         self.assertIsNotNone(other)
         self.assertEqual(other and other.id, second)
-        self.assertIsNone(send.second_notice_reader(snapshot, send.staff_queue_key(second)))
+        other = send.second_notice_reader(snapshot, send.staff_queue_key(second))
+        self.assertEqual(other and other.id, holder)
         entry = self.waiting_entry("unlisted")
         notices: dict[str, Callable[[], object]] = {
             "undeliverable": lambda: send.queue_delivery_notice(entry, snapshot, "no longer exists"),
@@ -521,11 +553,11 @@ class CourierGuardTests(SendFixture):
             with self.subTest(notice=name), redirect_stderr(io.StringIO()):
                 for _ in range(2):
                     _ = report()
-                notice, = self.queued(second)
+                notice, = self.take(send.outbox_identity(holder))
                 self.assertIn(BODY, notice["text"])
-                send.queue_path(send.staff_queue_key(second)).unlink()
-        self.assertEqual(self.queued(holder), [])
-        self.set_mailbox(identity=second)
+        self.assertEqual((self.queued(holder), self.queued(second)), ([], []))
+        for identity in (holder, second):
+            self.set_mailbox(UNKNOWN, identity)
         with redirect_stderr(io.StringIO()):
             kept = send.keep_for_reader(OWNER_KEY, "fixture", BODY, "Offline.", RECEIPT, staff.snapshot(),
                                         context=send.OrdinaryMessage.ORDINARY)

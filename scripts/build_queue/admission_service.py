@@ -65,6 +65,7 @@ from scripts.lib import cargo_target_config, conf, inotify, process_lineage
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
+from scripts.lib.run_number import NoRunNumber, RunNumber, process_run_number
 from scripts.lib.session_paths import sessions_directory
 from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
@@ -2669,6 +2670,22 @@ class NoRequest:
 
 
 @dataclass(frozen=True)
+class UnitRun:
+    """A live run in the line of its unit."""
+    place: wire.RunPlace
+    line: status_wire.UnitPlace
+    # The run got a grant at some time. --replace takes only a run that never started.
+    has_grant: bool
+    # The run holds a grant or a machine at this time. withdraw takes a run between two steps too (List 6446).
+    works_now: bool
+
+
+@dataclass(frozen=True)
+class NamedRunHasGrant:
+    """A run that has the typed name has a grant, so the name takes no waiting run."""
+
+
+@dataclass(frozen=True)
 class NoSubmittedPlacementRequest:
     """No submitted request remains for the assignment's provider evidence."""
 
@@ -3374,6 +3391,11 @@ def permission_key(member_id: str, machine: str, named_id: str = "") -> str:
     return key if named_id in ("", member_id) else f"{key}\t{named_id}"
 
 
+def _permission_owner(permission: wire.MachinePermission) -> wire.RunIdentity | wire.NoRun:
+    """The run that took the permission, or else the run that it pinned, or NO_RUN. That run can have ended."""
+    return permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+
+
 def permission_covers(permission: wire.MachinePermission, member_id: str, staff_id: str) -> bool:
     """True when the permission covers the caller: a worker's permission does not change the runs of the other workers (L3152)."""
     return bool(member_id) and permission.member_id == member_id and permission.named_id in ("", member_id, staff_id)
@@ -3700,7 +3722,11 @@ class AdmissionServer:
             self.spacing = state.spacing
             self.moves = state.moves
             self.build_history_generation = state.build_history_generation
-            self.run_places = state.run_places
+            # A state from before the run numbers has none, so read each live run again.
+            self.run_places = {
+                key: replace(place, number=process_run_number(place.run.pid, self.proc.path))
+                if isinstance(place.number, NoRunNumber) and self._run_alive(place.run) else place
+                for key, place in state.run_places.items()}
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             # An older state keyed a permission by the unit alone (L2602 part b), or left out the worker that it names.
@@ -4753,13 +4779,13 @@ class AdmissionServer:
         elif self._run_alive(run):
             new = wire.RunPlace(run, row["since"], request.owner, request.identity.unit,
                                 session_id=request.identity.session_id, folder=request.identity.folder,
-                                item=row.get("item"))
+                                item=row.get("item"), number=process_run_number(run.pid, self.proc.path))
             job = records.run_job_name(request.identity.job, request.identity.verify)
             self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines,
                                                     request.identity.replaces)
 
     def _take_place(self, new: wire.RunPlace, row: records.Waiter, repository: str, job: str,
-                    machines: tuple[str, ...], replaces: tuple[wire.RunIdentity, ...]) -> wire.RunPlace:
+                    machines: tuple[str, ...], replaces: tuple[status_wire.NamedRun, ...]) -> wire.RunPlace:
         """Rules 13 and 20: a new run takes the oldest place of the runs it replaces and the held place of its key.
 
         A new run with no --replace waits beside the other runs of its unit (List 590).
@@ -4769,7 +4795,8 @@ class AdmissionServer:
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
         if not new.unit or not repository or not (job or replaces) or new.unit == exempt:
             return new
-        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in replaces]
+        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository)
+                   if place.run in replaces or place.number in replaces]
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
@@ -4821,13 +4848,37 @@ class AdmissionServer:
 
     def _unit_waiting_runs(self, unit: str, repository: str) -> list[tuple[wire.RunPlace, status_wire.UnitPlace]]:
         """Each live run of the unit and repository, of any job, that has no grant and no newer run in its place."""
+        return [(run.place, run.line) for run in self._unit_runs(unit)
+                if run.line.repository == repository and not run.has_grant]
+
+    def _unit_runs(self, unit: str) -> list[UnitRun]:
+        """Each live run of the unit that has no newer run in its place."""
         assigned = {request.run for request in self.placement_requests.values()
                     if request.episode in self.current_assignments}
-        return [(place, line) for place in self.run_places.values()
+        working = {record.run for record in self.reservations.values()} | {request.run for request in self._placed_requests()}
+        return [UnitRun(place, line, line.reservations > 0 or place.run in assigned, place.run in working)
+                for place in self.run_places.values()
                 if place.unit == unit and isinstance(line := place.unit_place, status_wire.UnitPlace)
-                and line.repository == repository and line.reservations == 0
-                and isinstance(line.replaced_by, status_wire.NotReplaced) and place.run not in assigned
+                and isinstance(line.replaced_by, status_wire.NotReplaced)
                 and self._live(wire.Owner(place.run.pid, place.run.start_time))]
+
+    def _placed_requests(self) -> list[wire.PlacementRequest]:
+        """The requests that hold a grant or a machine now."""
+        # An attempt that is no longer the current one can still hold its Mac Linux guest or its AWS place.
+        holds_machine = {saved.assignment.episode for saved in self.assignments.values()
+                         if _holds_consumed_guest_slot(saved) or _holds_scaler_slot(saved)}
+        return [request for request in self.placement_requests.values()
+                if request.episode in self.current_assignments or request.episode in holds_machine]
+
+    @staticmethod
+    def _named_runs(named: status_wire.NamedRun, runs: list[UnitRun]) -> list[UnitRun]:
+        """The runs that --replace or withdraw names. The runs of one detached command share its number."""
+        return [run for run in runs if named in (run.place.run, run.place.number)]
+
+    def _named_waiting_runs(self, named: status_wire.NamedRun, runs: list[UnitRun]) -> list[UnitRun] | NamedRunHasGrant:
+        """The runs that --replace names. When one of them had a grant, the number names a started command."""
+        matches = self._named_runs(named, runs)
+        return NamedRunHasGrant() if any(run.has_grant for run in matches) else matches
 
     def _replace_option_refusal(self, run: wire.RunIdentity | wire.NoRun, identity: wire.Identity,
                       repository: str) -> wire.Refused | None:
@@ -4838,14 +4889,18 @@ class AdmissionServer:
             return wire.Refused("--replace needs a build run; this step names none, so it did not enter the line")
         if records.run_owner(run.pid, run.start_time) in self.run_places:
             return None
-        replaceable: set[wire.RunIdentity] = ({place.run for place, _ in self._unit_waiting_runs(identity.unit, repository)}
-                                           if identity.unit else set())
-        missing = [named for named in identity.replaces if named not in replaceable]
-        if not missing:
-            return None
-        names = ", ".join(f"{named.pid}:{named.start_time}" for named in missing)
-        unit = identity.unit or "(none)"
-        return wire.Refused(f"--replace {names} names no waiting run of unit {unit} in {repository}; this run did not enter the line")
+        runs = self._unit_runs(identity.unit)
+        matches = {named: self._named_waiting_runs(named, runs) for named in identity.replaces}
+        counts = {named: sum(other.line.repository == repository for other in found)
+                  for named, found in matches.items() if not isinstance(found, NamedRunHasGrant)}
+        line = f"of unit {identity.unit or '(none)'} in {repository}"
+        for wrong, what in (([named for named in matches if named not in counts], "a command that has a grant"),
+                            ([named for named in counts if counts[named] == 0], f"no waiting run {line}"),
+                            ([named for named in counts if counts[named] > 1], f"more than one waiting run {line}")):
+            if wrong:
+                names = ", ".join(status_wire.named_run_text(named) for named in wrong)
+                return wire.Refused(f"--replace {names} names {what}; this run did not enter the line")
+        return None
 
     def _replaced_refusal(self, run: wire.RunIdentity) -> wire.Refused:
         """A withdrawn run names itself as the run that took its place (List 590)."""
@@ -4855,32 +4910,44 @@ class AdmissionServer:
         return wire.Refused(status_wire.WITHDRAWN_REASON if withdrawn else status_wire.REPLACED_REASON)
 
     def _withdraw_run(self, request: wire.RunWithdrawRequest) -> list[wire.Reply]:
-        """Remove a waiting run or a kept place of the caller's unit."""
+        """Remove a run that waits, also between two steps, or a kept place of the caller's unit."""
         key = "run-withdraw:" + request.request_id
         previous = self.ledger.get(key)
         if previous is not None:
             return [previous.reply]
-        run = request.run
-        name = f"{run.pid}:{run.start_time}"
-        owner = records.run_owner(run.pid, run.start_time)
-        held = next((place for place in self.held_places if place.failed_run == owner), None)
-        if held is not None and request.unit and held.unit == request.unit:
-            return self._remove_kept_place(key, held, request.unit, f"queue_place.py withdraw {name}")
-        place = self.run_places.get(owner)
-        if place is None or not request.unit or place.unit != request.unit:
-            return self._mutation_reply(key, wire.Refused(
-                f"run {name} is not a run of unit {request.unit or '(none)'} in the line"))
-        line = place.unit_place
-        if not isinstance(line, status_wire.UnitPlace) or all(
-                waiting.run != run for waiting, _ in self._unit_waiting_runs(place.unit, line.repository)):
-            return self._mutation_reply(key, wire.Refused(
-                f"run {name} has a grant or has ended; withdraw takes only a waiting run"))
-        self.run_places[owner] = replace(place, unit_place=replace(line, replaced_by=run))
-        self._end_replaced_run(run)
-        print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
+        named, unit = request.run, request.unit
+        name = status_wire.named_run_text(named)
+        kept = [place for place in self.held_places if unit and place.unit == unit
+                and (place.number == named if isinstance(named, RunNumber)
+                     else place.failed_run == records.run_owner(named.pid, named.start_time))]
+        waiting = self._named_runs(named, self._unit_runs(unit))
+        working = wire.Refused(f"run {name} works now or has ended; withdraw takes only a waiting run")
+        if (any(run.works_now for run in waiting)
+                or (kept or waiting) and isinstance(named, RunNumber) and self._command_works(named)):
+            return self._mutation_reply(key, working)
+        if not kept and not waiting:
+            known = any(unit and place.unit == unit and named in (place.run, place.number)
+                        for place in self.run_places.values())
+            return self._mutation_reply(key, working if known else wire.Refused(
+                f"run {name} is not a run of unit {unit or '(none)'} in the line"))
+        # The number names the command, so each of its runs and kept places leaves.
+        for withdrawn in waiting:
+            run = withdrawn.place.run
+            self.run_places[records.run_owner(run.pid, run.start_time)] = replace(
+                withdrawn.place, unit_place=replace(withdrawn.line, replaced_by=run))
+            self._end_replaced_run(run)
+            print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
+        for place in kept:
+            self._remove_kept_place(place, unit, f"queue_place.py withdraw {name}")
         self.pass_stale = True
         self._schedule_pass()
         return self._mutation_reply(key, wire.Ok())
+
+    def _command_works(self, number: RunNumber) -> bool:
+        """A process of the command holds a grant or a machine now. This includes a step that has no place in the line of its unit."""
+        pids = ({record.owner.pid for record in self.reservations.values()}
+                | {request.owner.pid for request in self._placed_requests()})
+        return any(process_run_number(pid, self.proc.path) == number for pid in pids)
 
     def _replaced(self, run: wire.RunIdentity | wire.NoRun) -> bool:
         if not isinstance(run, wire.RunIdentity):
@@ -4890,7 +4957,7 @@ class AdmissionServer:
                 and isinstance(line.replaced_by, wire.RunIdentity))
 
     def _end_replaced_run(self, run: wire.RunIdentity) -> None:
-        """Answer each open request of a replaced run, and take its steps out of the line."""
+        """Answer each open request of a replaced run, take its steps out of the line and free its memory between steps."""
         self._schedule_pass()
         refused = self._replaced_refusal(run)
         episodes = {episode for episode, request in self.placement_requests.items() if request.run == run}
@@ -4920,6 +4987,12 @@ class AdmissionServer:
         self.parked_placements = [item for item in self.parked_placements if item not in parked]
         for item in parked:
             self._send(item.connection, refused)
+        for key, slot in tuple(self.slots.items()):
+            if gate.between_steps(slot).run == _live_run(run):
+                del self.slots[key]
+        for key, slot in tuple(self.verify_run_slots.items()):
+            if slot.owner == wire.Owner(run.pid, run.start_time) and not self._verify_slot_in_use(slot):
+                del self.verify_run_slots[key]
 
     @staticmethod
     def _placement_replacement_key(episode: str, owner: placement.SubmittingOwner) -> str:
@@ -5034,7 +5107,7 @@ class AdmissionServer:
             min((ended.since, *(kept.since for kept in same))), now, now + limits.time_limit_seconds,
             records.run_owner(ended.run.pid, ended.run.start_time),
             line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step,
-            move_id=move_id, session_id=ended.session_id, folder=ended.folder)
+            move_id=move_id, session_id=ended.session_id, folder=ended.folder, number=ended.number)
         self.held_places = (*(kept for kept in self.held_places if kept not in same), held)
 
     def _end_held_places(self, now: float) -> None:
@@ -5066,15 +5139,15 @@ class AdmissionServer:
         held = next((place for place in self.held_places if records.kept_id(place) == request.kept_id), None)
         if held is None:
             return self._mutation_reply(key, wire.Refused("the kept place is gone"))
-        return self._remove_kept_place(key, held, actor, words)
+        self._remove_kept_place(held, actor, words)
+        return self._mutation_reply(key, wire.Ok())
 
-    def _remove_kept_place(self, key: str, held: records.HeldPlace, actor: str, words: str) -> list[wire.Reply]:
+    def _remove_kept_place(self, held: records.HeldPlace, actor: str, words: str) -> None:
         self._depart_queue_id(records.kept_id(held))
         self.held_places = tuple(place for place in self.held_places if place is not held)
         self._record_held_place_end(held, self.clock.now(), {"killed_by": actor, "words": words})
         self.pass_stale = True
         self._schedule_pass()
-        return self._mutation_reply(key, wire.Ok())
 
     def _order_since(self, since: float, run: wire.RunIdentity | wire.NoRun, job_start: records.CiJobStart) -> float:
         """Rank a step at the earliest of its arrival, the first step of its run, and the start of its CI job."""
@@ -8681,14 +8754,15 @@ done
         """Keep a step off a provider resource that a retained claim still holds.
 
         A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
-        Other steps wait while that step holds an open assignment on the same resource. A claim
-        with a closed refused attempt waits until the claim goes.
+        Other steps wait while that step holds an open assignment on the same resource. The same rule
+        holds for a Mac claim of an attempt that ended as unreachable, for example after a lost link.
+        After each other refusal the steps wait until the claim goes.
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
         if is_box_destination(destination):
             return allowed
-        retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
+        retained = tuple((attempt, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)
             and isinstance(report, placement.TerminalAttemptReport)
@@ -8702,6 +8776,11 @@ done
                            if saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
                            and same_remote_resource(saved.assignment.destination, destination))
 
+        def owner_ended(claim: placement.AdoptedProviderClaim | placement.RetainedCleanupClaim) -> bool:
+            if isinstance(claim, placement.RetainedCleanupClaim):
+                return claim.owner is placement.CleanupOwner.ENDED
+            return destination.provider == "mac" and self._confirmed_local_holder_ended(claim.holder)
+
         def taker_open(claim: placement.ProviderClaimReference) -> bool:
             # The ended step that left the claim is not a taker when the probe shows no start for the claim (L3119).
             # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
@@ -8709,13 +8788,16 @@ done
                        and not (self._left_claim(saved, claim) and self._claim_not_started(evidence, claim))
                        for saved in open_steps)
 
-        if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
-                and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open(claim.reference)
-                          or self._observed_claim_process(evidence, claim.reference))
-                     or any(claim.reference == item[0] for item in retained))
-                for claim in (*evidence.cleanup_claims, *evidence.claims)):
-            return placement.TemporaryExclusion("busy")
+        for claim in (*evidence.cleanup_claims, *evidence.claims):
+            if not scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac"):
+                continue
+            refused = tuple(attempt for attempt, _ in retained if attempt.provider == claim.reference)
+            if not refused and not isinstance(claim, placement.RetainedCleanupClaim):
+                continue
+            if (not owner_ended(claim) or taker_open(claim.reference)
+                    or self._observed_claim_process(evidence, claim.reference)
+                    or any(attempt.state != placement.ClosedAssignment("unreachable") for attempt in refused)):
+                return placement.TemporaryExclusion("busy")
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
@@ -11676,7 +11758,7 @@ done
         The end time does not change the owner (fusion 17:50 +07 Dec 18). No other run gets the permission while the owner lives.
         The caller lives, because it asks.
         """
-        run = permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+        run = _permission_owner(permission)
         return run if isinstance(run, wire.RunIdentity) and (run == caller or self._run_alive(run)) else wire.NO_RUN
 
     def _untaken_permission(self, member_id: str, staff_id: str, request: wire.PlacementRequest) -> str:
@@ -11768,9 +11850,10 @@ done
             print(f"memory admission: cannot send the permission notice: {error}", file=sys.stderr)
 
     def _machine_pin(self, request: wire.MachinePinRequest, connection: Connection | NoConnection) -> wire.MachinePin:
-        """The machine of the caller's waiting permission; the question takes nothing.
+        """The machine of the permission that the caller's run holds, or of an unused one; the question takes nothing.
 
-        verify.sh asks at each verify call, so a run can ask after a grant that found it in line. That run gets no pin (L3152).
+        verify.sh asks at each verify call, so a later step of a run reads the permission that the first step took.
+        The end time does not change that answer. A run that was in line at the grant gets no pin (L3152).
         """
         if isinstance(connection, NoConnection) or not self.machine_permissions:
             return wire.MachinePin("")
@@ -11779,15 +11862,15 @@ done
             return wire.MachinePin("")
         now, run = self.clock.now(), request.run
         older = records.run_owner(run.pid, run.start_time) if isinstance(run, wire.RunIdentity) else ""
-        waiting = [permission for permission in self.machine_permissions.values()
-                   if permission_covers(permission, role.member_id, role.staff_id)
-                   and not isinstance(permission.run, wire.RunIdentity)
-                   and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
-                        else now < permission.until and (not older or older not in permission.older))]
-        if not waiting:
+        readable = [permission for permission in self.machine_permissions.values()
+                    if permission_covers(permission, role.member_id, role.staff_id)
+                    and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
+                         else not isinstance(permission.run, wire.RunIdentity) and now < permission.until
+                         and (not older or older not in permission.older))]
+        if not readable:
             return wire.MachinePin("")
-        # A run that a permission pinned keeps that one; it does not read an older unused permission.
-        pin = next((permission for permission in waiting if permission.pinned == run), waiting[0])
+        # A run that has a permission reads that one, not an older unused permission.
+        pin = next((permission for permission in readable if _permission_owner(permission) == run), readable[0])
         return wire.MachinePin(pin.machine, pin.producer, pin.words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,

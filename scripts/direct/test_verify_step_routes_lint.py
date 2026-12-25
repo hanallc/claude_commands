@@ -12,7 +12,7 @@ from unittest import mock
 from scripts.build_queue import admission_protocol as wire, admission_service as service, named_machines, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue.placement_test_support import write_mac_block
-from scripts.build_queue.test_place_take import REPLACED, UNIT, unit_request
+from scripts.build_queue.test_place_take import REPLACED, UNIT, run_number, unit_request
 from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -49,11 +49,11 @@ class VerifyStepRoutesTests(StepSequenceFixture):
             return handle(request, connection)
 
         with mock.patch.object(admission.server, "handle_request", side_effect=observe):
-            result = self.run_verify("lint", "--check", "--replace", "111:222")
+            result = self.run_verify("lint", "--check", "--replace", "20261225T082204-11-96dd")
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 2, output)
         self.assertEqual(len(requests), 1, output)
-        self.assertEqual(output.count("--replace 111:222 names no waiting run"), 1, output)
+        self.assertEqual(output.count("--replace 20261225T082204-11-96dd names no waiting run"), 1, output)
         self.assertNotIn("admission service unavailable", output)
         self.assertNotIn("rustfmt start", output)
         self.assertNotIn("taplo start", output)
@@ -109,7 +109,7 @@ class VerifyStepRoutesTests(StepSequenceFixture):
 
         with mock.patch.object(admission.server, "handle_request", side_effect=observe):
             output = self.assert_refused_held_judgment_returns_to_lint(
-                "mend", "--replace", f"{run.pid}:{run.start_time}", hold_ends_first=hold_ends_first)
+                "mend", "--replace", run_number(run).text, hold_ends_first=hold_ends_first)
         self.assertIsInstance(first_replies[0], wire.Wait)
         self.assertIn("This run asks for macos, and the queue cannot prove it", output)
         self.assertNotIn("The queue refused the replacement.", output)
@@ -247,7 +247,7 @@ PLACEMENT_EPISODE=lint-episode PLACEMENT_SINCE=123
 PLACEMENT_ASSIGNMENT_FILE=$PWD/assignment PLACEMENT_GRANT_FILE=$PWD/grant
 PLACEMENT_COMMAND=(cargo mend)
 STEP_FORCE_MAC=1 LINT_LEFT_QUEUE_STATUS=79
-VERIFY_REPLACE_ARGS=(--replace 111:222)
+VERIFY_REPLACE_ARGS=(--replace 20261225T082204-11-96dd)
 build_check_record_failure() { printf 'failure: %s\n' "$1"; }
 verify_helper() { printf '%b' "$TEST_REPLY"; return 2; }
 status=0
@@ -255,7 +255,7 @@ placement_once || status=$?
 printf 'status %s, placement failed %s, next step sends: %s\n' "$status" "$PLACEMENT_FAILED" "${VERIFY_REPLACE_ARGS[*]}"
 '''
         refused = "verify.sh: this lint step did not go to the Mac (The fixture refused lint).\n"
-        left = "status 2, placement failed 1, next step sends: --replace 111:222\n"
+        left = "status 2, placement failed 1, next step sends: --replace 20261225T082204-11-96dd\n"
         for reply, expected in (("refused\\tThe fixture refused lint\\n", refused + left),
                                 ("", "failure: The queue refused the replacement.\n" + left)):
             with self.subTest(reply=reply):

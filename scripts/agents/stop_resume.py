@@ -81,7 +81,7 @@ from scripts.agents.stop_results import (
     StopUnproved as StopUnproved, IdleRestartBusy,
     ClaudeUp as ClaudeUp, ClaudeStartState, ResumePending as ResumePending, MoveHandedOff as MoveHandedOff, ResumeFailed as ResumeFailed,
     SessionNotFound as SessionNotFound, MoveResult as MoveResult, claude_up_line as claude_up_line,
-    ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
+    NoAccountSaved, NoWorkToStart, ProgramChangeStart, WorkerKeptStopped, WorkerNeedsPaneMove, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
 )
 from scripts.message import sessions
 
@@ -1760,31 +1760,32 @@ def profile_switch_is_terminal(row: StaffRow, operation: str) -> bool:
     return ProfileSwitchJournal.read(_profile_switch_path(operation, row.id), row).terminal
 
 
-def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
-    """Name the open move and the command that ends it.
+def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest, *, failure: str = "") -> str:
+    """Name the open move and the command that ends it. An account move adds the `failure` that stopped it.
 
-    The refusal names no command for an exited or paused worker, a damaged switch, or a test worker without a matching request."""
+    When no command can end an open switch, the refusal gives the reason. An equal `failure` is not repeated."""
+    could_not_finish = f" The account move could not finish it: {failure}" if failure else ""
     worker = base_kind(row.kind) == "worker"
     is_open = f"{row.name}: the move to {request.account} is still open"
-    if worker and isinstance(row.exited, staff.Exited):
-        return f"{is_open}, and the worker exited."
-    if worker and isinstance(row.paused, staff.Paused):
-        return f"{is_open}, and the worker is paused."
-    # Workers of different directors can have the same name.
-    reference = row.id if worker else row.name
+    held_worker = worker and staff.is_paused_or_exited(row)
+    if held_worker:
+        is_open += ", and the worker exited" if isinstance(row.exited, staff.Exited) else ", and the worker is paused"
+    switch = request.driver is moves.ProfileFamilyMove.SWITCH
+    reference = staff.command_reference(row)
     command = ["move", reference, request.account]
-    can_finish = not worker or request.driver is not moves.ProfileFamilyMove.SWITCH
-    if request.driver is moves.ProfileFamilyMove.SWITCH:
-        if not worker:
+    can_finish = not worker if switch else not held_worker
+    if switch:
+        if not worker or held_worker:
             command = ["resume", reference]
+        # Only a resume continues the switch of a paused member or an exited worker.
+        only_resume = held_worker or isinstance(row.paused, staff.Paused)
         for saved in moves.profile_submissions():
             member = _move_member(saved, row.id)
             operation = "" if isinstance(member, NoOpenProfileMove) else member["operation_id"]
             if (operation or saved.operation_id) != request.operation:
                 continue
             can_finish = True
-            # A paused move has a result. Only a resume of the member continues it.
-            if saved.result or isinstance(row.paused, staff.Paused):
+            if saved.result or only_resume:
                 continue
             scope, target = saved.request_target()
             if not isinstance(member, NoOpenProfileMove) and member["account"] != request.account:
@@ -1798,13 +1799,17 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
             if target.remove_override:
                 command.append("--remove-override")
     if not can_finish:
-        # The account move ends the switch from its claim, its journal and the model row.
+        if not switch:
+            return f"{is_open}.{could_not_finish}"
+        # The command ends the switch from its claim, its journal and the model row.
         try:
             _ = _open_worker_switch(row, request, ProfileSwitchJournal.read(_profile_switch_path(request.operation, row.id), row))
-            command = ["move", reference, member_launch.configured_launch(row.id).account.label]
-        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure):
-            return f"{is_open}."
-    return f"{is_open}. To finish it, run `agents {shlex.join(command)}`."
+            if not held_worker:
+                command = ["move", reference, member_launch.configured_launch(row.id).account.label]
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+            reason = " ".join(str(error).splitlines())
+            return f"{is_open}. The switch cannot be read: {reason}.{could_not_finish if failure != reason else ''}"
+    return f"{is_open}. To finish it, run `agents {shlex.join(command)}`.{could_not_finish}"
 
 
 def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:
@@ -2346,6 +2351,11 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
         return ProfileSwitchPending(str(error))
 
 
+def _account_label(family: staff.NativeFamily, home: Path) -> str:
+    """Name the account of a home folder for its program."""
+    return accounts.claude_config_label(home) if family == "claude" else accounts.codex_home_label(home)
+
+
 def _recover_profile_source(record: StaffSnapshot, original: models_registry.LaunchSettings, failed_family: staff.NativeFamily,
                             operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
                             restore_profile: Callable[[], None], *, retain_claim: bool,
@@ -2357,8 +2367,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     source = journal.source
     if not isinstance(source.home, staff.SessionHome):
         return ProfileSwitchPending("the original account is unproved")
-    label = (accounts.claude_config_label(source.home.path) if original.kind == "claude"
-             else accounts.codex_home_label(source.home.path))
+    label = _account_label(original.kind, source.home.path)
     home = source.home
     if is_test_kind(source.kind):
         group = role_map.member_account_role(moves.member_group(source), original.kind)
@@ -3331,7 +3340,7 @@ def complete_late_resumes() -> None:
 
 def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage:
     """Send the resume message once through the relay when Herdr cannot confirm submission."""
-    from scripts.message import send
+    from scripts.message import mailbox_guard, send
 
     address = f"session:{identity}"
     sender = "shutdown"
@@ -3360,6 +3369,12 @@ def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage
             acceptance.may_have_started or result.outcome not in ("failed", "refused", "absent", "closed")
             or isinstance(result, (send.UncertainRelayDelivery, send.UncertainBatchDelivery, send.WorkerMessageUnconfirmed))):
         print(f"{identity}: prompt anomaly: resume message relay failed: {reason}", file=sys.stderr)
+        return moves.MoveResumeMessage.UNCONFIRMED
+    try:
+        mailbox_guard.require_old_mailbox(address)
+    except mailbox_guard.MailboxNotOwned:
+        # No queue of send.py can hold the message. The move record keeps the command.
+        print(f"{identity}: prompt anomaly: resume message not sent: {reason}", file=sys.stderr)
         return moves.MoveResumeMessage.UNCONFIRMED
     try:
         stamp = send.sender_stamp()
@@ -4072,12 +4087,93 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
     return NoOpenProfileMove.CURRENT
 
 
-def resume_worker_program(row: StaffRow, record: StaffSnapshot,
-                          hold: worker_panes.WorkerLockHold) -> ResumeResult | NoOpenProfileMove:
-    """Finish the saved program change of a stopped worker that has an open task."""
+def _read_worker_change(row: StaffRow, hold: worker_panes.WorkerLockHold) -> OpenProfileMove | NoOpenProfileMove:
+    """Read the program change of a worker from its saved request, or from its open switch when no request matches.
+
+    Without a request, only the worker lock proves that no other process runs the switch.
+    A test worker with no matching request has no change to read: only its group move ends the switch."""
+    if not hold.owns(row):
+        raise ValueError("the worker lock is not held")
+    move = _open_profile_move(row, None)
+    request = _open_switch_request(row)
+    if isinstance(move, OpenProfileMove) or isinstance(request, NoOpenProfileMove) or row.kind != "worker":
+        return move
+    return _open_worker_switch(row, request, ProfileSwitchJournal.read(_profile_switch_path(request.operation, row.id), row))
+
+
+def _clear_worker_switch(row: StaffRow, claim: moves.MemberMoveClaim | moves.NoAdmittedMemberMove) -> None:
+    """End a switch that did not change the worker. The caller read the claim before it read the switch."""
+    if not isinstance(claim, moves.MemberMoveClaim) or moves.read_member_move_claims(row.id).admitted != claim:
+        raise ValueError("the claim of the switch changed")
+    _ = staff.end_live_switch(row)
+    if not moves.finish_member_move(row.id, claim):
+        raise ValueError("the claim of the switch changed")
+
+
+def _close_worker_change(row: StaffRow, move: OpenProfileMove, hold: worker_panes.WorkerLockHold) -> None:
+    """Close the claim and the saved request of a finished switch. This starts no session."""
     from scripts.agents import worker_switch
 
-    move = _open_profile_move(row, None)
+    with worker_switch.use_task_lock(hold):
+        result = _resume_profile_switch(row, staff.authority_snapshot(), move, to="", began=monotonic())
+    if isinstance(_open_switch_request(row), moves.MemberMoveRequest):
+        raise ValueError(result.reason if isinstance(result, ResumeFailed) else "the claim of the switch is still open")
+
+
+def _worker_change_start(move: OpenProfileMove, journal: ProfileSwitchJournal) -> ProgramChangeStart:
+    """Choose the program and the account that the change starts. A change on its way back starts the old session."""
+    if (not isinstance(move.settings, SourceProgram)
+            and journal.step not in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK)):
+        return ProgramChangeStart(move.settings.kind, move.request.account)
+    home = journal.source.home
+    if not isinstance(home, staff.SessionHome):
+        raise ValueError("the journal of the switch does not name the old account")
+    return ProgramChangeStart(move.original.kind, _account_label(move.original.kind, home.path))
+
+
+def prepare_worker_change(row: StaffRow, hold: worker_panes.WorkerLockHold, *, close_finished: bool,
+                          by_name: bool = False) -> ProgramChangeStart | ResumeFailed | NoOpenProfileMove:
+    """Clear or close a switch that has no session to start, or read what a resume of the change starts.
+
+    A switch that did not change the worker is cleared when the model row names the old program.
+    With `close_finished`, a finished switch is closed, and the normal restore starts the session. Without it, the switch stays open.
+    Without a saved request, only a resume `by_name` can stop the old session of an active worker.
+    Another restore ignores the switch while that session is not proved stopped."""
+    session = str(row.current_session)
+    try:
+        claim = moves.read_member_move_claims(row.id).admitted
+        move = _read_worker_change(row, hold)
+        if isinstance(move, NoOpenProfileMove):
+            return move
+        journal = ProfileSwitchJournal.read(_profile_switch_path(move.request.operation, row.id), row)
+        if (isinstance(move.settings, SourceProgram) and journal.step is ProfileSwitchStep.ADMITTED
+                and not _source_is_fenced(row)):
+            _clear_worker_switch(row, claim)
+            return NoOpenProfileMove.CURRENT
+        if isinstance(move.submission, moves.ProfileSubmission) and moves.profile_submission_is_running(move.submission):
+            # A group move keeps the claim of a finished worker until the group ends.
+            return NoOpenProfileMove.CURRENT if journal.terminal else ResumeFailed(
+                session, "the profile move request is in progress. "
+                + f"Run `agents resume {staff.command_reference(row)}` after it ends")
+        if (not by_name and not staff.is_paused_or_exited(row) and not isinstance(move.submission, moves.ProfileSubmission)
+                and journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED)
+                and not isinstance(herdr.read_conversation(row.current_session, move.original.kind), herdr.StoppedConversation)):
+            return NoOpenProfileMove.CURRENT
+        # A worker that started a new conversation left the switch before the journal got its last step.
+        if close_finished and (journal.terminal or _left_live_switch(row) and journal.step is not ProfileSwitchStep.ADMITTED):
+            _close_worker_change(row, move, hold)
+            return NoOpenProfileMove.CURRENT
+        return _worker_change_start(move, journal)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+        return ResumeFailed(session, " ".join(str(error).splitlines()))
+
+
+def resume_worker_program(row: StaffRow, record: StaffSnapshot,
+                          hold: worker_panes.WorkerLockHold) -> ResumeResult | NoOpenProfileMove:
+    """Start or finish the program change of a worker."""
+    from scripts.agents import worker_switch
+
+    move = _read_worker_change(row, hold)
     if isinstance(move, NoOpenProfileMove):
         return move
     with worker_switch.use_task_lock(hold):
@@ -4086,6 +4182,7 @@ def resume_worker_program(row: StaffRow, record: StaffSnapshot,
 
 class WorkerSwitchCleared(Enum):
     CURRENT = "the switch did not change the worker"
+    FINISHED = "the switch is finished"
 
 
 def _use_move_account(row: StaffRow, move: OpenProfileMove, claim: moves.MemberMoveClaim, target: str) -> OpenProfileMove:
@@ -4157,8 +4254,11 @@ def _check_switch_work(row: StaffRow, journal: ProfileSwitchJournal, path: Path,
 
 
 def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_panes.WorkerLockHold, target: str
-                         ) -> ClaudeUp | ResumeFailed | WorkerSwitchCleared:
+                         ) -> ClaudeUp | ResumeFailed | WorkerSwitchCleared | ProgramChangeStart:
     """End the open program change of a worker before its account move. A rollback returns `ResumeFailed`.
+
+    The change of a paused or exited worker stays open and starts nothing, unless it finished or did not change the worker.
+    `ProgramChangeStart` then names what the next resume of the worker starts.
 
     The caller holds the worker lock. A change that cannot end raises the refusal."""
     from scripts.agents import worker_switch
@@ -4166,11 +4266,8 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
     claim = moves.read_member_move_claims(row.id).admitted
     if not isinstance(claim, moves.MemberMoveClaim):
         raise ValueError(f"{row.name}: the open switch changed")
+    held = staff.is_paused_or_exited(row)
     try:
-        if isinstance(row.paused, staff.Paused):
-            raise ValueError("the worker is paused")
-        if isinstance(row.exited, staff.Exited):
-            raise ValueError("the worker exited")
         journal = ProfileSwitchJournal.read(_profile_switch_path(claim.request.operation, row.id), row)
         move = _open_profile_move(row, None)
         if isinstance(move, NoOpenProfileMove):
@@ -4182,19 +4279,27 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
         # The submission claim refuses while the process of the switch still runs. Without a request, the worker lock does.
         with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview)
               if isinstance(saved, moves.ProfileSubmission) and not saved.result else nullcontext()):
-            if journal.step is ProfileSwitchStep.ADMITTED and not _source_is_fenced(row) and keeps_program:
-                _ = staff.end_live_switch(row)
-                if not moves.finish_member_move(row.id, claim):
-                    raise ValueError("the claim of the switch changed")
+            # A resume needs one program in the model row and in the change, so a held worker keeps a change that is only requested.
+            if (journal.step is ProfileSwitchStep.ADMITTED and not _source_is_fenced(row) and keeps_program
+                    and (not held or isinstance(move.settings, SourceProgram))):
+                _clear_worker_switch(row, claim)
                 return WorkerSwitchCleared.CURRENT
             if journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED,
                                 ProfileSwitchStep.EXPORTED):
                 move = _use_move_account(row, move, claim, target)
+        if held:
+            if journal.terminal or _left_live_switch(row) and journal.step is not ProfileSwitchStep.ADMITTED:
+                _close_worker_change(row, move, hold)
+                return WorkerSwitchCleared.FINISHED
+            return _worker_change_start(move, journal)
         # The resume takes the submission claim itself. The worker lock covers the time between the two.
         with worker_switch.use_task_lock(hold):
             result = _resume_profile_switch(row, record, move, to="", began=monotonic())
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         reason = " ".join(str(error).splitlines())
+        if held:
+            # The move names the command that finishes the change.
+            raise ValueError(reason) from error
     else:
         if isinstance(result, ClaudeUp):
             return result
@@ -4203,8 +4308,7 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
             return result
         reason = result.reason if isinstance(result, ResumeFailed) else "the worker session was not found"
     request = _open_switch_request(row)
-    refusal = open_move_refusal(row, claim.request if isinstance(request, NoOpenProfileMove) else request)
-    raise ValueError(f"{refusal} The account move could not finish it: {reason}")
+    raise ValueError(open_move_refusal(row, claim.request if isinstance(request, NoOpenProfileMove) else request, failure=reason))
 
 
 def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:
@@ -4310,8 +4414,7 @@ def _resume_source_program(row: StaffRow, record: StaffSnapshot, move: OpenProfi
         return ResumeFailed(str(row.current_session), result.reason)
     journal = ProfileSwitchJournal.read(_profile_switch_path(move.request.operation, row.id), row)
     home = result.member.home
-    account = ("" if not isinstance(home, staff.SessionHome) else accounts.claude_config_label(home.path)
-               if move.original.kind == "claude" else accounts.codex_home_label(home.path))
+    account = _account_label(move.original.kind, home.path) if isinstance(home, staff.SessionHome) else ""
     source_pane = "" if isinstance(journal.source_pane, NoSourcePane) else journal.source_pane.pane
     return ClaudeUp(str(result.member.current_session), journal.rollback_pane or source_pane, account, monotonic() - began,
                     start_state=ClaudeStartState.STARTED if journal.rollback_pane else ClaudeStartState.ALREADY_RUNNING)
@@ -6301,7 +6404,10 @@ def _publish_batch_progress(batch: MoveBatch, *, ended: bool = False) -> None:
 
 def _publish_move_progress(record: moves.TrackedMove, *, ended: bool = False) -> None:
     try:
-        if ended:
+        if not record.progress.members:
+            # No reader accepts a record without members.
+            moves.remove_move_progress(record.progress.batch_id)
+        elif ended:
             progress = record.progress
             group = moves.claude_move_group(progress.group) if progress.stop_allowed else None
             if group is None:
@@ -6344,8 +6450,12 @@ class MemberStopConfirmed:
     """The member's old session stopped; its start on the target follows."""
 
 
+MemberProgressResult = (MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed
+                        | accounts.SessionMoveRefused)
+
+
 def _write_move_progress(batch: MoveBatch, session: str,
-                         result: MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed, *,
+                         result: MemberProgressResult, *,
                          confirmed_stopped: bool = False,
                          resume_command: str = "", late_resume: moves.LateResume | None = None) -> None:
     with batch.progress_lock:
@@ -6354,16 +6464,29 @@ def _write_move_progress(batch: MoveBatch, session: str,
 
 
 def _update_move_progress(batch: MoveBatch, session: str,
-                          result: MoveResult | moves.MemberMoving | moves.MemberWaiting | MemberStopConfirmed, *,
+                          result: MemberProgressResult, *,
                           confirmed_stopped: bool, resume_command: str, late_resume: moves.LateResume | None) -> None:
     writer = batch.progress
     if (not isinstance(writer, MoveBatchProgress)
+            or isinstance(result, WorkerNeedsPaneMove)
             or isinstance(result, MoveHandedOff) and not isinstance(result, moves.MoveInProgress)):
         return
     progress = writer.record.progress
     reference = writer.references.get(session)
     row = next((row for row in progress.members if row.member.reference == reference), None)
     if row is None or not isinstance(row.state, (moves.MoveQueued, moves.MemberMoving, moves.MemberWaiting)):
+        return
+    # A retry with its own record keeps its row, because the result replaces the failed row of the first record.
+    # A retry in the first record has no other failed row.
+    failed_row_elsewhere = batch.is_retry_command and (bool(progress.retry_of) or not batch.preserves_saved_request())
+    if isinstance(result, WorkerKeptStopped) and not failed_row_elsewhere:
+        # The move started nothing, so it has no result to show for this worker.
+        members = tuple(item for item in progress.members if item is not row)
+        writer.record = replace(writer.record, progress=replace(progress, members=members), updated=datetime.now(timezone.utc))
+        _publish_batch_progress(batch)
+        target = batch.destinations.get(session, batch.target)
+        if result.saved_account == target:
+            moves.settle_failed_rows(row.member.reference, target)
         return
     if isinstance(row.state, moves.MemberWaiting) and isinstance(result, moves.MemberWaiting):
         if row.state.holder == result.holder and row.state.target == result.target:
@@ -6387,6 +6510,10 @@ def _update_move_progress(batch: MoveBatch, session: str,
                 state = moves.MemberAlreadyOnTarget(ended, elapsed, result.account)
             else:
                 state = moves.MemberMoved(ended, elapsed, holder, moves.move_destination(result.account))
+        elif isinstance(result, WorkerKeptStopped):
+            state = accounts.retry_without_start_state(result, batch.destinations.get(session, batch.target), began)
+        elif isinstance(result, accounts.SessionMoveRefused):
+            state = accounts.refused_move_state(result, batch.destinations.get(session, batch.target), began)
         elif isinstance(result, MoveTargetNotReached):
             destination = moves.move_destination(batch.destinations.get(session, batch.target))
             state = moves.MemberRetainedOnAccount(ended, elapsed, moves.move_failure_reason(result.reason),
@@ -6666,6 +6793,9 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                 results = [batch.results.get(session, StopFailed(session, str(error))) for session in eligible]
             batch.results.update(zip(eligible, results))
+            for session, result in batch.results.items():
+                if isinstance(result, WorkerNeedsPaneMove):
+                    batch.results[session] = _run_pane_move(batch, session, staff.StaffId(result.session_id), why)
             for session in selected:
                 _write_move_progress(batch, session, batch.results[session])
             _publish_batch_progress(batch, ended=True)
@@ -6677,6 +6807,27 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         _move_batch.reset(token)
         if entries or batch.native_sessions:
             _try_pending_alert(batch, entries)
+
+
+def _run_pane_move(batch: MoveBatch, session: str, member: StaffId, why: str) -> MoveResult:
+    """Finish the move of a worker that paused or exited before the batch locked its row."""
+    target = batch.destinations.get(session, batch.target)
+    _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), target))
+    try:
+        outcome = accounts.move_held_worker(member, target, why=why)
+    except Exception as error:
+        _write_move_progress(batch, session, accounts.raised_worker_move(member, error))
+        raise
+    if isinstance(outcome, accounts.SessionIdlePaneClosed):
+        return WorkerKeptStopped(member, accounts.move_result_line(outcome).partition(": ")[2], NoWorkToStart())
+    if isinstance(outcome, accounts.SessionMoveRefused):
+        if not outcome.returncode:
+            # The worker resumed and has no work, or it is paused or exited and has no conversation to resume.
+            return WorkerKeptStopped(member, outcome.reason, NoAccountSaved() if outcome.stopped else NoWorkToStart())
+        # The refusal has facts that StopFailed does not keep.
+        _write_move_progress(batch, session, outcome)
+        return StopFailed(member, outcome.reason)
+    return outcome
 
 
 def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSnapshot, *, check_presence: bool
@@ -7195,6 +7346,11 @@ def _claim_locked_row(row: LockedMoveRow, batch: MoveBatch, target: str, admitte
 def _prepare_locked_row(row: LockedMoveRow, batch: MoveBatch, target: str, record: StaffSnapshot, *,
                         check_presence: bool, why: str) -> MoveStopTarget | MoveResult:
     batch.destinations[row.session] = target
+    member = row.member.staff_row(record)
+    if member is not None and staff.must_stay_stopped(member):
+        # The pane move takes the row lock itself, so it runs after this pass.
+        _remove_latest_move(row.identity, batch.request_id)
+        return WorkerNeedsPaneMove(member.id)
     plan = _prepare_move(row, target, record, check_presence=check_presence)
     if isinstance(plan, MoveStopTarget):
         if isinstance(plan.source, LiveMoveSource):
@@ -8172,6 +8328,9 @@ def _print_retry_result(result: MoveResult) -> int:
         return 1
     if isinstance(result, (ClaudeUp, MoveHandedOff)):
         return 0
+    if isinstance(result, WorkerKeptStopped):
+        print(accounts.move_result_line(result))
+        return 0
     print(f"Move failed: {result.reason}", file=sys.stderr)
     return 1
 
@@ -8594,7 +8753,7 @@ def main(argv: list[str] | None = None) -> int:
             elif isinstance(result, (moves.MoveWaitingForRow, moves.MoveInProgress)):
                 fields["reason"] = _pending_move_line(result)
             _ = output.write(json.dumps({"result": type(result).__name__, **fields}) + "\n")
-    return int(any(not isinstance(result, (ClaudeUp, MoveHandedOff)) for result in results))
+    return int(any(not isinstance(result, (ClaudeUp, MoveHandedOff, WorkerKeptStopped)) for result in results))
 
 
 if __name__ == "__main__":

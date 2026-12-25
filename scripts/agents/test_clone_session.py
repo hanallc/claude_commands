@@ -881,8 +881,7 @@ class CloneCommandTests(StaffTestCase):
         transcript = project / f"{SOURCE}.jsonl"
         _ = transcript.write_text("source transcript\n")
 
-        with (patch.object(scratch, "remove", wraps=scratch.remove) as remove,
-              self.assertRaisesRegex(ValueError, "probe failed"),
+        with (self.assertRaisesRegex(ValueError, "probe failed"),
               scratch.temporary_folder("clone-probe") as probe):
             self.assertEqual(probe.parent, self.root / "scratch")
             fixture_projects = probe / ".claude" / "projects"
@@ -893,7 +892,6 @@ class CloneCommandTests(StaffTestCase):
             (alias / "projects").symlink_to(projects, target_is_directory=True)
             raise ValueError("probe failed")
 
-        remove.assert_called_once_with(probe)
         self.assertFalse(probe.exists())
         self.assertEqual(list(projects.iterdir()), [project])
         self.assertEqual(list(project.iterdir()), [transcript])

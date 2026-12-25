@@ -55,20 +55,22 @@ A build has a limit of 5 s. After a build reached the limit, staff writes and sc
 The Mac copy runs the same command on the Mac after it replaces the record there. It searches the same folders.
 If that build fails, its error text goes to `mac-copy.log` beside the record on natedev. The copy does not count this failure. If the Mac has an index, that index is then older than the record. A scan on the Mac builds it again, counts its own failures and sends the notice from the second one.
 
-The staff writer starts `cargo-courier` for the rows of its machine that have the mailbox `cargo-courier`. Without such a row it reads and writes no file for this. A row without a machine gets no start.
+The staff writer starts `cargo-courier` for its members on this machine. `_find_courier_members` is the one rule for the wakes, the restore, their due files, their notices and the scan timer. A row of this machine is a member if it has the mailbox `cargo-courier`, or if the folder `pending` of one of its two mailboxes has a file. Such mail stays after `mailbox_transfer.py rollback`. A row without a machine gets no start.
+The folder is `cargo-courier/mailboxes/<mailbox>/pending` in the state home, and `courier_index.pending_folder` gives its path. Each file in it is one complete message. The temporary files are in the folder `tmp` of the mailbox. `cargo-courier` removes the file after it saves the receipt of the delivery. The file of a damaged message can stay in `pending` when the folder `damaged` is full.
+If the folder `mailboxes` does not exist, each use of the rule reads its status one time and reads no mailbox. If a folder is not readable, each use of the rule prints one line and counts the row as a member.
 A row has two mailboxes: `staff-<id>`, and the mailbox of its current conversation. That is `session-<conversation id>` for Claude, or `codex-<conversation id>` for Codex. A row without a conversation has only `staff-<id>`.
 Each start that is owed is a file in `staff.courier.due` beside the record. The name of a mailbox is for `cargo-courier wake --mailbox <name>`, and `restore` is for `cargo-courier restore`. Each mailbox has its own file and its own start, so a failure of one does not stop the other. The file holds its reason: the time when it became due and a unique word. Its change time is the time of the last start, and 0 before the first start. A new reason replaces the file.
-A stored change that lets a member take mail again makes its two wakes due: a new session, the end of a pause or an exit, a new row, a move to this machine, or a mailbox that became `cargo-courier`. The writer saves the files in the staff lock before the record. A member that is still paused or exited gets none.
+A stored change that lets a member take mail again makes its two wakes due: a new session, the end of a pause or an exit, a new row, a move to this machine, or a change of the mailbox owner. The writer saves the files in the staff lock before the record. A member that is still paused or exited gets none.
 `staff.recover_after_restart` makes the two wakes due and starts them when a session resumes with no row change. A paused or exited member gets none.
 A boot identity that differs from `staff.courier.boot` beside the record makes a restore due. A machine without a readable boot identity (macOS) gets no restore.
-After the release of the lock, each staff transaction starts the new wakes and each due file whose last start is 60 s ago or more. The process removes the file only after an end with 0, and only if the file still has the reason of that start. The writer removes the file of a mailbox that no such row has, for example the mailbox of an old conversation. It keeps such a file while its reason is less than 60 s old, because another writer saves the file before the row. The first staff write after that time removes it. Nothing starts such a file, and it gives no notice.
+After the release of the lock, each staff transaction starts the new wakes and each due file whose last start is 60 s ago or more. The process removes the file only after an end with 0, and only if the file still has the reason of that start. The writer removes the file of a mailbox that no member has, for example the mailbox of an old conversation. It keeps such a file while its reason is less than 60 s old, because another writer saves the file before the row. The first staff write after that time removes it. If no member is left, no staff write removes the last file. The scan removes it when it is 600 s old, without a notice. Nothing starts such a file, and it gives no notice.
 The scan timer `director-group-retry-<platform>` calls `staff.check_courier_work` before it scans the director groups. It starts no wake and no restore, and it does not look at the boot. `cargo-courier` or a staff write starts them.
 The call builds the index if `staff.index.fault.json` exists, or if the index is older than the record. If a staff writer holds the lock, that writer builds it.
 Then it sends each owed notice and waits for the notice programs. The limit of this wait is 15 s in total, because systemd stops the programs at the end of the scan.
 After a good send, the scan sets the change time of the due file to 2038 (`NOTICE_SENT`). Thus the scan sends no second notice. The next staff write starts the file at once. After a failed send, the scan saves the time of the try. The next try comes in the next period of 600 s. A failed notice moves the next start of a staff write by 60 s at most.
-The scan also removes the file of a mailbox that no such row has, if that file owes a notice. It gives a damaged file a new reason.
+The scan also removes the file of a mailbox that no member has, if that file owes a notice. It gives a damaged file a new reason.
 Without a staff write, the first notice starts about 695 s at most after the last reason, while the timer runs: the age of 600 s, an earlier scan of 60 s, an interval of 30 s and an index build of 5 s. A staff write does not make this time longer. The notices of the other due files come after it in the same scan, or in a later scan when the 15 s end.
-Each session start on the machine that writes the staff record starts the timer if it is absent. A staff write does not start the timer. A session start on the Mac does this only if a row of the Mac has the mailbox.
+Each session start on the machine that writes the staff record starts the timer if it is absent. A staff write does not start the timer. A session start on the Mac does this only if a row of the Mac is a member of `cargo-courier`.
 The writer does not wait. A failure prints one line to stderr and keeps the staff write. Errors of the program go to `staff.courier.log` beside the record.
 A due file owes a notice when its reason is 600 s old. It gets one try in each period of 600 s after that, at the first start of a staff write or at the first scan. `_owes_notice` decides this for the staff write and the scan. `courier_index_notice.py` sends the notice. It names the mailbox or the restore, the log and the command to run by hand.
 The notice of the scan also names the cause: `cargo-courier` is not found, no start was made, or no start ended with 0. For the last cause it quotes the last line of `staff.courier.log` if the log is newer than the reason. All mailboxes write to this log.
@@ -76,15 +78,15 @@ The reason is the key of the notice, so `send.py` accepts it one time.
 A private record (`STAFF_FILE`) starts nothing.
 
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). `set_mailbox_owner` writes or removes it in one staff transaction, and only on the staff authority.
-`mailbox_transfer.py start <member>` is the command that writes the field, and `mailbox_transfer.py rollback <member>` removes it. A second run changes no field, and it completes an index build or a wake that a stopped run did not start.
+`mailbox_transfer.py start <member>` is the command that writes the field, and `mailbox_transfer.py rollback <member>` removes it. A second run changes no field, and it completes an index build or a wake that a stopped run did not start. A second `start` first checks that the old mailbox is empty. No person writes the field by hand.
 Both commands refuse the write if the session or the mailbox owner of the member changed after the check.
-`start` refuses a worker, an unknown value, a member of another machine, an absent cargo-courier, an open account move, a mailbox with mail in `send.py`, and a family whose route in `send.conf` (`courier.route.claude` or `courier.route.codex`) is not `on`.
+`start` refuses a worker, a paused member, an unknown value, a member of another machine, an absent cargo-courier, an open account move, a mailbox with mail in `send.py`, and a family whose route in `send.conf` (`courier.route.claude` or `courier.route.codex`) is not `on`.
 `start` also refuses if, after the transfer, no holder of `MESSAGE_OWNER_NOTICES` or `UNROUTED_ALERTS` has a mailbox in `send.py`. No member could then read the notices of failed messages. The check runs under the message lock, so two starts cannot pass it together. The refusal says to give one of the two duties to a member whose mailbox stays with `send.py`. `rollback` does not have this check.
 Before the first `start`, these programs must end if they loaded `send.py` without `mailbox_guard.py`: the release workers of `send.py`, the programs of `detached_runs.py`, and the detached account moves of `stop_resume.py`.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then selects `refused_send.py` for each send that cargo-courier could take. That program refuses the send and names the row.
-If the program of cargo-courier is absent, `refused_send.py` refuses the send in the same way. `send_argv` searches the same folders as the staff writer.
-The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the send stays refused and stderr gives the cause.
+If the program of cargo-courier is absent, `send_argv` selects `send.py`, which keeps the message in the outbox of the member. `send_argv` searches the same folders as the staff writer.
+The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the result of the send stays the same and stderr gives the cause.
 `send.py` checks the field under the lock of the mailbox. This check covers the sends with an option that only `send.py` accepts.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
@@ -509,6 +511,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
+| `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree of each staff row must stay |
 | `scripts/lint/scratch_references.py` | read | StaffId names the List keeper of an item file |
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.producer_for` and `Duty.KEPT_BRANCHES` find the receiver of a saved commit |
@@ -528,7 +531,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
-| `scripts/message/refused_send.py` | read | snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. |
+| `scripts/message/mailbox_guard.py` | read | MailboxOwner, UnknownMailboxOwner, StaffRow, StaffRefused, record_path, local_snapshot and local_recipient decide if send.py owns the mailbox of a member. |
 | `scripts/message/review_hold.py` | read | StaffRow, StaffId; director_pause reads the pause and resume fields of a row |
 | `scripts/message/list_keeper_identity.py` | read | snapshot; holder returns the current_session of the List producer row (`staff.list_keeper_id()`) |
 | `scripts/message/mailbox_guard.py` | read | StaffRow.mailbox_owner, local_recipient, local_snapshot, record_path, session_member |
@@ -603,7 +606,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/backup/state_backup_test_support.py` | read | The recovery fixture calls `authority_snapshot`, `by_id`, and `parent_of` to find the worker and its owner. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/checkpoint_run_test_support.py` | write | `showrunner_owner`, `snapshot`, and `caller_identity` read staff data. `fixture_member` calls `ensure` in the private staff file. |
-| `scripts/production/mailbox_transfer.py` | write | is_owner, local_recipient, member_machine, same_worktree_host, snapshot, set_mailbox_owner |
+| `scripts/production/mailbox_transfer.py` | write | is_owner, local_recipient, local_snapshot, member_machine, same_worktree_host, snapshot, courier_mailboxes, set_mailbox_owner |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
 | `scripts/production/merge_records.py` | read | `record_command` runs the command on the machine that owns the List |

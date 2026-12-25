@@ -50,6 +50,9 @@ DUE_SCRIPT = 'due=$1 reason=$2; shift 2; "$@" && [ "$(cat "$due")" = "$reason" ]
 # The boot whose restore was due last.
 BOOT_STATE = "staff.courier.boot"
 COURIER_LOG = "staff.courier.log"
+# The names in the state root of cargo-courier. Its source has them in src/mailbox/constants.rs.
+MAILBOXES_FOLDER = "mailboxes"
+PENDING_FOLDER = "pending"
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,52 @@ def needs_build(record: Path) -> bool:
     return index.exists() and index.stat().st_mtime_ns < record.stat().st_mtime_ns
 
 
+def _mailboxes_folder() -> Path:
+    """The folder of all mailboxes of cargo-courier, which ignores a relative path in XDG_STATE_HOME."""
+    state = Path(os.environ.get("XDG_STATE_HOME", ""))
+    return (state if state.is_absolute() else Path.home() / ".local/state") / "cargo-courier" / MAILBOXES_FOLDER
+
+
+def pending_folder(mailbox: str) -> Path:
+    """The folder with one complete file for each message that waits. cargo-courier writes its temporary files in another folder.
+
+    It removes the file after the receipt of the delivery. The file of a damaged message can stay.
+    """
+    return _mailboxes_folder() / mailbox / PENDING_FOLDER
+
+
+def has_mailboxes() -> bool:
+    """False if cargo-courier has no folder of mailboxes. A private record has no mailboxes."""
+    if "STAFF_FILE" in os.environ:
+        return False
+    try:
+        _ = _mailboxes_folder().stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # The read of each mailbox reports the cause.
+        return True
+    return True
+
+
+def find_waiting(mailboxes: Iterable[str]) -> set[str]:
+    """The mailboxes with a message that waits. A folder that is not readable counts, and the first error gives one line."""
+    waiting, errors = set[str](), list[OSError]()
+    for name in mailboxes:
+        try:
+            with os.scandir(pending_folder(name)) as files:
+                if any(files):
+                    waiting.add(name)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(error)
+            waiting.add(name)
+    if errors:
+        report_no_start(errors[0])
+    return waiting
+
+
 def add_wakes(record: Path, mailboxes: Iterable[str]) -> None:
     """Save that each mailbox needs a wake, before the write that lets its member take mail."""
     if "STAFF_FILE" in os.environ:
@@ -162,7 +211,7 @@ def add_wakes(record: Path, mailboxes: Iterable[str]) -> None:
 def start_due(record: Path, mailboxes: Iterable[str], mailboxes_to_wake: Iterable[str]) -> None:
     """Start each due file whose last start is not recent, and each mailbox of `mailboxes_to_wake` in any case.
 
-    `mailboxes` are all mailboxes of this machine that cargo-courier owns. The due file of another mailbox goes away.
+    `mailboxes` are the mailboxes of each member of cargo-courier on this machine. The due file of another mailbox goes away.
     No start waits, and no failure is raised.
     """
     if "STAFF_FILE" in os.environ:
@@ -199,7 +248,7 @@ def start_due(record: Path, mailboxes: Iterable[str], mailboxes_to_wake: Iterabl
 def send_due_notices(record: Path, mailboxes: Sequence[str], deadline: float) -> None:
     """Send the notice of each due file that owes one, and wait for it until the monotonic time `deadline`.
 
-    `mailboxes` are all mailboxes of this machine that cargo-courier owns. An old file of another mailbox goes away.
+    `mailboxes` are the mailboxes of each member of cargo-courier on this machine. An old file of another mailbox goes away.
     It starts no due file. A failed notice moves the next start of a staff write by one pause at most.
     """
     current = {RESTORE, *mailboxes} if mailboxes else set[str]()

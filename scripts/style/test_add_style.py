@@ -184,6 +184,7 @@ class AddStyleTests(unittest.TestCase):
         _ = self.git("init", "-q", "--initial-branch=main")
         _ = self.git("config", "user.name", "Style bootstrap tests")
         _ = self.git("config", "user.email", "style-tests@example.invalid")
+        _ = self.git("config", "core.fsync", "none")
         _ = (self.repo / "Cargo.toml").write_text('[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n')
         (self.repo / "src").mkdir()
         _ = (self.repo / "src/lib.rs").write_text("pub fn value() -> u32 { 1 }\n")

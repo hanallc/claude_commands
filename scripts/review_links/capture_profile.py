@@ -1,7 +1,6 @@
 """Hold the Firefox profile folder of one page picture."""
 from __future__ import annotations
 
-import errno
 import fcntl
 import os
 import shutil
@@ -11,10 +10,6 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-# Firefox waits for its profile writes, so a busy disk can delay a picture past its time limit.
-MEMORY_ROOT = Path("/dev/shm")
-# One profile uses about 12 MB.
-MEMORY_FREE_BYTES = 256 * 1024 * 1024
 PREFIX = "console-capture-"
 
 
@@ -32,40 +27,23 @@ def _lock_folder(held: ExitStack, folder: Path) -> int:
     return descriptor
 
 
-def _new_profile(held: ExitStack, root: Path | None, settings: str) -> CaptureProfile:
-    folder = Path(held.enter_context(tempfile.TemporaryDirectory(prefix=PREFIX, dir=root)))
-    lock = _lock_folder(held, folder)
-    _ = (folder / "user.js").write_text(settings, encoding="utf-8")
-    return CaptureProfile(folder, lock)
-
-
-def _memory_profile(held: ExitStack, settings: str) -> CaptureProfile:
-    if shutil.disk_usage(MEMORY_ROOT).free < MEMORY_FREE_BYTES:
-        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-    with ExitStack() as attempt:
-        profile = _new_profile(attempt, MEMORY_ROOT, settings)
-        _ = held.enter_context(attempt.pop_all())
-    return profile
-
-
 @contextmanager
 def capture_profile(settings: str) -> Generator[CaptureProfile]:
-    """Make a profile in memory, or in the temporary folder when memory refuses it. Remove it at the end."""
+    """Make a locked profile in the temporary folder. Remove it at the end."""
     with ExitStack() as held:
-        try:
-            profile = _memory_profile(held, settings)
-        except OSError:
-            profile = _new_profile(held, None, settings)
-        yield profile
+        folder = Path(held.enter_context(tempfile.TemporaryDirectory(prefix=PREFIX)))
+        lock = _lock_folder(held, folder)
+        _ = (folder / "user.js").write_text(settings, encoding="utf-8")
+        yield CaptureProfile(folder, lock)
 
 
 def remove_left_profiles() -> None:
-    """Remove each profile that a stopped server left in memory. Keep a profile that a program still holds.
+    """Remove each profile that a stopped server left. Keep a profile that a program still holds.
 
-    A new folder is empty until its server locks it, so an empty folder stays.
+    A new folder is empty until its server locks it, so do not lock an empty folder.
     """
-    for folder in MEMORY_ROOT.glob(PREFIX + "*"):
+    for folder in Path(tempfile.gettempdir()).glob(PREFIX + "*"):
         with suppress(OSError), ExitStack() as held:
-            _ = _lock_folder(held, folder)
             if any(folder.iterdir()):
+                _ = _lock_folder(held, folder)
                 shutil.rmtree(folder)

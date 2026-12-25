@@ -63,8 +63,15 @@ IDLE_WORKTREE_OUTPUT_REASON = "unused output of an open worktree"
 # The same two rules for an output that holds test repositories of cargo-berth (removal_guard.TEST_REPOSITORIES).
 FINISHED_BERTH_REASON = "finished build folder with test repositories of cargo-berth"
 IDLE_BERTH_REASON = "unused output of an open worktree, with test repositories of cargo-berth"
+FINISHED_REASONS = (FINISHED_REASON, FINISHED_BERTH_REASON)
 BERTH_REASONS = {FINISHED_REASON: FINISHED_BERTH_REASON, IDLE_WORKTREE_OUTPUT_REASON: IDLE_BERTH_REASON}
 LINT_COPY_REASON = "the folder holds a lint copy"
+UNKNOWN_NAMES_REASON = "no build tool makes these names"
+# The hang recorder of the Hana repository makes this folder.
+HANG_RECORDS_NAME = "hang-records"
+TEST_RUN_NAME = re.compile(rf"r{build_folders.MKDTEMP_SUFFIX_PATTERN}(?:\.lock|\.lease\.json)?")
+# The first bytes of an ELF, Mach-O, Windows or WebAssembly program, of an archive and of Rust metadata.
+COMPILED_FILE_STARTS = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"MZ", b"\0asm", b"!<arch>\n", b"rust\0")
 NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
@@ -1124,7 +1131,12 @@ def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
             kept = lease if isinstance(lease, str) else verify_owner_use(checked, lease) or check_use(path, guard)
             if kept:
                 return removal_guard.Kept(kept)
+            if reason == FINISHED_REASON and (unknown := unknown_names_keep(path)):
+                return removal_guard.Kept(unknown)
             found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON)
+            if (reason == IDLE_WORKTREE_OUTPUT_REASON
+                    and found.newest_file / 1_000_000_000 > unused_cutoff(time.time())):
+                return removal_guard.Kept("a file in the output changed after the cutoff")
             if found.test_repositories:
                 reason = BERTH_REASONS[reason]
             if isinstance(plan, removal_guard.RemovalList):
@@ -1193,7 +1205,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
     if row.path != row.anchor:
         return removal_guard.Kept("a whole build folder must match the selected path")
     path = str(row.path)
-    finished = row.reason in (FINISHED_REASON, FINISHED_BERTH_REASON, RETIRED_BUILD_REASON)
+    finished = row.reason in (*FINISHED_REASONS, RETIRED_BUILD_REASON)
     idle = row.reason in (IDLE_WORKTREE_OUTPUT_REASON, IDLE_BERTH_REASON)
     with ExitStack() as locks:
         if parent is None:
@@ -1243,8 +1255,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             # without it. Look for both after the last walk.
             if before_stage is not None:
                 before_stage(tree)
-            if reason := lint_copy_keep(row.path) or (
-                    _use_mark_keep(row.path, unused_cutoff(time.time())) if idle else ""):
+            if reason := (lint_copy_keep(row.path)
+                          or (unknown_names_keep(row.path, idle=idle) if idle or row.reason in FINISHED_REASONS else "")
+                          or (_use_mark_keep(row.path, unused_cutoff(time.time())) if idle else "")):
                 raise OutputKeptLate(reason)
 
         account = remove_checked_entry(checked, lease, before_stage=check_late, reserved_stage=stage)
@@ -1938,28 +1951,108 @@ def _is_profile_folder(entry: os.DirEntry[str]) -> bool:
 
 def _is_target_triple(folder: os.DirEntry[str]) -> bool:
     """Recognize the output folder of a target triple. The name alone can also be the name of a person's folder."""
-    if CARGO_TARGET_TRIPLE.fullmatch(folder.name) is None or unknown_output_names(Path(folder.path)):
+    if CARGO_TARGET_TRIPLE.fullmatch(folder.name) is None:
         return False
     with os.scandir(folder.path) as entries:
         return any(map(_is_profile_folder, entries))
 
 
-def unknown_output_names(path: Path) -> tuple[str, ...]:
-    """Name each top entry that no build tool here makes. A person can need such an entry."""
-    def known(entry: os.DirEntry[str]) -> bool:
-        if entry.is_file(follow_symlinks=False):
-            return entry.name in CARGO_TARGET_FILES or entry.name == NEXTEST_HANG_WRAPPER
-        if not entry.is_dir(follow_symlinks=False):
-            return False
-        if entry.name == "target":
-            # fix_return.copy_parent makes this folder.
-            return os.listdir(entry.path) == ["package"] and removal_guard.is_real_directory(Path(entry.path, "package"))
-        return (entry.name in CARGO_TARGET_DIRS or entry.name == build_folders.TEST_RUNS_NAME
-                or entry.name in CARGO_PROFILES or os.path.isfile(os.path.join(entry.path, LOCK_NAMES[0]))
-                or _is_target_triple(entry))
+def _is_profile_entry(entry: os.DirEntry[str]) -> bool:
+    """Recognize an entry that Cargo makes directly in a profile folder. The first bytes show a compiled file."""
+    if entry.name.endswith(".dSYM"):
+        # On the Mac, Cargo can link this folder to the one in deps.
+        return entry.is_symlink() or entry.is_dir(follow_symlinks=False)
+    if entry.is_dir(follow_symlinks=False):
+        return entry.name in (*HASHED_DIRS, INCREMENTAL_DIR)
+    if not entry.is_file(follow_symlinks=False):
+        return False
+    if entry.name in LOCK_NAMES or entry.name.endswith(".d"):
+        return True
+    with open(entry.path, "rb") as file:
+        return file.read(8).startswith(COMPILED_FILE_STARTS)
 
+
+def _is_empty(entry: os.DirEntry[str]) -> bool:
+    """An empty file or folder holds no work of a person. mktemp makes such files, and a killed program leaves them."""
+    if entry.is_dir(follow_symlinks=False):
+        return not os.listdir(entry.path)
+    return entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_size == 0
+
+
+def _unknown_names(folder: str, known: Callable[[os.DirEntry[str]], bool]) -> Iterator[str]:
+    with os.scandir(folder) as entries:
+        yield from (entry.name for entry in entries if not known(entry) and not _is_empty(entry))
+
+
+def _is_tool_run(entry: os.DirEntry[str]) -> bool:
+    """Recognize the folder of a tool run (build_folders.tool_folder), its lock and its lease. All three have one name."""
+    name = entry.path.removesuffix(".lock").removesuffix(".lease.json")
+    return os.path.isfile(f"{name}.lease.json") and (entry.path != name or entry.is_dir(follow_symlinks=False))
+
+
+def _is_test_run(entry: os.DirEntry[str]) -> bool:
+    """Recognize the folder of a test run and the files beside it. A killed run can leave its folder without them."""
+    return TEST_RUN_NAME.fullmatch(entry.name) is not None or _is_tool_run(entry)
+
+
+def _is_test_build(entry: os.DirEntry[str]) -> bool:
+    """Recognize the Cargo output that a test makes in tmp. It has the tag of Cargo and only names of build tools."""
+    return (entry.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(entry.path, "CACHEDIR.TAG"))
+            and not unknown_output_names(Path(entry.path)))
+
+
+def unknown_output_names(path: Path, *, idle: bool = False) -> tuple[str, ...]:
+    """Name each entry that no build tool here makes. A person can need such an entry.
+
+    For an unused output of an open worktree (idle), a tool run, gate-test-runs and hang-records count as unknown too.
+    nate approved that removal when it kept them.
+
+    This reads the top folder, and one level of tmp, test-runs and each Cargo profile. The other folders hold only
+    results of tools, and a read of them would walk the full output.
+    """
+    unknown: list[str] = []
     with os.scandir(path) as entries:
-        return tuple(sorted(entry.name for entry in entries if not known(entry)))
+        for entry in entries:
+            inner: Iterable[str] = ()
+            if _is_tool_run(entry):
+                known = not idle
+            elif entry.is_file(follow_symlinks=False):
+                known = entry.name in CARGO_TARGET_FILES or entry.name == NEXTEST_HANG_WRAPPER
+            elif not entry.is_dir(follow_symlinks=False):
+                known = False
+            elif entry.name == "target":
+                # fix_return.copy_parent makes this folder.
+                known = (os.listdir(entry.path) == ["package"]
+                         and removal_guard.is_real_directory(Path(entry.path, "package")))
+            elif entry.name == removal_guard.TEST_REPOSITORIES.parent.name:
+                known = True
+                inner = _unknown_names(entry.path, lambda child: (
+                    child.name == removal_guard.TEST_REPOSITORIES.name and child.is_dir(follow_symlinks=False)
+                    or _is_test_build(child)))
+            elif entry.name in (build_folders.TEST_RUNS_NAME, build_folders.GATE_TEST_RUNS_NAME):
+                known = entry.name == build_folders.TEST_RUNS_NAME or not idle
+                inner = _unknown_names(entry.path, _is_test_run)
+            elif _is_target_triple(entry):
+                known = True
+                inner = unknown_output_names(Path(entry.path), idle=idle)
+            elif entry.name in CARGO_PROFILES or os.path.isfile(os.path.join(entry.path, LOCK_NAMES[0])):
+                known = True
+                inner = _unknown_names(entry.path, _is_profile_entry)
+            else:
+                known = entry.name in CARGO_TARGET_DIRS or (entry.name == HANG_RECORDS_NAME and not idle)
+            unknown += [f"{entry.name}/{name}" for name in inner] if known else [entry.name]
+    return tuple(sorted(unknown))
+
+
+def unknown_names_keep(path: Path, *, idle: bool = False) -> str:
+    """Give the reason that an output with a file or folder of a person stays."""
+    try:
+        names = unknown_output_names(path, idle=idle)
+    except OSError as error:
+        return f"cannot read the output: {removal_guard.single_line(error)}"
+    if any(name.rpartition("/")[2] == ".git" for name in names):
+        return removal_guard.GIT_METADATA
+    return removal_guard.single_line(f"{UNKNOWN_NAMES_REASON}: {', '.join(names)}") if names else ""
 
 
 def _use_mark_keep(path: Path, cutoff: float) -> str:
@@ -1984,14 +2077,8 @@ def unused_output_first_keep(path: Path, root: Path, cutoff: float, programs: Bu
         return reason
     if os.path.lexists(build_folders.copy_keep_file(path)):
         return "a keep file protects the output"
-    try:
-        names = unknown_output_names(path)
-    except OSError as error:
-        return f"cannot read the output: {removal_guard.single_line(error)}"
-    if ".git" in names:
-        return removal_guard.GIT_METADATA
-    if names:
-        return f"no build tool makes these names: {', '.join(names)}"
+    if reason := unknown_names_keep(path, idle=True):
+        return reason
     return next(filter(None, (_building_program_use(worktree, programs) for worktree in worktrees)), "")
 
 
@@ -2008,7 +2095,7 @@ def _person_must_judge(path: Path) -> bool:
     """Tell whether only a person can decide on this output: it has an unknown name or a lint copy, and no keep file."""
     try:
         return not os.path.lexists(build_folders.copy_keep_file(path)) and bool(
-            unknown_output_names(path) or lint_copy_keep(path))
+            unknown_output_names(path, idle=True) or lint_copy_keep(path))
     except OSError:
         return False
 

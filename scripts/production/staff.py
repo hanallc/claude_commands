@@ -3514,13 +3514,24 @@ def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[S
 
 
 def _find_courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
-    """The members of this machine whose mail cargo-courier owns. A wrong machine setting raises `conf.Unusable`."""
-    members = [row for row in rows if row.mailbox_owner is MailboxOwner.CARGO_COURIER]
+    """The one rule for the wakes, the restore, their due files, their notices and the scan timer of cargo-courier.
+
+    A row of this machine is a member if cargo-courier owns its mail, or if mail waits in one of its two mailboxes there. Such
+    mail stays after a rollback. A wrong machine setting raises `conf.Unusable`.
+    """
+    from scripts.production import courier_index
+
+    has_mailboxes = courier_index.has_mailboxes()
+    members = [row for row in rows if has_mailboxes or row.mailbox_owner is MailboxOwner.CARGO_COURIER]
     if not members:
         return []
     from scripts.agents import remote
 
-    return [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+    members = [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+    waiting = courier_index.find_waiting(name for row in members if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
+                                         for name in courier_mailboxes(row))
+    return [row for row in members if row.mailbox_owner is MailboxOwner.CARGO_COURIER
+            or not waiting.isdisjoint(courier_mailboxes(row))]
 
 
 def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
@@ -3601,12 +3612,16 @@ def _can_take_mail(row: StaffRow) -> bool:
 
 
 def _mailboxes_to_wake(original: StaffSnapshot, proposed: Sequence[StaffRow]) -> list[str]:
-    """The mailboxes of the members that cargo-courier can deliver to after this write, but not before it in the same session."""
+    """The mailboxes of the members that cargo-courier can deliver to after this write, but not before it in the same session.
+
+    A change of the owner also wakes them. After a rollback, only a member with waiting mail is in the list.
+    """
     ready = [row for row in _courier_members(proposed) if _can_take_mail(row)]
     if not ready:
         return []
-    ready_sessions = {row.id: row.current_session for row in _courier_members(original.all_rows) if _can_take_mail(row)}
-    return courier_mailboxes(*(row for row in ready if ready_sessions.get(row.id) != row.current_session))
+    before = {row.id: (row.current_session, row.mailbox_owner)
+              for row in _courier_members(original.all_rows) if _can_take_mail(row)}
+    return courier_mailboxes(*(row for row in ready if before.get(row.id) != (row.current_session, row.mailbox_owner)))
 
 
 def _staff_transaction(
@@ -6913,6 +6928,29 @@ class _PauseStorage(Protocol):
 
 def _pause_storage() -> _PauseStorage:
     return cast(_PauseStorage, cast(object, import_module("scripts.message.review_hold")))
+
+
+def is_paused_or_exited(row: StaffRow) -> bool:
+    return isinstance(row.paused, Paused) or isinstance(row.exited, Exited)
+
+
+def must_stay_stopped(row: StaffRow) -> bool:
+    """Tell if an account move or a task must not start this worker. A document worker uses its own move."""
+    return base_kind(row.kind) == "worker" and is_paused_or_exited(row) and not row.is_document_worker
+
+
+def command_reference(row: StaffRow) -> str:
+    """Give the word that names a member in a command. Workers of different directors can have the same name."""
+    return row.id if base_kind(row.kind) == "worker" else row.name
+
+
+def stay_stopped_reason(row: StaffRow, *, live: bool | None = None) -> str:
+    """Name the pause or the exit of a worker and the command that ends it.
+
+    `live` tells if the session runs. With None, the text does not name the session."""
+    state = "is paused" if isinstance(row.paused, Paused) else "exited"
+    session = "" if live is None else ", but its session runs" if live else " and stays stopped"
+    return f"The worker {state}{session}. Run `agents resume {command_reference(row)}`"
 
 
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:

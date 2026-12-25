@@ -36,6 +36,9 @@ class VerifyMacReturnTests(VerifyMacReturnFixture):
     def test_mac_only_waits_through_a_retry_deadline_after_real_offload_recovery(self) -> None:
         self.check_real_offload_retry(cut_receipt=False)
 
+    def test_mac_only_retries_after_a_lost_clear_order(self) -> None:
+        self.check_real_offload_retry(cut_receipt=False, cut_clear_reply=True)
+
     def test_fetch_returns_the_files_and_keeps_the_target_link(self) -> None:
         git = shutil.which("git")
         assert git is not None
@@ -65,8 +68,12 @@ class VerifyMacReturnTests(VerifyMacReturnFixture):
 
     def check_real_offload_retry(self, *, cut_receipt: bool, holder_status: int = 255, receipt: str = "",
                                  diagnostic: str = "", expected: str = "unreachable",
-                                 silent_holder: bool = False) -> None:
+                                 silent_holder: bool = False, cut_clear_reply: bool = False) -> None:
         transport = self.install_real_offload(cut_receipt=cut_receipt)
+        if cut_clear_reply:
+            (self.runner_state / "cut-clear-reply").touch()
+            transport.fixture["rsync_status"] = 23
+            transport.sync_fixture()
         transport.clear_events()
         silent = self.runner_state / "silent-holder"
         if silent_holder:
@@ -120,16 +127,17 @@ class VerifyMacReturnTests(VerifyMacReturnFixture):
                 assert isinstance(parsed, OffloadDeclined)
                 self.assertEqual(parsed.reason, "state")
                 return
-            if cut_receipt:
+            if cut_receipt or cut_clear_reply:
                 self.assertEqual(first.outcome, placement.PrelaunchRefused("unreachable"))
+                self.assertEqual(first.path, placement.DispatchPathSettled())
             self.wait_until(delayed.exists, "the Mac retry deadline", (process,), directory=self.runner_state)
-            if cut_receipt:
+            if cut_receipt or cut_clear_reply:
                 self.assertEqual(authorizations, [])
             else:
                 self.assertIsInstance(first.outcome, placement.AttemptOutcomeUnavailable)
                 self.assertIsInstance(first.path, placement.DispatchPathPending)
                 self.assertEqual(authorizations, [first.assignment])
-            transport.fixture.update(run_lines=[], run_status_reported=True, run_ssh_status=0)
+            transport.fixture.update(run_lines=[], run_status_reported=True, run_ssh_status=0, rsync_status=0)
             transport.sync_fixture()
             resumed.touch()
             controls.advance(10)

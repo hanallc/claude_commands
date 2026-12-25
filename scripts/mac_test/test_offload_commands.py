@@ -94,7 +94,7 @@ class OffloadCommandTests(MacCommandFixture):
         result = self.process_command()
 
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-        self.assert_wire("lost", "cleanup_unconfirmed")
+        self.assert_wire("declined", "busy")
         self.assertEqual(holder.read_text(), "clearance lost")
         self.assertEqual(len(self.events_for("rsync")), 1)
         self.assertEqual(self.leftover_events(), [])
@@ -705,7 +705,6 @@ class OffloadCommandTests(MacCommandFixture):
                       + "$HOME/.cargo/bin:$PATH", remote_words)
         self.assertIn("BUILDLOG_CALLER=verify-mac", remote_words)
         self.assertIn("BUILDLOG_CALL_ID=call-17", remote_words)
-        self.assertIn("BUILDLOG_SYNC=1", remote_words)
         self.assertIn("LINT_SWEEP_BUDGET_GIB=64", remote_words)
         self.assertIn(shlex.quote(FILTER), remote)
 

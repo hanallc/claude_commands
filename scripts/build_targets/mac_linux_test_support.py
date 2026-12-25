@@ -749,7 +749,7 @@ class MacLinuxRouteBase(unittest.TestCase):
     registry: Path = Path()
     placed: placement.PlacementAssignment = placement.PlacementAssignment(
         'gate-episode', 'gate-attempt', placement.PlacementDestination(
-            'ssh', mac_linux.TARGET, 'fixture-guest', claim_state.RepositoryScope('claude'), 1),
+            'ssh', mac_linux.TARGET, 'fixture-guest', claim_state.RepositoryScope('claude')),
         execution_identity.SourceKeyUnavailable('fixture'), placement.SubmittingOwner('natedev', 1, 'start'),
         OwningSession('submitting-session'), 0.0)
     consumed: tuple[tuple[wire.ConsumePermission, str, bool], ...] = ()

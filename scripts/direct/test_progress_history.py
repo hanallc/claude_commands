@@ -10141,6 +10141,17 @@ with patch.object(fcntl, "flock", admission):
             assert isinstance(record, work_record.WorkRecord), record
             return record
 
+        def work_folder(phase_id: str, at: int, *extra: str) -> Path:
+            return Path(self.run_command("work-folder", "--session-dir", str(session_dir), "--phase-id", phase_id,
+                                         *extra, at=at).strip())
+
+        # A folder made before the start has a record of open work. The start keeps the folder and gives the final kind.
+        early = work_folder("6", started_at + 1, "--item", "L2899")
+        for at in (started_at + 1, started_at + 2):
+            self.assertEqual(work_folder("6", at), early)
+            self.assertEqual(saved("6"), work_record.WorkRecord(
+                work_record.WorkKind.TASK, "6", "L2899", pass_recorder.iso_time(started_at + 1)))
+
         for phase_id, extra, kind, item in (
                 ("6", ("--work-order-file", str(order)), "phase", "L2899"),
                 ("l2217fail", (), "item", "L2217"),
@@ -10151,7 +10162,15 @@ with patch.object(fcntl, "flock", admission):
                 self.start_numbered_phase(session_dir, phase_id, started_at + 10, *extra)
                 self.assertEqual(saved(phase_id), work_record.WorkRecord(
                     work_record.WorkKind(kind), phase_id, item, pass_recorder.iso_time(started_at + 10)))
+                record = saved(phase_id)
+                folder = phase_paths.phase_directory(session_dir, phase_id)
+                (folder / work_record.FILE).unlink()
+                self.assertEqual(work_folder(phase_id, started_at + 15), folder)
+                self.assertEqual(saved(phase_id), record)
+        self.assertEqual(phase_paths.phase_directory(session_dir, "6"), early)
         self.finish_numbered_phase(session_dir, started_at + 20, "--phase-id", "6")
+        self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 20))
+        self.assertEqual(work_folder("6", started_at + 25), early)
         self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 20))
         self.start_numbered_phase(session_dir, "6", started_at + 30)
         self.assertEqual((saved("6").start, saved("6").end), (pass_recorder.iso_time(started_at + 30), ""))

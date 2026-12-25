@@ -404,19 +404,12 @@ call `lint_config_enabled <op>` (plus `lint_config_skip_notice <op> <what>` for
 the SKIPPED line), or run it as the `/lint_config` CLI.
 
 
-The folder audit and build sweep also read these settings through `scripts/lib/conf.py`.
-The `folder_*` keys control the folder audit. The `sweep_*` keys control the build sweep.
+The build sweep and the temporary sweep also read these settings through `scripts/lib/conf.py`.
+The `sweep_*` keys control the build sweep.
 
 | Key | Meaning |
 | --- | --- |
-| `folder_min_age_seconds` | Minimum idle time before the audit names a loose folder. |
-| `folder_remove_after_seconds` | Shared idle time for loose folders and ordinary temporary folders. |
-| `folder_idle_depth` | Maximum folder depth for the idle scan. |
-| `folder_idle_entry_limit` | Maximum entries in one idle scan. |
-| `folder_rg_files_per_call` | Maximum transcript files in one search. |
-| `folder_start_lines` | Maximum transcript lines for the session start time. |
-| `folder_start_bytes` | Maximum bytes in one transcript start line. |
-| `folder_state_dir` | State folder for the daily folder audit. |
+| `folder_remove_after_seconds` | Idle time before the temporary sweep lists these entries: an empty folder directly in `/tmp`, a copy whose task starts with `landed:`, and an entry of a temporary or run root with no end record. |
 | `sweep_doc_index_mib` | Maximum size of the rustdoc merge index in MiB. |
 | `sweep_proc_locks_reads` | Number of process lock reads before a lock is absent. |
 | `sweep_dep_info_head_bytes` | Maximum bytes read from a dependency file header. |
@@ -459,7 +452,6 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `test_max_hours` | Maximum age of a labelled test Hana. |
 | `unlabelled_max_minutes` | Maximum age of a test Hana without labels. |
 | `stop_grace_seconds` | Time between TERM and KILL. |
-| `clone_max_hours` | Maximum idle age of a test clone. |
 
 
 ## scratch.conf
@@ -473,7 +465,7 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `default_life_seconds` | Lifetime of a scratch folder without an explicit task. |
 | `repo_depth` | Limits `repos()` scans, including searches for Cargo output and recovery state. Removal checks read every folder level. |
 | `suffix_length` | Number of random characters in a scratch folder name. |
-| `repo_skip` | Folder names excluded from repository scans and folder audit scans. |
+| `repo_skip` | Folder names excluded from repository scans. |
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
 
 

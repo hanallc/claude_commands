@@ -134,8 +134,11 @@ Each new item or phase starts an empty conversation for the worker, on Claude an
 The worker keeps its staff ID and its name. It knows nothing of its earlier work.
 An assign in the same run and phase continues the conversation, for each role. A repair is such an assign.
 Assign without `--to`. The selector sees only workers of the assigned role, and it skips a held worker.
+It also skips a paused or exited worker. An assign with `--to` to that worker exits 2 and prints the `agents resume` command.
 It first takes a free worker of this phase, then a free worker whose last phase is not open, then the first free worker.
-It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
+It makes a new worker only when every worker of the role that it counts is in work.
+It does not count a paused or exited worker, so it can make a new worker when only such workers remain.
+`worker.py add` without a name selects the same way.
 Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 A repair with `--role fix` is such work: use `--to` with the name of the worker that wrote the code.
 Keep every busy or unknown worker unchanged.
@@ -414,8 +417,9 @@ only to complete a report.
   The sender restores a parked worker for delivery.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
   detaches through `detached_runs.py` and handles TERM to stop its step.
-- Change the tests of a waiting run with `--replace <run id>` on `copies.py run` or `verify.sh`.
-- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run id>`.
+- Change the tests of a waiting run with `--replace <run number>` on `copies.py run` or `verify.sh`.
+- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run number>`.
+  The start message of the run shows the run number.
 </WorkerRuns>
 
 <WorkerLaunchFailure>

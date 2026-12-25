@@ -634,9 +634,11 @@ def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeU
         workers = (quota_state.no_worker_notice() if quota_state.no_worker_mode()
                    else review_hold.RESUME_WORKERS_NOTICE)
         text = f"{text} {workers}"
-    delivery = (_message(row, text, require_live=True, key=pending.key) if keep_workers
+    courier = row.mailbox_owner == staff.MailboxOwner.CARGO_COURIER
+    delivery = (_continue_with_courier(row, text) if courier
+                else _message(row, text, require_live=True, key=pending.key) if keep_workers
                 else _message(row, text, key=pending.key))
-    if restart_support.message_was_accepted(delivery):
+    if restart_support.message_was_accepted(delivery) or courier and delivery["kind"] == "kept":
         current = staff.finish_resume(row.id, pending.key)
         if isinstance(current.paused, staff.Active) and isinstance(current.exited, staff.Active):
             shutdown_record.remove_started([str(row.id)])
@@ -646,6 +648,21 @@ def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeU
     if delivery["kind"] == "rejected":
         _ = staff.finish_resume(row.id, pending.key, restore_pause=True)
     return 1
+
+
+def _continue_with_courier(row: staff.StaffRow, text: str) -> restart_support.MessageSendOutcome:
+    """Send the continuation as ordinary mail, because cargo-courier has no rules for a pause message.
+
+    The pause already ended. The pending resume stays until a send is accepted, so a stop here loses no message.
+    """
+    prefix = "codex:" if isinstance(staff.backend(row), staff.CodexBackend) else "session:"
+    try:
+        result = restart_support.send_message(prefix + row.current_session, "agents lifecycle", text, urgent=True)
+    except (OSError, ValueError, RuntimeError) as error:
+        result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
+    if result["kind"] not in ("sent", "kept"):
+        print(f"anomaly: {row.name}: continuation delivery: {result}", file=sys.stderr)
+    return result
 
 
 def _finish_tasks(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
@@ -681,8 +698,14 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
         return _resume_on(row, machine, options)
     from scripts.production import worker
 
-    code = worker.restore(parent.id, only=frozenset({row.id}))
+    # The restore checks no-worker mode and the holds. Then it ends the pause or the exit, and starts the worker.
+    code = worker.restore(parent.id, only=frozenset({row.id}), worker_hold=worker.WorkerHold.END)
     if code == worker.ExitCode.OK:
+        current = staff.initial_snapshot().by_id(row.id)
+        if (staff.is_paused_or_exited(row) and current is not None
+                and (current.paused, current.exited) == (row.paused, row.exited)):
+            # The worker needed no start, so its pause or its exit is still there.
+            _ = staff.resume(str(row.id))
         print(f"{row.name}: restored under {parent.name}")
     return int(code)
 
@@ -5218,6 +5241,9 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
             if isinstance(row.worktree, staff.WorktreeUnfilled):
                 raise RenameRefused(f"{old}: no unit worktree")
             checkout = unit_move.move_checkout(record, row)
+            if pending is not None and pending.branch == to_branch and not checkout.exists():
+                # A stopped move can leave Git with the former path. The apply step repairs it and checks the branch.
+                return RenamePlan(row, name, UnitBranchMove(pending.source_branch, to_branch))
             return RenamePlan(row, name, UnitBranchMove(rename_check_branch(checkout, to_branch), to_branch))
         return RenamePlan(row, name, KeepDocBranch())
     staff.validate_name(row.kind, new)
@@ -5788,6 +5814,7 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
         replaced_pending = False
         saved = pending
         if pending is not None:
+            unit_move.repair_interrupted_move(row.id, pending.source, pending.destination)
             pending = unit_move.current_rename(row, pending)
         if pending is not None and (pending.name != request.name or isinstance(request.move, UnitBranchMove)
                                     and request.move.branch != pending.branch):

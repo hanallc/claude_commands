@@ -43,8 +43,8 @@ This row finds faults early. Row 1B does the same runs again on the last commit.
 R1 is the commit of main at the start of this row.
 
 1. nate approved the move on Dec 25 at 23:22:48 +07. Row 2 starts only if the validation agrees with the report of `APPROVED`.
-2. Wait for workqueue to confirm the change from dopey on main.
-   During a stop, the page must read queue order files from the backup.
+2. No code change is necessary for the queue order.
+   During the stop, the org chart can show the queue of an owner in a different order. The order is correct again after the release.
 3. Confirm that main includes `list_copy.py validate --part` and the compare rules of commit a23db51f5b8627bf3098f375efc899154f3cff01.
    `git -C ~/.claude merge-base --is-ancestor a23db51f5b8627bf3098f375efc899154f3cff01 HEAD` must end with exit 0.
 4. Confirm that main includes `workflow_scan_job.py start` from step 28.

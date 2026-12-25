@@ -1,7 +1,7 @@
-"""Store bounded memory traces and project the Hana nextest chart data."""
+"""Store bounded memory traces and project their chart data."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from enum import StrEnum
 import errno
@@ -36,7 +36,6 @@ _POLICY_SETTINGS = {
     "max_bytes_per_run": ("sample.max_bytes_per_run", 1024, 4194304),
     "past_run_max_age_days": ("feed.past_run_max_age_days", 1, 90),
     "points_per_phase": ("feed.points_per_phase", 3, 4096),
-    "feed_bytes_per_refresh": ("feed.bytes_per_refresh", 1024, 1048576),
     "final_replay_bytes": ("seal.replay_bytes", 1, 1048576),
     "scope_loss_grace_seconds": ("seal.scope_loss_grace_seconds", 1, 60),
     "seal_retry_count": ("seal.retry_count", 0, 10),
@@ -50,7 +49,6 @@ class MemoryTracePolicy:
     max_bytes_per_run: int
     past_run_max_age_days: int
     points_per_phase: int
-    feed_bytes_per_refresh: int
     final_replay_bytes: int
     scope_loss_grace_seconds: int = _POLICY_SETTINGS["scope_loss_grace_seconds"][1]
     seal_retry_count: int = _POLICY_SETTINGS["seal_retry_count"][1]
@@ -59,8 +57,8 @@ class MemoryTracePolicy:
     def __post_init__(self) -> None:
         for setting in fields(self):
             key, policy_low, high = _POLICY_SETTINGS[setting.name]
-            # Direct callers can use small byte budgets to test the limits.
-            low = 1 if setting.name in ("max_bytes_per_run", "feed_bytes_per_refresh") else policy_low
+            # Direct callers can use a small byte budget to test the limit.
+            low = 1 if setting.name == "max_bytes_per_run" else policy_low
             value = cast(object, getattr(self, setting.name))
             if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
                 raise ValueError(f"{key} must be in {low}..{high}")
@@ -187,6 +185,11 @@ class TraceHeader:
     @property
     def max_gap_ms(self) -> int:
         return 2 * self.sample_interval_ms
+
+    @property
+    def records_tests(self) -> bool:
+        """The step sampler finds the test start of each nextest step. Other steps have only compile samples."""
+        return self.general is None or self.general.step == "nextest"
 
 
 @dataclass(frozen=True)
@@ -422,8 +425,10 @@ class _RecordingOrder:
         start = self.test_start.elapsed_ms if isinstance(self.test_start, TestStarted) else -1
         return max(self.last_sample_ms, start)
 
-    def observe(self, record: TraceObservation, max_gap_ms: int) -> _RecordingOrder:
+    def observe(self, record: TraceObservation, header: TraceHeader) -> _RecordingOrder:
         if isinstance(record, TestStarted):
+            if not header.records_tests:
+                raise ValueError("test start in a step without tests")
             if isinstance(self.test_start, TestStarted) or record.elapsed_ms < self.last_sample_ms:
                 raise ValueError("test start is out of order")
             return replace(self, test_start=record)
@@ -433,7 +438,7 @@ class _RecordingOrder:
             return replace(self, test_start=replace(self.test_start, reserve_bytes=record.reserve_bytes))
         if record.elapsed_ms <= self.last_sample_ms:
             raise ValueError("sample time is out of order")
-        has_gap = self.has_gap or record.elapsed_ms - max(self.last_sample_ms, 0) > max_gap_ms
+        has_gap = self.has_gap or record.elapsed_ms - max(self.last_sample_ms, 0) > header.max_gap_ms
         if isinstance(record, CompileSample):
             if isinstance(self.test_start, TestStarted):
                 raise ValueError("compile sample follows test start")
@@ -451,7 +456,7 @@ class _RecordingOrder:
         if isinstance(end.coverage, IncompleteRun):
             return end
         if header.general is not None:
-            if not self.compile_count:
+            if not self.sample_count:
                 reason = IncompleteReason.MISSING_SAMPLES
             elif self.has_gap or end.elapsed_ms - self.last_sample_ms > header.max_gap_ms:
                 reason = IncompleteReason.SAMPLE_GAP
@@ -499,6 +504,10 @@ class MemoryTrace:
     def test_start(self) -> TestStarted | TestNotStarted:
         return self._order.test_start
 
+    @property
+    def peak_bytes(self) -> int | None:
+        return max((sample.program_bytes for sample in (*self.compile_samples, *self.test_samples)), default=None)
+
     def read_body(self, lines: Iterable[bytes], policy: MemoryTracePolicy) -> MemoryTrace:
         """Read bounded lines after the last complete record."""
         order = self._order
@@ -523,7 +532,7 @@ class MemoryTrace:
             elif isinstance(record, TraceLimit):
                 state = record
             else:
-                order = order.observe(record, self.header.max_gap_ms)
+                order = order.observe(record, self.header)
                 if order.sample_count > policy.max_samples_per_run:
                     raise _TraceCheckUnavailable("trace exceeds its sample limit")
                 if isinstance(record, CompileSample):
@@ -532,11 +541,6 @@ class MemoryTrace:
                     test_samples.append(record)
         return replace(self, compile_samples=self.compile_samples + tuple(compile_samples),
                        test_samples=self.test_samples + tuple(test_samples), state=state, _order=order)
-
-
-@dataclass(frozen=True)
-class NoMatchingWholeRun:
-    pass
 
 
 def read_trace(path: Path, policy: MemoryTracePolicy, *, raise_unchecked: bool = False
@@ -628,7 +632,7 @@ class TraceWriter:
             return self._state
         if not isinstance(self._state, TraceRecording):
             raise ValueError("trace cannot accept more observations")
-        order = self._order.observe(record, self.header.max_gap_ms)
+        order = self._order.observe(record, self.header)
         line = encode_record(record)
         if order.sample_count > self._policy.max_samples_per_run:
             limit = TraceLimit.SAMPLE_COUNT
@@ -691,7 +695,7 @@ def _sealed_path(folder: Path, header: TraceHeader, end: TraceEnd) -> Path:
 
 
 @dataclass(frozen=True, order=True)
-class _SealedTraceFile:
+class SealedTraceFile:
     ended_at_ms: int
     reservation_id: str
     path: Path
@@ -712,12 +716,12 @@ def _trace_paths(entries: Iterable[Path]) -> Iterator[Path]:
     return (entry for entry in entries if entry.suffix == _SUFFIX)
 
 
-def _finished_files(entries: Iterable[Path]) -> Iterator[_SealedTraceFile]:
+def _finished_files(entries: Iterable[Path]) -> Iterator[SealedTraceFile]:
     for path in _trace_paths(entries):
         ended, _, reservation_id = path.stem.partition("-")
         if ended.isascii() and ended.isdecimal() and _RESERVATION_NAME.fullmatch(reservation_id):
             if len(ended) <= len(str(_MAX_INTEGER)) and int(ended) <= _MAX_INTEGER:
-                yield _SealedTraceFile(int(ended), reservation_id, path)
+                yield SealedTraceFile(int(ended), reservation_id, path)
 
 
 @dataclass(frozen=True)
@@ -731,13 +735,13 @@ class TraceStore:
         return self.root / "live" / (_name(reservation_id, _RESERVATION_NAME) + _SUFFIX)
 
     def _finished_folder(self, header: TraceHeader) -> Path:
-        return self.root / "finished" / header.shape_key
+        return self.shape_folder(header.shape_key)
 
-    def _finished_for(self, header: TraceHeader, *, raise_io_errors: bool = False) -> Iterator[_SealedTraceFile]:
+    def _finished_for(self, header: TraceHeader, *, raise_io_errors: bool = False) -> Iterator[SealedTraceFile]:
         entries = _directory_entries(self._finished_folder(header), raise_io_errors=raise_io_errors)
         return (file for file in _finished_files(entries) if file.reservation_id == header.reservation_id)
 
-    def _read_finished(self, candidate: _SealedTraceFile, shape_key: str, *, raise_unchecked: bool = False
+    def _read_finished(self, candidate: SealedTraceFile, shape_key: str, *, raise_unchecked: bool = False
                        ) -> MemoryTrace | None:
         trace = read_trace(candidate.path, self.policy, raise_unchecked=raise_unchecked)
         if isinstance(trace, TraceUnavailable):
@@ -766,7 +770,7 @@ class TraceStore:
         remaining = {identifier for identifier in identifiers if _RESERVATION_NAME.fullmatch(identifier)}
 
         def record(trace: MemoryTrace) -> bool:
-            peak = max((sample.program_bytes for sample in (*trace.compile_samples, *trace.test_samples)), default=None)
+            peak = trace.peak_bytes
             if peak is None:
                 return False
             peaks[trace.header.reservation_id] = peak
@@ -838,17 +842,24 @@ class TraceStore:
                 raise FileExistsError(f"recovery destination was not checked: {destination}")
         write_bytes_atomic(destination, content, mode=0o600)
 
-    def newest_whole_run(self, key: str, *, exclude_reservations: Collection[str] = ()
-                         ) -> MemoryTrace | NoMatchingWholeRun:
-        """Read the newest eligible trace, using the reservation ID to break ties."""
-        folder = self.root / "finished" / _name(key, _SHAPE_NAME)
-        for candidate in sorted(_finished_files(_directory_entries(folder)), reverse=True):
-            if candidate.reservation_id in exclude_reservations:
-                continue
-            trace = self._read_finished(candidate, key)
-            if trace is not None and isinstance(trace.state, TraceEnd) and isinstance(trace.state.coverage, WholeRun):
-                return trace
-        return NoMatchingWholeRun()
+    def shape_folder(self, key: str) -> Path:
+        return self.root / "finished" / _name(key, _SHAPE_NAME)
+
+    def finished_files(self, key: str, *, ended_since_ms: int) -> frozenset[SealedTraceFile]:
+        """List the finished traces of a shape by name, without a file read."""
+        files = _finished_files(_directory_entries(self.shape_folder(key)))
+        return frozenset(file for file in files if file.ended_at_ms >= ended_since_ms)
+
+    def read_whole_run(self, file: SealedTraceFile, key: str) -> MemoryTrace | None:
+        """Read a finished trace. An incomplete run or an invalid file gives None. A failed read raises OSError."""
+        try:
+            trace = self._read_finished(file, key, raise_unchecked=True)
+        except (RecursionError, _TraceCheckUnavailable) as error:
+            _report(error, action=f"read {file.path}")
+            return None
+        if trace is not None and isinstance(trace.state, TraceEnd) and isinstance(trace.state.coverage, WholeRun):
+            return trace
+        return None
 
 
 @dataclass(frozen=True)
@@ -862,8 +873,6 @@ class PhaseChart:
     duration_ms: int
     segments: tuple[tuple[ChartPoint, ...], ...]
     peak: ChartPoint
-    reserve_bytes: int | TestReserveUnavailable
-    above_half_reserve_ms: int | TestReserveUnavailable
 
 
 @dataclass(frozen=True)
@@ -889,8 +898,7 @@ class ProgramMemoryCharts:
 
 
 def _project_phase(samples: Sequence[CompileSample | TestSample], start_ms: int, end_ms: int,
-                   reserve: int | TestReserveUnavailable, max_gap_ms: int,
-                   points_per_phase: int) -> PhaseChart | NoPhaseSamples:
+                   max_gap_ms: int, points_per_phase: int) -> PhaseChart | NoPhaseSamples:
     if not samples:
         return NoPhaseSamples()
     peak_index = max(range(len(samples)), key=lambda index: samples[index].program_bytes)
@@ -900,16 +908,11 @@ def _project_phase(samples: Sequence[CompileSample | TestSample], start_ms: int,
     keep.update(candidates[(2 * index + 1) * len(candidates) // (2 * slots)] for index in range(slots))
     segments: list[list[ChartPoint]] = []
     segment: list[ChartPoint] = []
-    above_ms = 0
     previous = samples[0]
     for index, sample in enumerate(samples):
-        interval = sample.elapsed_ms - previous.elapsed_ms
-        if interval > max_gap_ms:
-            if segment:
-                segments.append(segment)
-                segment = []
-        elif isinstance(reserve, int) and 2 * previous.program_bytes > reserve:
-            above_ms += interval
+        if sample.elapsed_ms - previous.elapsed_ms > max_gap_ms and segment:
+            segments.append(segment)
+            segment = []
         if index in keep:
             segment.append(ChartPoint(sample.elapsed_ms - start_ms, sample.program_bytes))
         previous = sample
@@ -917,8 +920,7 @@ def _project_phase(samples: Sequence[CompileSample | TestSample], start_ms: int,
         segments.append(segment)
     peak = samples[peak_index]
     return PhaseChart(end_ms - start_ms, tuple(tuple(points) for points in segments),
-                      ChartPoint(peak.elapsed_ms - start_ms, peak.program_bytes), reserve,
-                      above_ms if isinstance(reserve, int) else reserve)
+                      ChartPoint(peak.elapsed_ms - start_ms, peak.program_bytes))
 
 
 def _hana_bands(samples: Sequence[CompileSample], max_gap_ms: int) -> Iterator[HanaCrateBand]:
@@ -936,7 +938,7 @@ def _hana_bands(samples: Sequence[CompileSample], max_gap_ms: int) -> Iterator[H
 
 
 def project_trace(trace: MemoryTrace, policy: MemoryTracePolicy) -> ProgramMemoryCharts:
-    """Keep chart endpoints and peaks. Use all readings to calculate phase values."""
+    """Keep chart endpoints and peaks. Use all readings to find gaps and hana crate bands."""
     gap = trace.header.max_gap_ms
     if isinstance(trace.state, TraceEnd):
         ended = trace.state.elapsed_ms
@@ -947,10 +949,9 @@ def project_trace(trace: MemoryTrace, policy: MemoryTracePolicy) -> ProgramMemor
     else:
         ended = trace.compile_samples[-1].elapsed_ms if trace.compile_samples else 0
     compile_end = trace.test_start.elapsed_ms if isinstance(trace.test_start, TestStarted) else ended
-    compile_chart = _project_phase(trace.compile_samples, 0, compile_end, trace.header.compile_reserve_bytes,
-                                  gap, policy.points_per_phase)
-    test_chart = (_project_phase(trace.test_samples, trace.test_start.elapsed_ms, ended,
-                                trace.test_start.reserve_bytes, gap, policy.points_per_phase)
+    compile_chart = _project_phase(trace.compile_samples, 0, compile_end, gap, policy.points_per_phase)
+    test_chart = (_project_phase(trace.test_samples, trace.test_start.elapsed_ms, ended, gap,
+                                policy.points_per_phase)
                   if isinstance(trace.test_start, TestStarted) else NoPhaseSamples())
     return ProgramMemoryCharts(compile_chart, test_chart, tuple(_hana_bands(trace.compile_samples, gap)))
 
@@ -1216,7 +1217,7 @@ class TraceCapture:
         def cutoff() -> float:
             return release_time(reservation.grant.reservation_id)
 
-        if capture.log is not None and (start := self._test_started(reservation, capture, log, cutoff)) is not None:
+        if writer.header.records_tests and (start := self._test_started(reservation, capture, log, cutoff)) is not None:
             if isinstance(writer.append(start), TraceLimit):
                 capture.sampling = False
                 return
@@ -1352,11 +1353,12 @@ class TraceCapture:
         if capture is None:
             return
         test_start = None
-        if not capture.failed and capture.log is not None:
+        if not capture.failed and capture.writer.header.records_tests:
             try:
                 budget = self.store.policy.final_replay_bytes
-                log = capture.log.trace_tail(final=True, replay_bytes=budget)
-                if isinstance(log, progress.NoTraceCapture):
+                log = (capture.log.trace_tail(final=True, replay_bytes=budget) if capture.log is not None
+                       else progress.NoTraceCapture())
+                if capture.log is not None and isinstance(log, progress.NoTraceCapture):
                     log = capture.log.trace_log(capture.log_path, final=True, replay_bytes=budget)
                 capture.saw_completion |= isinstance(log, progress.TraceCaptureReading) and log.frames.test_completed
                 test_start = self._test_started(reservation, capture, log, lambda: release.monotonic)
