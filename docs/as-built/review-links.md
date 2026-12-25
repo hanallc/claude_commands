@@ -5865,10 +5865,34 @@ List 707. nate can paste an image into a words box. The image goes with the word
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The producer receives the picture number, file name and path or the reason for a failure.
+  The person who got a question also receives the pictures of that question.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
 - The × button removes the picture. Undo or a refusal restores the submitted pictures.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
 - The browser does not upload a picture that nate removes before Send.
+
+Saved words keep the line `Image: <path>`, so the recipient gets the path. The pages show the picture in its place.
+- `pasted_image.render_words` shows saved words on each page. It removes each image line and puts a small preview below the words.
+  `render_joined_words` does the same for words that follow a label or stay on one line. `without_images` gives only the text.
+- It reads two forms: `Image: <path>` and `Picture <number> (<name>) <path>`. The path must end with `pasted/<file>`.
+- A closed code block stays as written. Another address or path stays as text.
+- A box with pictures and no words saves the marker `Image:` as a full line. `review_submissions.PICTURE_MARKER` finds it.
+  The marker never shows. While it has no picture line, the page shows "Picture". The word `Image:` in a sentence stays.
+- A filed question without words has the title "Question about a picture". A New item without words has the title "Picture",
+  after its type if the title has one, for example "Enhancement: Picture".
+- The Log line of a later picture names its question, for example `L5/Q2`. `the_list.shown_questions` adds the picture lines to the words
+  for display on Studio and Review. Mockups reads them from `question_pictures` in the picture record.
+  Studio reads the same record for a filed Mockups question. The saved words, the filed exchange and the signed revision
+  of a change card do not contain these lines. The Log shows such a line with its question, not a second time.
+- A Review question without a List item does not show a picture that arrives after its words. The owner gets the picture path.
+- When the server does not have the file of a picture line, the page shows "Picture not found".
+- "Needs me" and "For you" use it for the words of a question.
+- Mockups uses it for questions, answers and unconfirmed feedback. Studio uses it for item text, the latest status, questions, answers,
+  the Log and the notes of an action that was not applied. A Studio row of unsent words shows "Picture" in place of the image lines.
+- Review uses it for questions, answers, follow-ups and the Log.
+- A Waiting reason, a Review log line and an older follow-up can keep the image path in the middle of a line.
+  `render_joined_words` shows these.
+- The Waiting reason in a Review row and in the heading of its card shows only the words. The Log of the card shows the picture.
 
 ### Ten rules for Studio saves
 

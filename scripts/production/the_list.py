@@ -370,6 +370,45 @@ def displayed_exchanges(item: ListItem) -> tuple[list_exchange.FiledExchange, ..
     return tuple(saved.values())
 
 
+_QUESTION_PICTURE = re.compile(r"L[0-9]+/(Q[1-9][0-9]*)\n(.+)", re.DOTALL)
+
+
+def question_picture_label(identity: str, question_id: str) -> str:
+    """Name the question of a picture notice, so that the item shows the picture with the question."""
+    return f"{identity}/{question_id}"
+
+
+def latest_question_id(item: ListItem, words: str) -> str:
+    """Find the question that the last ask with these words saved."""
+    return next((entry.what.question_id for entry in reversed(item.log)
+                 if isinstance(entry.what, QuestionRequestReceipt) and entry.what.request.words == words.strip()), "")
+
+
+def question_picture(notice: PageFeedback) -> re.Match[str] | None:
+    """Read the question ID and the picture line of a picture notice."""
+    return _QUESTION_PICTURE.fullmatch(notice.words) if notice.action == "action-words" else None
+
+
+def question_pictures(item: ListItem) -> dict[str, tuple[str, ...]]:
+    """Give the lines of the pictures that arrived after the words of each question or conversation message."""
+    lines: dict[str, dict[str, str]] = {}
+    for entry in item.log:
+        if isinstance(notice := entry.what, PageFeedback) and (picture := question_picture(notice)) is not None:
+            lines.setdefault(picture[1], {})[notice.request] = picture[2]
+    pictures = {question_id: tuple(found.values()) for question_id, found in lines.items()}
+    if pictures and item.conversation is not None:
+        pictures |= {message.id: pictures[message.local_question] for message in item.conversation.messages
+                     if message.local_question in pictures}
+    return pictures
+
+
+def shown_questions(item: ListItem, questions: Iterable[question_record.Question]) -> tuple[question_record.Question, ...]:
+    """Give the questions with their later pictures for display."""
+    pictures = question_pictures(item)
+    return tuple(replace(question, words=question_record.shown_words(question.words, pictures.get(question.question_id, ())))
+                 for question in questions)
+
+
 def _legacy_list_questions(item: ListItem) -> tuple[question_record.Question, ...]:
     conversation = item.conversation
     if conversation is None:

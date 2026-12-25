@@ -122,11 +122,14 @@ class ListPicture(TypedDict):
     kind: Literal["list"]
     keeper: str
     item: str
+    # The question whose words were sent before the picture.
+    question: NotRequired[str]
 
 
 class ReviewPicture(TypedDict):
     kind: Literal["review"]
     row: str
+    question: NotRequired[str]
 
 
 class AnswerPicture(TypedDict):

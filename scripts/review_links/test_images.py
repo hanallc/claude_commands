@@ -47,7 +47,7 @@ from scripts.production import delivery_state, goal, list_exchange, staff, the_l
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
-from scripts.review_links import question_record, review_items, review_submissions, send_hold, settings_page
+from scripts.review_links import pasted_image, question_record, review_items, review_submissions, send_hold, settings_page
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 
 SEND_MESSAGE = change_page.send_message
@@ -2401,6 +2401,30 @@ class ImageQuestionTests(ImagesFixture):
         self.submit(urlencode({'image': record['id'],
             'token': images.request_token(images.console_token(self.root), record['id']),
             'action': 'question', 'feedback': words}))
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
+    def test_a_saved_question_shows_its_pasted_picture_and_not_the_path(self) -> None:
+        saved = review_submissions.pasted_image_folder() / ('ab12' * 5 + '.png')
+        saved.parent.mkdir(parents=True)
+        _ = saved.write_bytes(PNG)
+        record = self.register('Question with a picture')
+        self.ask(record, f'Image: {saved}\n\nThis whole area is shaded.\n\nWhy is that?')
+        images.answer_question(self.root, record['id'], 'Q1', 'The shade marks the changed part.')
+        probe = r'''<script>(async () => {
+ const failures = [], check = (ok, message) => {if (!ok) failures.push(message);};
+ try {
+  const question = document.querySelector('[data-image] .page-question');
+  const text = question.innerText;
+  check(text.includes('This whole area is shaded.') && text.includes('Why is that?'), 'The question keeps its words.');
+  check(!text.includes('Image:') && !text.includes('/pasted/'), 'The question must not show the path of its picture.');
+  const picture = question.querySelector('a[data-image-zoom] img');
+  check(picture?.getAttribute('src') === '/console/pasted-image?name=PICTURE' && picture.checkVisibility()
+    && picture.getBoundingClientRect().height > 50, 'The question must show its picture.');
+ } catch (error) { failures.push(String(error)); }
+ await fetch('/results', {method: 'POST', body: JSON.stringify(failures)});
+})();</script></body>'''.replace('PICTURE', saved.name)
+        page = pasted_image.with_assets(images.render(self.status)).replace(b'</body>', probe.encode())
+        self.assertEqual(firefox_probe_results(page, window_size=(1440, 1000), dark=True), [[]])
 
     def test_image_reply_review_runs_before_the_write_lock(self) -> None:
         record = self.register()

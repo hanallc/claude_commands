@@ -1,26 +1,46 @@
-"""Paste an image into a console words box.
+"""Paste an image into a console words box, and show the saved picture with the words.
 
 The box shows local thumbnails. The server stores each picture after the paste, so a draft keeps its path.
 The outbox sends a picture that has no path yet after the words.
+Each page shows saved words with render_words. The saved words keep the path for the recipient.
 """
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 
 from scripts.lib import conf
-from scripts.review_links import new_item_dialog
+from scripts.review_links import new_item_dialog, page_frame, review_submissions
 
 PATH = "/console/pasted-image"
 PICTURE_PATH = "/console/save-picture"
 ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
+_FOLDER = "/pasted/"
+_NAME = r"[0-9a-f]{20}\.(?:png|jpeg|gif|webp)"
+_FILE = rf"{_FOLDER}({_NAME})"
+_FILE_IN_LINE = _FOLDER + _NAME
+# The box writes the first form. The server writes the second form for a picture that arrives after the words.
+_IMAGE_START = rf"(?:{LINE_PREFIX}|Picture [0-9]+ \([^\n]*?\) )(?=/)"
+_IMAGE_LINE = re.compile(rf"{_IMAGE_START}[^\n]*{_FILE}\s*")
+_PICTURE_START = re.compile(r"Picture [0-9]+ \(")
+_IMAGE_IN_LINE = re.compile(rf"([ \t]*)(?<!\S)({_IMAGE_START}\S*{_FILE_IN_LINE})(?!\S)([ \t]*)")
+# A record can join the marker of a picture without words to a label.
+_MARKER_IN_LINE = re.compile(rf"(?m)(?:^|(?<=:))([ \t]*)({LINE_PREFIX.strip()})(?:[ \t]*$|([ \t]+)(?={_PICTURE_START.pattern}))")
+# The page script finds the lines that _split removes.
+LINE_PATTERN = rf"^(?:{review_submissions.PICTURE_MARKER.pattern}|{_IMAGE_LINE.pattern})$"
+
+_PICTURE_MISSING = '<span class="saved-picture-missing">Picture not found</span>'
+
 STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
-.paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.paste-image-previews,.saved-pictures{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
 .paste-image-preview[data-upload=failed]{outline:2px solid var(--error,#ef7372)}
-.paste-image-preview a{display:block}
-.paste-image-preview a img{display:block;height:56px;max-width:120px;object-fit:cover;
+.saved-picture-missing{color:var(--ink-2,inherit)}
+:is(.paste-image-preview,.saved-pictures) a{display:block}
+:is(.paste-image-preview,.saved-pictures) a img{display:block;height:56px;max-width:120px;object-fit:cover;
  border:1px solid var(--line,#555);border-radius:6px}
 .paste-image-status{margin:4px 0;font-size:13px;color:var(--ink-2,inherit)}
 .paste-image-status:empty{display:none}
@@ -330,6 +350,83 @@ document.addEventListener('paste', event => {
  box.dispatchEvent(new Event('input', {bubbles: true}));
 });
 })();</script>"""
+
+
+def render_words(words: str, render_text: Callable[[str], str]) -> str:
+    """Show saved words with a preview below them in place of each pasted image line. Keep code blocks as written."""
+    text, names, waits = _split(words)
+    pictures = "".join(map(_picture_html, names)) or ("Picture" if waits else "")
+    shown = render_text(text) if text.strip() or not pictures else ""
+    return shown + (f'<span class="saved-pictures">{pictures}</span>' if pictures else "")
+
+
+def render_joined_words(words: str, render_text: Callable[[str], str]) -> str:
+    """Show words that a record saved on one line or after a label, such as a log line."""
+    return render_words(_on_own_lines(words), render_text)
+
+
+def without_images(words: str) -> str:
+    """Return the words without their pasted image lines."""
+    return _split(_on_own_lines(words))[0]
+
+
+def _on_own_lines(words: str) -> str:
+    """Put each image and each marker of a joined text on its own line."""
+    for pattern in (_IMAGE_IN_LINE, _MARKER_IN_LINE):
+        in_code = _code_places(words)
+
+        def own_line(found: re.Match[str], in_code: Callable[[int], bool] = in_code) -> str:
+            if in_code(found.start(2)):
+                return found[0]
+            return ("\n" if found[1] else "") + found[2] + ("\n" if found[3] else "")
+
+        words = pattern.sub(own_line, words)
+    return words
+
+
+def _split(words: str) -> tuple[str, list[str], bool]:
+    """Return the text, the name of each picture, and if a picture has no line yet."""
+    if LINE_PREFIX.strip() not in words and _FOLDER not in words:
+        return words, [], False
+    in_code = _code_places(words)
+    kept: list[str] = []
+    names: list[str] = []
+    marked = noted = after_image = False
+    position = 0
+    for line in words.split("\n"):
+        start, position = position, position + len(line) + 1
+        if not in_code(start):
+            image = _IMAGE_LINE.fullmatch(line)
+            if image is not None:
+                names.append(image[1])
+            marker = review_submissions.PICTURE_MARKER.fullmatch(line) is not None
+            if image is not None or marker:
+                marked = marked or marker
+                after_image = True
+                continue
+            noted = noted or _PICTURE_START.match(line) is not None
+        # An image line between two blank lines leaves one blank line.
+        if after_image and not line.strip() and kept and not kept[-1].strip():
+            continue
+        after_image = False
+        kept.append(line)
+    if not names and not marked:
+        return words, [], False
+    return "\n".join(kept).strip("\r\n"), names, marked and not names and not noted
+
+
+def _code_places(words: str) -> Callable[[int], bool]:
+    """Tell if a position is in a code block."""
+    blocks = [block.span() for block in page_frame.CODE_BLOCK.finditer(words)]
+    return lambda position: any(start <= position < end for start, end in blocks)
+
+
+def _picture_html(name: str) -> str:
+    if review_submissions.pasted_image_file(name) is None:
+        return _PICTURE_MISSING
+    url = f"{PATH}?name={name}"
+    return (f'<a href="{url}" target="_blank" rel="noopener" data-image-zoom title="Magnify">'
+            + f'<img src="{url}" alt="Pasted image" loading="lazy"></a>')
 
 
 def assets(config: conf.ConfigRead | None = None) -> str:

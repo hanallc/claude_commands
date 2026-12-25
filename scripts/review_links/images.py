@@ -177,6 +177,19 @@ def _with_questions(record: image_store.ImageRecord, questions: tuple[question_r
                                     *(question_record.stored(question) for question in questions)]}
 
 
+def question_picture_lines(source_key: str, question_id: str) -> tuple[str, ...]:
+    """Give the lines of the pictures that arrived after the words of a filed Mockups question."""
+    kind, _, identity = source_key.partition("/")
+    if kind != "image":
+        return ()
+    try:
+        record = image_store.read_record(images_root(review_link.review_root().resolve()) / identity)
+    except (OSError, ValueError, KeyError, TypeError):
+        # A deleted picture record has no lines.
+        return ()
+    return tuple(record.get("question_pictures", {}).get(question_id, {}).values())
+
+
 def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRecord,
                  listings: ImageListRecords | None = None) -> ImageReview:
     item = ((listings or ImageListRecords()).read(record, record["list_item"])
@@ -184,7 +197,7 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
     questions = _picture_questions(record, item)
     pending: dict[str, change_page.SavedQuestionDelivery] = {}
     if isinstance(item, ListItem):
-        keeper = _linked_image_keeper(record, item.id)
+        keeper = linked_image_keeper(record, item.id)
         for question in questions:
             if question.answer is None:
                 target = list_question_delivery.list_question_target(keeper, item, question.recipient_id(keeper))
@@ -198,7 +211,7 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
     if pictures := record.get("question_pictures"):
         # The receipt matches the original words. Add the lines only to the question on the page.
         shown = {**shown, "questions": [
-            {**row, "words": "\n".join((row["words"], *pictures.get(row["question_id"], {}).values()))}
+            {**row, "words": question_record.shown_words(row["words"], pictures.get(row["question_id"], {}).values())}
             for row in shown.get("questions", [])]}
     if not pending:
         return ImageReview(shown)
@@ -677,7 +690,7 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
             + details + actions + removed_attempts + '</article>')
 
 
-def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
+def linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
     return staff.StaffId(record["list_keeper"]) if "list_keeper" in record else the_list.image_list_folder_keeper(identity)
 
 
@@ -890,7 +903,7 @@ def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_res
 def _saved_attempt_html(identity: str, answer: image_store.MockupsFeedbackAttempt, members: staff.StaffSnapshot) -> str:
     if "display" not in answer:
         raise ValueError(f"{identity}: missing Mockups answer words")
-    words = html.escape(answer["display"].read())
+    words = pasted_image.render_words(answer["display"].read(), html.escape)
     waits = _wait_text(members, answer.get("waits", {}).items())
     status = html.escape("\n".join(filter(None, (waits, ANSWER_PENDING))))
     return (f'<section data-saved-image-answer><p class="image-answer-words">{words}</p>'
@@ -1166,7 +1179,7 @@ def ask_question(root: Path, identity: str, words: str, status: change_page.Deli
         item = record["list_item"]
         # TEMPORARY: removed in List 2973 phase 4
         reserved = tuple(question["question_id"] for question in record.get("questions", []))
-        return list_question_delivery.ask_work(_linked_image_keeper(record, item), item, f"image/{identity}",
+        return list_question_delivery.ask_work(linked_image_keeper(record, item), item, f"image/{identity}",
                                                staff.StaffId(record["owner"]), words, status,
                                                attempt=attempt, reserved_questions=reserved)
     target = change_page.image_question_target(folder / image_store.RECORD, record)
@@ -1385,7 +1398,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                             # Empty recipients keep the attempt available for a retry with the original draft.
                             return key, saved
                         attempt["words"] = _answer_words(identity, draft.action, draft.words)
-                    keeper = _linked_image_keeper(saved, list_item)
+                    keeper = linked_image_keeper(saved, list_item)
                     approved = attempt["message"].partition("\n")[0] == ANSWER_PREFIX + ANSWERS["approved"]
                     producer = the_list.save_image_answer(
                         keeper, list_item, key.partition("/")[0], attempt["words"],
@@ -1624,7 +1637,7 @@ def saved_question_id(root: Path, identity: str, words: str) -> str:
     """Recover the question when a restart supplies only the words receipt."""
     record = image_store.read_record(images_root(root) / identity)
     if "list_item" in record:
-        item = list_records.load(_linked_image_keeper(record, record["list_item"]), record["list_item"])
+        item = list_records.load(linked_image_keeper(record, record["list_item"]), record["list_item"])
         record = _with_questions(record, _picture_questions(record, item))
     for row in reversed(record.get("questions", [])):
         if row["words"] == words:
@@ -1632,7 +1645,7 @@ def saved_question_id(root: Path, identity: str, words: str) -> str:
     raise ValueError("The image has no matching question.")
 
 
-def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> staff.StaffId:
+def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> image_store.ImageRecord:
     directory = images_root(root)
     with file_lock.exclusive(directory / LOCK):
         record = image_store.read_record(directory / identity)
@@ -1640,7 +1653,7 @@ def attach_question_picture(root: Path, identity: str, question: str, key: str, 
         if key not in lines:
             lines[key] = line
             image_store.write_record(directory / identity, record)
-        return staff.StaffId(record["owner"])
+        return record
 
 
 def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> tuple[staff.StaffId, ...]:
@@ -2850,7 +2863,7 @@ def main(arguments: list[str]) -> int:
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
             print(f"Image link: {picture_links.console_link(origin, record['id'])}")
             if design_run is not None and item_id:
-                keeper = _linked_image_keeper(record, item_id)
+                keeper = linked_image_keeper(record, item_id)
                 try:
                     replace_copies = the_list.finish_design(keeper, item_id, design_run)
                 except (*review_link.SNAPSHOT_ERRORS, staff.StaffRefused) as error:

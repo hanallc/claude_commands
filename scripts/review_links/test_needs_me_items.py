@@ -1216,6 +1216,11 @@ window.reloadRetries=async row=>{
  release({complete:true,words_retries:[restored]});await late;
  check(!field.value && !retryDraft(row.dataset.key),'Clear the original Tell restored during delivery.');
  check(!field.form.querySelector('[data-words-retry]'),'Ignore a late list after confirmation.');
+ const pictured='Saved words\\nImage: /old/pasted/00000000000000000000.png';
+ readback=()=>({complete:false,words_retries:[{...restored,preview:{...restored.preview,words:pictured,failed:['Sam']}}]});
+ await reloadRetries(row);
+ const retryWords=field.form.querySelector('[data-words-retry-text]')?.textContent;
+ check(retryWords==='Saved words\\nPicture','Retry words: '+retryWords);
  readback=()=>({complete:false,words_retries:[{...restored,preview:{...restored.preview,failed:['Sam']}}]});
  await reloadRetries(row);
  check(field.form.querySelector('[data-words-retry]')?.innerText.includes('Saved words'),'Show the readable Tell.');

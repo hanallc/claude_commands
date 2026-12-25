@@ -173,7 +173,12 @@ def studio_review_href(match: item_links.ItemUrlMatch) -> str:
 
 
 def item_text_html(text: str, *, paragraphs: bool = False, review_labels: bool = False) -> str:
-    """Escape the text and render web links and picture links."""
+    """Escape the text and render web links, picture links and pasted pictures."""
+    return pasted_image.render_words(
+        text, lambda words: _item_words_html(words, paragraphs=paragraphs, review_labels=review_labels))
+
+
+def _item_words_html(text: str, *, paragraphs: bool, review_labels: bool) -> str:
     render: Callable[[str], str] = html.escape
     if paragraphs:
         render = change_browser.question_paragraphs if "`" in text else change_browser.paragraph_text_html
@@ -807,7 +812,8 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     if isinstance(value, list_records.CheckCondition):
         return item_text_html(value.text)
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
-        return item_text_html(cast(str, value) or "Not recorded", paragraphs=True)
+        # The latest status can have the words of nate after a label.
+        return pasted_image.render_joined_words(cast(str, value) or "Not recorded", lambda words: item_text_html(words, paragraphs=True))
     if field == "unit":
         reference = cast(str, value)
         member = names.members.by_id(staff.StaffId(reference))
@@ -955,7 +961,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
         if (content.assignment_notice or not content.can_deliver()
-                or (content.action == "follower-start" and content.state == "sent")):
+                or (content.state == "sent" and (content.action == "follower-start" or the_list.question_picture(content)))):
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -975,8 +981,9 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = item_text_html(content.words, paragraphs=True)
     elif isinstance(content, list_records.QuestionClosed):
         question = "Question"
+        closed, = the_list.shown_questions(record.item, (content.question,))
         body = (" closed with the item" + by
-                + item_text_html(content.question.words, paragraphs=True))
+                + item_text_html(closed.words, paragraphs=True))
     elif isinstance(content, list_records.MarkedRead):
         body = "Marked read" + by
     elif isinstance(content, list_records.Reopened):
@@ -1008,7 +1015,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         if isinstance(response.number, int):
             parts.append(f"Item {response.number}")
         if response.words:
-            parts.append(html.escape(response.words))
+            parts.append(item_text_html(response.words))
         body = " · ".join(parts)
     elif isinstance(content, list_records.AgentQuestionWithdrawn):
         withdrawal = content.question.status
@@ -1107,7 +1114,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
                     and has_item_link_text(content.ask.why)):
                 url_candidates.append(change)
-    for question in item.questions:
+    for question in the_list.shown_questions(item, item.questions):
         if show_list_questions:
             continue
         answer = question.answer
@@ -2009,7 +2016,8 @@ def question_panel_card(record: ListRecord, question: question_record.Question, 
     identity = html.escape(question.question_id)
     body = f'<section class="page-question" data-question="{identity}">'
     if show_question:
-        words = question_text_html(question.words, answer_links)
+        shown, = the_list.shown_questions(record.item, (question,))
+        words = question_text_html(shown.words, answer_links)
         if record.item.question_kind is list_records.QuestionItemKind.TO_NATE:
             body += nate_question_heading(question.asked_at, today)
             if pending:
@@ -2052,7 +2060,7 @@ def pending_followup_cards(item: list_records.ListItem, today: datetime, failed:
         + nate_question_heading(question.asked_at, today)
         + f'<p>{question_text_html(question.words, answer_links)}</p>'
         + ('<p>waiting for an answer</p>' if question.question_id not in failed else '') + '</section>'
-        for question in item.questions if question.answer is None)
+        for question in the_list.shown_questions(item, item.questions) if question.answer is None)
 
 
 @dataclass(frozen=True)
@@ -2161,7 +2169,7 @@ def from_question_html(entry: ListRecord, links: ListLinks, today: datetime, nam
            else names.html(answerer, owner_name(names.members, answerer)))
     when = ', ' + time_html(source.answered, today) if isinstance(source.answered, datetime) else ''
     return ('<section class="list-field-from-question" data-from-question><h3>From question</h3><p>'
-            + list_item_link(entry.keeper, source.number, links.read(source.number), source.question)
+            + list_item_link(entry.keeper, source.number, links.read(source.number), pasted_image.without_images(source.question))
             + f' · answered by {who}{when}</p></section>')
 
 
@@ -2194,9 +2202,13 @@ def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: st
     filing = the_list.item_filing(item)
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
+    pictures = the_list.question_pictures(item)
     for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST or exchange.source_key in change_keys:
             continue
+        lines = pictures.get(list_exchange.exchange_message_id(exchange), ()) or images.question_picture_lines(
+            exchange.source_key, exchange.exchange_id)
+        words = question_record.shown_words(exchange.question, lines)
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
         if (isinstance(filing, new_item_dialog.CommandFiling) and filing.words is new_item_dialog.FilingWords.FILER
                 and exchange.exchange_id == "followup:1" and exchange.question == the_list.added_words(item)):
@@ -2204,12 +2216,12 @@ def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: st
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
         body = (f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3>'
-                + exchange_question_html(exchange.question, answer_links))
+                + exchange_question_html(words, answer_links))
         row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
         rows: list[tuple[datetime, str]] = []
         if asked_at is not None:
             rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
-                                           + exchange_question_html(exchange.question, answer_links, paragraphs=True), today,
+                                           + exchange_question_html(words, answer_links, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
         if (item.state is not list_records.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
@@ -3487,7 +3499,8 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
             if event.words.startswith("Answer: ") and event.words[8:] in filed_answers | {record.answer}:
                 continue
             speaker = names.html(event.who, names.members.page_name(event.who))
-            body = f" <small>— {speaker}</small>" + item_text_html(event.words, paragraphs=True)
+            body = f" <small>— {speaker}</small>" + pasted_image.render_joined_words(
+                event.words, lambda words: item_text_html(words, paragraphs=True))
             moment = review_items.aware(event.time, zone)
             rows.append((moment, log_row(f"{prefix}-{index}", moment, body, today)))
     return "".join(sections)
@@ -13423,13 +13436,19 @@ function cardWithoutField(key){
 function noWordsField(item,record){
  return record.closed || !record.wordsField && cardWithoutField(item.dataset.key);
 }
+// Unsent words show the word "Picture" in place of their image lines.
+function wordsWithoutImages(words){
+ const line=new RegExp(''' + json.dumps(pasted_image.LINE_PATTERN) + r''');
+ const lines=words.split('\n'),kept=lines.filter(text=>!line.test(text));
+ return kept.length===lines.length ? words : [...kept,'Picture'].join('\n').trim();
+}
 // Without a row or a words field on the shown card, the notice shows all unsent words of the ask.
 function unsentGoNotice(item,record,reason){
  const {key,questionItem}=item.dataset,ask=record.data.get('ask');
  const waits=!openWordsDetail(key) && (!item.isConnected || questionItem!==undefined && questionItem!==questionFromNate);
  const words=!record.closed && !cardWithoutField(key) && !waits ? [] : [...(unresolvedActionWords.get(key)?.values() ?? [])]
   .filter(other=>other===record || other.go && other.data.get('ask')===ask && (other.unsaved || other.lost==='unsent'))
-  .map(other=>'“'+other.data.get('words').trim()+'”');
+  .map(other=>'“'+wordsWithoutImages(other.data.get('words').trim())+'”');
  record.reason=reason;
  answerNotice(item,'Not sent: '+reason+(words.length ? ' You wrote: '+words.join(' and ') : ''),true,ask,true);
 }
@@ -13496,7 +13515,7 @@ function bindActionWordsRetries(item,view){
   }
   const words=document.createElement('div');
   words.dataset.wordsRetryText='';
-  words.textContent=retry.preview?.words ?? retry.data.get('words') ?? '';
+  words.textContent=wordsWithoutImages(retry.preview?.words ?? retry.data.get('words') ?? '');
   context.append(words);
   const button=document.createElement('button');
   button.type='button';
