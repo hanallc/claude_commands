@@ -113,6 +113,11 @@ def _courier_form(arguments: Sequence[str]) -> CourierForm | PythonSenderOnly:
     return CourierForm(recipients[0], tuple(others)) if len(recipients) == 1 else PythonSenderOnly.REQUIRED
 
 
+def courier_command(program: str, action: str, member: str, *options: str) -> list[str]:
+    """Build a command of cargo-courier for one staff member."""
+    return [program, action, "--to", f"staff:{member}", *options]
+
+
 def _refusal_command(python: list[str], refusal: Refusal, member: staff.StaffRow, fault: str) -> list[str]:
     """Build the command that refuses the send, so each caller sees the refusal as the result of its sender."""
     program = Path(__file__).resolve().with_name("refused_send.py")
@@ -146,7 +151,7 @@ def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
                 program = courier_index.find_courier()
             except courier_index.CourierAbsent as error:
                 return _refusal_command(python, Refusal.MISSING_PROGRAM, member, str(error))
-            return [program, "send", "--to", f"staff:{member.id}", *form.others]
+            return courier_command(program, "send", member.id, *form.others)
         case staff.UnknownMailboxOwner() as owner:
             from scripts.message import mailbox_guard
 

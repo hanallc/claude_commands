@@ -3325,8 +3325,9 @@ def _claude_weekly_expiry(note: AgentNote, readings: list[run_out.Reading],
 
 def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
                         now: datetime, threshold: ClaudeExpiryThreshold) -> list[str]:
-    """Tell the user about the groups with no queued move off the account.
+    """Tell the user about the groups that select this account now and have no queued move off it.
 
+    A group with a move that runs selects the new account already, but the note can keep its role until the next notes pass.
     A blocked move, or an entry that can be a used one, goes to alert 82.
     """
     from scripts.accounts import accounts
@@ -3336,10 +3337,9 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     if expiry is None:
         return []
     label = note.label
-    roles = note.get_list("role")
     try:
-        without_exit = _claude_reminder_roles(note, roles, now).without_exit
-    except registry_rows.ObsoleteRoleSection as error:
+        without_exit = queued_move_coverage(note, now).without_exit
+    except (role_map.RoleMapUnavailable, registry_rows.ObsoleteRoleSection) as error:
         return [f"quota Claude expiry {label}: {error}"]
     except (next_moves.NextMoveError, UnicodeError):
         return []

@@ -75,12 +75,17 @@ The notice of the scan also names the cause: `cargo-courier` is not found, no st
 The reason is the key of the notice, so `send.py` accepts it one time.
 A private record (`STAFF_FILE`) starts nothing.
 
-`StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
+`StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). `set_mailbox_owner` writes or removes it in one staff transaction, and only on the staff authority.
+`mailbox_transfer.py start <member>` is the command that writes the field, and `mailbox_transfer.py rollback <member>` removes it. A second run changes no field, and it completes an index build or a wake that a stopped run did not start.
+Both commands refuse the write if the session or the mailbox owner of the member changed after the check.
+`start` refuses a worker, an unknown value, a member of another machine, an absent cargo-courier, an open account move, a mailbox with mail in `send.py`, and a family whose route in `send.conf` (`courier.route.claude` or `courier.route.codex`) is not `on`.
+`start` also refuses if, after the transfer, no holder of `MESSAGE_OWNER_NOTICES` or `UNROUTED_ALERTS` has a mailbox in `send.py`. No member could then read the notices of failed messages. The check runs under the message lock, so two starts cannot pass it together. The refusal says to give one of the two duties to a member whose mailbox stays with `send.py`. `rollback` does not have this check.
+Before the first `start`, these programs must end if they loaded `send.py` without `mailbox_guard.py`: the release workers of `send.py`, the programs of `detached_runs.py`, and the detached account moves of `stop_resume.py`.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then selects `refused_send.py` for each send that cargo-courier could take. That program refuses the send and names the row.
 If the program of cargo-courier is absent, `refused_send.py` refuses the send in the same way. `send_argv` searches the same folders as the staff writer.
 The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the send stays refused and stderr gives the cause.
-The lock check in `send.py` comes before the first row gets the field. It covers the sends with an option that only `send.py` accepts.
+`send.py` checks the field under the lock of the mailbox. This check covers the sends with an option that only `send.py` accepts.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
 Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
@@ -349,6 +354,7 @@ The write functions are `ensure`, `ensure_worker`, `move`, `rename`, `retire`, a
 They also include `set_doc`, `set_worktree`, `update_current_session`, `set_hold`, `pause`, `exit`, and `resume`.
 `set_worker_role` writes the last dispatch role.
 `set_home` writes the selected or proved account home.
+`set_mailbox_owner` writes the program that owns the mail of a member.
 `set_home(..., only_unknown=True)` completes only an unknown home.
 Its CLI form uses `--only-unknown`.
 The setter checks the current row inside the staff transaction, so a stale receipt cannot overwrite a recorded home.
@@ -522,7 +528,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
-| `scripts/message/refused_send.py` | read | snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. |
+| `scripts/message/mailbox_guard.py` | read | MailboxOwner, UnknownMailboxOwner, StaffRow, StaffRefused, record_path, local_snapshot and local_recipient decide if send.py owns the mailbox of a member. |
 | `scripts/message/review_hold.py` | read | StaffRow, StaffId; director_pause reads the pause and resume fields of a row |
 | `scripts/message/list_keeper_identity.py` | read | snapshot; holder returns the current_session of the List producer row (`staff.list_keeper_id()`) |
 | `scripts/message/mailbox_guard.py` | read | StaffRow.mailbox_owner, local_recipient, local_snapshot, record_path, session_member |
@@ -597,6 +603,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/backup/state_backup_test_support.py` | read | The recovery fixture calls `authority_snapshot`, `by_id`, and `parent_of` to find the worker and its owner. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
 | `scripts/production/checkpoint_run_test_support.py` | write | `showrunner_owner`, `snapshot`, and `caller_identity` read staff data. `fixture_member` calls `ensure` in the private staff file. |
+| `scripts/production/mailbox_transfer.py` | write | is_owner, local_recipient, member_machine, same_worktree_host, snapshot, set_mailbox_owner |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
 | `scripts/production/merge_records.py` | read | `record_command` runs the command on the machine that owns the List |

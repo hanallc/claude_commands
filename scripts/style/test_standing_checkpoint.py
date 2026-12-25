@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 from typing import ClassVar, cast, final, override
 
-from scripts.style.fixture_storage_test_support import fast_fixture_storage
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
@@ -68,7 +68,7 @@ class StandingCheckpointTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        _ = cls.enterClassContext(fast_fixture_storage())
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.fixture_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="standing-checkpoint-"))) / "case"
         cls.fixture_snapshot = cls.fixture_root.with_name("snapshot")
         builder = cls(methodName="runTest")

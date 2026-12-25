@@ -2147,10 +2147,6 @@ class SavedCargoOutput:
         return any(self.roots.build_directory.is_relative_to(root) for root in self.shared_output_roots)
 
 
-# folder_audit.py --clean-cargo-output exits with this status when its guard keeps the output.
-CARGO_OUTPUT_KEPT_STATUS = 3
-
-
 class CargoOutputKept(OSError):
     """The guard kept a checkout's Cargo output, so the checkout stays for a later sweep."""
 
@@ -2371,7 +2367,6 @@ class ExpiredFolderRemoval:
 class SourceDeletion(Enum):
     """Select the source deletion method and its scope."""
     STANDARD = "standard"
-    SWEEP = "sweep"
     RUN = "run"
     CRATE_WORKSPACE_ONLY = "crate_workspace_only"
 
@@ -3391,7 +3386,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                     missing_alternates, original_source, staged.authority.canonical(staged.path))
                 if alternate_change:
                     return
-                if source_deletion in (SourceDeletion.SWEEP, SourceDeletion.RUN):
+                if source_deletion is SourceDeletion.RUN:
                     staged.remove(repair_access=True)
                 else:
                     held.staged = staged
