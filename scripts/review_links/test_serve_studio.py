@@ -1446,6 +1446,87 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.assertIsInstance(saved.unread_since, datetime, "The owner update stays unread.")
                 self.assertNotEqual(list_page.saved_action_state(keeper.id, item.id)["reply_chip"], "answered")
 
+    def saved_record(self, keeper: staff.StaffRow, identity: str) -> dict[str, object]:
+        """Give the whole record file of an item: its header, its text and each log line.
+
+        The fields below hold an identity, a request id or a time, which differ between two items.
+        Each identity becomes its order of appearance and each time becomes <time>. An empty value stays."""
+        identities = {"id", "number", "question_id", "request", "go_id", "first", "reply_to", "local_question", "source_slot",
+                      "intent", "source_key", "exchange_id", "read_update"}
+        times = {"opened", "updated", "closed", "unread_since", "time", "through", "asked_at", "answered_at"}
+        labels: dict[object, str] = {}
+
+        def compared(value: object, name: str = "") -> object:
+            if isinstance(value, dict):
+                return {key: compared(part, key) for key, part in cast(dict[str, object], value).items()}
+            if isinstance(value, list):
+                return [compared(part, name) for part in cast(list[object], value)]
+            if name in identities and value:
+                return labels.setdefault(value, f"<identity {len(labels) + 1}>")
+            if not isinstance(value, str):
+                return value
+            if name in times and value[:1].isdigit():
+                return "<time>"
+            # A sentence can name the item.
+            return re.sub(rf"\b{identity}\b", "<item>", value)
+
+        fields, body = list_records.item_store(keeper.id).read(identity)
+        text, _, log = body.partition(record_store.section("Log"))
+        return {"header": {key: compared(cast(object, json.loads(value)) if value[:1] in ("[", "{") else value, key)
+                           for key, value in fields.items()},
+                "text": compared(text),
+                "log": [compared(cast(object, json.loads(line.removeprefix("- ")))) for line in log.splitlines()]}
+
+    def test_a_go_or_no_with_the_read_saves_the_record_of_the_press_and_mark_read(self) -> None:
+        self.maxDiff: int | None = None
+        presses = ((go_ledger.GO_NO_PATH, "deliver_go_no", ""), (go_ledger.GO_PATH, "deliver_go", change_page.DeliveryConfirmed()))
+        # The Go box also sends the update that it showed. The signed read alone shows which of the two makes a difference.
+        for (path, sender, delivered), shows_update in product(presses, (False, True)):
+            records: list[dict[str, object]] = []
+            for reads_with_press in (True, False):
+                keeper, _unit, item, _ask, form = self.go_fixture()
+                self.answer_list_question(keeper, item.id, "The menu is ready.")
+                shown = the_list.unread_update(list_records.load(keeper.id, item.id))
+                assert isinstance(shown, list_records.UnreadUpdate)
+                if reads_with_press:
+                    form += self.shown_answer_read(keeper, item.id)
+                    if shows_update:
+                        form += "&" + urlencode({"seen_update": shown.fingerprint})
+                sent = ThreadingMock(return_value=delivered)
+                with patch.object(list_page, sender, sent), capture_sender("send_to_staff"):
+                    code, reply = self.post(path, form)
+                    self.assertEqual(code, 200, reply)
+                    sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                    if not reads_with_press:
+                        self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, item.id)))
+                        code, reply = self.post(studio_page.PAGE_PATH, urlencode({
+                            "keeper": keeper.id, "id": item.id, "words": "", "until": "", "action": "read",
+                            **list_page.signed_tag_request(self.root, keeper.id, item.id)}))
+                        self.assertEqual(code, 200, reply)
+                self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, item.id)))
+                records.append(self.saved_record(keeper, item.id))
+            with self.subTest(press=path, shows_update=shows_update):
+                pressed, marked = records
+                header = cast(dict[str, object], marked["header"])
+                conversation = cast(dict[str, object], header["conversation"])
+                *before, receipt, marks, read = cast(list[dict[str, object]], marked["log"])
+                self.assertEqual((conversation["turn"], header["unread_since"]), ("closed", ""))
+                # Only Mark read is a page action of its own, so only it saves a receipt.
+                self.assertEqual(receipt, {"time": "<time>", "source": list_records.PAGE_SOURCE, "receipt": {
+                    "request": "<identity 10>", "action": "read", "words": "", "form_words": ""}})
+                # Only Mark read ends the turn of nate. A read with another action never moves it.
+                expected = {**header, "conversation": {**conversation, "turn": "nate"}}
+                if shows_update:
+                    # The save of the press reads the whole update as nate, before the notice, so it needs no shown time.
+                    at = len(before) - (2 if path == go_ledger.GO_NO_PATH else 1)
+                    whole_read = {key: value for key, value in read.items() if key != "through"}
+                    log = [*before[:at], {**marks, "source": "nate"}, before[at], whole_read, *before[at + 1:]]
+                else:
+                    # The page did not show the change that the press saves, so the item keeps an unread time.
+                    expected["unread_since"] = "<time>"
+                    log = [*before, marks, read]
+                self.assertEqual(pressed, {**marked, "header": expected, "log": log})
+
     def test_a_server_stop_before_the_read_completes_it_without_a_second_save(self) -> None:
         for action in ("card", "tell", "retry-words"):
             with self.subTest(action=action), capture_sender("send_to_staff") as sent:
