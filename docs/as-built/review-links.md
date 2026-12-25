@@ -3975,11 +3975,13 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
-- In Answered, these actions take the row out at the press: each form action, tag change, Go, question card
-  and verdict on a linked Change (List 6338).
+- In Answered, these actions take the row out at the press: each form action, tag change, Go, question card,
+  verdict on a linked Change, title or description save, Sequence change and picture deletion (List 6338).
+  An open editor without a save keeps the row. The Undo of a title keeps the answer read.
   The save reads the answers that the page showed, also those of linked Changes. A later answer stays unread.
   The Go box in Needs me shows no linked Changes, so its Go and No read only the answers of the item.
   A tag removal reads the answers when its Undo time ends. Undo brings the row back unread.
+  If the page closes before that Undo time ends, the answer stays unread.
   Words in the row do not keep it in Answered. The draft stays saved.
   Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
   A list from before the save does not bring the row back. The first list after the save shows the result.

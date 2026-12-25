@@ -1663,8 +1663,10 @@ const readAnswer=()=>({repeat(){},undo(){},end(){}});
 const key='keeper/L1', replies={red:Promise.withResolvers(),blue:Promise.withResolvers(),read:Promise.withResolvers()};
 const reading=Promise.withResolvers();
 tagRequests.set(key,{request:'request',token:'token'});
+let signings=0;
 window.fetch=(url,options)=>{
  if(options.method==='POST') return replies[options.body.get('words')].promise;
+ if(String(url).includes('?tag-fields=')){signings++;return Promise.resolve(Response.json({request:'request',token:'token'}));}
  reading.resolve();
  return replies.read.promise;
 };
@@ -1689,11 +1691,11 @@ window.fetch=(url,options)=>{
  await quick;
  replies.red.resolve(Response.json({tags:['blue','red']}));
  await slow;
- await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size])});
+ await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size,signings])});
 })().catch(error=>submit('/results',{method:'POST',body:JSON.stringify([String(error)])}));
 </script>"""
         self.assertEqual(firefox_probe_results(probe.encode()),
-                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0]])
+                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0, 2]])
 
     def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
         for legacy in (False, True):

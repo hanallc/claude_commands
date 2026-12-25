@@ -12547,6 +12547,12 @@ def feedback_recipient(item: ListItem) -> staff.StaffId:
     return item.producer
 
 
+def _is_page_change(change: ItemChange) -> bool:
+    """Tell if nate made the change on the page. A title or description save keeps the source `nate`."""
+    return is_page_source(change.source) or (change.source == "nate" and isinstance(change.what, FieldChange)
+                                             and change.what.fields.keys() <= {"title", "description"})
+
+
 def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem) -> ListItem | None:
     """Mark the answers and changes that the page showed as read after an action of nate.
 
@@ -12563,7 +12569,7 @@ def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem
     def edit(item: ListItem, _moment: datetime) -> ListItem:
         nonlocal cutoff
         if set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
-                change not in shown.log and not is_page_source(change.source) for change in unread_changes(item)):
+                change not in shown.log and not _is_page_change(change) for change in unread_changes(item)):
             return item
         cutoff = seen
         return with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})

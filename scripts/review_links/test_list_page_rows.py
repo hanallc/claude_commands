@@ -25,7 +25,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links import (
-    console, for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
+    console, for_you, for_you_page, images, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
     question_record, review_items, send_hold, unapplied_saves, waiting_presses,
 )
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
@@ -402,10 +402,14 @@ class ListPageTests(ListPageFixture):
         _ = the_list.add_ask(MORTY.id, ask.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
                              what="Check approval.", why="The change needs approval.", config=False,
                              requester=MORTY.id, source="morty")
-        numbers = {"plain": plain.number, "parked": parked.number, "scheduled": scheduled.number,
+        edited = self.add("Edit the menu", evidence=f"{images.PAGE_PATH}#image=22950000a001")
+        self.add_after(edited, plain.number)
+        _ = self.answer_question_on(edited)
+        numbers = {"edited": edited.number, "plain": plain.number, "parked": parked.number, "scheduled": scheduled.number,
                    "repaired": repaired.number, "paused": paused.number, "top": top.number, "study": study.number,
                    "design": design.number, "ask": ask.number}
-        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + "const numbers=" + json.dumps(numbers) + ";" + r"""
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + "const numbers=" + json.dumps(numbers) + ";"
+                                     + "const failureHtml=" + json.dumps(page_frame.action_failure(None)) + r""";
  const itemRow=name=>document.querySelector('[data-list-item][data-number="'+numbers[name]+'"]');
  const openForm=async name=>{
   const current=itemRow(name);
@@ -414,6 +418,14 @@ class ListPageTests(ListPageFixture):
   return recordDetails(current).querySelector('[data-feedback-form]');
  };
  const button=value=>target=>submit(value,target);
+ const edit=name=>()=>{
+  itemRow('edited').querySelector('[data-edit-'+name+']').click();
+  const editor=itemRow('edited').querySelector('[data-'+name+'-editor]');
+  check(itemRow('edited').getClientRects().length,'An open '+name+' editor keeps the row.');
+  editor.elements[name].value='A new '+name;
+  editor.requestSubmit();
+ };
+ const draftOf=name=>()=>itemRow('edited').querySelector('[data-'+name+'-editor]').elements[name].value==='A new '+name;
  const actions=[
   ['Close item','plain',button('remove')],
   ['Park','plain',target=>{target.elements.until.value='2099-12-01T09:00';submit('park',target);}],
@@ -444,8 +456,32 @@ class ListPageTests(ListPageFixture):
   }],
   ['Choose mockup','design',target=>target.querySelector('.mockup-setting button[name="action"]').click()],
   ['Answer an ask','ask',()=>itemRow('ask').querySelector('[data-go-form] button').click()],
+  ['Edit the title','edited',edit('title'),draftOf('title')],
+  ['Edit the description','edited',edit('description'),draftOf('description')],
+  ['Change the start time','edited',()=>{
+   const choice=itemRow('edited').querySelector('[data-start-delay-choice]');
+   choice.value='1';
+   choice.dispatchEvent(new Event('change',{bubbles:true}));
+  }],
+  ['Link an item','edited',()=>{
+   itemRow('edited').querySelector('[data-sequence-add]').click();
+   const input=itemRow('edited').querySelector('[data-link-add-input]');
+   input.value='#'+numbers.top;
+   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  },()=>itemRow('edited').querySelector('[data-link-add-input]').value==='#'+numbers.top],
+  ['Remove a link','edited',()=>itemRow('edited').querySelector('[data-unlink-item]').click()],
+  ['Delete a picture','edited',target=>{
+   // This fixture has no picture store, so add the delete button of the server.
+   const list=itemRow('edited').querySelector('.item-links ul'),line=list.querySelector('li');
+   list.dataset.request=target.elements.request.value;
+   list.dataset.token=target.elements.token.value;
+   list.insertAdjacentHTML('afterend',failureHtml);
+   line.dataset.listPicture=line.querySelector('a').hash.split('=')[1];
+   line.insertAdjacentHTML('beforeend','<button type="button" data-delete-picture>Delete picture</button>');
+   line.querySelector('[data-delete-picture]').click();
+  }],
  ];
- for(const [label,name,press] of actions){
+ for(const [label,name,press,keepsWords=()=>true] of actions){
   show('answered');
   const item=itemRow(name);
   if(!item.getClientRects().length){check(false,label+' starts in Answered.');continue;}
@@ -457,6 +493,7 @@ class ListPageTests(ListPageFixture):
    await waitForAction(()=>requests.length>count);
    finishPost({reason:label+' failed.'});
    await waitForAction(()=>itemRow(name).getClientRects().length && itemRow(name).textContent.includes(label+' failed.'));
+   check(keepsWords(),label+' keeps the words.');
   }catch(error){check(false,label+' brings the row back with the reason. '+error.message);}
  }
 """, add_item=False, open_number=plain.number, reduced_motion=True)

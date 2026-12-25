@@ -5037,7 +5037,7 @@ def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, sh
         elif not isinstance(shown.unread_at, datetime):
             return None
         return the_list.mark_read_after_action(keeper, identity, shown)
-    except (OSError, ValueError, list_records.ListError):
+    except (OSError, ValueError, list_records.ListError, change_review.ChangeReviewError):
         return None
 
 
@@ -5731,7 +5731,7 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
     # Each page action marks what nate saw as read. Mark read reads with its own checks.
-    # A title edit does not read. A tag removal reads when its Undo time ends, so it comes without `change_read`.
+    # The Undo of a title edit does not read. A tag removal reads when its Undo time ends. Both come without `change_read`.
     reads = action != "read" and ("change_read" in fields or not (edits_tags or edits_title))
     shown = _shown_item(keeper, identity, prefix.seen_update) if reads else None
     shown_read = (shown_reply_read(prefix, fields["change_read"][0]) if "change_read" in fields
@@ -8969,14 +8969,23 @@ document.addEventListener('click',event=>{
  });
 },true);
 function listTagEditor(item){return item?.querySelector('.list-row [data-tag-editor]');}
-/** Give a signed request with the replies that the item shows now. */
-function tagRequest(key,keeper,id,item){
+/** Give the signed request on the page with the replies that the item shows now. */
+function shownRequest(key,item){
  const row=rowIn(content,key);
  const form=[item,row].map(shown=>recordDetails(shown)?.querySelector('[data-feedback-form]')).find(Boolean);
  if(form) return form.signedRequest ??
   {request:form.elements.request.value,token:form.elements.token.value,change_read:form.elements.change_read?.value ?? ''};
  if(row?.dataset.titleRequest)
   return {request:row.dataset.titleRequest,token:row.dataset.titleToken,change_read:row.dataset.changeRead ?? ''};
+}
+/** Give the signed request of an edit. An edit also reads the answers of the linked Changes that the item shows. */
+function editRequest(key,{request,token}){
+ const shown=shownRequest(key);
+ return shown?.change_read ? shown : {request,token};
+}
+function tagRequest(key,keeper,id,item){
+ const shown=shownRequest(key,item);
+ if(shown) return shown;
  if(!tagRequests.has(key)){
   const query=new URLSearchParams({'tag-fields':id,keeper});
   tagRequests.set(key,fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()})
@@ -9185,6 +9194,14 @@ async function saveAnswerRead(key,fields,answer){
   refreshAfterListSave(true);
  }
 }
+const rowHasFocus=key=>Boolean(rowIn(content,key)?.contains(document.activeElement));
+/** Read the answer at the press of an edit. The focus goes to the next row when the row leaves. */
+function readEditedAnswer(key,hadFocus=rowHasFocus(key)){
+ const answer=readAnswer(key);
+ const row=rowIn(content,key);
+ if(hadFocus && row.hidden && listOwnsFocus()) focusAfterQuestion(row);
+ return answer;
+}
 function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  // A removal with an Undo reads the answer when the Undo time ends. The Undo itself reads nothing.
  const edit={action,words:tag,query,reads:!undo && !(action==='remove-tag' && Number(content.dataset.tagUndoSeconds)>0)};
@@ -9195,13 +9212,13 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  queue.latest=edit;
  tagErrors.delete(key);
  startListSave();
- const row=rowIn(content,key),hadFocus=Boolean(row?.contains(document.activeElement));
+ const hadFocus=rowHasFocus(key);
  syncTagEditors(key);
- const answer=undo ? null : readAnswer(key);
- if(hadFocus && row.hidden && listOwnsFocus()) focusAfterQuestion(row);
+ const answer=undo ? null : readEditedAnswer(key,hadFocus);
  return saveListTag(key,edit,draft,undo,answer).finally(()=>{
   queue.edits.splice(queue.edits.indexOf(edit),1);
   if(!queue.edits.length) tagSaves.delete(key);
+  tagRequests.delete(key);
   syncTagEditors(key);
   saving--;
   refreshAfterListSave(true);
@@ -14792,6 +14809,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  return {...facts,answeredAt:shownVersion ? answeredAt : undefined,aroundStatusDraw:keepRowBelowHeader};
 }
 function applyListSnapshot(fresh){
+ tagRequests.clear();
  releaseSavedAnswerReads();
  replaceListRows(fresh);
  restoreAnswerFailures();
@@ -15635,20 +15653,22 @@ function showListTitle(key,title,titleSort){
   if(overlay?.dataset.key===key) reviewTitle.textContent='#'+overlay.dataset.number+' '+title;
  });
 }
-async function saveListTitle(key,signed,before,title){
+async function saveListTitle(key,signed,before,title,{undo=false}={}){
  if(titleSaves.has(key)) return null;
  const {item,view}=activeListCard() ?? {};
  const [keeper,id]=key.split('/');
  const body=new URLSearchParams({keeper,id,request:freshListRequest(signed.request),token:signed.token,
   action:'edit-title',words:JSON.stringify([before,title]),until:''});
+ if(!undo && signed.change_read!==undefined) body.set('change_read',signed.change_read);
  titleSaves.add(key);
  startListSave();
- let saved=false;
+ const answer=undo ? null : readEditedAnswer(key);
+ let saved=false,applied=true;
  try{
   const result=await postListEdit(body,'The title could not be saved.',{hasWords:Boolean(title.trim()),refused:reason=>
    item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined});
   if(result.applied===false){
-   saved=true;
+   saved=true;applied=false;
    if(item?.dataset.key===key && view!==tableView) await refreshRefusedListOverlay(item,view);
    return null;
   }
@@ -15659,6 +15679,7 @@ async function saveListTitle(key,signed,before,title){
   return result.title;
  }finally{
   titleSaves.delete(key);
+  answer?.end(saved && applied);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -15679,7 +15700,7 @@ async function submitTitleEditor(form){
  showListTitle(key,title,normalizeWords(title));
  try{
   const beforeSort=JSON.parse(item.dataset.sortValues)[4];
-  const saved=await saveListTitle(key,form.dataset,before,title);
+  const saved=await saveListTitle(key,shownRequest(key) ?? form.dataset,before,title);
   resetTitleEditor(form,document.activeElement===document.body || form.contains(document.activeElement));
   tableView.apply();
   if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
@@ -15690,7 +15711,7 @@ async function submitTitleEditor(form){
     showListTitle(key,before,beforeSort);
     tableView.apply();
     try{
-     const restored=await saveListTitle(key,form.dataset,title,before);
+     const restored=await saveListTitle(key,form.dataset,title,before,{undo:true});
      return restored===before;
     }catch{
      showListTitle(key,title,savedSort);
@@ -15840,14 +15861,15 @@ async function submitDescriptionEditor(form){
  text.textContent=words;
  descriptionSaves.add(key);
  startListSave();
- let saved=false;
+ const signed=editRequest(key,form.dataset),answer=readEditedAnswer(key);
+ let saved=false,applied=true;
  try{
   const [keeper,id]=key.split('/');
-  const body=new URLSearchParams({keeper,id,request:freshListRequest(form.dataset.request),token:form.dataset.token,
+  const body=new URLSearchParams({...signed,keeper,id,request:freshListRequest(signed.request),
    action:'edit-description',words:JSON.stringify([before,words]),until:''});
   const result=await postListEdit(body,'The description could not be saved.',{hasWords:Boolean(words.trim())});
   if(result.applied===false){
-   saved=true;
+   saved=true;applied=false;
    text.replaceChildren(...previous);
    const card=activeListCard();
    if(card?.item===item && card.view!==tableView) await refreshRefusedListOverlay(item,card.view);
@@ -15867,6 +15889,7 @@ async function submitDescriptionEditor(form){
   error.textContent=reason.message;error.hidden=false;
  }finally{
   descriptionSaves.delete(key);
+  answer.end(saved && applied);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -15906,8 +15929,8 @@ function sequenceError(section,message){
  const error=section.querySelector('[data-unlink-error]');
  error.textContent=message;error.hidden=!message;
 }
-function signedSequence(section){
- return {request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken};
+function signedSequence(section,key){
+ return editRequest(key,{request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken});
 }
 async function postListAction(body,options){
  const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,
@@ -15928,9 +15951,10 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  const view=activeListCard()?.item?.dataset.key===key ? activeListCard().view : tableView;
  const reading=view.openItem?.dataset.key===key ? view.startItemRequest(key) : null;
  const [keeper,id]=key.split('/');
- const body=new URLSearchParams({keeper,id,request,token:signed.token,action,words,until:''});
+ const body=new URLSearchParams({...signed,keeper,id,request,action,words,until:''});
  linkedItemSaves.add(key);
  startListSave();
+ const answer=readEditedAnswer(key);
  let saved=false,applied=true;
  try{
   const result=await (submit ? submit(body) : postListEdit(body,'The link could not be saved.'));
@@ -15958,6 +15982,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  }catch(error){if(!(error instanceof SendUndone)) showError?.(error.message,error.sequenceRestoreFailed);}
  finally{
   linkedItemSaves.delete(key);
+  answer.end(saved && applied);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -15987,15 +16012,15 @@ function deleteListPicture(button){
  const row=button.closest('[data-list-picture]'),picture=row.dataset.listPicture;
  if(!key || pendingPictureDeletes.has(picture)) return;
  const [keeper,id]=key.split('/');
- const {request,token}=row.parentElement.dataset;
- const body=new URLSearchParams({keeper,id,request:freshListRequest(request),token,
+ const signed=editRequest(key,row.parentElement.dataset);
+ const body=new URLSearchParams({...signed,keeper,id,request:freshListRequest(signed.request),
   action:'delete-picture',words:picture,until:''});
  void finishPictureDelete(picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
   itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),hasWords:false,headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);
    return `Picture deleted. ${remaining} second${remaining===1 ? '' : 's'} left.`;
-  }},null),button);
+  }},null),button,readEditedAnswer(key));
 }
 function restorePictureDeletes(){
  if(!content.dataset.pictureDeletes) return;
@@ -16014,7 +16039,7 @@ function restorePictureDeletes(){
   });
  }
 }
-async function finishPictureDelete(picture,send,button){
+async function finishPictureDelete(picture,send,button,answer){
  const pending={restoring:false,reason:''};
  pendingPictureDeletes.set(picture,pending);
  setPictureRows(picture,true);
@@ -16023,8 +16048,10 @@ async function finishPictureDelete(picture,send,button){
  const failure='The picture could not be deleted. Try again.';
  const onUndo=()=>{
   pending.restoring=true;
+  answer?.undo();
   setPictureRows(picture,false);
   return message=>{
+   answer?.repeat();
    pending.restoring=false;
    pending.reason=message;
    setPictureRows(picture,true,message);
@@ -16045,6 +16072,7 @@ async function finishPictureDelete(picture,send,button){
   if(undone) button?.focus({preventScroll:true});
  }finally{
   pendingPictureDeletes.delete(picture);
+  answer?.end(saved);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -16127,7 +16155,7 @@ async function followSequenceHold(group,hold,number,until){
 async function unlinkListItem(button){
  const key=recordFromDetail(button)?.dataset.key,section=button.closest('[data-sequence]');
  if(!key || sequenceIsSaving(section,key)) return;
- const number=button.dataset.unlinkItem,group=sequenceKey(section),signed=signedSequence(section);
+ const number=button.dataset.unlinkItem,group=sequenceKey(section),signed=signedSequence(section,key);
  const words=JSON.stringify([Number(number),JSON.parse(section.dataset.sequenceLinks)]);
  const request=freshListRequest(signed.request),id=heldFetch.newId();
  sequenceError(section,'');
@@ -16235,7 +16263,7 @@ async function linkListItem(add,picked=null){
  const key=recordFromDetail(add)?.dataset.key;
  const button=section.querySelector('[data-sequence-add][aria-expanded="true"]');
  if(!key || !button || sequenceIsSaving(section,key)) return;
- const signed=signedSequence(section),order=button.dataset.sequenceAdd;
+ const signed=signedSequence(section,key),order=button.dataset.sequenceAdd;
  const column=[...add.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
   .map(card=>Number(card.dataset.sequenceNumber));
  sequenceError(section,'');hideLinkMatches(add);
@@ -16276,7 +16304,7 @@ async function saveStartDelay(line,hours){
  };
  if(!key || hours===shown){reset();return;}
  if(sequenceIsSaving(section,key)){reset();return;}
- const signed=signedSequence(section);
+ const signed=signedSequence(section,key);
  const unit=custom.querySelector('[data-start-delay-unit]');
  const label=choice.value==='custom' ? custom.querySelector('input').value+' '+unit.selectedOptions[0].textContent+' later'
   : choice.selectedOptions[0].textContent;
