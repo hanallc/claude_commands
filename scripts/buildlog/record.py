@@ -4,7 +4,7 @@
 port_lint.py writes its own call records through write_call() here.
 
   record.py step STATUS START END TTY LOG PEAK ARGV...
-      From invoke.sh's run(), detached, after every step. START and END are
+      From invoke.sh's run(), after every step, in its own session. The step waits for it. START and END are
       epoch seconds; TTY is 1 when a terminal watched the step (no log is
       captured then); LOG is the step's output handed off by run(), PEAK the
       file the cgroup scope wrote memory.peak and memory.pressure to. Either may be empty. Both

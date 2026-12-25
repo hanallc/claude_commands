@@ -15,8 +15,8 @@
 [[ -n "${LINT_INVOKE_SOURCED:-}" ]] && return 0
 
 BUILD_FOLDERS_SCRIPT="$(cd -- "${BASH_SOURCE[0]%/*}/../lib" && pwd)/build_folders.py"
-# The Mac runs have no TMPDIR, so their run folder is in the Cargo target folder.
-LINT_TEMP_PARENT="${TMPDIR:-${CARGO_TARGET_DIR:-$PWD/target}}"
+# The Mac runs have no TMPDIR, so their run folder is in the target folder of the checkout.
+LINT_TEMP_PARENT="${TMPDIR:-${CARGO_TARGET_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/target}}"
 [[ "$LINT_TEMP_PARENT" == /* ]] || LINT_TEMP_PARENT="$PWD/$LINT_TEMP_PARENT"
 if [[ ! -d "$LINT_TEMP_PARENT" && ( -n "${TMPDIR:-}" || "${1:-}" == --prepare-temp ) ]]; then
     # Later session commands use this inherited TMPDIR after this command exits.
@@ -32,8 +32,8 @@ LINT_RUN_DIR=""
 # Claim the folder before the first step. The claim removes the folder of a stopped run.
 lint_run_folder() {
     [[ -z "$LINT_RUN_DIR" ]] || return 0
-    # The command substitution below has its own BASHPID.
-    local owner=$BASHPID
+    # The command substitution below has its own BASHPID. Bash 3.2 needs the PPID of a child shell.
+    local owner="${BASHPID:-$(exec sh -c 'printf "%s\n" "$PPID"')}"
     LINT_RUN_DIR="$("${BUILD_FOLDERS_SCRIPT%/*}/py" "$BUILD_FOLDERS_SCRIPT" tool --tool lint-run \
         --parent "$LINT_TEMP_PARENT" --owner-pid "$owner")" || {
         LINT_RUN_DIR=""
@@ -607,7 +607,7 @@ buildlog_admit_step_attempt() {
 }
 
 buildlog_execute_step_attempt() {
-    local sampler_pid="" sampler_input="" parent_pid=$BASHPID
+    local sampler_pid="" sampler_input="" parent_pid="${BASHPID:-$(exec sh -c 'printf "%s\n" "$PPID"')}"
     local -a BUILDLOG_SAMPLER=()
     local BUILDLOG_SAMPLER_PID
     local holder=() LINT_NEXTEST_WIDTH_FILE=""

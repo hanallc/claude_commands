@@ -3591,7 +3591,7 @@ remove_tree_watch() {
 start_tree_watch() {
     [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || return 0
     [[ -z "$TREE_WATCH_PID" ]] || return 0
-    TREE_WATCH_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify-tree --owner-pid "$$")"
+    TREE_WATCH_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify-tree --owner-pid "$$" --parent "$LINT_TEMP_PARENT")"
     set_verdict_keys --watch-start "$TREE_WATCH_DIR/start"
     [[ -s "$TREE_WATCH_DIR/start" ]] || { remove_tree_watch; return 0; }
     local scope=() metadata_input=/dev/null
@@ -6120,7 +6120,7 @@ finish_run() {
 if [[ -d "${XDG_STATE_HOME:-$HOME/.local/state}/verify/waits" ]]; then
     verify_helper "$VERIFY_START_DIR/verify_wait_state.py" sweep || true
 fi
-HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
+HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$" --parent "$LINT_TEMP_PARENT")"
 # invoke.sh keeps its logs in this folder and claims no second one.
 LINT_RUN_DIR="$HOLD_WAIT_DIR"
 # A compiling step in a numbered copy names the copy's Cargo target folder here.
@@ -7218,7 +7218,7 @@ verify_exit() {
     exit "$EXIT_STATUS"
 }
 # The hold folder is removed during cleanup. Keep diagnostics in the run's temp folder.
-exit_diagnostics="$(mktemp "${TMPDIR:-/tmp}/verify-exit.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
+exit_diagnostics="$(mktemp "$LINT_TEMP_PARENT/verify-exit.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
 trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
 stop_verify_step() {
     local latest_job=${!:-} step_pid=$RUN_STEP_PID

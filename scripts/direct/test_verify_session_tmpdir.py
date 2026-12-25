@@ -192,29 +192,40 @@ wait() {
         self.fixture.assert_nothing_outlives()
 
     def test_a_killed_verify_leaves_its_files_in_the_folder_of_the_run(self) -> None:
+        temporary = self.fixture.root / "tmp"
+        # The claims keep a lock and an owner record beside the folder. The next claim removes all three.
+        # The helper lock and the exit diagnostics are state files: Verify needs them before and after it has the folder.
+        state = ("verify-helper.", "verify-exit.")
+        claims = {entry for name in ("verify", "verify-tree") for folder in (temporary / name,)
+                  for entry in (folder, folder.with_suffix(".lock"), build_folders.lease_path(folder))}
+        before = set(temporary.iterdir())
+        self.check_killed_verify(temporary)
+        made = set(temporary.iterdir()) - before - claims
+        self.assertEqual([path for path in made if not path.name.startswith(state)], [])
+
+    def test_a_killed_verify_without_tmpdir_leaves_its_files_in_the_cargo_target_folder(self) -> None:
+        self.fixture.environment["TMPDIR"] = ""
+        self.check_killed_verify(self.fixture.root / "target")
+
+    def check_killed_verify(self, temporary: Path) -> None:
         run, observed = self.prepare_session_test()
         self.instrument_cargo("""
     import signal
     observation = observed.with_suffix(".tmp")
-    observation.write_text(str(os.getpgrp()))
+    observation.write_text(str(temporary))
     os.replace(observation, observed)
     while True:
         signal.pause()
 """)
-        temporary = self.fixture.root / "tmp"
-        before = set(temporary.iterdir())
         process = self.fixture.start_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally")
         self.addCleanup(self.fixture.stop_verify, process)
         self.fixture.wait_for_path(observed, (process,))
         process.kill()
         # The step has its own group, so the test ends it after Verify.
-        os.killpg(int(observed.read_text()), signal.SIGKILL)
+        self.fixture.stop_verify(process)
         folder = temporary / "verify"
         self.assertTrue([path for path in folder.iterdir() if path.name.startswith("token-waits.")])
         self.assertTrue([path for path in folder.iterdir() if path.name.startswith("lint_invoke.")])
-        # The claim keeps its lock and its owner record beside the folder.
-        claim = {folder, folder.with_suffix(".lock"), build_folders.lease_path(folder)}
-        self.assertEqual(sorted(set(temporary.iterdir()) - before - claim), [])
 
     def test_removed_build_folder_is_made_again_from_the_record(self) -> None:
         run, observed = self.prepare_session_test()
