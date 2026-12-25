@@ -92,7 +92,7 @@ def counts(item: Item, texts: list[str]) -> list[int]:
 
 def finish(client: ReviewLinksServerFixture, hold: str) -> dict[str, object]:
     path = f"{send_hold.HOLD_PATH}/{hold}"
-    deadline = time.monotonic() + manifest.read_proof().wait_seconds
+    deadline = time.monotonic() + manifest.wait_seconds()
     status, _, reply = client.held_http("GET", path)
     while status == 202 and time.monotonic() < deadline:
         status, _, reply = client.held_http("GET", path)
