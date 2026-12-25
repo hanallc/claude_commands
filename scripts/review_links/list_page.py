@@ -10141,17 +10141,24 @@ const logFolds = createCountedFolds(button => recordFromDetail(button)?.dataset.
 const drafts=new Map(),agentDrafts=new Map(),retainedRows=new Set(),linkedReviewDrafts=new Map();
 const studioDraftKey='studio-words:'+location.pathname;
 const hasText=draft=>Boolean(draft?.words?.trim() || draft?.schedule?.words?.trim());
-function* draftKeys(){
+// The browser stored this answer, so the question of the agent has no more work for nate.
+const answersQuestion=draft=>Boolean(draft?.sending && draft.stored && draft.answer!=='question');
+// An answer that waits for its save counts as given.
+function waitsForAnswer(item){
+ const forms=[...recordDetails(item).querySelectorAll('[data-agent-reply]')];
+ return !forms.length || forms.some(form=>!answersQuestion(agentDrafts.get(item.dataset.key+'/'+form.dataset.agentReply)));
+}
+function* draftKeys({unsentOnly=false}={}){
  // A saved Not fixed request holds its words until the delivery ends.
  for(const [key,draft] of drafts) if(hasText(draft) && !repairRequests.holds(key,draft)) yield key;
- for(const [key,draft] of agentDrafts) if(hasText(draft)) yield key.slice(0,key.lastIndexOf('/'));
+ for(const [key,draft] of agentDrafts) if(hasText(draft) && !(unsentOnly && answersQuestion(draft))) yield key.slice(0,key.lastIndexOf('/'));
  for(const map of [reviewDrafts,linkedReviewDrafts]){
   for(const [key,{edit}] of map) if(edit?.draft.feedback?.trim() || edit?.draft.later) yield edit.itemKey ?? key;
  }
 }
 const rowHasWords=row=>Boolean(row && itemHasWords(row.dataset.key));
-function itemHasWords(itemKey){
- for(const key of draftKeys()) if(key===itemKey) return true;
+function itemHasWords(itemKey,options){
+ for(const key of draftKeys(options)) if(key===itemKey) return true;
  return false;
 }
 function releaseDraftRows(){
@@ -11683,9 +11690,11 @@ const tableView=createRecordTable({content:()=>content,
   }
   owner.focusValuePicker();
  },
+ // A pressed action sends the words with it, so its row can leave.
  // In Answered, words keep a row only while its answer is unread. Its draft stays saved.
  keepVisible:row=>row.dataset.undoPending!=='true' && row.dataset.sendHeld===undefined &&
-  (closedRowsSelection?.active.show!=='answered' || listRowChip(row.dataset)==='answered') && rowHasWords(row),
+  (closedRowsSelection?.active.show!=='answered' || listRowChip(row.dataset)==='answered') &&
+  itemHasWords(row.dataset.key,{unsentOnly:true}),
  closeHiddenItem:changingFilters=>!rowHasWords(tableView.openItem) && (changingFilters || !saving),
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
@@ -12177,7 +12186,7 @@ function bindAgentReply(form,item,view){
  form.restoreReply=()=>{
   const draft=agentDrafts.get(key);
   field.value=draft?.words ?? '';
-  showActionFailure(notice,draft?.error);
+  showActionFailure(notice,draft ? draft.error : tableView.actionNotice(item,form.dataset.agentReply));
   form.hidden=Boolean(draft?.sending && draft.stored);
   sync();
  };
@@ -12220,25 +12229,51 @@ function bindAgentReply(form,item,view){
   const requestState=view.startItemRequest(item.dataset.key);
   startListSave();
   const answerRead=readAnswer(item.dataset.key);
-  let saved=false;
+  let saved=false,refresh=false,restoreLink;
+  const questionKey=form.dataset.agentReply;
+  const row=rowIn(content,item.dataset.key) ?? item;
+  const submission=tableView.startAction(row,{questionKey});
+  // The item stays in Questions to me while it has a question with no answer.
+  const syncQuestion=()=>{
+   const waits=waitsForAnswer(item);
+   for(const copy of new Set([row,item])){
+    copy.dataset.workQuestion=String(waits);
+    if(!waits) releaseFromShow(copy);
+   }
+   if(!waits) restoreLink??=tableView.releaseLink(item.dataset.key);
+   tableView.applyAction();
+  };
+  const showFailure=message=>{
+   const label='Item '+item.dataset.number;
+   tableView.showActionResult(row,submission,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
+  };
+  const showStored=stored=>{
+   pending.stored=stored;
+   showDraft();
+   if(!answersQuestion(pending)) return;
+   syncQuestion();
+   if(row.hidden) focusAfterAsk(item.dataset.key);
+  };
   try{
    const {response,result}=await postListAction(data,{hasWords:Boolean(field.value.trim()),
     buttonName:button.getAttribute('aria-label') || button.textContent.trim(),
-    onRequestId:id=>{pending.requestId=id;},onStored:stored=>{pending.stored=stored;showDraft();}});
-   if(result.applied===false && !result.words_saved){pending.sending=false;showDraft();return;}
-   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+    onRequestId:id=>{pending.requestId=id;},onStored:showStored});
+   refresh=response.ok;
+   if(!response.ok || (result.applied===false && !result.words_saved)) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
    if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
    queueMicrotask(releaseDraftRows);
    const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');
-   if(!visible) return;
-   if(button.value==='question') showDraft();
-   else visible.closest('section').remove();
-   if(!view.currentItemRequest(requestState)) return;
+   // The words are saved, so the box shows the reason of a refusal and does not offer the words again.
+   if(result.applied===false) showFailure(result.reason);
+   if(result.applied===false || button.value==='question') showDraft();
+   else visible?.closest('section').remove();
+   if(!visible || !view.currentItemRequest(requestState)) return;
    const composer=recordDetails(item).querySelector('[data-feedback-form]');
    composer?.retainDraft?.();
    composer?.applySavedState?.(result,{hasDetail:Boolean(result.detail_html)});
    if(result.detail_html) installSavedListDetail(requestState,result.detail_revision,result.detail_html,{retainLinks:true},view);
+   if(view===tableView && item.hidden && !rowHasWords(item)) view.closeCard(item.dataset.key);
    view.applyAction();
   }catch(error){
    if(saved){
@@ -12250,16 +12285,17 @@ function bindAgentReply(form,item,view){
    pending.error=error.message;
    showDraft();
    const current=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]') ?? form;
-   current.hidden=false;
-   const failure=current.querySelector('[role=alert]');
-   failure.textContent=error.message;
-   failure.hidden=false;
+   syncQuestion();
+   restoreLink?.();
+   // The row comes back first, so the reason shows on it.
+   answerRead.end(false);
+   showFailure(error.message);
    if(document.activeElement===document.body) current.elements.words.focus({preventScroll:true});
   }finally{
    delete pending.requestId;
    answerRead.end(saved);
    saving--;
-   refreshAfterListSave(saved);
+   refreshAfterListSave(refresh);
   }
  });
 }
@@ -12334,7 +12370,8 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.unpark_reply_chip==='string') item.dataset.unparkReplyChip=result.unpark_reply_chip;
    if(typeof result.unpark_reply_pill==='string') item.dataset.unparkReplyPill=result.unpark_reply_pill;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
-   if(['true','false'].includes(result.work_question)) item.dataset.workQuestion=result.work_question;
+   if(['true','false'].includes(result.work_question))
+    item.dataset.workQuestion=String(result.work_question==='true' && waitsForAnswer(item));
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
    if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
 ''', WorkPreview(r'''   if(typeof result.step==='string') item.dataset.step=result.step;

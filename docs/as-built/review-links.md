@@ -1445,7 +1445,10 @@ Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 The producer and assignee notices show the List number or the title.
 The reply command keeps the native key so the answer reaches the correct record.
-The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
+One New item message asks for a short summary title, with the exact `the_list.py update --title` command.
+If nate chose a showrunner or a unit as the assignee, that assignee gets this request. If not, the producer gets it.
+When an agent filed its own words, the producer gets it.
+The command has `--source` when the List producer gets the request.
 This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
 A Scheduled item gets no request: its instruction is its title.
@@ -1604,6 +1607,7 @@ The server retries a delivery claim that fails before sending.
 A rebuild that started before the save must retry.
 The live console writes one journal line for each worker rebuild (List 1104).
 The line gives the rebuild count, the seconds, the CPU seconds of the rebuild thread and the cause.
+The line of the first rebuild also gives the seconds of each large step, in order (`start_steps.py`).
 The cause gives `asked` or the count of moved sources and the first moved path.
 An idle build adds `no reader` and the configured period to the same line.
 
@@ -1690,6 +1694,19 @@ For local production documents, the move uses the same store lookup as the Quest
 This lookup finds current stores and former stores in Git history and production backups.
 The lookup skips document and backup history when the production document's folder is absent.
 When Git reports no repository, the lookup skips history for that Git query.
+Each process keeps in memory the folders that it found in the Git history of a document (`record_store.py`).
+It also saves them in `<showrunner state>/counts/folder-history/`, so that a new process does not read the full history again (List 1128).
+- One file holds the folders, the ref tips and the stamps of the other Git inputs, for example the configuration, for one document, set of refs and Git environment.
+- The Git environment is the real path of the `git` program, `HOME`, `XDG_CONFIG_HOME` and all `GIT_` variables except `GIT_EDITOR`, `GIT_PAGER` and `GIT_SEQUENCE_EDITOR`. Thus sessions with another `PATH` or `GIT_EDITOR` use the same file.
+- A new process uses the file only when these stamps are the same and no added or dropped commit changes the document. Otherwise it reads the Git history.
+- A merge commit does not count as a change, because the log shows no diff for it.
+- A new or removed worktree is a change of the refs. A change below `refs/replace` always makes it read the Git history.
+- A missing, damaged or old file, or saved tips that Git does not know, also makes it read the Git history. A failed save gives no error.
+- It saves the file only after a read of the Git history. A saved file with old ref tips stays as it is.
+- Limit: when a new ref shows a commit that changed the document before a rename, the check looks only for the new name and does not find that commit.
+- The setting `record_store.history_cache_entries` limits the histories in memory and also the files. A save removes the oldest files.
+- A history without ref tips, for example of a checkout's HEAD only, is not saved. A read of a production backup is saved only when the caller tracks its sources.
+
 A discovery read error stops the move and reports the input path.
 For a restored store outside these locations, run this command with its root.
 
@@ -1697,7 +1714,7 @@ For a restored store outside these locations, run this command with its root.
 scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --root <folder>
 ```
 
-Add `--dry-run` to preview the move without writing files or creating folders.
+Add `--dry-run` to preview the move without writing files or creating folders. Only the saved folder histories can change.
 The move skips source notes that vanish during discovery or a read.
 The move requests remote staff records only to resolve an unknown legacy Question owner.
 The server moves legacy proofs under the record writers' locks.
@@ -3270,6 +3287,14 @@ Undo brings the row back at once, and the form keeps the words. A failed save al
 The reason above the rows stays after an action on a different item. The next action in the item form or a question card of the item ends it, also from the item dialog.
 For a question from a question card, the reason is “The server did not confirm the save.” if the page cannot confirm the save.
 An answer and a change verdict show the same reason in their card. If a later check finds the save, this reason ends and the List refreshes.
+An answer to a question from an agent takes effect at the press, after the browser stores it. It has no Undo.
+The item leaves Questions to me, the count changes and the focus goes to the next item. This also applies when a different item is open.
+The item stays while it has a different question with no answer. A refresh during the save does not bring the item back.
+If the save fails, the item returns to its place with the words, and the reason shows in the question box.
+If the item is not open, the reason also shows above the rows.
+If the server saves the words of the answer but refuses the answer, the reason shows and the box does not offer the words again.
+A question that is still open then returns with the next refresh.
+**Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.

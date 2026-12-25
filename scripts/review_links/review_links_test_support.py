@@ -3672,7 +3672,8 @@ class ReviewPageFixture(unittest.TestCase):
     def check_response_delivery_failure(self, *, lost: bool) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
         receipt = serve.SavedReviewAttempt(
@@ -3792,7 +3793,8 @@ class ReviewPageFixture(unittest.TestCase):
     def long_review_with_response(self) -> str:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         # Exercise the Review response before a List migration.
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
@@ -4687,7 +4689,8 @@ STEPS
 
     def file_response(self, owner: staff.StaffId) -> str:
         request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner)
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         return f'question/{owner}/{saved.path.name}'

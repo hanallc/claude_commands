@@ -5016,7 +5016,6 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertIn(f"Refused options: {field}", error)
                     self.assertEqual(list_records.load(MORTY.id, item.id), item)
         owner_fields = (
-            (("--title", "New title"), "--title"),
             (("--description", "New description"), "--description"),
             (("--state", "Working", "--owner", OWNER.id), "--owner, --state"),
             (("--related-to",), "--related-to"),
@@ -5029,6 +5028,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(self.command("update", "--id", item.id, "--eta", "Paused", *options),
                                      (1, "", "the_list: An owner can use only --latest-status, --next-step and --eta. "
                                              + f"The List refuses {refused}.\n"))
+                    self.assertEqual(list_records.load(MORTY.id, item.id), item)
+            not_filed = (f"The List has no record that nate filed {item.id} with New item. "
+                         + "Only its producer can change the title.")
+            for options, reason in (((), not_filed),
+                                    (("--state", "Working"), "An owner can use only --latest-status, --next-step and --eta. "
+                                                             + f"The List refuses --state, --title. {not_filed}")):
+                with self.subTest(title=options):
+                    self.assertEqual(self.command("update", "--id", item.id, "--eta", "Paused", "--title", "New title", *options),
+                                     (1, "", f"the_list: {reason}\n"))
                     self.assertEqual(list_records.load(MORTY.id, item.id), item)
         working = self.add(changes={"producer": OTHER.id, "state": list_records.ItemState.WORKING,
                                     "eta": date(2026, 11, 20)})
@@ -5049,6 +5057,60 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     self.assertEqual(self.command("update", "--id", saved.id, option, value),
                                      (1, "", f"the_list: {reason}\n"))
                     self.assertEqual(list_records.load(MORTY.id, saved.id), saved)
+        self.assertEqual(self.notices, [])
+
+    def test_owner_sets_the_title_of_an_item_that_nate_filed_one_time(self) -> None:
+        def file(source: str = "nate via New item", kind: ItemType = ItemType.BUG) -> list_records.ListItem:
+            return the_list.add(MORTY.id, "The page shows two buttons and", owner=RUNNER.id, source=source,
+                                changes={"producer": OTHER.id, "item_type": kind})
+
+        def refuse(item: list_records.ListItem, reason: str, *options: str, caller: staff.StaffRow = RUNNER) -> None:
+            before = list_records.load(MORTY.id, item.id)
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                self.assertEqual(self.command("update", "--id", item.id, *options), (1, "", f"the_list: {reason}\n"))
+            self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+        title = "Fix: Show one button on the page"
+        for source, kind in (("nate via New item", ItemType.BUG), ("nate via /new_item", ItemType.TASK)):
+            with self.subTest(source=source, kind=kind):
+                item = file(source, kind)
+                with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+                    self.assertEqual(self.command("update", "--id", item.id, "--title", title), (0, "", ""))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual((saved.title, saved.log[-1].source, saved.log[-1].what),
+                                 (title, RUNNER.name, list_records.OwnerUpdateChange("Updated", {"title": title})))
+                refuse(item, f"The title of {item.id} is changed already. Only its producer can change it now.",
+                       "--title", "Fix: Show a button", "--latest-status", "The repair is ready.")
+
+        for caller, other_title in ((OTHER, "Fix: Show the first button"), (None, "One button")):
+            with self.subTest(changed_by=caller.name if caller else "nate"):
+                item = file()
+                if caller is None:
+                    _ = the_list.save_title(MORTY.id, item.id, uuid4().hex, item.title, other_title)
+                    # The first title comes back, but the log keeps the change.
+                    _ = the_list.save_title(MORTY.id, item.id, uuid4().hex, other_title, item.title)
+                else:
+                    with patch.dict(os.environ, {"CODEX_THREAD_ID": caller.current_session}):
+                        self.assertEqual(self.command("update", "--id", item.id, "--title", other_title), (0, "", ""))
+                refuse(item, f"The title of {item.id} is changed already. Only its producer can change it now.",
+                       "--title", title)
+
+        item = file()
+        refuse(item, f"{item.id} belongs to another owner. An owner can change only its own items.",
+               "--title", title, caller=OWNER)
+        refuse(item, "An owner can use only --title, --latest-status, --next-step and --eta. The List refuses --state.",
+               "--title", title, "--state", "Working")
+        with patch.object(the_list, "_check_owner_update_fields", side_effect=(None, list_records.ListError("changed"))) as check:
+            refuse(item, "changed", "--title", title)  # The check runs again under the item lock.
+        self.assertEqual(check.call_count, 2)
+        limit = LIST_TEXT_LIMITS["max_chars.title"]
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": RUNNER.current_session}):
+            result, output, error = self.command("update", "--id", item.id, "--title", "Fix: " + "x" * limit)
+            self.assertEqual((result, output), (1, ""))
+            self.assertIn(f"The limit is {limit}.", error)
+            self.assertEqual(list_records.load(MORTY.id, item.id), item)
+            self.assertEqual(self.command("update", "--id", item.id, "--title", title), (0, "", ""))
+        self.assertEqual(list_records.load(MORTY.id, item.id).title, title)
         self.assertEqual(self.notices, [])
 
     def test_producer_update_rejects_an_invalid_owner(self) -> None:

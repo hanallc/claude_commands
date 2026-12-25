@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 from typing import ClassVar, cast, final, override
 
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
@@ -72,6 +73,7 @@ class StandingCheckpointTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(fast_fixture_storage())
         cls.fixture_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="standing-checkpoint-"))) / "case"
         cls.fixture_snapshot = cls.fixture_root.with_name("snapshot")
         builder = cls(methodName="runTest")
@@ -111,7 +113,7 @@ class StandingCheckpointTests(unittest.TestCase):
             **os.environ, **private, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root / "home"),
             "STYLE_LEDGER_STATE_DIR": str(self.root / "state"),
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.catalog.parent),
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"),
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             fake_fmt.STATE: str(self.root / "fmt"),
         }
@@ -123,6 +125,8 @@ class StandingCheckpointTests(unittest.TestCase):
         self.rule = "global:rust/names.md"
 
     def build_fixture(self) -> None:
+        # The fixture needs no disk sync: a busy disk can hold each one for seconds.
+        self.write(self.root / "gitconfig", "[core]\n\tfsync = none\n")
         self.catalog.mkdir(parents=True)
         # Tier E catalog rules have no cells.
         with private_class_catalog(self.root):

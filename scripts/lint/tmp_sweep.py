@@ -92,6 +92,8 @@ Use three clean tmp sweep lists for `sweep.py prove scratch`.
 A whole session scratch folder must have a full session id and stay idle for `tmp_sweep.task_idle_seconds`.
 A running session or any staff row with that current session keeps the folder.
 A worker, process, KEEP file, unsaved Git work or separate bare repository also keeps it.
+A path into the folder in an issue, a note or a List record keeps it too (scratch_references.py, List 6245).
+If the sweep cannot read these files, it keeps every session folder.
 The sweep checks again under the removal locks and records each removal as `ended session scratch`.
 Idle entries in a live scratchpad keep their session id and tier B or clone label. The sweep only lists them.
 The sweep keeps entries when it cannot read the session record or the entry.
@@ -149,6 +151,7 @@ from scripts.lint import ended_work
 from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
+    from scripts.lint import scratch_references
     from scripts.production import staff
 
 delete_tree = delete_sweep_tree
@@ -490,8 +493,11 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
 
 
 def judged_memory(entry: os.DirEntry[str]) -> bool:
-    """An entry of a memory root that this user owns, that is no link and that no system library owns."""
-    if entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
+    """An entry of a memory root that this user owns and that is no link.
+
+    The names of system libraries and the parent of the test run folders do not count.
+    """
+    if entry.name == build_folders.TEST_RUNS_NAME or entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
         return False
     try:
         return not entry.is_symlink() and entry.stat(follow_symlinks=False).st_uid == os.getuid()
@@ -1995,7 +2001,7 @@ def scratch_staff_guard(session: str, record: staff.StaffSnapshot) -> str:
 
 
 def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | PaneRunsUnreadable,
-                  workers: WorkerUse) -> KeptEntry | EndedScratch:
+                  workers: WorkerUse, references: Callable[[], scratch_references.References]) -> KeptEntry | EndedScratch:
     """Check an idle session folder after the shared ownership and process checks."""
     if isinstance(panes, PaneRunsUnreadable) or workers.unreadable_records:
         return KeptEntry(str(path), UNREADABLE)
@@ -2019,8 +2025,20 @@ def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | Pane
     bare = session_sweep.ended_folder_contents(path, ExitStack(), bare_only=True)
     if isinstance(bare, str):
         return KeptEntry(str(path), bare)
+    if reason := references().keep_reason(path.name):
+        return KeptEntry(str(path), reason)
     return EndedScratch(str(path), str(path.parent), newest, size, ENDED_SCRATCH_REASON,
                         identity=identity, session=path.name)
+
+
+def read_references() -> scratch_references.References:
+    """Read which session folders the notes and the List name."""
+    from scripts.lint import scratch_references
+
+    found = scratch_references.read()
+    if found.fault:
+        report_fault(f"{found.fault}; keeping the folders of ended sessions")
+    return found
 
 
 class SweepScope(Enum):
@@ -2098,6 +2116,8 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     uses = entry_uses(paths.paths, judged + pairs)
     # A temporary folder holds the Claude scratch tree whose project folders are roots.
     scratch_trees = frozenset(map(os.path.dirname, roots.projects))
+    # Only the first candidate starts the read. The check before each removal reads the changed files again.
+    references = cache(read_references)
     for root in judged:
         if isinstance(scope, EndedScratch) and root != scope.root:
             continue
@@ -2169,7 +2189,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
             if (root in roots.projects + roots.sessions and SESSION_ID.fullmatch(entry.name)
                     and entry.is_dir(follow_symlinks=False)
                     and newest <= now - lint_settings.whole("tmp_sweep.task_idle_seconds")):
-                yield ended_scratch(path, newest, size, pane_use, workers)
+                yield ended_scratch(path, newest, size, pane_use, workers, references)
                 continue
             if landed_remote_check:
                 with scratch.judgment_lock(path) as idle:
