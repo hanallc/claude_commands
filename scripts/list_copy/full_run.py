@@ -63,8 +63,8 @@ WATCHED = (2592,)
 ITEM_TITLE = "Check the full run of the move to the new work queue"
 RECORDING = "recording.mp4"
 PICTURES = ("full-studio", "full-item", "full-queue", "full-working", "full-delivered", "full-follow-up")
-FILES = ("report.json", "full.json", "report.html", "report.md", "plan.json", OUTBOX.name, "server.log", "failure.png",
-         RECORDING, "recovery/report.md", "recovery/plan.json", *(f"{name}.png" for name in PICTURES))
+FILES = ("report.json", "full.json", "changes.json", "report.html", "report.md", "plan.json", OUTBOX.name, "server.log",
+         "failure.png", RECORDING, "recovery/report.md", "recovery/plan.json", *(f"{name}.png" for name in PICTURES))
 # Each row gives a cutover step, its name and the parts of the cutover report that measure it.
 STOP_STEPS = (
     (2, "End the actions that run now", ("Drain",)),
@@ -243,10 +243,16 @@ def add_end_failure(folder: Path) -> None:
             write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def full(copy: SealedCopy, folder: Path, *, approved: str | None, cutover_only: bool, stays: Sequence[int]) -> int:
-    """Run all parts, or only parts (b) to (e). Write the page, also after a failure."""
+def full(copy: SealedCopy, folder: Path, *, approved: str | None, changes: str | None, cutover_only: bool,
+         stays: Sequence[int]) -> int:
+    """Run all parts, or only parts (b) to (e). Write the page, also after a failure.
+
+    The run does not use the text of the check of the changes. It saves the text for the page.
+    """
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
     folder.mkdir(parents=True, exist_ok=True)
+    if changes is not None:
+        write_text_atomic(folder / "changes.json", changes)
     try:
         listed = cutover_only or list_operations(copy, folder, approved)
         # The second copy must not get these files. They are not part of the List operations.

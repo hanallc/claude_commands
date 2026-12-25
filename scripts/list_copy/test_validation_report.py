@@ -9,12 +9,14 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from typing import cast, override
 
+from scripts.lib.user_zone import shown_time
 from scripts.list_copy.validation_report import (
-    EMPTY_FULL_RUN, PARTS, FullRun, LostBlocked, OwnerMove, PartResult, Picture, StayingFault, StopStep, WatchedItem,
-    write_page,
+    EMPTY_FULL_RUN, PARTS, ChangeCheck, ChangeClass, FullRun, LostBlocked, OwnerMove, PartResult, Picture, StayingFault,
+    StopStep, WatchedItem, write_page,
 )
 from scripts.list_copy.validation_result import NotBuilt, OperationResult, compare, write_report
 from scripts.list_copy.validation_words import NAMED, operation_sentence, readable_name
@@ -25,6 +27,15 @@ NO_COMPARE = "The compare of the List operations with the approved report"
 BUILT = [operation.name for operation in NAMED.values() if not isinstance(operation.action, NotBuilt)]
 REFUSED = "after.cycle"
 OTHERS = [name for name in BUILT if name != REFUSED]
+
+
+def change_check(different: int = 0, permitted: int = 0, after_move: int = 0, before: int = 7024) -> ChangeCheck:
+    """Give a check with one class for the differences and one for the permitted differences."""
+    classes: list[ChangeClass] = [
+        {"class": name, "count": count, "permitted": name == "closed to open", "examples": ["sdlc/C291 on L1009"]}
+        for name, count in (("open to closed", different), ("closed to open", permitted)) if count]
+    return {"time": "2026-12-24T01:40:00+00:00", "total": 7024, "total_before": before, "different": different,
+            "permitted": permitted, "after_move": after_move, "classes": classes}
 
 
 def full_run() -> FullRun:
@@ -57,6 +68,7 @@ class ReportPageTests(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name in ("recording.mp4", "outbox.jsonl", "studio.png"):
             (self.folder / name).touch()
+        _ = (self.folder / "changes.json").write_text(json.dumps(change_check()), encoding="utf-8")
 
     def page(self, full: FullRun, results: list[OperationResult] | None = None,
              differences: Sequence[str] | None = ()) -> str:
@@ -325,7 +337,8 @@ class ReportPageTests(unittest.TestCase):
             self.assertIn(f"Completed operations: 0 of {len(BUILT)}.", page)
 
     def test_damaged_files_give_a_page_that_is_not_ready(self) -> None:
-        for name, words in (("report.json", "It has the results of part 1."), ("full.json", "It has the results of parts 2 to 6.")):
+        for name, words in (("report.json", "It has the results of part 1."), ("full.json", "It has the results of parts 2 to 6."),
+                            ("changes.json", "It has the check of the state of each change.")):
             for content in ("{", "[]", "{}", '{"revision": ""}'):
                 with self.subTest(name=name, content=content):
                     _ = self.page(full_run())
@@ -421,8 +434,8 @@ class ReportPageTests(unittest.TestCase):
 
         cutover = {"The steps of the stop", "What the move to the new work queue changes", "Items that lose Blocked", "Watched items"}
         titles = ["The steps of the stop", "The time to put the old List back", "The six parts", "Expected refusals",
-                  "What the move to the new work queue changes", "Items that lose Blocked", "Watched items", "Owner moves",
-                  "The List operations", "Pictures and recording", "The outbox", "Old Review fault alerts", "The test run"]
+                  "What the move to the new work queue changes", "Items that lose Blocked", "Watched items",
+                  "The state of each change", "Owner moves", "The List operations", "Pictures and recording", "The outbox", "Old Review fault alerts", "The test run"]
         self.assertEqual(groups(self.page(full_run())), [("", title) for title in titles])
         for key, opened in (("cutover", cutover), ("recovery", {"The time to put the old List back"}),
                             ("owner_move", {"Owner moves"}), ("role", set[str]())):
@@ -442,6 +455,44 @@ class ReportPageTests(unittest.TestCase):
             results = [OperationResult(BUILT[0], {}, [], {}, {}, ("The page failed.",)), *map(passed, BUILT[1:])]
             self.assertEqual({title for state, title in groups(self.page(full_run(), results)) if state},
                              {"The six parts", "The List operations"})
+
+    def test_a_change_with_a_different_state_is_a_failure(self) -> None:
+        title = "The state of each change"
+        path = self.folder / "changes.json"
+        row = "<td>{}</td><td>{}</td><td>{}</td><td><ul><li>sdlc/C291 on L1009</li></ul></td>"
+        for check, failure, words in (
+                (change_check(), "", ("No change shows a wrong state.",)),
+                (change_check(different=1), "The state of the changes has 1 difference from the view before the move.",
+                 (row.format("open to closed", 1, "Different"),)),
+                (change_check(different=926), "The state of the changes has 926 differences from the view before the move.", ()),
+                (change_check(before=7025), "The test found 7024 changes, but the view before the move has 7025.", ()),
+                (change_check(permitted=3, after_move=2), "",
+                 ("Permitted differences: 3. They are not a failure.", row.format("closed to open", 3, "Permitted"),
+                  "Differences on items that changed after the move: 2. They are not a failure."))):
+            with self.subTest(check=check):
+                _ = path.write_text(json.dumps(check), encoding="utf-8")
+                page = self.page(full_run())
+                self.assertEqual(READY in page, not failure)
+                self.assertEqual("Not ready for Go: 1 failure, 0 missing results." in page, bool(failure))
+                self.assertIn(failure, self.section(page, "Failures"))
+                self.assertEqual(f"<details open><summary><h3>{title}</h3>" in page, bool(failure))
+                group = self.section(page, title)
+                self.assertEqual("No change shows a wrong state." in group, not failure)
+                time = shown_time(datetime.fromisoformat(check["time"]), labeled=True)
+                for text in ("the shown state of 7024 changes with the view before the move.",
+                             f"Time of the check: {time}.", failure, *words):
+                    self.assertIn(text, group)
+        for key in ("total_before", "time"):
+            with self.subTest(absent=key):
+                _ = path.write_text(json.dumps({name: value for name, value in change_check().items() if name != key}),
+                                    encoding="utf-8")
+                self.assertIn("The file changes.json is damaged. It has the check of the state of each change.",
+                              self.section(self.page(full_run()), "Missing results"))
+        path.unlink()
+        page = self.page(full_run())
+        self.assertIn("Not ready for Go: 0 failures, 1 missing result.", page)
+        self.assertIn("<li>The check of the state of each change.</li>", self.section(page, "Missing results"))
+        self.assertIn("There is no result of this check.", self.section(page, title))
 
     def test_tool_part_is_not_in_the_main_line(self) -> None:
         tool = "the_list.py update ended with 1: stderr: the_list: "

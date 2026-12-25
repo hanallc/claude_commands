@@ -136,6 +136,25 @@ class ListReport(TypedDict):
     background: list[SentMessage]
 
 
+ChangeClass = TypedDict("ChangeClass", {
+    "class": str,
+    "count": int,
+    "permitted": bool,       # a difference of this class is not a failure
+    "examples": list[str],
+})
+
+
+class ChangeCheck(TypedDict):
+    """The compare of the shown state of each change with the view before the changes moved. Another command writes it."""
+    time: str                # ISO text with the zone
+    total: int
+    total_before: int        # the number of changes in the view before the move
+    different: int           # without the permitted differences
+    permitted: int
+    after_move: int          # differences on items that changed after the move
+    classes: list[ChangeClass]
+
+
 @dataclass(frozen=True)
 class Problem:
     fault: str               # the page removes the tool part from the main line
@@ -185,6 +204,7 @@ EMPTY_FULL_RUN = FullRun(
     restore_seconds=None, change_counts={}, lost_blocked=[], watched=[], owner_moves=[], stays=[], pictures=[],
     recording="", recording_failure="", outbox="",
 )
+EMPTY_CHANGE_CHECK = ChangeCheck(time="", total=0, total_before=0, different=0, permitted=0, after_move=0, classes=[])
 
 STYLE = """
 main{max-width:1124px}
@@ -391,6 +411,17 @@ def _problems(report: ListReport, full: FullRun) -> list[Problem]:
             problems.append(Problem("This part did not run." if part["state"] == "not run"
                                     else "This part failed and gave no reason.", tried, source))
     return problems
+
+
+def _change_problems(check: ChangeCheck) -> list[Problem]:
+    """Give one failure for a different number of changes, and one for all differences."""
+    total, before, different = check["total"], check["total_before"], check["different"]
+    failures: list[str] = []
+    if total != before:
+        failures.append(f"The test found {plural(total, 'change')}, but the view before the move has {before}.")
+    if different > 0:
+        failures.append(f"The state of the changes has {plural(different, 'difference')} from the view before the move.")
+    return [Problem(failure, "", "The state of each change") for failure in failures]
 
 
 def _recording_exists(folder: Path, full: FullRun) -> bool:
@@ -603,6 +634,23 @@ def _watched(full: FullRun) -> str:
     return _group("Watched items", _card(note, _incomplete(full, "cutover"), content), failed=_part_failed(full, "cutover"))
 
 
+def _change_states(check: ChangeCheck) -> str:
+    title = "The state of each change"
+    if check is EMPTY_CHANGE_CHECK:
+        return _group(title, _card(_text("There is no result of this check.")))
+    problems = _change_problems(check)
+    result = "".join(_text(problem.fault, "bad") for problem in problems) or _text("No change shows a wrong state.")
+    others = "".join(_text(f"{words}: {count}. They are not a failure.") for words, count in (
+        ("Permitted differences", check["permitted"]),
+        ("Differences on items that changed after the move", check["after_move"])) if count > 0)
+    classes = _table({"Class": 46, "Count": 10, "Result": 14, "Examples": 30}, (
+        (html.escape(row["class"]), str(row["count"]), "Permitted" if row["permitted"] else "Different", _list(row["examples"]))
+        for row in check["classes"])) if check["classes"] else ""
+    return _group(title, _card(
+        _text(f"The test compared the shown state of {plural(check['total'], 'change')} with the view before the move."),
+        _text(f"Time of the check: {_time(check['time'])}."), result, others, classes), failed=bool(problems))
+
+
 def _owner_moves(full: FullRun) -> str:
     content = _table({"Owner": 16, "Entries": 9, "Kept": 9, "Kept by the run": 14, "Dropped": 34, "New items": 18}, (
         (html.escape(move["owner"]), str(move["entries"]), str(move["kept"]), str(move["marked_by_run"]),
@@ -733,8 +781,9 @@ def _background(report: ListReport) -> str:
         _fold(plural(len(alerts), "alert"), _messages(alerts)) if alerts else _text("There are no old alerts.")))
 
 
-def _content(folder: Path, report: ListReport, full: FullRun, lost: Sequence[str] = ()) -> str:
-    problems = _problems(report, full)
+def _content(folder: Path, report: ListReport, full: FullRun, check: ChangeCheck = EMPTY_CHANGE_CHECK,
+             lost: Sequence[str] = ()) -> str:
+    problems = _problems(report, full) + _change_problems(check)
     sent, missing_outbox = _read_outbox(folder / full["outbox"])
     missing = [*lost, *_missing_files(folder, full), *missing_outbox, *_missing_results(report, full),
                *_missing_measurements(full)]
@@ -742,7 +791,7 @@ def _content(folder: Path, report: ListReport, full: FullRun, lost: Sequence[str
                      _answer()))
     details = "".join((
         _stop_steps(full), _restore(full), _parts(report, full), _refusals(report), _changes(full), _lost_blocked(full),
-        _watched(full), _owner_moves(full), _operations(report), _pictures(folder, full),
+        _watched(full), _change_states(check), _owner_moves(full), _operations(report), _pictures(folder, full),
         _outbox(report, sent, missing_outbox), _background(report), _run_facts(report, full),
     ))
     return f'<div class="first">{first}</div><h2>Details of the run</h2>{details}'
@@ -750,15 +799,19 @@ def _content(folder: Path, report: ListReport, full: FullRun, lost: Sequence[str
 
 def write_page(folder: Path) -> Path:
     """Write report.html from the files in the folder. Show each missing result on the page."""
-    lists, others = folder / "report.json", folder / "full.json"
+    lists, others, changes = folder / "report.json", folder / "full.json", folder / "changes.json"
     report = _load(lists, EMPTY_LIST_REPORT, lambda saved: _content(folder, saved, EMPTY_FULL_RUN))
     full = _load(others, EMPTY_FULL_RUN, lambda saved: _content(folder, EMPTY_LIST_REPORT, saved))
+    check = _load(changes, EMPTY_CHANGE_CHECK, _change_states)
     lost: list[str] = []
     if report is EMPTY_LIST_REPORT:
         lost.append(_lost_file(lists, "It has the results of part 1."))
     if full is EMPTY_FULL_RUN:
         lost.append(_lost_file(others, "It has the results of parts 2 to 6."))
-    content = _content(folder, report, full, lost)
+    if check is EMPTY_CHANGE_CHECK:
+        lost.append(_lost_file(changes, "It has the check of the state of each change.") if changes.is_file()
+                    else "The check of the state of each change.")
+    content = _content(folder, report, full, check, lost)
     page = folder / "report.html"
     write_text_atomic(page, '<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8">'
                       + f'<meta name="viewport" content="width=device-width"><title>{html.escape(TITLE)}</title>'

@@ -114,6 +114,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     _ = complete.add_argument("--parent", type=Path, help="the folder that holds the copies during the run")
     _ = complete.add_argument("--approved", type=Path,
                               help="the folder of the approved report; without it, the page is not ready for Go")
+    _ = complete.add_argument("--changes", type=Path, metavar="FILE",
+                              help="the result of the check of the changes; without it, the page is not ready for Go")
     _ = complete.add_argument("--cutover-only", action="store_true", help="skip part (a), the List operations")
     _ = complete.add_argument("--stays", action="append", type=int, default=[], metavar="NUMBER",
                               help="the number of an item for a known fault that the move does not repair")
@@ -130,10 +132,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
     if command == "validate":
         validation.clear_report(cast(Path, options.report))
     approved: str | None = None
+    changes: str | None = None
     if command == "full":
-        # The two folders can be the same, so read the approved report before the removal.
+        # The report folder can hold these files, so read them before the removal.
         if (folder := cast(Path | None, options.approved)) is not None:
             approved = (folder / "report.json").read_text(encoding="utf-8")
+        if (path := cast(Path | None, options.changes)) is not None:
+            changes = path.read_text(encoding="utf-8")
         full_run.clear_report(cast(Path, options.report))
     settings = manifest.read()
     # A stop signal ends the block, so the run removes its copy and releases its base.
@@ -144,7 +149,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return validation.validate(copy, cast(Path, options.report), part=cast(str, options.part),
                                        first=cast(int, options.first))
         if command == "full":
-            return full_run.full(copy, cast(Path, options.report), approved=approved,
+            return full_run.full(copy, cast(Path, options.report), approved=approved, changes=changes,
                                  cutover_only=cast(bool, options.cutover_only), stays=cast(list[int], options.stays))
         if command == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,

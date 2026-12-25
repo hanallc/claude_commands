@@ -132,7 +132,7 @@ class FullRunTests(unittest.TestCase):
               patch.object(full_run, "copy_owner_reviews", failed_reviews),
               patch.object(box, "same_start", side_effect=RuntimeError("Git failed.")),
               patch.object(full_run, "cutover_parts", parts)):
-            self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", approved=None,
+            self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", approved=None, changes=None,
                                            cutover_only=False, stays=[7]), 1)
         self.assertEqual(started, ["abc", "The marks are missing.", "7"])
         self.assertEqual(list_failures(folder / "report"), ["The List operations did not end correctly: Git failed."])
@@ -232,6 +232,23 @@ class FullRunTests(unittest.TestCase):
         self.assertIn("1 List operation is different from the approved report.",
                       (folder / "report.html").read_text(encoding="utf-8"))
 
+    def test_the_check_of_the_changes_goes_to_the_page(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "changes.json"
+        text = json.dumps({"time": "2026-12-24T01:40:00+00:00", "total": 7024, "total_before": 7024, "different": 0,
+                           "permitted": 0, "after_move": 0, "classes": []})
+        _ = path.write_text(text, encoding="utf-8")
+        # The run removes the file of the report folder, so this passes only if the command reads the file first.
+        self.assertEqual(self.compared_run(folder, "--changes", str(path)), (0, ""))
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+        self.assertIn("the shown state of 7024 changes", (folder / "report.html").read_text(encoding="utf-8"))
+        with self.assertRaises(FileNotFoundError):
+            _ = self.compared_run(folder, "--changes", str(folder / "absent"))
+        self.assertTrue((folder / "report.html").exists())
+        self.assertEqual(self.compared_run(folder), (0, ""))
+        self.assertFalse(path.exists())
+        self.assertIn("<li>The check of the state of each change.</li>", (folder / "report.html").read_text(encoding="utf-8"))
+
     def test_a_compare_saves_the_differences(self) -> None:
         same = [operation("rules.1"), operation("rules.2")]
         changed = [operation("rules.1", "Old title"), operation("rules.3")]
@@ -260,7 +277,7 @@ class FullRunTests(unittest.TestCase):
               patch.object(full_run, "copy_owner_reviews", failed_reviews),
               patch.object(SealedCopy, "command", return_value=["box"]),
               patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("box", 1))):
-            self.assertEqual(full_run.full(copy, folder / "report", approved=None, cutover_only=True, stays=[]), 1)
+            self.assertEqual(full_run.full(copy, folder / "report", approved=None, changes=None, cutover_only=True, stays=[]), 1)
         for name in ("full.json", OUTBOX.name, "report.html"):
             self.assertTrue((folder / "report" / name).is_file(), name)
 
@@ -289,7 +306,7 @@ class FullRunTests(unittest.TestCase):
                       patch.object(full_run, "copy_owner_reviews", failed_reviews),
                       patch.object(SealedCopy, "command", return_value=["box"]),
                       patch.object(subprocess, "run", side_effect=[end])):
-                    self.assertEqual(full_run.full(copy, folder / "report", approved=None, cutover_only=True, stays=[]), 1)
+                    self.assertEqual(full_run.full(copy, folder / "report", approved=None, changes=None, cutover_only=True, stays=[]), 1)
                 saved = cast(FullRun, json.loads((folder / "report/full.json").read_text(encoding="utf-8")))
                 self.assertEqual([row for part in saved["parts"] for row in part["failures"]], expected)
                 page = (folder / "report/report.html").read_text(encoding="utf-8")

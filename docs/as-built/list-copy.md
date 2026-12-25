@@ -128,7 +128,7 @@ Run the proof again after a change to `scripts/list_copy/` or to the stores of t
 
 The full run tests the List cutover on a copy of the real records.
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py full --report <folder> --approved <approved folder> --stays <item number>`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py full --report <folder> --approved <approved folder> --changes <file> --stays <item number>`.
 2. Open `<folder>/report.html`.
 
 The command removes the files of an earlier full run from the folder.
@@ -144,6 +144,13 @@ There is no compare without `--approved`, with `--cutover-only`, or if part (a) 
 An absent approved report stops the command with an error before it removes a file.
 A damaged approved report gives no compare. The error goes to stderr and stops no part.
 `report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal.
+`--changes <file>` names the JSON result of the check of the changes. Another command writes it before the run. That command compares the shown state of each change with the view before the changes moved to the new store.
+The command `full` reads the file before it removes a file, and saves it as `changes.json` in the report folder. An absent file stops the command with an error.
+All differences are one failure on the page. A number of changes that is not equal to the number before the move is one more failure.
+The page shows the time of the check. A file without `total_before` or `time` is a damaged file.
+Permitted differences, and differences on items that changed after the move, are not a failure.
+The check does not change the exit code of `full`.
+Without the check, or with a damaged file, the page names the check as a missing result and is not ready for Go.
 `--cutover-only` skips part (a) and makes no second copy. The page then shows part (a) as not run.
 `--stays <item number>` names an item for a known fault that the move does not repair. Use it one time for each item.
 Give it for each known fault. Without it, the page names the list of the faults as a missing result and is not ready for Go.
