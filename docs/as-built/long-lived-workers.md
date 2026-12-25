@@ -28,7 +28,9 @@ The old conversation file stays on disk. The old pane closes and a new pane open
 A retry of the same pass, a restore, an account move, an answer and a run result always keep the conversation.
 A worker with no earlier pass keeps its conversation.
 A start can stop before the first prompt and leave a closed Claude worker whose session has no transcript.
-The next assignment starts an empty session for that worker, because Claude cannot resume such a session.
+The next assignment starts a new session for that worker, because Claude cannot resume such a session.
+If that assignment has the same run and phase after a change of model family, its prompt names the extract that the stopped start saved.
+If that assignment is new work, or no extract was saved, its prompt names no extract.
 If a Claude home is unreadable, that assignment stops and starts no session.
 A stopped pass of an earlier session does not hold a worker that has a new session.
 If the last pass or its phase is unreadable, the launcher refuses with one line and starts no session.

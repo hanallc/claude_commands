@@ -110,6 +110,7 @@ class SourceConversation(Enum):
     """Choose what a new native session receives from the earlier one."""
 
     HAND_OFF = "a family change gives the new session an extract"
+    KEEP_HANDOFF = "a session with no prompt gives its place to a new session and keeps the saved extract"
     LEAVE = "new work starts an empty session"
 
 
@@ -694,7 +695,8 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
-        restored = (restored_handoff(allowed.run, row.id) if hand_off and row is not None and is_test_kind(row.kind)
+        restored = (restored_handoff(allowed.run, row.id)
+                    if conversation is not SourceConversation.LEAVE and row is not None and is_test_kind(row.kind)
                     else NoRestoredAssignment.NONE)
         if isinstance(restored, CatchUpHandoff):
             handoff = restored
@@ -722,11 +724,16 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
                 if not isinstance(released, SourceReleased):
                     raise AdmissionRefused(released.reason)
                 retry = True
-            if not hand_off:
-                # An earlier family change in this run must not add its extract to the new work.
-                record_dispatch(allowed, request, SwitchState.NO_RECORD)
-            elif retry and prior.assignment_id != request:
-                record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
+            match conversation:
+                case SourceConversation.HAND_OFF:
+                    if retry and prior.assignment_id != request:
+                        record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
+                case SourceConversation.KEEP_HANDOFF:
+                    # The record of the stopped start tells the dispatch if the saved extract applies.
+                    pass
+                case SourceConversation.LEAVE:
+                    # An earlier family change in this run must not add its extract to the new work.
+                    record_dispatch(allowed, request, SwitchState.NO_RECORD)
             with _cleanup_on_failure(cleanup):
                 identity = start(handoff)
             row = publish_created(allowed, identity, cleanup, family=family, launch_home=launch_home).row

@@ -3897,9 +3897,62 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertEqual(len(self.fixture.world.launches), launches + 1)
                     self.assertNotIn("--resume", self.fixture.world.requests[-1][1])
                     self.assertEqual(len(self.agent.submitted), prompts + 1)
+                    self.assertNotIn("Read the transcript extract", self.agent.submitted[-1][1])
                     current = self.agent.row(self.agent.submitted[-1][0])
                     self.assertEqual(current.id, staff_id)
                     self.assertNotEqual(current.current_session, stopped.current_session)
+
+    def assign_after_a_stopped_family_change(self, phase: str) -> tuple[str, Path]:
+        """Stop a Codex to Claude change before its prompt in phase 8, then assign work in the named phase."""
+        parent = self.fixture.parent
+        repair = self.prompt.with_name("repair.md")
+        atomic_file.write_text_atomic(repair, "Repair the phase.\n")
+
+        def assign(target: str) -> worker.DispatchSubmission | worker.ExitCode:
+            return worker.dispatch(parent.id, staff.WorkerName.parse("impl"), "impl", repair,
+                session_dir=self.run_dir, slot="impl", phase=target, kind="impl",
+                launcher_command=["assign.sh", "--phase", target], reply=self.run_dir / f"repair-{target}.md")
+
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        self.assertIsInstance(staff.backend(row), staff.CodexBackend)
+        self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+        self.use_claude_workers()
+        with fake_unit_host.private_process_registry(), self.starts_without_transcript():
+            with (patch.object(progress_history, "begin_dispatch", side_effect=OSError("stopped")),
+                  self.assertRaises(OSError)):
+                _ = assign("8")
+            stopped = staff.by_id(row.id)
+            assert stopped is not None
+            self.assertNotEqual(stopped.current_session, row.current_session)
+            extract = worker_admission.handoff_path(self.run_dir, row)
+            saved = extract.read_bytes()
+            self.assertIs(worker_admission.dispatch_record(self.run_dir, row.name).state,
+                          worker_admission.SwitchState.CREATION_INTENT_RECORDED)
+            _ = self.fixture.world.stop(stopped, self.fixture.world)
+            for path in Path(os.environ["NOTIFIER_SESSIONS_DIR"]).glob("*.json"):
+                if stopped.current_session in path.read_text():
+                    path.unlink()
+            if phase != "8":
+                self.next_phase(phase)
+            prompts = len(self.agent.submitted)
+            self.assertIs(assign(phase), worker.DispatchSubmission.SUBMITTED)
+            self.assertEqual(len(self.agent.submitted), prompts + 1)
+            pane, line = self.agent.submitted[-1]
+            current = self.agent.row(pane)
+            self.assertEqual(current.id, row.id)
+            self.assertNotIn(current.current_session, (row.current_session, stopped.current_session))
+            self.assertNotIn("--resume", self.fixture.world.requests[-1][1])
+            self.assertEqual(extract.read_bytes(), saved)
+        return line, extract
+
+    def test_a_repair_keeps_the_extract_after_a_stopped_family_change(self) -> None:
+        line, extract = self.assign_after_a_stopped_family_change("8")
+        self.assertTrue(line.startswith(f"Read the transcript extract: {extract}.\n"), line)
+
+    def test_new_work_gets_no_extract_after_a_stopped_family_change(self) -> None:
+        line, _ = self.assign_after_a_stopped_family_change("9")
+        self.assertNotIn("Read the transcript extract", line)
 
     def test_restore_after_an_earlier_phase_keeps_the_conversation(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)

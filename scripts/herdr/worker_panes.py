@@ -2774,13 +2774,13 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             never_prompted = not worker_admission.has_transcript(current.row, backend)
         except (OSError, ValueError) as error:
             return _uncertain(current.row, f"cannot find the Claude conversation: {error}")
-        if never_prompted:
-            conversation = worker_admission.SourceConversation.LEAVE
-    leaving = conversation is worker_admission.SourceConversation.LEAVE
-    # New work and a family change both start a new native session for the row.
-    switching = row is not None and (leaving or (
+        if never_prompted and conversation is worker_admission.SourceConversation.HAND_OFF:
+            conversation = worker_admission.SourceConversation.KEEP_HANDOFF
+    replacing = conversation is not worker_admission.SourceConversation.HAND_OFF
+    # New work, a session with no prompt and a family change each start a new native session for the row.
+    switching = row is not None and (replacing or (
         not isinstance(backend, staff.BackendUnavailable) and backend.family != policy.settings.kind))
-    restored_switch = RestoredPassClose(allowed.run, role) if switching and not leaving else None
+    restored_switch = RestoredPassClose(allowed.run, role) if switching and not replacing else None
     if isinstance(paths, EnrolledPaths):
         try:
             if isinstance(current, OpenWorker):
@@ -2952,7 +2952,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             changing_run = explicit and not same_run
         if explicit and not current.status.idle:
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, f"agent state is {current.status.value}")
-        proof = LegacyPassCloseProof.RESTART_REPLY if changing_run or leaving else LegacyPassCloseProof.DISPATCH_DONE
+        proof = LegacyPassCloseProof.RESTART_REPLY if changing_run or replacing else LegacyPassCloseProof.DISPATCH_DONE
         closable = can_close(current, lock=lock, legacy_proof=proof, restored_switch=restored_switch)
         if isinstance(closable, Kept):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, closable.blocker)
