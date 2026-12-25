@@ -3993,6 +3993,18 @@ PACKED_ACCOUNT_SCHEMA = (
 )
 
 
+# Each change of a booking row removes the save. A program that does not know the save also removes it.
+_ENDED_BOOKING_TRIGGERS = {f'ended_booking_{change.lower()}': change for change in ('INSERT', 'UPDATE', 'DELETE')}
+_ENDED_BOOKING_SUMMARY_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS ended_booking_summary (
+        epoch TEXT PRIMARY KEY NOT NULL, bookings INTEGER NOT NULL, last_number INTEGER NOT NULL,
+        longest_seconds INTEGER NOT NULL, checksum TEXT NOT NULL)""",
+    *(f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {change} ON bookings BEGIN
+        DELETE FROM ended_booking_summary;
+    END""" for name, change in _ENDED_BOOKING_TRIGGERS.items()),
+)
+
+
 _BOOKING_GROUP_SIZE = 1024
 
 
@@ -4042,6 +4054,10 @@ class _GateBookingHistory:
                     (epoch, json_extract(reservation, '$.trial.trial_id'), booking_number)''').close()
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_mode ON bookings
                     (epoch, coalesce(json_extract(reservation, '$.mode'), ''), booking_number)''').close()
+                db.execute('BEGIN IMMEDIATE').close()
+                # A trigger from an earlier write needs the summary table before a booking row changes.
+                for statement in _ENDED_BOOKING_SUMMARY_SCHEMA:
+                    db.execute(statement).close()
                 db.executemany('''INSERT INTO bookings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(booking_id) DO UPDATE SET usage_start = excluded.usage_start,
                         usage_end = excluded.usage_end, seconds = excluded.seconds,
@@ -4051,6 +4067,7 @@ class _GateBookingHistory:
                         < json_extract(excluded.reservation, '$.close_revision')
                     AND json_extract(bookings.reservation, '$.close_identity')
                         IS NOT json_extract(excluded.reservation, '$.close_identity')''', values).close()
+                self._save_summary(db, epoch)
                 if account is not None:
                     db.execute('''CREATE TABLE IF NOT EXISTS account_evidence (
                         epoch TEXT PRIMARY KEY NOT NULL, evidence TEXT NOT NULL
@@ -4060,6 +4077,16 @@ class _GateBookingHistory:
             sync_folder(self.path.parent)
         except (OSError, sqlite3.Error) as error:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
+
+    @staticmethod
+    def _save_summary(db: sqlite3.Connection, epoch: str) -> None:
+        """Save the count and the longest box time in the transaction that changes the bookings."""
+        with closing(db.execute('''SELECT count(DISTINCT booking_number), coalesce(max(booking_number), 0),
+                coalesce(max(usage_end - usage_start) FILTER (WHERE outcome = 'terminated'), 0)
+                FROM bookings WHERE epoch = ? AND booking_number >= 1''', (epoch,))) as cursor:
+            summary = cast(tuple[int, int, int], cursor.fetchone())
+        db.execute('INSERT OR REPLACE INTO ended_booking_summary VALUES (?, ?, ?, ?, ?)',
+                   (epoch, *summary, _report_digest(epoch, *summary))).close()
 
     @contextmanager
     def _reader(self) -> Generator[sqlite3.Connection]:
@@ -4071,7 +4098,39 @@ class _GateBookingHistory:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
 
     @staticmethod
-    def _require_coverage(db: sqlite3.Connection, record: _GateStartRecord, open_numbers: frozenset[int]) -> None:
+    def _saved_longest_seconds(db: sqlite3.Connection, record: _GateStartRecord,
+                               open_numbers: frozenset[int]) -> int | None:
+        """Return the saved longest box time, or None if the save does not prove that history is complete."""
+        # If a trigger is absent, a booking row can change and the save can stay.
+        try:
+            with closing(db.execute('SELECT bookings, last_number, longest_seconds, checksum FROM ended_booking_summary'
+                                    + ' WHERE epoch = ? AND (SELECT count(*) FROM sqlite_schema'
+                                    + " WHERE type = 'trigger' AND tbl_name = 'bookings'"
+                                    + ' AND name IN (SELECT value FROM json_each(?))) = ?',
+                                    (record.epoch, json.dumps(list(_ENDED_BOOKING_TRIGGERS)),
+                                     len(_ENDED_BOOKING_TRIGGERS)))) as cursor:
+                saved = cast(tuple[object, object, object, object] | None, cursor.fetchone())
+        except sqlite3.DatabaseError:
+            return None
+        match saved:
+            case (int(bookings), int(last_number), int(longest_seconds), str(checksum)):
+                if (checksum != _report_digest(record.epoch, bookings, last_number, longest_seconds)
+                        or last_number > record.last_booking_number):
+                    return None
+            case _:
+                return None
+        with closing(db.execute('SELECT count(*) FROM bookings WHERE booking_id IN (SELECT value FROM json_each(?))',
+                                (json.dumps([f'{record.epoch}:{number}' for number in open_numbers]),))) as cursor:
+            open_in_history, = cast(tuple[int], cursor.fetchone())
+        complete = bookings - open_in_history + len(open_numbers) == record.last_booking_number
+        return longest_seconds if complete else None
+
+    def _require_coverage(self, db: sqlite3.Connection, record: _GateStartRecord,
+                          open_numbers: frozenset[int]) -> int | None:
+        """Refuse missing ended bookings. Return the longest box time, or None after a full count."""
+        longest_seconds = self._saved_longest_seconds(db, record, open_numbers)
+        if longest_seconds is not None:
+            return longest_seconds
         # A close can commit history before it removes the open booking from JSON.
         parameters = record.epoch, record.last_booking_number, json.dumps(sorted(open_numbers))
         visible = 'epoch = ? AND booking_number BETWEEN 1 AND ? AND booking_number NOT IN (SELECT value FROM json_each(?))'
@@ -4080,6 +4139,13 @@ class _GateBookingHistory:
             count, = cast(tuple[int], cursor.fetchone())
         if count + len(open_numbers) != record.last_booking_number:
             raise LedgerUnavailable('the gate start record has missing ended bookings')
+        return None
+
+    def require_ended_bookings(self, record: _GateStartRecord) -> None:
+        """Refuse a start record with missing ended bookings, without a read of their contents."""
+        with self._reader() as db:
+            db.execute('BEGIN').close()
+            _ = self._require_coverage(db, record, frozenset(row.number for row in record.bookings))
 
     def report_bookings(self, record: _GateStartRecord, since: int,
                         attempts: Sequence[str], *, include_absent: bool) -> tuple[_ReportBooking, ...]:
@@ -4088,7 +4154,7 @@ class _GateBookingHistory:
             db.execute('BEGIN').close()
             eligible = 'epoch = ? AND booking_number BETWEEN 1 AND ?'
             params = (record.epoch, record.last_booking_number)
-            self._require_coverage(db, record, open_numbers)
+            _ = self._require_coverage(db, record, open_numbers)
             fields = 'booking_number, attempt, usage_start, usage_end, region, outcome, reservation'
             base = f'SELECT {fields} FROM bookings WHERE ' + eligible
             if include_absent:
@@ -4262,12 +4328,15 @@ class _GateBookingHistory:
         with self._reader() as db:
             db.execute('BEGIN').close()
             allowances = self._archive_allowances(db, record)
-            self._require_coverage(db, record, open_numbers)
+            longest_seconds = self._require_coverage(db, record, open_numbers)
             selected = self._spending_bookings(db, record, open_numbers, 'outcome = ? AND usage_end >= ?',
                                                ('terminated', start))
             for left, right in floor_periods:
-                selected.update(self._spending_bookings(db, record, open_numbers,
-                    'outcome = ? AND usage_end >= ? AND usage_start < ?', ('terminated', left, right)))
+                condition, values = 'outcome = ? AND usage_end >= ? AND usage_start < ?', ('terminated', left, right)
+                if longest_seconds is not None:
+                    # A box that starts before the period end cannot end later than this limit.
+                    condition, values = condition + ' AND usage_end < ?', (*values, right + longest_seconds)
+                selected.update(self._spending_bookings(db, record, open_numbers, condition, values))
             for trial in trials:
                 selected.update(self._spending_bookings(db, record, open_numbers,
                     "json_extract(reservation, '$.trial.trial_id') = ?", (trial,)))
@@ -4340,7 +4409,7 @@ class _GateBookingHistory:
         with self._reader() as db:
             db.execute('BEGIN').close()
             allowances = self._archive_allowances(db, record)
-            self._require_coverage(db, record, open_numbers)
+            _ = self._require_coverage(db, record, open_numbers)
             if isinstance(selection, CpuTrialScope):
                 selected = self._spending_bookings(db, record, open_numbers,
                     "coalesce(json_extract(reservation, '$.mode'), '') = ?", (selection.mode,))
@@ -4369,9 +4438,11 @@ class _GateBookingHistory:
         open_numbers = frozenset(row.number for row in record.bookings)
         with self._reader() as db:
             allowances = self._archive_allowances(db, record)
-            with closing(db.execute('SELECT booking_number, attempt, reservation FROM bookings WHERE epoch = ?'
-                                    + ' AND booking_number <= ? AND (attempt = ? OR placement_claim = ?)',
-                                    (record.epoch, record.last_booking_number, claim, claim))) as cursor:
+            # SQLite reads each booking of the epoch if one SELECT has both conditions.
+            base = 'SELECT booking_number, attempt, reservation FROM bookings WHERE epoch = ? AND booking_number <= ? AND '
+            params = (record.epoch, record.last_booking_number, claim)
+            with closing(db.execute(base + 'attempt = ? UNION ' + base + 'placement_claim = ? ORDER BY booking_number',
+                                    (*params, *params))) as cursor:
                 values = cast(list[tuple[int, str, str]], cursor.fetchall())
         return tuple(self._booking(number, attempt, body, allowances.get(number)) for number, attempt, body in values
                      if number not in open_numbers)
@@ -4928,9 +4999,8 @@ class CostLedger:
                 if scope == 'account_summary':
                     return state
                 if scope == 'bills':
-                    # Bill recovery changes only the account. Validate closed rows without keeping them.
-                    for _ in history.ended_bookings(record):
-                        pass
+                    # Bill recovery changes only the account. It needs no ended booking.
+                    history.require_ended_bookings(record)
                     ended = ()
                 elif box_hours is not None:
                     ended = history.for_box_hours(record, *box_hours, page=page)
@@ -6443,7 +6513,7 @@ class CostLedger:
         projection = reader.project_start_reservation(snapshot, settings_path, request)
         if projection.reason:
             if projection.breach is not None and projection.inputs is not None:
-                self._record_gate_limit(self._read(), settings_path, record, projection.inputs, projection.breach,
+                self._record_gate_limit(self._read('bills'), settings_path, record, projection.inputs, projection.breach,
                                         request.at)
             return GateCapReached(projection.reason)
         if projection.record is None or projection.inputs is None:
@@ -6503,7 +6573,7 @@ class CostLedger:
                         raise _GateBookingExpired('The gate booking cannot launch a box')
                     check = reader.recheck_start_record(snapshot, settings_path, booking, now)
                     if check.breach is not None and check.inputs is not None:
-                        self._record_gate_limit(self._read(), settings_path, record, check.inputs, check.breach,
+                        self._record_gate_limit(self._read('bills'), settings_path, record, check.inputs, check.breach,
                                                 now)
                         locks.close()
                         self.start_limit_notice_delivery(settings_path, now, daemon=False)

@@ -1043,8 +1043,16 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
+`ended_booking_summary` in the history file saves the number of ended bookings, the highest booking number and the longest box time.
+A close writes the booking and this summary in one SQLite transaction.
+SQLite triggers remove the summary after any other change of a booking row.
+A cost check uses the summary to make sure that no ended booking is missing.
+If the summary is absent, damaged or does not match the start record, the check counts all ended bookings.
+The check also counts them if one of these triggers is absent.
+A saved bill read, a refused reservation and a refused recheck read the account and the open bookings, and use the same check.
 The reader selects the ended bookings since the first day without a complete bill.
 A cost floor above its bill adds only the bookings of its own period.
+The longest box time limits how far after that period the reader searches.
 The reader fetches ended bookings in groups.
 The pricing code selects launch terms in groups and applies bill corrections after the last group.
 It adds charges in the version 2 order to preserve the same Decimal rounding.

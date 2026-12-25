@@ -184,6 +184,227 @@ db.execute('INSERT INTO account_revisions VALUES (?, ?, ?)', ('epoch', 'lost', '
             self.assertEqual(db.execute('SELECT * FROM account_revisions').fetchall(), [('epoch', revision, '{"n":1}')])
 
 
+@contextmanager
+def history_statements() -> Generator[list[str]]:
+    """Record each SQL statement that reads the ended booking history."""
+    statements: list[str] = []
+    history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
+    read = history_type._reader  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def traced(history: ledger._GateBookingHistory) -> Generator[sqlite3.Connection]:  # pyright: ignore[reportPrivateUsage]
+        with read(history) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+
+    with mock.patch.object(history_type, '_reader', traced):
+        yield statements
+
+
+FULL_BOOKING_COUNT = 'count(DISTINCT booking_number)'
+SAVED_SUMMARY = 'SELECT bookings, last_number, longest_seconds, checksum FROM ended_booking_summary'
+OLDER_BOOKING_INSERT = '''INSERT INTO bookings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(booking_id) DO UPDATE SET usage_start = excluded.usage_start,
+        usage_end = excluded.usage_end, seconds = excluded.seconds,
+        region = excluded.region, instance_type = excluded.instance_type,
+        outcome = excluded.outcome, reservation = excluded.reservation
+    WHERE coalesce(json_extract(bookings.reservation, '$.close_revision'), -1)
+        < json_extract(excluded.reservation, '$.close_revision')
+    AND json_extract(bookings.reservation, '$.close_identity')
+        IS NOT json_extract(excluded.reservation, '$.close_identity')'''
+
+
+class EndedBookingSummaryTests(CostFixture):
+    """Each day before today has a bill. Only the first day also has a floor above its bill."""
+
+    day: int = 86400
+    start: int = instant('2026-01-15T00:00:00+00:00')
+    now: int = start + 4 * day + 3600
+    longest: int = 30 * 3600
+    path: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.text_setting('accounting_zone', 'UTC')
+        self.path = self.state / ledger.GATE_BOOKING_HISTORY_NAME
+        absent = self.box(3, 'absent', self.start + 200, 0)
+        absent = replace(absent, reservation=replace(absent.reservation, state=ledger.GateAbsent(self.start + 3 * self.day)))
+        self.write(
+            # The longest box starts in the last second of the floor period.
+            self.box(1, 'crossing', self.start + self.day - 1, self.longest),
+            self.box(2, 'backwards', self.start + 100, -50), absent,
+            self.box(4, 'later', self.start + 2 * self.day, 60),
+            self.box(5, 'today', self.start + 4 * self.day + 60, 60))
+
+    def box(self, number: int, attempt: str, at: int, seconds: int, *,
+            claim: str = '') -> ledger._GateStartBooking:  # pyright: ignore[reportPrivateUsage]
+        return ledger._GateStartBooking(number, ledger.GateReservation(  # pyright: ignore[reportPrivateUsage]
+            attempt, at, at + 600, Decimal(1), Decimal(0), ledger.GateTerminated(at + seconds, 'i-' + attempt),
+            instance_type='m7a.4xlarge', region='us-east-2', placement_claim=claim))
+
+    def open_box(self, number: int, attempt: str, instance: str) -> ledger._GateStartBooking:  # pyright: ignore[reportPrivateUsage]
+        booking = self.box(number, attempt, self.start + self.day - 1, 0)
+        return replace(booking, reservation=replace(booking.reservation, state=ledger.GateRunning(instance)))
+
+    def write(self, *bookings: ledger._GateStartBooking,  # pyright: ignore[reportPrivateUsage]
+              source: tuple[int, ledger._GateStartBooking] | None = None) -> None:  # pyright: ignore[reportPrivateUsage]
+        ledger._GateBookingHistory(self.state).write('epoch', bookings, source=source)  # pyright: ignore[reportPrivateUsage]
+
+    def spending(self, last: int, *opened: ledger._GateStartBooking) -> list[str]:  # pyright: ignore[reportPrivateUsage]
+        """Name the ended bookings that a cost check selects."""
+        bills = tuple(ledger.ChargeRead(datetime.fromtimestamp(at, UTC).date().isoformat(), self.now, at, at + self.day,
+                                        Decimal(10), Decimal(0), Decimal(0))
+                      for at in range(instant('2026-01-01T00:00:00+00:00'), self.start + 4 * self.day, self.day))
+        floor = ledger.CostReconciliation(self.now, self.start, self.start + self.day, Decimal(10), 'Cost Explorer',
+            established_days=(ledger.EstablishedDayCost('2026-01-15', Decimal(21)),))
+        record = ledger._GateStartRecord('epoch', 0, last, 'inputs', self.now, opened, {}, {}, {})  # pyright: ignore[reportPrivateUsage]
+        selected = ledger._GateBookingHistory(self.state).for_spending(  # pyright: ignore[reportPrivateUsage]
+            record, config.read_settings(self.settings), self.now, bills, set(), (floor,))
+        return [row.reservation.attempt for row in selected]
+
+    def assert_spending(self, expected: list[str], last: int, *opened: ledger._GateStartBooking,  # pyright: ignore[reportPrivateUsage]
+                        full_count: bool) -> None:
+        with history_statements() as statements:
+            self.assertEqual(self.spending(last, *opened), expected)
+        self.assertEqual(any(FULL_BOOKING_COUNT in statement for statement in statements), full_count)
+
+    def change(self, statement: str, *values: object) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(statement, values).close()
+
+    def summaries(self) -> list[tuple[int, int, int, str]]:
+        with closing(sqlite3.connect(self.path)) as db:
+            return cast(list[tuple[int, int, int, str]], db.execute(SAVED_SUMMARY).fetchall())
+
+    def test_floor_period_keeps_the_longest_box_across_midnight(self) -> None:
+        (bookings, last_number, longest, _), = self.summaries()
+        self.assertEqual((bookings, last_number, longest), (5, 5, self.longest))
+        with history_statements() as statements:
+            self.assertEqual(self.spending(5), ['crossing', 'backwards', 'today'])
+        period_end = self.start + self.day
+        floor_reads = [statement for statement in statements if f'usage_start < {period_end}' in statement]
+        self.assertEqual(len(floor_reads), 1)
+        self.assertIn(f'usage_end < {period_end + self.longest}', floor_reads[0])
+        self.assertFalse(any(FULL_BOOKING_COUNT in statement for statement in statements))
+
+    def test_absent_or_damaged_summary_gives_the_full_count(self) -> None:
+        for damage in ('DELETE FROM ended_booking_summary',
+                       "UPDATE ended_booking_summary SET epoch = 'other'",
+                       'UPDATE ended_booking_summary SET bookings = 4',
+                       "UPDATE ended_booking_summary SET bookings = 'five'",
+                       'UPDATE ended_booking_summary SET last_number = 4',
+                       'UPDATE ended_booking_summary SET longest_seconds = 0',
+                       'UPDATE ended_booking_summary SET longest_seconds = 1.5',
+                       "UPDATE ended_booking_summary SET checksum = 'damaged'",
+                       'DROP TABLE ended_booking_summary'):
+            with self.subTest(damage=damage):
+                self.write()
+                self.assert_spending(['crossing', 'backwards', 'today'], 5, full_count=False)
+                self.change(damage)
+                self.assert_spending(['crossing', 'backwards', 'today'], 5, full_count=True)
+
+    def test_close_after_a_lost_summary_table_saves_it_again(self) -> None:
+        self.change('DROP TABLE ended_booking_summary')
+        self.write(self.box(6, 'last', self.start + 4 * self.day + 200, 60))
+        (bookings, last_number, longest, _), = self.summaries()
+        self.assertEqual((bookings, last_number, longest), (6, 6, self.longest))
+        self.assert_spending(['crossing', 'backwards', 'today', 'last'], 6, full_count=False)
+
+    def test_absent_trigger_gives_the_full_count(self) -> None:
+        healthy = self.path.read_bytes()
+        later_end = f'usage_end + {self.longest}'
+        # SQLite does not start the DELETE trigger for a row that REPLACE removes.
+        replacement = ('INSERT OR REPLACE INTO bookings SELECT booking_id, epoch, booking_number, attempt, placement_claim, '
+                       + f'usage_start, {later_end}, seconds, region, instance_type, outcome, reservation '
+                       + "FROM bookings WHERE attempt = 'crossing'")
+        for trigger, change in (
+                ('ended_booking_insert', replacement),
+                ('ended_booking_update', f"UPDATE bookings SET usage_end = {later_end} WHERE attempt = 'crossing'")):
+            with self.subTest(trigger=trigger):
+                _ = self.path.write_bytes(healthy)
+                self.change(f'DROP TRIGGER {trigger}')
+                self.change(change)
+                self.assertEqual(len(self.summaries()), 1)
+                self.assert_spending(['crossing', 'backwards', 'today'], 5, full_count=True)
+        with self.subTest(trigger='ended_booking_delete'):
+            _ = self.path.write_bytes(healthy)
+            self.change('DROP TRIGGER ended_booking_delete')
+            self.change("DELETE FROM bookings WHERE attempt = 'later'")
+            self.assertEqual(len(self.summaries()), 1)
+            with self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended bookings'):
+                _ = self.spending(5)
+
+    def test_summary_does_not_hide_a_lost_booking_or_an_older_history(self) -> None:
+        older = self.path.read_bytes()
+        self.write(self.box(6, 'last', self.start + 4 * self.day + 200, 60))
+        self.assert_spending(['crossing', 'backwards', 'today', 'last'], 6, full_count=False)
+        # The start record can name fewer bookings than the history holds.
+        self.assert_spending(['crossing', 'backwards', 'today'], 5, full_count=True)
+        self.change("DELETE FROM bookings WHERE attempt = 'later'")
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended bookings'):
+            _ = self.spending(6)
+        _ = self.path.write_bytes(older)
+        self.assert_spending(['crossing', 'backwards', 'today'], 5, full_count=False)
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended bookings'):
+            _ = self.spending(6)
+
+    def test_insert_by_an_older_program_removes_the_summary(self) -> None:
+        other = self.state / 'other'
+        other.mkdir()
+        longer = self.box(6, 'longer', self.start + self.day - 1, 2 * self.longest)
+        ledger._GateBookingHistory(other).write('epoch', (longer,))  # pyright: ignore[reportPrivateUsage]
+        with closing(sqlite3.connect(other / ledger.GATE_BOOKING_HISTORY_NAME)) as db:
+            row = cast(tuple[object, ...], db.execute('SELECT * FROM bookings').fetchone())
+        self.change(OLDER_BOOKING_INSERT, *row)
+        self.assertEqual(self.summaries(), [])
+        self.assert_spending(['crossing', 'backwards', 'today', 'longer'], 6, full_count=True)
+        self.write()
+        self.assert_spending(['crossing', 'backwards', 'today', 'longer'], 6, full_count=False)
+
+    def test_new_close_evidence_updates_the_longest_time(self) -> None:
+        at = self.start + self.day - 1
+        for revision, seconds in ((1, 60), (2, 2 * self.longest)):
+            self.write(self.box(6, 'closed', at, seconds), source=(revision, self.open_box(6, 'closed', f'i-{revision}')))
+            (bookings, last_number, longest, _), = self.summaries()
+            self.assertEqual((bookings, last_number, longest), (6, 6, max(self.longest, seconds)))
+            self.assert_spending(['crossing', 'backwards', 'today', 'closed'], 6, full_count=False)
+
+    def test_error_before_the_summary_keeps_the_previous_history(self) -> None:
+        previous = self.summaries()
+        with (mock.patch.object(ledger, '_report_digest', side_effect=sqlite3.OperationalError('fixture')),
+              self.assertRaisesRegex(ledger.LedgerUnavailable, 'fixture')):
+            self.write(self.box(6, 'lost', self.start, 60))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM bookings WHERE attempt = 'lost'").fetchone(), (0,))
+        self.assertEqual(self.summaries(), previous)
+        self.assert_spending(['crossing', 'backwards', 'today'], 5, full_count=False)
+
+    def test_booking_in_history_and_open_in_json_counts_once(self) -> None:
+        both = self.open_box(5, 'today', 'i-today')
+        self.assert_spending(['crossing', 'backwards'], 5, both, full_count=False)
+        self.assert_spending(['crossing', 'backwards'], 6, both, self.open_box(6, 'new', 'i-new'), full_count=False)
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended bookings'):
+            _ = self.spending(6, both)
+
+    def test_claim_lookup_uses_an_index_for_each_name(self) -> None:
+        self.write(self.box(6, 'claim', self.start, 60, claim='claim'),
+                   self.box(7, 'retry', self.start, 60, claim='claim'))
+        record = ledger._GateStartRecord('epoch', 0, 7, 'inputs', self.now, (), {}, {}, {})  # pyright: ignore[reportPrivateUsage]
+        history = ledger._GateBookingHistory(self.state)  # pyright: ignore[reportPrivateUsage]
+        with history_statements() as statements:
+            self.assertEqual([row.number for row in history.ended_claims(record, 'claim')], [6, 7])
+            self.assertEqual([row.number for row in history.ended_claims(record, 'retry')], [7])
+        self.assertEqual(len(statements), 2)
+        with closing(sqlite3.connect(self.path)) as db:
+            for statement in statements:
+                steps = cast(list[tuple[int, int, int, str]], db.execute('EXPLAIN QUERY PLAN ' + statement).fetchall())
+                reads = [step[3] for step in steps if 'bookings' in step[3]]
+                self.assertEqual(len(reads), 2, reads)
+                self.assertTrue(any('(epoch=? AND attempt=?)' in read for read in reads), reads)
+                self.assertTrue(any('(epoch=? AND placement_claim=?)' in read for read in reads), reads)
+
+
 class LedgerTests(CostFixture):
     book: ledger.CostLedger = ledger.CostLedger(Path())
     notices: list[ledger.LimitEvent] = []
@@ -695,6 +916,122 @@ class LedgerTests(CostFixture):
                                      history.account(expected.record).reconciliations)
                 self.assertEqual(set(every_price), {'floor', 'over-midnight', 'old-open', 'middle', 'outside', 'today'})
                 self.assertEqual(prices, {name: every_price[name] for name in ('floor', 'over-midnight', 'old-open', 'today')})
+
+    def test_saved_booking_summary_keeps_the_limit_totals(self) -> None:
+        day = 86400
+        today = self.start + 4 * day
+        now = today + 3600
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        self.text_setting('accounting_zone', 'UTC')
+        trial = ledger.GateTrialBudget('trial', Decimal(1000))
+        request = ledger.GateReservation('preview', now, now + 600, Decimal(1), Decimal(0),
+                                         instance_type='m7a.4xlarge', region='us-east-2')
+
+        def box(attempt: str, at: int, end: int) -> ledger.GateReservation:
+            return replace(request, attempt=attempt, at=at, expires=end, state=ledger.GateTerminated(end, 'i-' + attempt))
+
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((
+                box('floor', self.start + 60, self.start + 3660),
+                box('crossing', self.start + day - 1800, self.start + day + 4 * 3600),
+                replace(box('trial-part', self.start + day + 60, self.start + day + 1860), trial=trial, mode='gpu-size-trial'),
+                box('middle', self.start + 2 * day, self.start + 2 * day + 3600),
+                box('today', today + 60, today + 1860),
+                replace(request, attempt='open', at=now - 600, state=ledger.GateRunning('i-open'), trial=trial,
+                        mode='gpu-size-trial')))
+            state.reconciliations.append(ledger.CostReconciliation(now, self.start, self.start + day, Decimal(10),
+                'Cost Explorer', established_days=(ledger.EstablishedDayCost('2026-01-15', Decimal(21)),)))
+        staging = self.root / 'staging'
+        self.book.stage_gate_start(staging, self.settings, now)
+        book = ledger.CostLedger(staging)
+        (staging / 'charges').mkdir()
+        for start in range(instant('2026-01-01T00:00:00Z'), today, day):
+            name = datetime.fromtimestamp(start, UTC).date().isoformat()
+            write_text_atomic(staging / 'charges' / (name + '.json'), json.dumps(ledger.charge_record(ledger.ChargeRead(
+                name, start + day, start, start + day, Decimal(10), Decimal(0), Decimal(0),
+                (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(10), Decimal(10), 'Hrs'),)))))
+        for reservation in book.read_snapshot().gate_reservations:
+            store.append_line(book.launch_history_path, {'attempt': reservation.attempt, 'time': reservation.at,
+                'result': 'launched', 'instance_type': reservation.instance_type})
+        history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
+        select = history_type.for_spending
+        selected: list[set[str]] = []
+
+        def record_selection(target: ledger._GateBookingHistory, *arguments: object,  # pyright: ignore[reportPrivateUsage]
+                             **options: object) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
+            ended = cast(Callable[..., tuple[ledger._GateStartBooking, ...]], select)(  # pyright: ignore[reportPrivateUsage]
+                target, *arguments, **options)
+            selected.append({row.reservation.attempt for row in ended})
+            return ended
+
+        def read_each_box(target: ledger._GateBookingHistory, record: ledger._GateStartRecord,  # pyright: ignore[reportPrivateUsage]
+                          *_: object, **_options: object) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
+            return target.read(record)
+
+        def check() -> tuple[str, object, object]:
+            with mock.patch.object(ledger, '_gate_spending_cache', ledger._GateSpendingCache()):  # pyright: ignore[reportPrivateUsage]
+                reader = ledger.GateSpendingReader(staging)
+                snapshot = reader.read_snapshot()
+                assert snapshot.start_record is not None
+                projection = reader.project_start_reservation(snapshot, self.settings, request)
+            # Each save gives its cost readings a new random revision name.
+            record = None if projection.record is None else replace(projection.record, account_revision='')
+            return projection.reason, projection.breach, record
+
+        billed = {'floor', 'crossing', 'trial-part', 'today'}
+        for bills, expected in (('complete', billed), ('missing', billed | {'middle'})):
+            if bills == 'missing':
+                (staging / 'charges' / '2026-01-17.json').unlink()
+            for daily, reason in (('100', ''), ('.5', 'daily_limit')):
+                with self.subTest(bills=bills, daily=daily):
+                    self.costs({'daily_limit_usd': daily, 'monthly_limit_usd': '1000'})
+                    record = book.read_open_gate_evidence().gate_start_record
+                    assert record is not None
+                    history_type(staging).write(record.epoch, ())
+                    selected.clear()
+                    with (mock.patch.object(history_type, 'for_spending', record_selection),
+                          history_statements() as statements):
+                        saved = check()
+                        self.assertFalse(any(FULL_BOOKING_COUNT in statement for statement in statements))
+                        with closing(sqlite3.connect(history_type(staging).path)) as db, db:
+                            db.execute('DELETE FROM ended_booking_summary').close()
+                        counted = check()
+                        self.assertTrue(any(FULL_BOOKING_COUNT in statement for statement in statements))
+                    self.assertEqual(selected, [expected, expected])
+                    with mock.patch.object(history_type, 'for_spending', read_each_box):
+                        full = check()
+                    self.assertEqual(saved[0], reason)
+                    self.assertEqual(saved, counted)
+                    self.assertEqual(saved, full)
+
+    def test_an_aws_start_reads_no_ended_booking_only_to_count_it(self) -> None:
+        book, request, _, _ = self.compact_availability_fixture()
+        self.costs({'daily_limit_usd': '24'})
+        history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(history_type, 'ended_bookings', side_effect=AssertionError('full booking history')),
+              mock.patch.object(book, 'start_limit_notice_delivery') as notice,
+              history_statements() as statements):
+            self.assertIsInstance(book.saved_charges(self.settings), ledger.ChargeRead)
+            self.assertIsInstance(book.reserve_gate(self.settings, request), ledger.GateReserved)
+            self.assertEqual(book.recheck_gate_booking(self.settings, request.attempt, request.at), '')
+            self.costs({'daily_limit_usd': '.3'})
+            self.assertEqual(book.recheck_gate_booking(self.settings, request.attempt, request.at), 'daily_limit')
+            event, = book.read_account_evidence().events
+            self.assertEqual((event.event_id, event.delivery), ('daily:2026-01-16', ledger.DeliveryState.PENDING))
+            self.assertEqual(book.reserve_gate(self.settings, replace(request, attempt='refused')),
+                             ledger.GateCapReached('daily_limit'))
+            self.assertEqual(notice.call_count, 2)
+        self.assertTrue(any(SAVED_SUMMARY in statement for statement in statements))
+        self.assertFalse(any(FULL_BOOKING_COUNT in statement for statement in statements))
+        self.assertEqual([row.attempt for row in book.read_snapshot().gate_reservations], ['ended', 'preview'])
+
+    def test_saved_bill_read_refuses_a_missing_ended_booking(self) -> None:
+        book, _, _, _ = self.compact_availability_fixture()
+        with closing(sqlite3.connect(book.directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+            self.assertEqual(db.execute("DELETE FROM bookings WHERE attempt = 'ended'").rowcount, 1)
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended bookings'):
+            _ = book.saved_charges(self.settings)
 
     def test_a_close_reads_only_the_boxes_that_affect_spending(self) -> None:
         """List 2697: each close decoded every ended box and kept it until the end of the run."""
