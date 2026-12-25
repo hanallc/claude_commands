@@ -153,8 +153,7 @@ Exit code 0 or 1 alone does not prove a new file, because Python also gives exit
 The keys of the file are `time`, `total`, `total_before`, `different`, `permitted`, `after_move` and `classes`. Each class has `class`, `count`, `permitted` and `examples`.
 The command `full` reads the file before it removes a file, and saves it as `changes.json` in the report folder. It saves the file before it makes the copy. An absent file, or a file that is not UTF-8, stops the command with an error before it removes a file.
 All differences in `different` are one failure on the page.
-An old change that the new view does not read is in `different`, also if its item changed after the move.
-An old change that the new view reads but does not show on its item is in `after_move` if the item changed after the move. If not, it is in `different`.
+An old change that the new view does not read, or does not show on its item, is in `different`, also if the item changed after the move.
 `permitted` counts the three classes that are always permitted, and each class that `--permit <class>` names. The help text of the command gives the three classes.
 The page shows `total` and `total_before` as information. Two different numbers alone are not a failure, because a person can file a change after the move.
 The page shows the time of the check. A file is damaged if a key is absent, a count is not a whole number of 0 or more, or a total is 0.
