@@ -3280,6 +3280,14 @@ Undo brings the row back at once, and the form keeps the words. A failed save al
 The reason above the rows stays after an action on a different item. The next action in the item form or a question card of the item ends it, also from the item dialog.
 For a question from a question card, the reason is “The server did not confirm the save.” if the page cannot confirm the save.
 An answer and a change verdict show the same reason in their card. If a later check finds the save, this reason ends and the List refreshes.
+An answer to a question from an agent takes effect at the press, after the browser stores it. It has no Undo.
+The item leaves Questions to me, the count changes and the focus goes to the next item. This also applies when a different item is open.
+The item stays while it has a different question with no answer. A refresh during the save does not bring the item back.
+If the save fails, the item returns to its place with the words, and the reason shows in the question box.
+If the item is not open, the reason also shows above the rows.
+If the server saves the words of the answer but refuses the answer, the reason shows and the box does not offer the words again.
+A question that is still open then returns with the next refresh.
+**Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
