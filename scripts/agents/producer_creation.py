@@ -31,6 +31,10 @@ def record_path(name: str) -> Path:
     return pane_record.record_directory() / f".producer-add-{quote(name, safe='')}"
 
 
+def clone_path(name: str) -> Path:
+    return pane_record.record_directory() / f".clone-{quote(name.casefold(), safe='')}"
+
+
 def read_record(path: Path) -> dict[str, object]:
     try:
         raw = cast(object, json.loads(path.read_text(encoding="utf-8")))

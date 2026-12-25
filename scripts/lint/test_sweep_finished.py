@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
+from scripts.buildlog import filesystem
 from scripts.build_hold import build_hold, cargo_folder
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.build_queue.queue_view_test_support import publish_queue_view
@@ -1803,6 +1804,77 @@ class FinishedWorktreeTests(unittest.TestCase):
                          + rf"\tbuild folder: {re.escape(str(self.output))}\t\d+\.\d\d GiB\n"
                          + r"\tbranch here and on origin: landed$")
 
+    def first_run_of(self, *names: str) -> tuple[list[str], list[str]]:
+        """Give the printed lines of first-run for a list of these worktrees, and the build folders that it measured."""
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        for name in names:
+            path = self.workspace / "proof/unit" / name
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, sweep.FINISHED_WORKTREE_REASON)
+        listing = plan.publish()
+        _ = listing.with_name(sweep.FULL_SWEEP_REPORT).write_text(f"{listing.name}\n")
+        measured: list[str] = []
+        measure = filesystem.directory_blocks
+
+        def blocks(directory: str, *, on_error: Callable[[OSError], None]) -> int:
+            measured.append(directory)
+            return 3 * 2**29 if measure(directory, on_error=on_error) else 0
+
+        with mock.patch.object(sweep, "directory_blocks", blocks), redirect_stdout(printed := io.StringIO()):
+            self.assertEqual(sweep.first_run_main(["finished-worktree"]), 0)
+        lines = printed.getvalue().splitlines()
+        mark = hashlib.sha256(listing.read_bytes()).hexdigest()[:12]
+        self.assertTrue(lines[-1].endswith(f" (finished-worktree {mark})"), lines[-1])
+        return lines, measured
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_the_list_line_counts_the_worktrees_that_go_and_the_size_of_their_build_folders(self) -> None:
+        _ = self.push_landed(built=True)
+        # home has no worktree record, so it stays. synced goes and has no build folder.
+        stays = output(build_folders.build_root(), "home")
+        lines, measured = self.first_run_of("landed", "synced", "home")
+        total = "3 rows, 2 go now and 1 stay, 1.50 GiB of build folders"
+        self.assertIn(f"total: {total}", lines)
+        self.assertTrue(lines[-1].startswith(f"{removal_approval.RemovalKind.FINISHED_WORKTREE.words}: {total} ("), lines[-1])
+        self.assertIn(f"\tbuild folder: {self.output}\t1.50 GiB", lines)
+        self.assertIn("\tbuild folder: none", lines)
+        self.assertIn("\tstays: the worktree has no record from worktrees.py make", lines)
+        self.assertEqual(measured, [str(self.output)])
+        self.assertTrue(stays.is_dir())
+        self.assertIn("total: 2 rows, 1 go now and 1 stay, no build folders to remove", self.first_run_of("synced", "home")[0])
+        # A folder that holds only empty folders is measured.
+        (build_folders.build_root() / "proof/unit/synced/test-runs").mkdir(parents=True)
+        self.assertIn("total: 1 rows, 1 go now and 0 stay, 0.00 GiB of build folders", self.first_run_of("synced")[0])
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    @unittest.skipIf(os.geteuid() == 0, "root can read each folder")
+    def test_a_build_folder_that_cannot_be_read_has_no_measured_size(self) -> None:
+        _ = self.push_landed(built=True)
+        closed = output(build_folders.build_root(), "synced")
+        part = closed / "debug"
+        part.chmod(0)
+        _ = self.addCleanup(lambda: part.chmod(0o755) if part.exists() else None)
+        lines, measured = self.first_run_of("landed", "synced")
+        self.assertIn("total: 2 rows, 2 go now and 0 stay, 1.50 GiB of build folders, 1 rows not measured", lines)
+        self.assertIn(f"\tbuild folder: {closed}\tnot measured", lines)
+        self.assertEqual(measured, [str(self.output), str(closed)])
+        self.assertIn("total: 1 rows, 1 go now and 0 stay, size not measured", self.first_run_of("synced")[0])
+        # A part that disappears during the walk leaves the other parts measured. An absent folder has size 0.
+        part.chmod(0o755)
+        kept = closed / "kept"
+        _ = kept.write_text(CANARY)
+        scan = os.scandir
+
+        def lose_part(path: str) -> Iterator[os.DirEntry[str]]:
+            if path == str(part):
+                (part / "output").unlink()
+                part.rmdir()
+            return scan(path)
+
+        with mock.patch.object(os, "scandir", lose_part):
+            self.assertEqual(sweep.build_folder_size(closed), kept.stat().st_blocks * 512)
+        self.assertFalse(part.exists())
+        self.assertEqual(sweep.build_folder_size(part), 0)
+
     def test_remove_mode_keeps_a_worktree_whose_lock_is_taken_after_the_check(self) -> None:
         landed = self.workspace / "proof/unit/landed"
         check = finished_worktrees.finished_unit_worktrees
@@ -1940,6 +2012,119 @@ class FinishedWorktreeTests(unittest.TestCase):
                     self.assertEqual(printed.count("the staff record is incomplete"), 1)
                 if case.endswith("session root"):
                     self.assertIn("Cannot identify the session root for the unit folder", printed)
+
+    def unit_run(self) -> Path:
+        """Give the unit a run with no phase folder, and return its recorder file."""
+        run = self.base / "unit-run"
+        run.mkdir()
+        self.move_run(run, "unit")
+        return run / "progress_history_state.json"
+
+    def move_run(self, run: Path, owner: str) -> None:
+        """Give the run to one staff member. A second unit and a worker of the unit are in the record too."""
+        record = Path(os.environ["STAFF_FILE"])
+        rows = cast(dict[str, list[dict[str, object]]], json.loads(record.read_text()))["rows"][:2]
+        rows.append({"id": str(uuid4()), "parent": rows[0]["id"], "kind": "unit", "name": "other", "unit_type": "direct"})
+        rows.append({"id": str(uuid4()), "parent": rows[1]["id"], "kind": "worker", "name": "impl"})
+        for row in rows:
+            _ = row.pop("run", None)
+            if row["name"] == owner:
+                row["run"] = str(run)
+        _ = record.write_text(json.dumps({"schema": 2, "rows": rows}))
+
+    def test_an_open_phase_without_a_checkout_file_keeps_the_worktree_with_its_name(self) -> None:
+        state = self.unit_run()
+        run = state.parent
+        landed = self.workspace / "proof/unit/landed"
+        listed = f"kept for a manual removal list: {landed} (sweep, finished worktree)"
+
+        def check(phase: str, *, kept: bool, others: tuple[str, ...] = ()) -> None:
+            _ = state.write_text(json.dumps({"open_phases": [{"id": name} for name in (*others, phase) if name]}))
+            printed = self.sweep("report")
+            self.assertEqual(f"kept {landed}: open phase {phase}\n" in printed, kept, printed)
+            self.assertEqual(listed in printed, not kept, printed)
+            self.assertIn(f"kept {landed.with_name('home')}: the worktree is a unit home\n", printed)
+
+        for name, open_phases, expected in (
+            ("l1293", ("l1293p2", "l1293p3"), "l1293p2"), ("p169b", ("169",), "169"),
+            ("p169b", ("16", "169"), "169"), ("P6182", ("6182",), "6182"),
+            ("gate-lock", ("L6403-gate-lock",), "L6403-gate-lock"), ("p7", ("7",), "7"), ("gc2467", ("l2467",), "l2467"),
+            ("l1293p3", ("l1293", "l1293p3"), "l1293p3"), ("landed", ("l6307",), ""), ("p12", ("l12x",), ""),
+            ("a618", ("b6182",), ""), ("", ("l6307",), ""),
+        ):
+            with self.subTest(name=name, open_phases=open_phases):
+                found = finished_worktrees.phase_of_names(
+                    {name}, tuple(finished_worktrees.OpenPhase("unit", phase) for phase in open_phases))
+                self.assertEqual(found.phase if found is not None else "", expected)
+        for case, phase, kept in (("no phase folder", "landed", True), ("upper case", "LANDED", True),
+                                  ("another phase", "l6307", False), ("closed phase", "", False)):
+            with self.subTest(case=case):
+                check(phase, kept=kept)
+        with self.subTest(case="two phases in one run"):
+            check("landed", kept=True, others=("l6307",))
+        for owner, kept in (("other", False), ("proof", False), ("impl", True)):
+            with self.subTest(owner=owner):
+                self.move_run(run, owner)
+                check("landed-near", kept=kept)
+        self.move_run(run, "unit")
+        (run / "phases/landed").mkdir(parents=True)
+        with self.subTest(case="phase folder without the file"):
+            check("landed", kept=True)
+        _ = (run / "phases/landed/worktree").write_text(str(landed.with_name("home")))
+        with self.subTest(case="checkout file of another worktree"):
+            check("landed", kept=False)
+
+        record = worktree_records.record_file(landed)
+        fields = cast(dict[str, object], json.loads(record.read_text()))
+        _ = record.write_text(json.dumps({**fields, "branch": "Unit-L6307-fix"}))
+        with self.subTest(case="recorded branch with a near name"):
+            check("l6307", kept=True)
+        _ = record.write_text(json.dumps(fields))
+        self.git(landed, "switch", "-q", "-c", "unit-l6307")
+        with self.subTest(case="record of another branch and the HEAD branch"):
+            check("l6307", kept=True)
+        record.unlink()
+        with self.subTest(case="no record and the HEAD branch"):
+            check("l6307", kept=True)
+        with self.subTest(case="the unit name in the HEAD branch"):
+            check("unit", kept=False)
+        self.git(landed, "switch", "-q", "--detach")
+        with self.subTest(case="no record and a detached HEAD"):
+            check("l6307", kept=False)
+        self.git(landed, "switch", "-q", "landed")
+        with self.subTest(case="no record and another HEAD branch"):
+            check("l6307", kept=False)
+
+    def test_a_phase_that_opens_after_the_list_keeps_the_worktree_with_its_name(self) -> None:
+        state = self.unit_run()
+        landed = self.workspace / "proof/unit/landed"
+        listed = sweep.finished_worktree_rows
+        hold = finished_worktrees.hold_checkout_lock
+
+        def open_phase() -> None:
+            _ = state.write_text('{"open_phases":[{"id":"landed"}]}')
+
+        def list_then_open(
+                plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+                scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[sweep.FinishedWorktree]:
+            rows = listed(plan, scope=scope)
+            open_phase()
+            return rows
+
+        def open_then_hold(path: Path) -> AbstractContextManager[None]:
+            open_phase()
+            return hold(path)
+
+        for target, name, replacement, reason in (
+            (sweep, "finished_worktree_rows", list_then_open,
+             "it is no longer a finished worktree (open phase landed)"),
+            (finished_worktrees, "hold_checkout_lock", open_then_hold, "open phase landed"),
+        ):
+            _ = state.write_text("{}")
+            with self.subTest(name=name), mock.patch.object(target, name, replacement):
+                printed = self.sweep("remove")
+                self.assertIn(f"kept {str(landed)!r}: {reason}\n", printed)
+                self.assertTrue((landed / ".git").exists())
 
     def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
         record = sweep.FINISHED_WORKTREE_RULE.path()
@@ -2444,6 +2629,16 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         self.assertFalse(path.exists())
 
+    def test_a_sweep_after_a_merge_stops_while_one_runs_and_names_the_timer_sweep(self) -> None:
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        scope = finished_output.MergedWorktreeSweep.__new__(finished_output.MergedWorktreeSweep)
+        with lock_path.open("a") as running, redirect_stdout(io.StringIO()) as printed:
+            fcntl.flock(running, fcntl.LOCK_EX)
+            status = sweep.sweep_unused_folders(False, now=self.now, lint_settings=conf.read("lint"), scope=scope)
+        self.assertEqual(status, 0)
+        self.assertEqual(printed.getvalue(), "lint sweep: another unused-folder sweep runs; this sweep stops; "
+                                             + "the next timer sweep ends the merged worktrees\n")
 
     def test_a_whole_disk_sweep_waits_for_a_running_sweep_and_then_runs(self) -> None:
         path = self.idle_copy(1)
@@ -4515,6 +4710,29 @@ if mode == "keeps":
             row["run"] = str(run)
     (home / "staff.json").write_text(json.dumps(record))
 sweep = [str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders"]
+merged = mode.startswith("merged=")
+if merged or mode == "again":
+    # The end line tells how many outputs the sweep judged.
+    sweep = [sweep[0], "-c", (
+        "import sys\\n"
+        "sys.path.insert(0, sys.argv[1])\\n"
+        "from scripts.lib import finished_output\\n"
+        "from scripts.lint import sweep\\n"
+        "judged = set()\\n"
+        "judge, parts = finished_output.finished_build_folders, sweep.sweep_leftover_parts\\n"
+        "def count_judge(*arguments, on_assess, **options):\\n"
+        "    return judge(*arguments, on_assess=lambda path: (judged.add(path), on_assess(path)), **options)\\n"
+        "def count_parts(outputs, *arguments, **options):\\n"
+        "    judged.update(outputs)\\n"
+        "    return parts(outputs, *arguments, **options)\\n"
+        "finished_output.finished_build_folders, sweep.sweep_leftover_parts = count_judge, count_parts\\n"
+        "status = sweep.main(['--unused-folders', *sys.argv[2:]])\\n"
+        "print('judged outputs:', len(judged))\\n"
+        "raise SystemExit(status)\\n"), checkout]
+if merged:
+    if "dirty" in names:
+        (units / "dirty/new.txt").write_text("keep")
+    sweep += ["--repo", str(source), *(f"--branch={branch}" for branch in mode.removeprefix("merged=").split(","))]
 if mode == "stop":
     # The process stops directly after Git removed the checkout.
     sweep = [sweep[0], "-c", (
@@ -4657,6 +4875,40 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
                     sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record).unlink()
                 printed = self.run_sweep(sandbox, "remove", "landed")
                 self.assertEqual(self.parts(sandbox, "landed"), (True, True, True, True), printed)
+
+    def test_a_sweep_after_a_merge_ends_only_the_worktree_of_the_merged_branch(self) -> None:
+        sandbox = self.sandbox("landed", "other", "dirty")
+        units = sandbox.home / "worktrees/proof/unit"
+        printed = self.run_sweep(sandbox, "merged=landed,dirty,absent", "landed", "other", "dirty")
+        self.assertEqual(self.parts(sandbox, "landed"), (False, False, False, False), printed)
+        self.assertFalse(sandbox.host_path(PRIVATE / "landed").exists())
+        for name in ("other", "dirty"):
+            self.assertEqual(self.parts(sandbox, name), (True, True, True, True), printed)
+        self.assertIn(f"kept {units / 'dirty'}: {checkout_safety.WorktreeKeepReason.DIRTY.value}", printed)
+        self.assertNotIn(str(units / "other"), printed)
+        self.assertIn("no worktree has the merged branch 'absent'; the timer sweep covers all folders\n", printed)
+        self.assertIn("judged outputs: 0\n", printed)
+
+        printed = self.run_sweep(sandbox, "again")
+        self.assertEqual(self.parts(sandbox, "other"), (False, False, False, False), printed)
+        self.assertEqual(self.parts(sandbox, "dirty"), (True, True, True, True), printed)
+        self.assertEqual(sandbox.host_path(units / "dirty/new.txt").read_text(), "keep")
+        self.assertIn("judged outputs: 1\n", printed)
+
+    def test_one_sweep_ends_the_worktrees_of_two_merged_branches(self) -> None:
+        sandbox = self.sandbox("first", "second", "other")
+        printed = self.run_sweep(sandbox, "merged=first,second", "first", "second", "other")
+        for name in ("first", "second"):
+            self.assertEqual(self.parts(sandbox, name), (False, False, False, False), printed)
+        self.assertEqual(self.parts(sandbox, "other"), (True, True, True, True), printed)
+        self.assertIn("judged outputs: 0\n", printed)
+
+    def test_a_sweep_after_a_merge_of_an_unknown_branch_judges_nothing(self) -> None:
+        sandbox = self.sandbox("landed")
+        printed = self.run_sweep(sandbox, "merged=absent", "landed")
+        self.assertEqual(self.parts(sandbox, "landed"), (True, True, True, True), printed)
+        self.assertNotIn(str(sandbox.home / "worktrees/proof/unit/landed"), printed)
+        self.assertIn("judged outputs: 0\n", printed)
 
     def test_the_next_sweep_ends_the_parts_that_a_stop_left(self) -> None:
         sandbox = self.sandbox("landed")
