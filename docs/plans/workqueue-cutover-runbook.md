@@ -17,17 +17,22 @@ The sealed copy has one server. The live run also restarts the server on the Mac
 | Total stop, rows 2 through 6 | | 38.1 to 38.7 s |
 | Restore, with the server restart | 2 | 2.7 to 15.4 s |
 
+The longest stop is 887 s for a run that passes, and 1491 s for a run that restores.
+These times are the sums of the time limits and of the times at a load of 130 to 145 on natedev.
+They do not include the restart command on natedev, which has no time limit.
+
 The stop continues until simone decides and the director runs row 7.
 
 ## 0. Read the facts of the two Macs
 
 Do this 90 minutes before the start: on Dec 26 at 12:30 +07, for the start at 14:00 +07.
 The commands only read. They do not stop the List and change no data.
+The facts command needs the cutover package of sneezy on main. It has a limit of 60 s.
 
 ```sh
 cd ~/.claude
 git rev-parse HEAD
-scripts/lib/py -c 'from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(), sep="\n")'
+scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic() + 60), sep="\n")'
 ```
 
 The second line of the facts is the Mac. Send these three values to workqueue:
@@ -85,7 +90,7 @@ scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validat
 # Director, check this command on today's main before the stop.
 scripts/lib/py scripts/list_copy/list_copy.py compare "$APPROVED" "$REPORT/validation"
 scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
-scripts/lib/py -c 'from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(), sep="\n")'
+scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic() + 60), sep="\n")'
 scripts/lib/py scripts/production/owner_report.py
 ```
 
