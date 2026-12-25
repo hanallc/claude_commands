@@ -312,7 +312,7 @@ class CourierOutboxTests(CourierSendFixture):
     def test_a_fault_in_the_alert_changes_no_send(self) -> None:
         _ = self.move_readers()
         self.save_run_result()
-        # This folder stops the read, the write and the removal of the file.
+        # This folder stops the read and the removal of the file.
         (send.STATE / courier_alarm.FAULT).mkdir(parents=True)
         self.assertEqual(self.release_without_program(0), [])
         self.assertEqual(len(self.outbox()), 1)
