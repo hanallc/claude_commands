@@ -31,6 +31,7 @@ from typing import cast
 
 from scripts.lib import removal_approval, transcripts
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.process_failure import failure_detail
 from scripts.lib.removal_approval import RemovalKind
 from scripts.lib.transcripts import WHOLE_FILE, ByteRange
 from scripts.message import send_budget, session_send
@@ -307,7 +308,7 @@ def _tell_producer(kind: RemovalKind, state: removal_approval.BrokenYes) -> None
                                urgent=False),
         capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     if sent.returncode not in (0, 1):
-        raise OSError(f"exit {sent.returncode}: {sent.stderr.strip() or sent.stdout.strip()}")
+        raise OSError(failure_detail(sent))
 
 
 def _recorder(kind: RemovalKind) -> duty_alert.Recipient:
