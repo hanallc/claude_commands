@@ -117,13 +117,18 @@ def _scheduled_accounts_profile_preview(request: console.AccountsMoveRequest) ->
     return report
 
 
+def _accounts_failure(state: Literal["refused", "unknown"], reason: str) -> dict[str, object]:
+    """Give the full reason, and the text of the row for it."""
+    return {"state": state, "reason": reason, "short_reason": accounts.move_reason_sentence(reason)}
+
+
 def _accounts_error_reply(request: console.AccountsMoveRequest, error: Exception) -> profile_move_runs.MoveReply:
     reason = str(error) or "The Accounts move failed."
     print(f"review-links accounts POST: {reason}", file=sys.stderr)
     if not isinstance(error, (ValueError, staff.StaffRefused)):
-        return profile_move_runs.MoveReply(503, {"state": "unknown", "reason": reason})
+        return profile_move_runs.MoveReply(503, _accounts_failure("unknown", reason))
     status = 409 if isinstance(request, console.AccountsMoveSubmission) else 400
-    return profile_move_runs.MoveReply(status, {"state": "refused", "reason": reason})
+    return profile_move_runs.MoveReply(status, _accounts_failure("refused", reason))
 
 
 def _accounts_move_error(request: console.AccountsMoveSubmission, error: Exception) -> profile_move_runs.MoveReply:
@@ -5871,7 +5876,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(200, {"switch": fields["switch"][0]})
 
-    def accounts_post_failure(self, status: int, reason: str, response: dict[str, str]) -> None:
+    def accounts_post_failure(self, status: int, reason: str, response: dict[str, object]) -> None:
         print(f"review-links accounts POST: {reason}", file=sys.stderr)
         self.json_response(status, response)
 
@@ -5945,10 +5950,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 request = console.accounts_move_request(fields)
         except (ValueError, RecursionError) as error:
-            self.accounts_post_failure(400, str(error), {"state": "refused", "reason": str(error)})
+            self.accounts_post_failure(400, str(error), _accounts_failure("refused", str(error)))
             return
         except OSError as error:
-            self.accounts_post_failure(503, str(error), {"state": "unknown", "reason": str(error)})
+            self.accounts_post_failure(503, str(error), _accounts_failure("unknown", str(error)))
             return
 
         server = cast(ReviewLinksServer, self.server)

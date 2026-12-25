@@ -917,9 +917,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         fields = {"action": "preview", "request_id": "fixture-move",
                   "scope": {"profile_key": "reviewer.i1716-fixture"}, "target": {"remove_override": True}}
-        for error in (HerdrFailure("The fixture pane failed."), RuntimeError("The fixture process failed.")):
+        for error, short in ((HerdrFailure("The fixture pane failed."), "The fixture pane failed."),
+                             (RuntimeError("the fixture process failed"), "The fixture process failed.")):
             with self.subTest(error=error), patch.object(console, "accounts_move", side_effect=error):
-                self.assertEqual(self.accounts_move_post(fields), (503, {"state": "unknown", "reason": str(error)}))
+                self.assertEqual(self.accounts_move_post(fields),
+                                 (503, {"state": "unknown", "reason": str(error), "short_reason": short}))
 
     def test_accounts_http_serves_another_page_during_a_family_switch(self) -> None:
         from scripts.accounts import accounts, role_map
@@ -1098,7 +1100,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             "preview_id": "preview", "source": "fixture", "revision": "one", "request_id": "request", "reason": full,
             "status": "pending", "operation_id": "two"}))
         long = f"The pane {'/a/long/path/of/a/fixture ' * 8}did not start."
-        cut = "The pane /a/long/path/of/a/fixture…"
         cases: tuple[tuple[str, list[moves.ProfileMemberResult], str, str | None], ...] = (
                 ("one", [member], full, short),
                 ("role", [member, {**member, "member": "bob", "owner": "live-2"}], f"morty: {full}; bob: {full}", "2 sessions wait."),
@@ -1106,9 +1107,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                  "morty: One waits; bob: Two waits", "2 sessions wait."),
                 ("one of two", [{**member, "status": "scheduled", "reason": ""}, {**member, "member": "bob"}],
                  f"bob: {full}", "bob: Another operation uses this session now."),
-                ("no short text", [{**member, "reason": long, "short_reason": ""}], long, cut),
-                ("fits", [{**member, "reason": "The pane is busy.", "short_reason": ""}],
-                 "The pane is busy.", None))
+                ("no short text", [{**member, "reason": long, "short_reason": ""}], long, None),
+                ("older reply", [{**member, "reason": "session has several live processes", "short_reason": ""}],
+                 "session has several live processes", "Session has several live processes."),
+                ("name first", [{**member, "reason": "codex1 has no room", "short_reason": ""}],
+                 "codex1 has no room", "codex1 has no room."))
         for case, items, reason, shown in cases:
             with self.subTest(case=case):
                 payload = console.accounts_move_reply({**report, "members": items}, admitted=True)
@@ -1116,7 +1119,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 run.reply.set_result(profile_move_runs.MoveReply(200, payload))
                 entry = run.entry()
                 self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")), ("pending", reason, shown))
-                self.assertLessEqual(len(str(shown or reason)), profile_move_runs.ROW_REASON_LENGTH + 1)
         failed: list[moves.ProfileMemberResult] = [
             {**member, "status": "rolled back", "reason": "The start failed."},
             {**member, "member": "bob", "status": "rolled back", "reason": "The stop failed."}]
@@ -1125,6 +1127,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         entry = run.entry()
         self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")),
                          ("failed", "morty: The start failed; bob: The stop failed", "2 sessions."))
+        run = profile_move_runs.MoveRun({"role": "producer"}, {"account": "claude2"}, "refused")
+        run.reply.set_result(profile_move_runs.MoveReply(409, {"state": "refused", "reason": "the preview changed"}))
+        entry = run.entry()
+        self.assertEqual((entry["state"], entry["reason"], entry.get("short_reason")),
+                         ("failed", "the preview changed", "The preview changed."))
 
     def test_an_account_move_of_a_role_requires_the_configured_pilot_registry(self) -> None:
         from scripts.accounts import accounts

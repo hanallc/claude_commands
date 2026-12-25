@@ -1703,7 +1703,7 @@ unit.director=flex
             preview = accounts.preview_move(scope, target, request)
             first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
             self.assertEqual(first.report.get("status"), "pending")
-            self.assertEqual([item.get("short_reason") for item in first.report.get("members", [])], ["Offline"])
+            self.assertEqual([item.get("short_reason") for item in first.report.get("members", [])], ["Offline."])
             capacity.return_value = accounts.ProfileAccountCapacity("", ())
             retry = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
             self.assertIn("no capacity for fable", retry.report["reason"])
@@ -1725,6 +1725,8 @@ unit.director=flex
         calls: list[str] = []
 
         lose_reply = False
+        older = False
+        replies: list[dict[str, object]] = []
 
         def move(*_args: object, operation: str, **_options: object) -> list[stop_results.ClaudeUp]:
             calls.append("peer")
@@ -1744,6 +1746,10 @@ unit.director=flex
                 code = set_model.on_remote(arguments[1:])
             if lose_reply and arguments[1] == "move-account":
                 return 1, ""
+            replies[:] = [cast(dict[str, object], json.loads(line)) for line in output.getvalue().splitlines()]
+            if older:
+                # An older version sends only the entry of the session.
+                return code, "".join(json.dumps({row.id: reply[row.id]}) + "\n" for reply in replies)
             return code, output.getvalue()
 
         with (staff.supplied_snapshot(staff.StaffSnapshot((parent, row))),
@@ -1778,15 +1784,21 @@ unit.director=flex
             self.assertNotEqual(retry.report.get("observed_account"), "claude2")
 
             fixture.account_home = self.root / ".claude1"
-            for outcome, words in ((accounts.SessionMoveRefused(row.id, "Offline"), "not moved"),
-                                   (moves.MoveWaitingForRow(row.id, "Offline"), "move pending")):
+            busy = "Another operation uses this session now."
+            for outcome, words, short, older in (
+                    (accounts.SessionMoveRefused(row.id, "Offline"), "not moved", "Offline.", False),
+                    (moves.MoveWaitingForRow(row.id, "Offline"), "move pending", busy, False),
+                    (accounts.SessionMoveRefused(row.id, "Offline"), "not moved", None, True)):
                 request = uuid4().hex
                 preview = accounts.preview_move(scope, target, request)
-                with self.subTest(words), patch.object(accounts, "move_profile_account", return_value=outcome):
+                with self.subTest(words, older=older), patch.object(accounts, "move_profile_account", return_value=outcome):
                     refused = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
                     self.assertEqual([(item["status"], item["reason"], item.get("short_reason"))
                                       for item in refused.report.get("members", [])],
-                                     [("pending", f"{row.id}: {words}: Offline", "Offline")])
+                                     [("pending", f"{row.id}: {words}: Offline", short)])
+                    # An older caller reads exactly these three fields and ignores the other keys.
+                    [reply] = replies
+                    self.assertEqual(reply[row.id], ["failed", f"{row.id}: {words}: Offline", ""])
 
     def test_live_worker_refuses_a_timed_move_and_another_codex_account(self) -> None:
         worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
