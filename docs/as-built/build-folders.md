@@ -749,8 +749,9 @@ A saved removal can come from the hand command or the unit release, which make n
 So a saved removal whose checkout is still at its own path gets every Git and process check.
 A started delete renamed the checkout to its staging path, and a delete that stopped leaves deleted files there.
 So the sweep checks a staged checkout for process use only, and then finishes the removal.
-If the first delete fails with an OSError, the removal puts the partly deleted checkout back at its own path.
-That checkout then gets every Git check, shows deleted files, and stays. The sweep sends the `build-folder-sweep-alerts` duty holder one keyed person notice for it.
+If the first delete fails with an OSError, the removal puts the partly deleted checkout back at its own path if that name is free.
+If the name is not free, the hidden folder stays, and the sweep prints it for a manual removal list.
+A restored checkout then gets every Git check, shows deleted files, and stays. The sweep sends the `build-folder-sweep-alerts` duty holder one keyed person notice for it.
 The ignored `target/` folder and use stamp are generated files in a numbered copy.
 The sweep checks a saved checkout at its staging path if the checkout still exists there.
 The sweep checks expiry again under the claim and records each removal with the cause `copy release`.
@@ -1270,8 +1271,19 @@ Side files with an existing base entry stay with that entry.
 Orphan side files are list-only. Their rows show lease or lock problems.
 Discovered real folders outside the model are list-only unless a cleanup setting names them.
 The list names the process and its staff row when it finds use.
-For other real folders, it shows the Git branch when available.
-It counts uncommitted changes and commits that Git has not pushed.
+For other real folders, it shows the Git branch when available, the uncommitted changes, and the commits that are on no remote-tracking branch.
+If a repository has its own `.git` directory, the count covers `HEAD` and all local branches. The row also shows the number of stash entries, if there are any.
+For a linked worktree, the count covers only `HEAD`. Its other branches and the stash belong to the source repository.
+
+On both machines, the command also lists each folder directly in `~/rust` that `config/rust_roots.txt` does not name, and each folder in `~/rust/scratch`.
+It skips links, files, folders of other users, protected paths, and places that the list already has.
+These rows are list-only. No approval removes them, and the digest does not cover them.
+Each row shows the size, the last change, and the program that uses the folder.
+It also shows `owner:` with each staff row whose worktree is the folder or is in it, or `no staff row found`.
+If the folder holds Git repositories, the row shows the same Git state for each one with its relative path.
+For a bare repository, or if the command cannot read the whole folder, the row shows `it may hold a Git repository; a person must check it first`.
+If the command cannot read `config/rust_roots.txt`, `~/rust` or `~/rust/scratch`, it shows one kept row for `~/rust` with the reason instead of all these rows. It lists the other places.
+In the JSON, `rust_folder` holds the last change and the owner. A Mac row without this field shows neither.
 
 The list checks each path, its identity, and mounts. It keeps model folders for known repositories and their parents.
 The list shows `a keep file protects the folder` when a keep file prevents removal.
@@ -1292,7 +1304,7 @@ A local Git config value that names a protected path keeps the row for review.
 Cleanup checks that Git uses the row path as its worktree root before it runs Git status.
 The list keeps bare repositories, folders with nested Git metadata, and clones with no local source.
 The list shows a clone's local origin and keeps the clone if another repository uses its Git objects.
-The digest covers the rows, Git state, and stash reflog commit IDs.
+The digest covers the rows, Git state, and stash reflog commit IDs. It does not cover the `~/rust` folder rows.
 Cleanup skips `~/rust/hanadocs`, `/build/cargo`, and `/build/old-*` before it reads their folders or Git metadata.
 On natedev, setup reads the names in `/build` and checks each protected entry without following links.
 It stops if a protected entry is a link or is not a directory.

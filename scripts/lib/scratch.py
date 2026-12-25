@@ -75,7 +75,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -2141,10 +2140,6 @@ class SavedCargoOutput:
         return any(self.roots.build_directory.is_relative_to(root) for root in self.shared_output_roots)
 
 
-# folder_audit.py --clean-cargo-output exits with this status when its guard keeps the output.
-CARGO_OUTPUT_KEPT_STATUS = 3
-
-
 class CargoOutputKept(OSError):
     """The guard kept a checkout's Cargo output, so the checkout stays for a later sweep."""
 
@@ -2365,7 +2360,6 @@ class ExpiredFolderRemoval:
 class SourceDeletion(Enum):
     """Select the source deletion method and its scope."""
     STANDARD = "standard"
-    SWEEP = "sweep"
     RUN = "run"
     CRATE_WORKSPACE_ONLY = "crate_workspace_only"
 
@@ -3086,19 +3080,6 @@ def remove_numbered_folder(path: Path, *, dry_run: bool) -> RemovedCopy | KeptFo
     return KeptFolder(path, reason)
 
 
-def delete_sweep_tree(path: str) -> None:
-    """Remove a source owned by the legacy folder audit."""
-    if os.path.islink(path) or not os.path.isdir(path):
-        os.unlink(path)
-        return
-    try:
-        shutil.rmtree(path)
-    except PermissionError:
-        for _, _, _, descriptor in os.fwalk(path, follow_symlinks=False):
-            os.fchmod(descriptor, 0o700)
-        shutil.rmtree(path)
-
-
 @dataclass(frozen=True)
 class FinishAbsentRemoval:
     """Complete a saved removal only while its source is absent."""
@@ -3398,7 +3379,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                     missing_alternates, original_source, staged.authority.canonical(staged.path))
                 if alternate_change:
                     return
-                if source_deletion in (SourceDeletion.SWEEP, SourceDeletion.RUN):
+                if source_deletion is SourceDeletion.RUN:
                     staged.remove(repair_access=True)
                 else:
                     held.staged = staged

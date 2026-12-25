@@ -17,6 +17,7 @@ import unittest
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from contextvars import Context
+from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -51,6 +52,7 @@ class CleanupTests(unittest.TestCase):
         self.gate = base / "gate"
         self.gate.mkdir()
         self.configuration = base / "disks.conf"
+        _ = (base / "rust_roots.txt").write_text("# Folders in use\nhana  # on both machines\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(base)})))
         # The test runner overrides the Git config to stop detached maintenance. Cleanup refuses an override.
         _ = os.environ.pop("GIT_CONFIG_COUNT", None)
@@ -212,6 +214,9 @@ with patch.object(cleanup, "local_machine", return_value=cleanup.Machine.NATEDEV
                         gate=cleanup.GateDetails("t", 1_700_000_000_000_000_000,
                                                  (cleanup.LeaseStatus(cleanup.LeaseState.DEAD, "PID 42"),),
                                                  "none found")),
+            cleanup.Row(self.home / "rust/loose", None, removal_guard.Kept("review only"), "no Git checkout",
+                        place=cleanup.CleanupPlace.RUST_FOLDER, rust_folder=cleanup.RustFolderDetails(
+                            cleanup.EvidenceUnavailable.UNKNOWN, "no staff row found")),
         )
         review = cleanup.HostList(cleanup.Machine.NATEDEV, rows, ((42, "fixture"),))
         channel = io.StringIO()
@@ -540,6 +545,17 @@ assert not loaded, sorted(loaded)
         self.assertIn("list digest changed", errors)
         self.assertEqual((replacement / "payload").read_text(), "old content\n")
         self.assertEqual((moved / "payload").read_text(), "old content\n")
+
+    def test_a_change_in_a_loose_rust_folder_keeps_the_approval(self) -> None:
+        path = self.candidate()
+        loose = self.candidate("rust/loose")
+        self.write_settings("~/old")
+        approval = self.approval("--host-list")
+        _ = (loose / "log").write_text("new content\n")
+        status, _, errors = self.command("--host-list", "--go", approval)
+        self.assertEqual((status, errors), (0, ""))
+        self.assertFalse(path.exists())
+        self.assertTrue((loose / "log").is_file())
 
     def test_open_files_and_an_incomplete_scan_keep_folders(self) -> None:
         path = self.candidate()
@@ -2001,6 +2017,12 @@ assert not loaded, sorted(loaded)
                 self.assertNotIn("would remove", output)
                 self.assertTrue((path / "work").is_file())
                 (objects / "info/alternates").unlink()
+        damaged = self.candidate("rust/scratch/damaged")
+        _ = (damaged / ".git").write_text(f"gitdir: {self.home / 'missing/.git/worktrees/damaged'}\n")
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: this tool cannot read the Git repository in "
+                         + rf"{str(damaged)!r}, so it cannot check that no other repository needs this folder: ")
 
     def test_clone_review_skips_a_gate_pointer_only_if_its_git_directory_is_missing(self) -> None:
         _, clone = self.clone_fixture()
@@ -2519,10 +2541,10 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         self.assertIn("this tool cannot confirm that Cargo made the saved files", output)
 
-    def staff_at(self, path: Path) -> staff.StaffSnapshot:
+    def staff_at(self, path: Path, machine: str = "natedev") -> staff.StaffSnapshot:
         row = staff.StaffRow(staff.StaffId("fixture-staff"), "worker", "fixture worker",
                              staff.ReportsTo(staff.StaffId("parent")), current_session=staff.StaffId("fixture"),
-                             worktree=staff.PresentWorktree("natedev", path))
+                             worktree=staff.PresentWorktree(machine, path))
         return staff.StaffSnapshot((row,))
 
     def test_top_worktree_links_check_pwd_and_staff_and_unlink_only_the_link(self) -> None:
@@ -2709,6 +2731,14 @@ assert not loaded, sorted(loaded)
         _ = self.git(repo, "switch", "-c", "fixture-branch")
         _ = commit_repository(repo, "unpushed", allow_empty=True)
         _ = (repo / "dirty").write_text("local change")
+        own = self.home / "worktrees/own"
+        own.mkdir()
+        _ = self.git(own, "init", "-q", "-b", "main")
+        _ = commit_repository(own, "on main", allow_empty=True)
+        _ = self.git(own, "switch", "-qc", "topic")
+        _ = commit_repository(own, "on topic", allow_empty=True)
+        _ = self.git(own, "switch", "-q", "main")
+        _ = self.git(own, "update-ref", "--create-reflog", "refs/stash", "topic")
         model = self.candidate("worktrees/claude")
         proc, pid = self.proc_fixture()
         (pid / "cwd").symlink_to(busy)
@@ -2720,12 +2750,122 @@ assert not loaded, sorted(loaded)
             self.assertIn("the program fixture-process (pid 42) works in this folder; staff row fixture worker", output)
             self.assertRegex(output, rf"{str(repo)!r}\tunknown\tstays: the cleanup settings do not name it,"
                                      + r" Git work folder: 1 uncommitted change, 1 commit not pushed, branch: 'fixture-branch'")
+            self.assertRegex(output, rf"{str(own)!r}\tunknown\tstays: the cleanup settings do not name it, Git work folder:"
+                                     + r" 0 uncommitted changes, 2 commits not pushed, 1 stash entry, branch: 'main'")
             self.assertNotIn(str(model), output)
             self.assertNotIn("would remove", output)
             approval = self.json_digest()
             self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertTrue(repo.is_dir())
         self.assertTrue(busy.is_dir())
+
+    def test_rust_folders_that_the_roots_file_does_not_name_show_their_state_and_stay(self) -> None:
+        cleanup = cleanup_old_folders
+        source, checkout = self.git_fixture()
+        named = self.candidate("rust/hana")
+        old = self.candidate("rust/old")
+        busy = self.candidate("rust/busy")
+        (busy / "inside").mkdir()
+        repo = self.home / "rust/retired"
+        _ = self.git(source, "worktree", "move", str(checkout), str(repo))
+        _ = self.git(repo, "switch", "-c", "fixture-branch")
+        _ = commit_repository(repo, "unpushed", allow_empty=True)
+        trial = self.candidate("rust/scratch/trial")
+        nested = trial / "deep/repo"
+        nested.mkdir(parents=True)
+        _ = self.git(nested, "init", "-q", "-b", "main")
+        _ = (nested / "dirty").write_text("local change")
+        _ = self.git(trial, "init", "-q", "--bare", "store")
+        own = trial / "own"
+        own.mkdir()
+        _ = self.git(own, "init", "-q", "-b", "main")
+        _ = commit_repository(own, "on main", allow_empty=True)
+        _ = self.git(own, "switch", "-qc", "topic")
+        _ = commit_repository(own, "on topic", allow_empty=True)
+        _ = self.git(own, "switch", "-q", "main")
+        for entry in ("topic", "main"):
+            _ = self.git(own, "update-ref", "--create-reflog", "refs/stash", entry)
+        link = self.home / "rust/link"
+        link.symlink_to(source, target_is_directory=True)
+        file = self.home / "rust/file"
+        file.touch()
+        three_days_ago = time.time() - 3 * 86_400
+        for path in (old / "payload", old):
+            os.utime(path, (three_days_ago, three_days_ago))
+        proc, pid = self.proc_fixture()
+        (pid / "cwd").symlink_to(busy / "inside")
+        self.write_settings("~/missing")
+        stays = "stays: the cleanup settings do not name it"
+        expected = {
+            old: f"{stays}, no Git checkout; last changed 3 days ago; owner: no staff row found",
+            busy: f"{stays}; the program fixture-process (pid 42) works in this folder; staff row fixture worker,"
+                  + " no Git checkout; last changed today; owner: staff row fixture worker",
+            repo: f"{stays}, Git work folder: 0 uncommitted changes, 1 commit not pushed, branch: 'fixture-branch';"
+                  + " last changed today; owner: no staff row found",
+            trial: f"{stays}, 'deep/repo': Git work folder: 1 uncommitted change, 0 commits not pushed, branch: 'main';"
+                   + " 'own': Git work folder: 0 uncommitted changes, 2 commits not pushed, 2 stash entries, branch: 'main';"
+                   + " 'store': it may hold a Git repository; a person must check it first;"
+                   + " last changed today; owner: no staff row found",
+        }
+        for machine in cleanup.Machine:
+            with (self.subTest(machine=machine),
+                  mock.patch.object(cleanup, "local_machine", return_value=machine),
+                  mock.patch.object(cleanup, "PROC_ROOT", str(proc)),
+                  mock.patch.object(staff, "snapshot", return_value=self.staff_at(busy / "inside", machine.value))):
+                status, output, errors = self.command("--host-list")
+                self.assertEqual((status, errors), (0, ""))
+                for path, result in expected.items():
+                    self.assertRegex(output, rf"{re.escape(repr(str(path)))}\t{LIST_SIZE}\t{re.escape(result)}\n")
+                for path in (named, link, file, trial.parent):
+                    self.assertNotIn(f"{str(path)!r}", output)
+                self.assertNotIn("would remove", output)
+                review, bounds = cleanup.review_local(machine)
+                forced = cleanup.HostList(machine, tuple(
+                    replace(row, outcome=cleanup.WouldRemove("a" * 64)) for row in review.rows if row.path in expected))
+                self.assertEqual(len(forced.rows), len(expected))
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cleanup.apply(forced, bounds), 1)
+                self.assertEqual(output.getvalue().count("the folder is for review only"), len(expected))
+        for path in expected:
+            self.assertTrue(path.is_dir())
+
+    def test_an_unreadable_roots_file_lists_no_rust_folder(self) -> None:
+        folder = self.candidate("rust/loose")
+        trial = self.candidate("rust/scratch/trial")
+        other = self.candidate()
+        self.write_settings(str(other))
+        roots = self.configuration.with_name("rust_roots.txt")
+        roots.unlink()
+        for contents in (b"", b"hana\xff\n"):
+            with self.subTest(contents=contents):
+                if contents:
+                    _ = roots.write_bytes(contents)
+                status, output, errors = self.command("--host-list")
+                self.assertEqual((status, errors), (0, ""))
+                self.assertIn(f"{str(self.home / 'rust')!r}\tunknown\tstays: "
+                              + "this tool cannot find the folders in it that config/rust_roots.txt does not name: ", output)
+                self.assertIn(f"{str(other)!r}", output)
+                for path in (folder, trial):
+                    self.assertNotIn(str(path), output)
+
+    def test_mac_rust_folder_shows_only_the_details_in_its_record(self) -> None:
+        cleanup = cleanup_old_folders
+        self.write_settings("~/missing")
+        newest = time.time_ns() - 3 * 86_400 * 10**9
+        rows = (
+            cleanup.Row(self.home / "rust/new", 9, removal_guard.Kept("review only"),
+                        place=cleanup.CleanupPlace.RUST_FOLDER,
+                        rust_folder=cleanup.RustFolderDetails(newest, "staff row fixture worker")),
+            cleanup.Row(self.home / "rust/earlier", 9, removal_guard.Kept("review only")),
+        )
+        answer = json.dumps(cleanup.HostList(cleanup.Machine.MAC, rows).record()) + "\n\nrc=0\n"
+        status, output, errors = self.command(
+            runner=lambda arguments: subprocess.CompletedProcess(arguments, 0, answer, ""))
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn("stays: review only; last changed 3 days ago; owner: staff row fixture worker\n", output)
+        self.assertRegex(output, r"rust/earlier'\t.*\tstays: review only\n")
+        self.assertEqual(cleanup.HostList(cleanup.Machine.MAC, (replace(rows[0], size=10), rows[1])).record()["digest"],
+                         cleanup.HostList(cleanup.Machine.MAC, rows).record()["digest"])
 
     def test_build_scratch_includes_its_sidecars_and_waits_for_lease_pid(self) -> None:
         path = self.candidate("p-old", home=self.build)
