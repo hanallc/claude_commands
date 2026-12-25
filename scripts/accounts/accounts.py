@@ -6811,7 +6811,7 @@ def move_held_worker(member: staff.StaffId, target: str, *, why: str) -> Session
         if row is None:
             return SessionMoveRefused(member, "the worker changed during the move; run the move again")
         moved = _move_pane_worker(row, target, dry_run=False, why=why, account_config=read_account_settings(CURRENT_ACCOUNT_SETTINGS))
-    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         return SessionMoveRefused(member, " ".join(str(error).splitlines()))
     if isinstance(moved, MoveRefused):
         return SessionMoveRefused(member, moved.reason)

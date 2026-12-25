@@ -1308,6 +1308,30 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 self.assertFalse(any(isinstance(row.state, moves.MemberAlreadyOnTarget)
                                      for move in moves.read_move_progress() for row in move.members))
 
+    def test_a_detached_move_shows_a_held_worker_with_an_unconfirmed_last_step_as_moved(self) -> None:
+        for reason in accounts.UnconfirmedMove:
+            with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+                case.stop_and_hold(source, HOLDS[0])
+                log = case.fixture.root / "batch.log"
+                with patch.object(pane_moves, "move_worker", return_value=accounts.SessionMoveRefused(source.id, reason)):
+                    code = stop_resume.main(["batch", "--target", account, "--log", str(log), "--user-command",
+                                             "--staff-member", source.id, "--", source.id])
+                self.assertEqual(code, 1, log.read_text())
+                self.assertIn(reason, log.read_text())
+                states = [row.state for move in moves.read_move_progress() for row in move.members]
+                self.assertEqual({(type(state), getattr(state, "target", "")) for state in states}, {(moves.MemberMoved, account)})
+
+    def test_a_detached_move_of_a_worker_that_resumed_without_work_gives_the_plain_reason(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+            case.stop_and_hold(source, HOLDS[0])
+            log = case.fixture.root / "batch.log"
+            with patch.object(pane_moves, "move_worker", return_value=accounts.SessionMoveRefused(source.id, "nothing to move", 0)):
+                code = stop_resume.main(["batch", "--target", account, "--log", str(log), "--user-command",
+                                         "--staff-member", source.id, "--", source.id])
+            self.assertEqual(code, 0, log.read_text())
+            result = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
+            self.assertEqual((result["result"], result["reason"]), ("WorkerKeptStopped", "nothing to move"))
+
     def test_a_hand_move_with_an_old_staff_copy_ends_and_asks_for_a_new_move(self) -> None:
         batch = stop_resume.move_sessions
         for hold in HOLDS:
@@ -1336,7 +1360,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 start.assert_called_once()
                 self.assertIsInstance(result, accounts.MoveStarted, result)
 
-    def check_unreadable_hold(self, unreadable: tuple[int, ...]) -> tuple[WorkerSwitchCommandTests, staff.StaffRow, accounts.SessionMoveRefused]:
+    def check_unreadable_hold(self, unreadable: tuple[int, ...]) -> tuple[staff.StaffRow, accounts.SessionMoveRefused]:
         """Move a live worker that is not held. These reads of its hold fail. The third read follows the stop."""
         read = cast(Callable[[object], object], vars(pane_moves)["_with_current_hold"])
         source, reads = self.worker("claude"), list[int]()
@@ -1355,10 +1379,10 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         assert isinstance(outcome, accounts.SessionMoveRefused), outcome
         self.assertEqual((len(reads), len(self.fixture.world.stops)), (4, 1))
         self.assertIn("the pause and the exit of the worker are unreadable: Fixture read.", outcome.reason)
-        return self, source, outcome
+        return source, outcome
 
     def test_a_move_that_cannot_read_the_hold_after_the_stop_starts_the_old_session(self) -> None:
-        _, source, outcome = self.check_unreadable_hold((3,))
+        source, outcome = self.check_unreadable_hold((3,))
         self.assertEqual((outcome.runs_on, outcome.stopped), ("claude1", False))
         self.assertEqual(len(self.fixture.world.requests), 1)
         self.assertIn(self.pane(source), self.fixture.world.foreground)
@@ -1366,7 +1390,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(moves.read_member_move_claims(source.id).admitted, moves.NoAdmittedMemberMove.NONE)
 
     def test_a_move_that_cannot_read_the_hold_on_the_way_back_keeps_the_first_reason(self) -> None:
-        _, _, outcome = self.check_unreadable_hold((3, 4))
+        _, outcome = self.check_unreadable_hold((3, 4))
         self.assertTrue(outcome.stopped)
         self.assertIn("source not started; ", outcome.reason)
         self.assertEqual(self.fixture.world.requests, [])

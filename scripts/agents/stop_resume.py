@@ -6407,6 +6407,9 @@ def _update_move_progress(batch: MoveBatch, session: str,
                 state = moves.MemberMoved(ended, elapsed, holder, moves.move_destination(result.account))
         elif isinstance(result, WorkerKeptStopped):
             state = moves.MemberAlreadyOnTarget(ended, elapsed, batch.destinations.get(session, batch.target))
+        elif isinstance(result, StopFailed) and isinstance(result.reason, accounts.UnconfirmedMove):
+            # The worker move saved the account. Only its last step is unconfirmed.
+            state = moves.MemberMoved(ended, elapsed, target=moves.move_destination(batch.destinations.get(session, batch.target)))
         elif isinstance(result, MoveTargetNotReached):
             destination = moves.move_destination(batch.destinations.get(session, batch.target))
             state = moves.MemberRetainedOnAccount(ended, elapsed, moves.move_failure_reason(result.reason),
@@ -6708,11 +6711,11 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
 def _run_pane_move(needed: WorkerNeedsPaneMove, target: str, why: str) -> MoveResult:
     """Finish the move of a worker that paused or exited before the batch locked its row."""
     outcome = accounts.move_held_worker(staff.StaffId(needed.session_id), target, why=why)
-    if isinstance(outcome, accounts.SessionIdlePaneClosed) or isinstance(outcome, accounts.SessionMoveRefused) and not outcome.returncode:
-        # The worker resumed and has no work, so this move starts nothing.
+    if isinstance(outcome, accounts.SessionIdlePaneClosed):
         return WorkerKeptStopped(needed.session_id, accounts.move_result_line(outcome).partition(": ")[2])
     if isinstance(outcome, accounts.SessionMoveRefused):
-        return StopFailed(needed.session_id, outcome.reason)
+        # Without a failure code, the worker resumed and has no work, so this move starts nothing.
+        return (StopFailed if outcome.returncode else WorkerKeptStopped)(needed.session_id, outcome.reason)
     return outcome
 
 

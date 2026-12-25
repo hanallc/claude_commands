@@ -103,7 +103,7 @@ class ResumePending:
 
 @dataclass(frozen=True)
 class WorkerKeptStopped:
-    """An account move started nothing, because the worker is paused or exited."""
+    """An account move started nothing. The worker is paused or exited, or it resumed before the move and has no work."""
     session_id: str
     reason: str
 
