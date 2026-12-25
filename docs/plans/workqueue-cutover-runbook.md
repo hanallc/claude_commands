@@ -42,7 +42,7 @@ Main is not held. A commit on main in this time does not stop these runs.
 This row finds faults early. Row 1B does the same runs again on the last commit.
 R1 is the commit of main at the start of this row.
 
-1. Wait for workqueue to confirm nate's Go on the step 30 report.
+1. This row can run before nate approves the report of `APPROVED`. Row 2 cannot start before his approval.
 2. Wait for workqueue to confirm the change from dopey on main.
    During a stop, the page must read queue order files from the backup.
 3. Confirm that main includes `list_copy.py validate --part` and the compare rules of commit a23db51f5b8627bf3098f375efc899154f3cff01.
@@ -55,8 +55,10 @@ R1 is the commit of main at the start of this row.
    - 12b82c009bb4461acc7be44a6f65e7dee3789e03: the picture step waits for a slow Studio page.
    - f5c316e95cea9bd54a4071938646fdcc9a63fff5: the copy tool reads an item only after Studio shows its current details.
 6. Check each marked command against today's main before the stop. Run the scan start only in row 8.
-7. `APPROVED` is run 1 of happy on commit 392eb0f493825d6f5c5ff0ac29bd96ede4336cd4. It has one folder for each part.
-   Its start number is 6392 in all four parts (`start_numbers.json` beside the folders).
+7. `APPROVED` is the first final run of happy, on commit 5c9b03a4e5413b2da65cb47e3646daeb63981be3. It has one folder for each part.
+   Its parts started at different times, so each part has its own start number and its own copy time.
+   The start numbers are: base 6425, work 6425, plans 6430, flow 6434 (`start_numbers.json` beside the folders).
+   Only `work` and `flow` use the copy time.
 8. Use a unit worktree whose HEAD is R1, and use its path as `W`.
    The `list_copy.py` commands stop with exit 1 in `~/.claude`. They run only from a worktree.
 9. Use your run folder as `RUN`.
@@ -67,8 +69,9 @@ Set the values. Stop if the two commits are different:
 ```sh
 R1=$(git -C ~/.claude rev-parse HEAD)
 W='<path of the worktree>'
-APPROVED='/session/happy/task-report/full1-parts'
-APPROVED_TIME='2026-12-25T16:15:53+07:00'
+APPROVED='/session/happy/task-report/full3-parts'
+APPROVED_TIME_WORK='2026-12-25T19:52:13+07:00'
+APPROVED_TIME_FLOW='2026-12-25T20:36:41+07:00'
 RUN='<path of your run folder>'
 git -C "$W" rev-parse HEAD
 REPORT=$(mktemp -d "$HOME/list-cutover.XXXXXXXX")
@@ -153,7 +156,7 @@ done
 
 Expect `rc=0` four times. Then read the other lines of each part:
 
-1. "Item numbers of part …: distance N." N must be the number that you wrote for this part minus 6392. Two or more distances are wrong.
+1. "Item numbers of part …: distance N." N must be the number that you wrote for this part minus the start number of the same part in step 7. Two or more distances are wrong.
    `base` and `work` can print "no number compared." That is correct for them.
 2. "Late notice only in approved: …" or "Late notice only in new: …" names a real producer whose late notice is in only one report.
    Without such a producer, the compare prints "Late notices: no such producer." A real producer can correctly get or lose its last late item in one day.
@@ -166,9 +169,9 @@ Set the two copy times that you saved:
 ```sh
 TIME_WORK='<copy time of work>'
 TIME_FLOW='<copy time of flow>'
-scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/work" "$APPROVED_TIME" "$REPORT/validation/work" "$TIME_WORK"
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/work" "$APPROVED_TIME_WORK" "$REPORT/validation/work" "$TIME_WORK"
 echo "work late rc=$?"
-scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/flow" "$APPROVED_TIME" "$REPORT/validation/flow" "$TIME_FLOW"
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/flow" "$APPROVED_TIME_FLOW" "$REPORT/validation/flow" "$TIME_FLOW"
 echo "flow late rc=$?"
 ```
 
@@ -359,9 +362,9 @@ Set the two copy times that you saved:
 ```sh
 TIME_WORK='<copy time of work>'
 TIME_FLOW='<copy time of flow>'
-scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/work" "$APPROVED_TIME" "$REPORT/validation-R/work" "$TIME_WORK"
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/work" "$APPROVED_TIME_WORK" "$REPORT/validation-R/work" "$TIME_WORK"
 echo "work late rc=$?"
-scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/flow" "$APPROVED_TIME" "$REPORT/validation-R/flow" "$TIME_FLOW"
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/flow" "$APPROVED_TIME_FLOW" "$REPORT/validation-R/flow" "$TIME_FLOW"
 echo "flow late rc=$?"
 ```
 
@@ -397,6 +400,8 @@ Without that word, do this immediately before row 2:
 5. If each file shows `other`, set `R="$NEW"` and read the facts again. Both checkouts and both servers must show the new R. Then start row 2.
 
 ## 2. Stop the List
+
+Do not start this row before workqueue confirms that nate approved the report of `APPROVED`.
 
 Before each List stop, look for a saved answer that did not finish. This command only reads:
 
