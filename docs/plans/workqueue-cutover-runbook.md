@@ -27,12 +27,22 @@ The stop continues until simone decides and the director runs row 7.
 
 Do this 90 minutes before the start: on Dec 26 at 12:30 +07, for the start at 14:00 +07.
 The commands only read. They do not stop the List and change no data.
-The facts command needs the cutover package of sneezy on main. It has a limit of 60 s.
+The facts command needs the cutover package of sneezy on main. It reads each server one time.
+
+First compare the checkout on the Mac with natedev:
 
 ```sh
 cd ~/.claude
 git rev-parse HEAD
-scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic() + 60), sep="\n")'
+ssh mac 'git -C ~/.claude rev-parse HEAD; echo "rev-parse rc=$?"'
+```
+
+If the Mac shows an older commit, wait 15 minutes for one run of `claude-sync` on the Mac. Then compare again.
+With an old checkout on the Mac, the facts command ends with "Mac command failed".
+When the two commits are equal, read the facts:
+
+```sh
+scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
 ```
 
 The second line of the facts is the Mac. Send these three values to workqueue:
@@ -90,7 +100,7 @@ scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validat
 # Director, check this command on today's main before the stop.
 scripts/lib/py scripts/list_copy/list_copy.py compare "$APPROVED" "$REPORT/validation"
 scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
-scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic() + 60), sep="\n")'
+scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
 scripts/lib/py scripts/production/owner_report.py
 ```
 
