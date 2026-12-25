@@ -824,6 +824,40 @@ class ReviewLinksServerFixture(unittest.TestCase):
         finally:
             admission.write(admission.StopRecord("test", admission.StopState.RELEASED, folder / "backup"))
 
+    def press_during_undo_write(self, hold_id: str, press: Callable[[], tuple[int, str, dict[str, object]]]
+                                ) -> tuple[int, str, dict[str, object]]:
+        """Press while the disk still writes the Undo of this hold. Return the reply to that press."""
+        holds = self.server.send_holds
+        write = holds._write  # pyright: ignore[reportPrivateUsage]
+        turn = holds._turn  # pyright: ignore[reportPrivateUsage]
+        undoing, waits, finish = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(key: str, saved: send_hold.HoldFile) -> None:
+            if saved["state"] == "undone":
+                undoing.set()
+                self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
+            write(key, saved)
+
+        @contextmanager
+        def observed(key: str) -> Generator[None]:
+            if key == hold_id and undoing.is_set():
+                waits.set()
+            with turn(key):
+                yield
+
+        with (patch.object(holds, "_write", slow), patch.object(holds, "_turn", observed),
+              ThreadPoolExecutor(2) as threads):
+            undo = threads.submit(self.held_http, "POST", f"{send_hold.HOLD_PATH}/{hold_id}/undo")
+            try:
+                self.assertTrue(undoing.wait(TEST_HANG_GUARD_SECS))
+                second = threads.submit(press)
+                second.add_done_callback(lambda _: waits.set())
+                self.assertTrue(waits.wait(TEST_HANG_GUARD_SECS))
+            finally:
+                finish.set()
+            self.assertEqual(undo.result(TEST_HANG_GUARD_SECS)[::2], (200, {"outcome": "undone"}))
+            return second.result(TEST_HANG_GUARD_SECS)
+
     def hold_states(self) -> list[str]:
         """Return the state of each saved hold file."""
         return [cast(send_hold.HoldFile, json.loads(path.read_text(encoding="utf-8")))["state"]
