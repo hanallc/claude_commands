@@ -413,16 +413,18 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 /* A small line never wraps, such as the job start of a CI row. In a pane too narrow for it, it ends in an ellipsis,
    and the row hover gives the full text. */
 .row-label :is(.owner, .wait-note), .wrow.trial-wait > .wait-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* fitWaitNotes lets a wait note use free space up to the first mark on the memory track. */
-.wrow.wait:not(.cloud-work) .wait-note {
+/* fitWaitNotes lets a wait note use free space up to the first mark on the memory track or the status of a cloud row. */
+.wrow.wait .wait-note {
   width: max-content; max-width: var(--note-room, 100%);
 }
 .wrow.trial-wait { row-gap: 0; }
 .wrow.trial-wait > .wait-note { grid-column: 1 / -1; width: max-content; max-width: 100%; }
 .walk.beside .wrow.trial-wait > .wait-note { max-width: min(100%, calc(var(--table-left) - var(--gap))); }
 /* The handle is beside the place number, so every memory bar starts right after the unit names (List 5826).
-   Its negative margins keep the height of the text line. */
-.queue-grip { width: 28px; height: 34px; margin-block: calc((var(--row-line) - 34px) / 2); padding: 0; vertical-align: top;
+   Its press area starts at the top edge of its row. The negative margins keep the height of the text line,
+   and the bottom padding keeps the lines of the handle at the center of that text line. */
+.queue-grip { width: 28px; height: 30px; margin-block: calc(-1 * var(--row-inset)) calc(var(--row-line) + var(--row-inset) - 30px);
+  padding: 0 0 4px; vertical-align: top;
   display: inline-grid; place-items: center; border: 0; border-radius: 5px; background: transparent;
   color: var(--ink-3); cursor: grab; touch-action: none; }
 .queue-grip:hover, .queue-grip:focus-visible { color: var(--ink); }
@@ -445,7 +447,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .cloud-status .cap { color: var(--cap); }
 .amounts { position: relative; height: 16px; margin-top: 2px; color: var(--ink-2); font-size: 0.7rem; line-height: 14px; font-variant-numeric: tabular-nums; }
 .walk-chart .row-memory:not(.cloud-status) .amounts { font-size: 0.8125rem; }
-.cloud-status .amounts { height: auto; min-height: 16px; overflow-wrap: anywhere; }
+/* The box is as high as its text, so a status of one line leaves the note line under it free. */
+.cloud-status .amounts { height: auto; min-height: 14px; overflow-wrap: anywhere; }
 .bar-amount { position: absolute; white-space: nowrap; cursor: help; }
 .walk-table tr.wait-first > * { border-top: 1px solid var(--line); }
 .wrow.wait-first::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
@@ -2572,8 +2575,8 @@ function mergeGroupFields(group, readAt) {
     ...(description ? [{...field('', sentence(description), 'long', !tests.length), wide: true}] : [])];
   if (tests.length) {
     const lines = tests.map(t => t.label + (t.current ? ' (this row)' : '') + ' ' + t.state);
-    // The heading shows only after a test fails, because the search starts then (List 5827).
-    const heading = tests.some(test => test.state.startsWith('failed')) ? 'Search for the change that fails' : '';
+    // The heading shows only after a test fails, because the search starts then (List 5827). A group on hold runs no search.
+    const heading = !group.hold && tests.some(test => test.state.startsWith('failed')) ? 'Search for the change that fails' : '';
     rows.push({...field(heading, lines.join('\n'), 'merge-tree'), tests});
     if (!group.hold) rows.push({...field('', 'No action is needed from you.', 'long', true), wide: true});
   }
@@ -5478,10 +5481,9 @@ function fitWalkDetails(reading) {
       context.measureText(words.slice(index).join(" ")).width)));
   }));
   const minimumTrackWidth = Math.max(MIN_TRACK_WIDTH, (Math.max(amountWidth + LABEL_GAP, statusWidth) + 1) / (capFraction || 1));
-  // Measure labels and order notes.
-  // fitWaitNotes gives inline wait reasons and candidate reasons the free space on their row.
+  // Names and owner lines set the label width. A waiting note does not: fitWaitNotes gives it the free space on its row.
   const labels = [...walk.querySelectorAll(
-    ".wrow:not(.held, .merge-wait) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
+    ".wrow:not(.held, .merge-wait) .row-label :is(.name, .owner)"
   )].map(label => [label, label.textContent]);
   // The label column keeps the width of the Free label it held before List 1092.
   // Without this floor, a change to the waiting rows moves the table columns when no step runs.
@@ -5855,17 +5857,19 @@ function drawCapLine(line, height, gaps) {
 }
 
 // A waiting row's note runs past the label column into free row space. It stops before the first mark on its
-// memory track at the same height, and before the step table. With less room, it ends in an ellipsis as before.
+// memory track or the status of a cloud row at the same height, and before the step table.
+// With less room, it ends in an ellipsis, and the row hover gives the full text.
 function fitWaitNotes() {
   const walk = $("walk");
   const table = walk.querySelector(".walk-table");
   const tableLeft = table ? table.getBoundingClientRect().left : Infinity;
-  const notes = [...walk.querySelectorAll(".wrow.wait:not(.cloud-work) .wait-note")];
+  const notes = [...walk.querySelectorAll(".wrow.wait .wait-note")];
   for (const note of notes) note.style.removeProperty("--note-room");
   const rooms = notes.map(note => {
     const line = note.getBoundingClientRect();
     const labelRight = note.closest(".row-label").getBoundingClientRect().right;
-    const marks = [...note.closest(".wrow").querySelectorAll(".row-memory .track > *, .row-memory .amounts > *")]
+    const marks = [...note.closest(".wrow").querySelectorAll(
+      ".row-memory .track > *, .row-memory .amounts > *, .cloud-status .amounts")]
       .map(mark => mark.getBoundingClientRect())
       .filter(mark => mark.width > 0 && mark.right > line.left && mark.top < line.bottom && mark.bottom > line.top);
     const end = Math.min(tableLeft, ...marks.map(mark => mark.left)) - LABEL_GAP;

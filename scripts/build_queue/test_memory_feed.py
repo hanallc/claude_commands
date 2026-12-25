@@ -4923,19 +4923,20 @@ class BuildsMergeGroupTests(unittest.TestCase):
                     [["All 3 changes", "failed", "fail", False], ["main, without the changes", "passed", "pass", True],
                      ["Changes 1 to 2", "in test", "run", True]], 1, "this row", "No action is needed from you."])
 
-    def test_the_merge_tree_has_no_search_heading_before_a_test_fails(self) -> None:
+    def test_the_merge_tree_has_a_search_heading_only_while_a_search_runs(self) -> None:
         browser = self.merge_group_browser()
         self.assertEqual(self.evaluate(browser, """(() => {
           const group = fixtureReading.walk.find(row => row.merge_group).merge_group;
-          const heading = tests => {
+          const heading = (tests, hold = '') => {
             const box = document.createElement('div');
-            box.innerHTML = tipRowsHtml(mergeGroupFields({...group, tests}, fixtureReading.read_at));
+            box.innerHTML = tipRowsHtml(mergeGroupFields({...group, tests, hold}, fixtureReading.read_at));
             return [box.querySelector('.merge-tree strong')?.textContent ?? null, box.querySelectorAll('.merge-node').length];
           };
           const root = {label: 'All 3 changes', parent: null, current: true, state: 'in test', description: ''};
-          return [heading([root]), heading([{...root, state: 'failed', current: false},
-            {...root, label: 'Changes 1 to 2', parent: 0}])];
-        })()"""), [[None, 1], ["Search for the change that fails", 2]])
+          const failed = {...root, state: 'failed', current: false};
+          return [heading([root]), heading([failed, {...root, label: 'Changes 1 to 2', parent: 0}]),
+            heading([failed, {...failed, label: 'main', parent: 0}], 'main fails its tests')];
+        })()"""), [[None, 1], ["Search for the change that fails", 2], [None, 2]])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()
