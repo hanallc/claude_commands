@@ -196,6 +196,7 @@ class VerifyStepRoutesTests(StepSequenceFixture):
         result = self.run_verify("check", "cargo-tonnage")
         self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
         self.assertIn("the tree changed between the Mac and natedev runs", result.stderr)
+        self.assertNotIn("natedev now runs it", result.stderr)
         self.assertEqual(len(self.mac_rows()), 1)
         self.assertFalse(any(event["args"][:1] == ["check"] for event in self.fixture.cargo_events()))
         self.assert_removed()
