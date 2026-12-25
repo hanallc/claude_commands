@@ -3500,10 +3500,19 @@ def linked_change_receivers(item: ReviewItem, members: staff.StaffSnapshot,
 def linked_change_fields(item: ReviewItem, target: change_page.LinkedChange,
                          browser: change_page.ReviewBrowser) -> dict[str, str]:
     return {'row': item.key, 'token': change_browser.row_token(browser, item.key),
-            'revision': linked_change_revision(item, target), 'studio_item': f'{target.keeper}/{target.item}'}
+            'revision': linked_change_revision(item, target), 'studio_item': f'{target.keeper}/{target.item}',
+            'fault_recipients': fault_recipients_field(target)}
 
 
-def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange) -> str:
+def fault_recipients_field(target: change_page.LinkedChange) -> str:
+    """Name the recipients of "Not works" by ID. A page can have no name for a recipient."""
+    return ' '.join(target.fault_recipients)
+
+
+def linked_change_revision(item: ReviewItem, target: change_page.LinkedChange, *, with_recipients: bool = False) -> str:
+    """Identify the facts of a change on its item. A form from before List 6410 has the owner and the producer too."""
+    if not with_recipients:
+        target = replace(target, owner=staff.StaffId(''), producer=staff.StaffId(''))
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     slots = source.slots
@@ -3892,7 +3901,7 @@ def review_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {'row', 'token', 'outcome', 'feedback'}
     optional = {'button', 'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
-                'failure_attempt', 'feedback_retry', 'list_copy', 'list_item'}
+                'failure_attempt', 'feedback_retry', 'list_copy', 'list_item', 'fault_recipients'}
     if (not required <= fields.keys() <= required | optional
             or any(len(values) != 1 for values in fields.values())):
         raise question_record.AnswerRefused('use the answer form on this page')
@@ -4064,12 +4073,18 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         item = review_items.read_current(root, retained, current_members, include_filed=True)
         with opened_change(root, item, revision, current_members) as shown:
             current_target = review_actions.read_linked_change_target(address, shown)
-            if not change_revision_matches(shown, revision, lambda form: linked_change_revision(form, current_target)):
+            signed_recipients = change_revision_matches(
+                shown, revision, lambda form: linked_change_revision(form, current_target, with_recipients=True))
+            if not signed_recipients and not change_revision_matches(
+                    shown, revision, lambda form: linked_change_revision(form, current_target)):
                 raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
             if outcome not in linked_change_actions(shown):
                 raise question_record.AnswerRefused('Choose an action on this change.')
             if outcome == 'not works':
                 review_actions.require_linked_fault_target(current_target)
+                # "Not works" goes to the owner and the producer of the item. The page must show the same recipients.
+                if not signed_recipients and fields.get('fault_recipients') != [fault_recipients_field(current_target)]:
+                    raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
             if 'receiver' in fields:
                 receivers = linked_change_receivers(shown, current_members, current_target)
                 receiver = change_browser.action_receiver(receivers, outcome, words)

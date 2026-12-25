@@ -705,6 +705,28 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_check_request_gives_the_other_open_change_its_new_recipients(self) -> None:
+        """The page shows the new recipients after the save, with no reload. The first "Does not work" press is then saved."""
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
+            self.check_studio_linked_changes(r"""
+ await openRow(row(1));
+ await openChange(1);
+ await openChange(2);
+ const receivers=()=>[thumb(2,'not works'),button(2,'not works')].map(control=>control?.dataset.sendReceiver);
+ const words=()=>button(2,'feedback').form.elements.feedback;
+ const [before]=receivers();
+ words().value='Keep the recipients visible.';
+ words().dispatchEvent(new Event('input',{bubbles:true}));
+ press(1,'validate','Check the filters.');
+ await ready(()=>receivers().every(name=>name && name!==before),'the new recipients of C2');
+ check(words().value==='Keep the recipients visible.','The refreshed form keeps the typed words.');
+ thumb(2,'not works').click();
+ await ready(()=>thumb(2,'not works').getAttribute('aria-pressed')==='true' && !thumb(2,'not works').disabled,'the saved fault');
+ check(!document.querySelector('.unapplied-save'),'The first press is applied.');
+""")
+            self.assertEqual(list_records.load(MORTY.id, item.id).owner, OWNER.id)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_item_dialog_updates_row_and_detail_after_a_fault(self) -> None:
         target = self.add("Check the saved state", list_records.ItemState.DELIVERED, owner=OTHER.id)
         source = self.add("Check the linked item")
