@@ -1094,8 +1094,12 @@ function presentNewDetail(item,children,wasMissing){
  presentItemRevision(item,options.itemRevision(item),(row,detail)=>{
   const slot=options.retainedDetailSlot;
   const retained=slot && detail.querySelector(slot);
+  const previous=document.createElement('div');
+  previous.append(...detail.childNodes);
   detail.replaceChildren(...children);
   if(retained) detail.querySelector(slot)?.replaceWith(retained.cloneNode(true));
+  // An upload stops when its picture leaves the page. Move it before the form reads its draft.
+  document.restorePastedImagePreviews?.(detail,previous);
   options.detailInstalled?.(row);
  },{force:wasMissing});
 }

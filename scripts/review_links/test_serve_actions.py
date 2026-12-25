@@ -131,6 +131,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(code, 200, reply)
             answer = cast(dict[str, list[object]], json.loads(reply))
             self.assertEqual(answer["closed"], [False] * len(forms))
+            self.assertEqual(answer["words_field"], [True] * len(forms))
             return cast(list[str], answer["go_words"])
 
         def states(*forms: str) -> list[str]:
