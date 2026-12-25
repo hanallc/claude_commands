@@ -2131,7 +2131,9 @@ frame.src=PLACE;
         page, initial = self.browser_snapshot([question])
         question.source.record.item['parts'] = update_registration.QuestionParts(
             ask=parts['ask'], context='Another session changed the context.', items=[], recommend='', choices=parts['choices'])
-        changed = replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=1)))
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        changed = replace(question, times=replace(question.times, updated=updated + timedelta(seconds=1)))
         _, fresh = self.browser_snapshot([changed])
         page = re.sub(r'data-refresh-seconds="[^"]+"', 'data-refresh-seconds="0"', page, count=1)
         steps = r"""
@@ -2187,7 +2189,9 @@ frame.src=PLACE;
         key = self.question()
         question = replace(next(item for item in review_items.read(self.root) if item.key == key), key='change-1')
         page, initial = self.browser_snapshot([question])
-        later = [replace(question, times=replace(question.times, updated=question.times.updated + timedelta(seconds=second)))
+        updated = question.times.updated
+        assert isinstance(updated, datetime)
+        later = [replace(question, times=replace(question.times, updated=updated + timedelta(seconds=second)))
                  for second in (1, 2)]
         (_, fresh), (_, again) = (self.browser_snapshot([record]) for record in later)
         bodies = cast(dict[str, str], fresh['bodies'])
