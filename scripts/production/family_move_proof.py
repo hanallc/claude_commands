@@ -825,7 +825,7 @@ def _close_change(plan: family_move.Plan, proof: Proof, server: serve.ReviewLink
     def close() -> bool:
         result = request(server, list_page.PAGE_PATH, fields, {})
         if check := result.get("delivery"):
-            server.await_item_delivery(str(check))
+            _ = server.await_item_delivery(str(check))
         return result.get("state") == "sent"
 
     sent = close()

@@ -4603,8 +4603,6 @@ mac_only_refuse() {
     exit 2
 }
 
-# Only a busy claim can wait on a Mac-only call; every other answer ends it.
-
 PLACEMENT_STEP_NUMBER=0
 PLACEMENT_CALL_NUMBER=0
 PLACEMENT_EPISODE=""
@@ -4932,11 +4930,15 @@ placement_once() {
                     fi
                     if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
                         LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
+                        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                            --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac refused the fix pass" >/dev/null 2>&1 || true
                         status=$LINT_LEFT_QUEUE_STATUS
                         continue
                     fi
                     if [[ "${MAC_ONLY:-0}" == 0 && "${STEP_FORCE_MAC:-0}" != 0 ]]; then
                         printf 'verify.sh: this lint step did not go to the Mac (%s).\n' "$refusal" >&2
+                        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                            --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac refused the lint step" >/dev/null 2>&1 || true
                         # This is no refusal of the replacement. Empty the option only here: the next step sends it again.
                         local -a VERIFY_REPLACE_ARGS=()
                         status=2

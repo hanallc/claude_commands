@@ -38,16 +38,17 @@ class GeneratedSourceTests(NixFixture):
 
     def test_generated_source_checks_the_build_clone_path(self) -> None:
         build = self.root / "build"
-        folder = build / "clone"
-        folder.mkdir(parents=True)
         with patch.object(copy_record, "build_root", return_value=build):
-            for path in (folder, build / "other"):
-                with self.subTest(path=path):
+            for name, recorded in (("clone", "clone"), ("clone", "other"), ("repo/unit/clone", "repo/unit/clone"),
+                                   ("repo/unit/clone", "repo/other/clone"), ("repo/clone", "repo/clone")):
+                folder, path = build / name, build / recorded
+                folder.mkdir(parents=True, exist_ok=True)
+                with self.subTest(folder=name, recorded=recorded):
                     _ = (folder / copy_record.RECORD).write_text(json.dumps({
                         "task": "gate:fixture", "generated_source": True,
                         "test_hana_clone": True, "clone_path": str(path),
                     }))
-                    self.assertEqual(nix_env.generated_source(folder), path == folder)
+                    self.assertEqual(nix_env.generated_source(folder), path == folder and name != "repo/clone")
 
     def test_generated_source_requires_a_readable_registered_record_with_true_field(self) -> None:
         with patch.dict(os.environ, {copy_record.ROOT_ENV: str(self.root / 'scratch')}):

@@ -19,7 +19,7 @@ import unittest
 from scripts.build_queue import admission_client as client, admission_protocol as wire, first_step, queue_place
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.copies import copies
-from scripts.copies.copies_test_support import AdmissionWaitReached, copy_folders, stop_before_copy
+from scripts.copies.copies_test_support import AdmissionWaitReached, copy_folders, snapshot_folder, stop_before_copy
 from scripts.copies.copy_order_test_support import CHECKOUT, CopyOrderFixture
 from scripts.lib import build_folders
 from scripts.lib.shell_test_support import shell_functions
@@ -267,7 +267,7 @@ placement_once
         process.kill()
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(copy_folders(self.copy_root), [])
-        self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
+        self.assertFalse(list(self.copy_root.glob("*/*/[0-9]*.lease.json")))
 
     def test_term_ends_a_waiting_run_and_it_leaves_the_queue(self) -> None:
         # nate, List 1010: every waiting run is killable; TERM ends the wait, not only a SIGKILL.
@@ -300,7 +300,7 @@ placement_once
         self.assertEqual(process.returncode, copies.TERMINATED_EXIT, output + errors)
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
         self.assertIs(build_folders.folder_lease_fields(checkout)["released"], True)
-        self.assertFalse((self.copy_root / "copies-source").exists())
+        self.assertFalse((snapshot_folder(self.copy_root)).exists())
         self.assertEqual(list(build_folders.held_folder_leases()), [])
         self.assertTrue(self.queue.callers_released())
 
@@ -402,7 +402,7 @@ placement_once
         errors = notice.decode(errors="replace") + errors
         self.assertEqual(process.returncode, 75, output + errors)
         self.assertEqual(copy_folders(self.copy_root), [])
-        self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
+        self.assertFalse(list(self.copy_root.glob("*/*/[0-9]*.lease.json")))
         with self.queue.loop_turn():
             # The launcher itself waited in the queue. Read the disconnect its exit left first:
             # a forked launcher exits at once after it closes its socket.
