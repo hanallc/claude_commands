@@ -2397,7 +2397,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
         def lose_part(path: str) -> Iterator[os.DirEntry[str]]:
             if path == str(part):
-                (part / "output").unlink()
+                (part / "output.d").unlink()
                 part.rmdir()
             return scan(path)
 
@@ -6223,7 +6223,8 @@ class LowDiskTriggerProofTests(unittest.TestCase):
         gone, kept = output(build, "gone"), output(build, "kept")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
-        (gone / "escape").symlink_to(sandbox.home / "keep.txt")
+        (gone / "debug/deps").mkdir(exist_ok=True)
+        (gone / "debug/deps/escape").symlink_to(sandbox.home / "keep.txt")
         result = sandbox.python("-c", LOW_DISK_PROOF, str(LINUX_CHECKOUT))
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
