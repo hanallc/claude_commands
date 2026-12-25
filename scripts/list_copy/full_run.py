@@ -45,7 +45,7 @@ from scripts.production import (
     unit_queue_map, workflow_scan_job,
 )
 from scripts.production.cutover_plan import ChangeReason
-from scripts.production.cutover_proof import BoxPrograms, IndependentServer, checkout_revision, content, records
+from scripts.production.cutover_proof import BoxPrograms, IndependentServer, checkout_revision, records
 from scripts.production.followers import FOLLOW_SOURCE
 from scripts.production.list_records import (
     Eta, EtaDescription, EtaRange, FieldChange, ItemState, ListItem, NoStep, StepStarted, WorkStep, shown_step,
@@ -363,6 +363,11 @@ def find_test_records(items: Iterable[ListItem], names: Iterable[str], clock: Pa
     if clock.exists():
         found.append("The copy has a validation clock.")
     return found
+
+
+def content() -> dict[str, backup.Entries]:
+    """Read the entries of each store that the cutover saves."""
+    return {store.name: backup.scan(store) for store in list_stop.read_settings().stores}
 
 
 def captured(action: Callable[[], int]) -> tuple[int, str]:
