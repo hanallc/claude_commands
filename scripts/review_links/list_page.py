@@ -8342,7 +8342,7 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-toggle[aria-description],[data-feedback-form] button[value="read"][aria-description],
 [data-sequence] :is(.list-type,button[data-unlink-item],[data-sequence-add="related"])[aria-description]{position:relative}
 [data-sequence] [aria-description]{--list-tooltip-z-index:5}
-:is(.list-toggle,[data-feedback-form] button[value="read"],[data-delete-picture],
+:where(.list-toggle,[data-feedback-form] button[value="read"],[data-delete-picture],
     [data-sequence] [aria-description])[aria-description]:is(:hover,:focus-visible)::after{
  content:attr(aria-description);position:absolute;z-index:var(--list-tooltip-z-index,3);right:0;bottom:calc(100% + 6px);
  white-space:nowrap;padding:6px 8px;background:var(--card);color:var(--ink);

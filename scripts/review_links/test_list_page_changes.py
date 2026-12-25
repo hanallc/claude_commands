@@ -4845,6 +4845,8 @@ class ListPageTests(ListPageFixture):
  number.focus({focusVisible:true});
  check(getComputedStyle(number,'::after').content===JSON.stringify(expected),
   'Keyboard focus shows the creation time in the tooltip.');
+ const tip=getComputedStyle(number,'::after');
+ check(parseFloat(tip.height)>=parseFloat(tip.lineHeight),'The tooltip frame holds its line of text.');
 ''', add_item=False)
 
     def test_item_shows_its_created_time_without_latest_status(self) -> None:
