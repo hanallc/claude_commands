@@ -175,8 +175,10 @@ sweep.session_send.SEND_SCRIPT = Path.home() / "receive.py"
 def claim(event, args):
     if event == "os.remove" and args[0] == "prodnames.lock":
         assert "STAFF_OPERATION_FD" not in os.environ
-    if event == "os.rename" and Path(args[1]).name == sweep.FULL_SWEEP_REPORT:
-        Path("/build/proof/unknown/late.keep").touch()
+    late = Path("/build/proof/unknown/late.keep")
+    # The first publication of the list comes after the judgment and before the first removal.
+    if event == "os.rename" and Path(args[1]).suffix == ".jsonl" and not late.exists():
+        late.touch()
         Path("/build/proof/unknown/changed.lock").write_text("private data")
         Path("/build/proof/linted/2/target/package/verify-lint-copy").mkdir(parents=True)
         staff = Path.home() / "staff.json"
