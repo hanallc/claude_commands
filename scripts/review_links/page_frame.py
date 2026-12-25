@@ -2098,7 +2098,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
 }
 heldFetch.setting=(url,init)=>heldFetch(url,{holdRequestId:newHoldId(),...init,allowUndo:false,releaseOnPageHide:false});
 heldFetch.newId=newHoldId;
-heldFetch.closedText='This box is closed until the save is confirmed. Keep this page open.';
+heldFetch.closedText='Saving your words. Keep this page open.';
 heldFetch.showReceipt=showImmediateReceipt;
 heldFetch.resume=async(id,{requestTimeoutSeconds,onPending}={})=>{
  const response=await saveOutbox.resumeHold(id,requestTimeoutSeconds,

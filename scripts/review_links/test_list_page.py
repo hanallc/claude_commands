@@ -885,7 +885,7 @@ class ListPageTests(ListPageFixture):
  const posts=requests.length;
  check(field.readOnly,'The words cannot change while the save waits.');
  const notice=reply.querySelector('[role=alert]');
- const closed=()=>!notice.hidden && notice.textContent==='This box is closed until the save is confirmed. Keep this page open.';
+ const closed=()=>!notice.hidden && notice.textContent==='Saving your words. Keep this page open.';
  check(closed(),'The closed box says why.');
  check([...reply.querySelectorAll('button[value]')].every(button=>button.disabled),'No second press is possible.');
  reply.querySelector('[value="answer-question"]').click();

@@ -322,6 +322,10 @@ def change_receivers(owner: change_routing.ChangeOwner,
     return {**dict.fromkeys(change_page.CHANGE_HANDOFFS, handoff), **verdict_receivers(owner, members)}
 
 
+# The save state of a closed answer box stands between the box and its buttons, in the style of its help line.
+SAVE_WAIT = '<p class="answer-help" role="status" data-save-wait hidden></p>'
+
+
 def change_receiver_controls(receivers: Mapping[str, page_frame.SendReceiver]) -> str:
     """Supply receiver names for the legacy change form."""
     return ''.join(
@@ -350,7 +354,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
-        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
+        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1).replace('</textarea>', '</textarea>' + SAVE_WAIT, 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -619,7 +623,7 @@ def question_section(question: WaitingQuestion, browser: ReviewBrowser, feedback
 <input type="hidden" name="question_revision" value="{revision}">{choices}
 <label for="answer-{key}">Your answer</label>
 <p class="answer-help" id="answer-help-{key}">{ANSWER_HELP}</p>
-<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>
+<textarea id="answer-{key}" name="feedback" rows="{feedback_rows}" aria-describedby="answer-help-{key}"></textarea>{SAVE_WAIT}
 <div class="question-actions">{answer}
 {followup}
 {skip}</div></form>'''
@@ -1383,6 +1387,7 @@ async function save(row,form,outcome){
  let restored=false,skipPosition=position+1;
  function onUndo(){
   restored=true;
+  showActionFailure(form.querySelector('[data-save-wait]'));
   restore(true,new SendUndone().message);
   return message=>{
    restored=false;
@@ -1398,7 +1403,7 @@ async function save(row,form,outcome){
  }
  try{
   // Without a browser copy, the words stay in view until the server has them.
-  const options={onUndo,onStored:stored=>{if(stored) leave();},closedStatus:state,itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+  const options={onUndo,onStored:stored=>{if(stored) leave();},closedStatus:form.querySelector('[data-save-wait]'),itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
    method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();

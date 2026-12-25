@@ -2296,12 +2296,18 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  check(posts.length === 4, 'The next press sends its answer.');
  check(shown(id) && form(id).elements.feedback.readOnly, 'The card stays closed in view.');
  check([...form(id).querySelectorAll('button')].every(button => Number(getComputedStyle(button).opacity) < 1), 'The buttons look off.');
- check(!status().hidden && status().textContent === 'This box is closed until the save is confirmed. Keep this page open.',
+ check(!status().hidden && status().textContent === 'Saving your words. Keep this page open.',
        'The closed box says why.');
  posts[3](new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
  for (let step = 0; step < 80 && send().disabled; step++) await new Promise(resolve => setTimeout(resolve, 25));
  check(!form(id).elements.feedback.readOnly && status().textContent.startsWith('Fixture failure'),
        'The refusal opens the box and replaces the reason.');
+ send().click();
+ const line = status();
+ check(posts.length === 5 && !line.hidden && line.textContent === 'Saving your words. Keep this page open.', 'The next wait shows the line.');
+ posts[4](new Response(JSON.stringify({state:'done'})));
+ for (let step = 0; step < 80 && line.isConnected; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!line.isConnected && line.hidden && !line.textContent, 'The line goes away after the accepted save.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("IDS", json.dumps(dict(zip(("approved", "feedback", "question"), identities)))).replace(

@@ -2453,7 +2453,7 @@ function bindDraft(dialog, fresh = false) {
   // A preview has no words. Its refusal selects the page data fallback.
   if (payload.page_capture || payload.discard_capture) return responseData(await fetch(route, options), 'The screenshot is unavailable.');
   const response = await heldFetch(route, {...options, holdRequestId, allowUndo: hold && allowUndo !== false,
-   onStored: stored => { if (stored && !resend.active && dialog.open) hideDialog(); }, closedStatus: error,
+   onStored: stored => { if (stored && !resend.active && dialog.open) hideDialog(); }, closedStatus: confirmation,
    itemName: payload.words?.split(/\r?\n/, 1)[0] || document.title, buttonName,
    filedReceipt: hold ? listFilingReceipt : undefined, requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver);
   return responseData(response, 'Could not send this item.');

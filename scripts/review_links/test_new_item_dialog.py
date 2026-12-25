@@ -4089,6 +4089,7 @@ window.fetch = async (path, options = {}) => {
 const failures = [], nativeFetch = window.fetch, store = Storage.prototype.setItem;
 const dialog = document.querySelector('#review-new-item'), words = dialog.querySelector('textarea');
 const send = dialog.querySelector('[type="submit"]'), error = dialog.querySelector('.new-item-error');
+const state = dialog.querySelector('[data-saved-confirmation]');
 const check = (ok, message) => { if (!ok) failures.push(message); };
 const until = async (test, message) => {
  const end = performance.now() + 8000;
@@ -4120,11 +4121,18 @@ Storage.prototype.setItem = function(key, value) {
   send.click();
   await until(() => reply, 'The Send did not start.');
   check(dialog.open && words.disabled, 'The dialog stays closed for changes in view.');
-  check(!error.hidden && error.textContent === 'This box is closed until the save is confirmed. Keep this page open.',
+  check(error.hidden && !state.hidden && state.textContent === 'Saving your words. Keep this page open.',
         'The closed dialog says why.');
   reply(Response.json({error:'The server refused this Send.'}, {status:409}));
   await until(() => !words.disabled, 'The refusal did not open the dialog.');
-  check(!error.hidden && error.textContent.startsWith('The server refused this Send.'), 'The refusal replaces the reason.');
+  check(state.hidden && !state.textContent && !error.hidden && error.textContent.startsWith('The server refused this Send.'), 'The refusal replaces the reason.');
+  reply = undefined;
+  send.click();
+  await until(() => reply, 'The second Send did not start.');
+  check(!state.hidden && state.textContent === 'Saving your words. Keep this page open.', 'The second wait shows the line.');
+  reply(Response.json({id:'I1',key:'investigation/owner/I1'}));
+  await until(() => !dialog.open, 'The accepted Send did not close the dialog.');
+  check(state.hidden && !state.textContent, 'The line goes away after the accepted Send.');
  } catch (error) { failures.push(String(error)); }
  await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();

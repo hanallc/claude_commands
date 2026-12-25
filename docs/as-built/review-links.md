@@ -6113,9 +6113,11 @@ An entry with pictures that no open page can take back stays in the browser, for
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
 The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Mockups answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
 All the fields of the New item dialog are also off during that wait.
-Each of these boxes, but not the wanted vCPU amounts, shows "This box is closed until the save is confirmed. Keep this page open."
-The final reply or an Undo removes this text, and the reason of a refusal replaces it. A save that the browser stored does not show it.
-`heldFetch` shows and removes the text in the element that the box names as `closedStatus`. The agent question box also shows it in each copy that opens during the wait.
+Each of these boxes, but not the wanted vCPU amounts, shows "Saving your words. Keep this page open."
+The final reply or an Undo removes this text, and the reason of a refusal shows at the usual error place of the box. A save that the browser stored does not show it.
+In Review, the text goes away when you press Undo, before the reply.
+`heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the lines `[data-save-wait]` of the Review answer box and `#kill-closed` of the Kill dialog, between the box and its buttons; the status line after the buttons of the Mockups answer box and of the agent question box; and the saved line above the buttons of the New item dialog. The agent question box also shows it in each copy that opens during the wait.
+`[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
 Cancel, Escape and "Close without saving" do nothing during the wait.
 During a New item Retry, Close and Cancel still work.
 After a refusal, the box is open again with the same words.
