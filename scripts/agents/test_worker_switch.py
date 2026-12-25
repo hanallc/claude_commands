@@ -1747,7 +1747,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         for hold in HOLDS:
             with self.held_worker("claude", hold) as (case, source, account):
                 case.fixture.world.end_agent(case.pane(source))
-                old = staff.local_snapshot()
+                old = staff.authority_snapshot()
                 _ = staff.set_hold(source.id, hold)
                 record = staff.authority_snapshot()
                 with (patch.object(staff, "local_snapshot", return_value=old),
@@ -1848,7 +1848,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             with self.held_worker(family, hold) as (case, source, account):
                 case.stop_and_hold(source, hold)
                 before, task = case.current(source), case.task(source)
-                self.assertEqual(accounts.workers_to_restart(staff.local_snapshot(), account, frozenset({source.id})), ())
+                self.assertEqual(accounts.workers_to_restart(staff.authority_snapshot(), account, frozenset({source.id})), ())
                 outcome = accounts.restart_workers({source.id: "restart"}, account, why="Fixture restart.")[source.id]
                 case.check_kept_worker(before, task, accounts.move_result_line(outcome))
                 case.check_resume_on_the_new_account(source, account)
