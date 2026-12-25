@@ -1000,7 +1000,8 @@ window.fetch=(url,options)=>{
         owner = self.ready_submission_recipient()
         request = replace(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           words='Which layout should I use?')
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
