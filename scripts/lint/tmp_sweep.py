@@ -490,8 +490,11 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
 
 
 def judged_memory(entry: os.DirEntry[str]) -> bool:
-    """An entry of a memory root that this user owns, that is no link and that no system library owns."""
-    if entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
+    """An entry of a memory root that this user owns and that is no link.
+
+    The names of system libraries and the parent of the test run folders do not count.
+    """
+    if entry.name == build_folders.TEST_RUNS_NAME or entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
         return False
     try:
         return not entry.is_symlink() and entry.stat(follow_symlinks=False).st_uid == os.getuid()
