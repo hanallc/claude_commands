@@ -758,27 +758,78 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
 
 
 @dataclass(frozen=True)
-class WaitingStepsUnread:
-    """The published queue view did not answer, so a waiting step can use any folder."""
+class QueuedStepOutputs:
+    """The build folders that one waiting or running step uses."""
+
+    step: str
+    checkout: str
+    folders: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class QueuedStepsUnread:
+    """The queue view or the output of a step is unknown, so a queued step can use any folder."""
 
     reason: str
 
 
-type WaitingSteps = tuple[admission_records.WaitingStep, ...] | WaitingStepsUnread
+type QueuedOutputs = tuple[QueuedStepOutputs | QueuedStepsUnread, ...]
+
+
+@dataclass(frozen=True)
+class PublishedQueueOutputs:
+    """The outputs of the queued steps in one view, and the time when that view becomes old."""
+
+    fresh_until: float
+    outputs: QueuedOutputs
+
+
+def queued_step_outputs(waiting: Iterable[admission_records.WaitingStep],
+                        running: Iterable[admission_records.RunningStep]) -> QueuedOutputs:
+    """Read the build folders of each queued step. The first unknown output ends the read."""
+    from scripts.build_queue import admission_records
+
+    names: dict[str, str] = {}
+    for step in waiting:
+        _ = names.setdefault(step.folder, f"waiting step pid {step.pid}")
+    for step in running:
+        _ = names.setdefault(step.folder, "running step with no recorded pid"
+                             if isinstance(step.pid, admission_records.PidNotRecorded) else f"running step pid {step.pid}")
+    root = build_folders.build_root().resolve()
+    steps: list[QueuedStepOutputs | QueuedStepsUnread] = []
+    for checkout, name in names.items():
+        # A remote row can have no folder, and the compiler service row holds a slice name.
+        if not os.path.isabs(checkout):
+            continue
+        try:
+            folders = recorded_output_names(Path(checkout))
+            # A numbered copy builds in itself and has no output record.
+            if found := _containing_form(Path(checkout).resolve(), root):
+                folders = (*folders, found[0])
+        except (OSError, ValueError, git_files.GitFilesError) as error:
+            return *steps, QueuedStepsUnread(f"cannot read the output of {name}: {removal_guard.single_line(error)}")
+        steps.append(QueuedStepOutputs(name, checkout, folders))
+    return tuple(steps)
 
 
 @lru_cache(maxsize=1)
-def _published_waiting_steps(view: Path, _stamp: tuple[int, int]) -> WaitingSteps:
+def _published_queue_outputs(view: Path, _stamp: tuple[int, int]) -> PublishedQueueOutputs:
     from scripts.build_queue import admission_protocol, queue_snapshot
 
     try:
-        return tuple(queue_snapshot.read_view_snapshot(view.parent).reading.view.waiting)
+        published = queue_snapshot.read_view_snapshot(view.parent)
     except admission_protocol.AdmissionUnavailable as error:
-        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+        return PublishedQueueOutputs(math.inf, (
+            QueuedStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}"),))
+    steps = published.reading.view
+    return PublishedQueueOutputs(published.fresh_until, queued_step_outputs(steps.waiting, steps.running))
 
 
-def waiting_steps() -> WaitingSteps:
-    """Read the waiting build steps from the published queue view. No view means that nothing waits."""
+def queued_outputs() -> QueuedOutputs:
+    """Read the build folders of the waiting and running steps from the published queue view.
+
+    An absent, unreadable or old view does not show which steps are in the queue.
+    """
     from scripts.build_queue import queue_snapshot
     from scripts.buildlog import store
 
@@ -786,28 +837,26 @@ def waiting_steps() -> WaitingSteps:
     try:
         info = view.stat()
     except FileNotFoundError:
-        return ()
+        return (QueuedStepsUnread("the build queue publishes no view"),)
     except OSError as error:
-        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+        return (QueuedStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}"),)
     # The service replaces the view file, so a new file has a new stamp.
-    return _published_waiting_steps(view, (info.st_ino, info.st_mtime_ns))
+    published = _published_queue_outputs(view, (info.st_ino, info.st_mtime_ns))
+    # A cached view becomes old, so each call checks the age.
+    if published.fresh_until < time.time():
+        return (QueuedStepsUnread("the build queue view is too old"),)
+    return published.outputs
 
 
-def waiting_step_use(path: Path, steps: WaitingSteps) -> str:
-    """Name a waiting build step whose checkout builds in the folder, in a child or in a parent (item 2795)."""
-    if isinstance(steps, WaitingStepsUnread):
-        return steps.reason
+def queued_step_use(path: Path, steps: QueuedOutputs) -> str:
+    """Name a queued build step that builds in the folder, in a child or in a parent (item 2795)."""
     folder = path.resolve()
     for step in steps:
-        if not step.folder:
-            continue
-        try:
-            outputs = recorded_output_names(Path(step.folder))
-        except (OSError, ValueError, git_files.GitFilesError) as error:
-            return f"cannot read the output of waiting step pid {step.pid}: {removal_guard.single_line(error)}"
-        for output in outputs:
+        if isinstance(step, QueuedStepsUnread):
+            return step.reason
+        for output in step.folders:
             if output == folder or folder in output.parents or output in folder.parents:
-                return f"waiting step pid {step.pid} builds {step.folder} in {output}"
+                return f"{step.step} builds {step.checkout} in {output}"
     return ""
 
 
@@ -818,7 +867,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     check_hold: Callable[[str], bool] = whole_folder_build_held,
                     read_linux_uses: Callable[[Sequence[str]], Mapping[str, TargetUse]] = process_uses,
                     read_mac_use: Callable[[Path], TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse] = mac_build_process_use,
-                    read_waiting: Callable[[], WaitingSteps] = waiting_steps,
+                    read_queued: Callable[[], QueuedOutputs] = queued_outputs,
                     ) -> str:
     """Give the reason that a whole build folder stays.
 
@@ -848,7 +897,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
         return ""
     if check_hold(target):
         return "a build hold protects this folder"
-    if use := waiting_step_use(path, read_waiting()):
+    if use := queued_step_use(path, read_queued()):
         return use
     if not process_paths_checked:
         root = path.resolve()

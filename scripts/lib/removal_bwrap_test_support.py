@@ -144,7 +144,8 @@ class RemovalSandbox:
         return True
 
     def configure(self) -> None:
-        """Write the private roots, the staff record, each approval and the build output proof."""
+        """Write the private roots, the staff record, each approval, the build output proof and an empty queue view."""
+        from scripts.build_queue.queue_view_test_support import publish_queue_view
         from scripts.lint import sweep
 
         self.fixture.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -178,6 +179,7 @@ class RemovalSandbox:
         _ = self.outside.write_text("outside the removal fixture\n")
         self.approve(*removal_approval.RemovalKind)
         self.write_proof(sweep.BUILD_OUTPUT_RULE.record)
+        publish_queue_view(self.host_path(self.home / "buildlog"))
 
     def write_proof(self, record: str) -> None:
         """Write the proof record of one sweep rule, with three list names."""
