@@ -13,7 +13,7 @@ from scripts.lib import equal_changes
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE, commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
-TEXT = "".join(f"line {number}\n" for number in range(1, 21))
+TEXT = "".join(f"line {number}\n" for number in range(1, 31))
 BLOCK = "start\none\ntwo\nthree\nfour\nend\n"
 
 
@@ -29,7 +29,7 @@ class EqualChangesTests(unittest.TestCase):
         _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.repository)], check=True,
                            env=self.environment, timeout=TEST_HANG_GUARD_SECS)
         self.write("text", TEXT)
-        self.write("blocks", BLOCK * 2)
+        self.write("blocks", BLOCK * 6)
         self.write("binary", b"\0\1\2")
         _ = self.commit("Start")
         _ = self.git("switch", "-q", "-c", "work")
@@ -67,7 +67,7 @@ class EqualChangesTests(unittest.TestCase):
 
     def change_all_kinds(self) -> list[str]:
         """Make commits with a text change, a new file, a mode, a removal, a binary change and no last line end."""
-        self.write("text", TEXT.replace("line 9\n", "new line 9\n"))
+        self.write("text", TEXT.replace("line 15\n", "new line 15\n"))
         self.write("folder/new file", "new\n")
         first = self.commit("Change a text and add a file")
         (self.repository / "text").chmod(0o755)
@@ -91,13 +91,13 @@ class EqualChangesTests(unittest.TestCase):
         self.assertFalse(self.on_main())
 
     def test_a_small_difference_gives_no_proof(self) -> None:
-        old, new = "line 9\n", "new line 9\n"
+        old, new = "line 15\n", "new line 15\n"
         cases: dict[str, tuple[str, str | bytes, str | bytes]] = {
-            "space": ("text", TEXT.replace(old, new), TEXT.replace(old, "new  line 9\n")),
-            "space at the end": ("text", TEXT.replace(old, new), TEXT.replace(old, "new line 9 \n")),
-            "carriage return": ("text", TEXT.replace(old, new), TEXT.replace(old, "new line 9\r\n")),
+            "space": ("text", TEXT.replace(old, new), TEXT.replace(old, "new  line 15\n")),
+            "space at the end": ("text", TEXT.replace(old, new), TEXT.replace(old, "new line 15 \n")),
+            "carriage return": ("text", TEXT.replace(old, new), TEXT.replace(old, "new line 15\r\n")),
             "last line end": ("text", TEXT + "end\n", TEXT + "end"),
-            "context": ("text", TEXT.replace(old, new), TEXT.replace(old, new).replace("line 8\n", "line  8\n")),
+            "context": ("text", TEXT.replace(old, new), TEXT.replace(old, new).replace("line 14\n", "line  14\n")),
             "binary byte": ("binary", b"\0\1\3", b"\0\1\4"),
             "file name": ("new", "new\n", "new\n"),
         }
@@ -111,10 +111,10 @@ class EqualChangesTests(unittest.TestCase):
                 _ = self.git("branch", "-q", "-f", "main", "main~1")
 
     def test_another_context_line_gives_no_proof(self) -> None:
-        self.change_main("text", TEXT.replace("line 8\n", "line  8\n"))
-        self.write("text", TEXT.replace("line 9\n", "new line 9\n"))
+        self.change_main("text", TEXT.replace("line 14\n", "line  14\n"))
+        self.write("text", TEXT.replace("line 15\n", "new line 15\n"))
         _ = self.commit("Change a line")
-        self.change_main("text", TEXT.replace("line 8\nline 9\n", "line  8\nnew line 9\n"))
+        self.change_main("text", TEXT.replace("line 14\nline 15\n", "line  14\nnew line 15\n"))
         self.assertFalse(self.on_main())
 
     def test_another_file_mode_gives_no_proof(self) -> None:
@@ -127,12 +127,35 @@ class EqualChangesTests(unittest.TestCase):
     def test_the_same_lines_at_another_place_give_no_proof(self) -> None:
         # Both patches have the same lines and the same patch id, but they change different blocks.
         changed = BLOCK.replace("two\n", "two\nadded\n")
-        self.write("blocks", changed + BLOCK)
-        _ = self.commit("Change the first block")
-        self.change_main("blocks", BLOCK + changed)
+        self.write("blocks", BLOCK * 2 + changed + BLOCK * 3)
+        _ = self.commit("Change the third block")
+        self.change_main("blocks", BLOCK * 3 + changed + BLOCK * 2)
         self.assertFalse(self.on_main())
         with mock.patch.object(equal_changes, "_occurs_once", return_value=True):
             self.assertTrue(self.on_main())
+
+    def test_the_same_lines_below_another_heading_give_no_proof(self) -> None:
+        values = "  host: db\n  user: app\n  pool: 5\n  port: 1\n  ssl: on\n  retry: 3\n  log: off\n"
+        changed = values.replace("port: 1", "port: 2")
+        self.change_main("ports", "dev:\n" + values)
+        _ = self.git("merge", "-q", "--ff-only", "main")
+        self.write("ports", "dev:\n" + changed)
+        _ = self.commit("Change the port of dev")
+        self.change_main("ports", "prod:\n" + values)
+        self.change_main("ports", "prod:\n" + changed)
+        self.assertFalse(self.on_main())
+
+    def test_a_change_that_the_branch_makes_two_times_needs_two_commits_on_main(self) -> None:
+        self.write("text", TEXT.replace("line 15\n", "new line 15\n"))
+        change = self.commit("Change a line")
+        _ = self.git("revert", "--no-edit", change)
+        revert = self.git("rev-parse", "HEAD")
+        _ = self.git("cherry-pick", change)
+        self.pick(change, revert)
+        self.assertFalse(self.on_main())
+        _ = self.git("switch", "-q", "main")
+        _ = self.git("cherry-pick", change)
+        self.assertTrue(self.on_main())
 
     def test_an_empty_commit_gives_no_proof(self) -> None:
         self.pick(*self.change_all_kinds())
@@ -143,7 +166,8 @@ class EqualChangesTests(unittest.TestCase):
         _ = self.git("switch", "-q", "--orphan", "alone")
         self.write("alone", "alone\n")
         _ = self.commit("Start again")
-        self.assertFalse(equal_changes.on_main(self.repository, "alone", "main"))
+        with mock.patch.object(equal_changes, "_are_clean_merges", return_value=True):
+            self.assertFalse(equal_changes.on_main(self.repository, "alone", "main"))
 
     def test_a_clean_merge_of_main_is_proved_and_writes_nothing(self) -> None:
         self.change_main("text", TEXT.replace("line 2\n", "main 2\n"))
@@ -153,9 +177,13 @@ class EqualChangesTests(unittest.TestCase):
         self.assertFalse(self.on_main())
         self.pick(work)
         objects = self.git("count-objects", "-v")
+        # Without a private folder, Git makes a temporary folder here and removes it. The time of the folder then changes.
+        folder = self.repository / ".git/objects"
+        os.utime(folder, (0, 0))
         self.assertTrue(self.on_main())
+        self.assertEqual(folder.stat().st_mtime, 0)
         self.assertEqual(self.git("count-objects", "-v"), objects)
-        self.assertEqual([path.name for path in (self.repository / ".git/objects").glob("tmp*")], [])
+        self.assertEqual([path.name for path in folder.glob("tmp*")], [])
 
     def test_a_merge_with_a_hand_change_gives_no_proof(self) -> None:
         self.change_main("other", "other work\n")
@@ -166,8 +194,8 @@ class EqualChangesTests(unittest.TestCase):
 
     def test_a_merge_with_a_conflict_gives_no_proof(self) -> None:
         changes: dict[str, tuple[str, str | bytes, str | bytes, str | bytes]] = {
-            "text": ("text", TEXT.replace("line 9\n", "work 9\n"), TEXT.replace("line 9\n", "main 9\n"),
-                     TEXT.replace("line 9\n", "both 9\n")),
+            "text": ("text", TEXT.replace("line 15\n", "work 15\n"), TEXT.replace("line 15\n", "main 15\n"),
+                     TEXT.replace("line 15\n", "both 15\n")),
             # Git leaves the binary file of the branch in the checkout, so the person commits the tree that Git made.
             "binary": ("binary", b"\0work", b"\0main", b"\0work"),
         }
@@ -188,6 +216,25 @@ class EqualChangesTests(unittest.TestCase):
                 self.assertFalse(self.on_main())
                 with mock.patch.object(equal_changes, "_are_clean_merges", return_value=True):
                     self.assertTrue(self.on_main())
+
+    def test_the_attributes_of_a_checkout_do_not_change_the_result(self) -> None:
+        self.write("text", TEXT.replace("line 15\n", "work 15\n"))
+        work = self.commit("Change a line")
+        self.change_main("text", TEXT.replace("line 15\n", "main 15\n"))
+        _ = self.git("merge", "-q", "main", status=1)
+        # A person writes the text that a union merge makes.
+        self.write("text", TEXT.replace("line 15\n", "work 15\nmain 15\n"))
+        _ = self.commit("Merge main")
+        # The old and the new blob on main are not the blobs of the branch.
+        self.change_main("text", "first\n" + TEXT)
+        self.pick(work)
+        other = self.repository.with_name("other")
+        _ = self.git("worktree", "add", "-q", "--detach", str(other), "main")
+        for attributes, tip, proved in (("merge=union", "work", False), ("binary", work, True)):
+            self.write(".gitattributes", f"text {attributes}\n")
+            for checkout in (self.repository, other):
+                with self.subTest(attributes=attributes, checkout=checkout.name):
+                    self.assertEqual(equal_changes.on_main(checkout, tip, "main"), proved)
 
     def test_a_folder_rename_conflict_gives_no_proof(self) -> None:
         # With directory renames, Git reports a conflict in the merge and prints no line for it in the diff.
@@ -220,7 +267,8 @@ class EqualChangesTests(unittest.TestCase):
         for name in ("one", "two", "three"):
             self.change_main(name, name)
         self.assertEqual(len(self.git("rev-list", "--parents", "-n", "1", "work").split()), 5)
-        self.assertFalse(self.on_main())
+        with mock.patch.object(equal_changes, "_are_clean_merges", return_value=True):
+            self.assertFalse(self.on_main())
 
     def test_a_repository_that_can_change_the_comparison_gives_no_proof(self) -> None:
         self.pick(*self.change_all_kinds())
@@ -231,10 +279,16 @@ class EqualChangesTests(unittest.TestCase):
                 self.assertFalse(self.on_main())
                 _ = self.git("config", "--unset", name)
                 self.assertTrue(self.on_main())
-        grafts = self.repository / ".git/info/grafts"
-        grafts.parent.mkdir(exist_ok=True)
-        grafts.touch()
-        self.assertFalse(self.on_main())
+        (self.repository / ".git/info").mkdir(exist_ok=True)
+        root = self.git("rev-list", "--max-parents=0", "main")
+        for name, content, proved in (("shallow", f"{root}\n", False), ("info/grafts", "", False),
+                                      ("info/attributes", "text merge=union\n", False), ("info/attributes", "", True)):
+            with self.subTest(name=name, content=content):
+                path = self.repository / ".git" / name
+                _ = path.write_text(content)
+                self.assertEqual(self.on_main(), proved)
+                path.unlink()
+                self.assertTrue(self.on_main())
 
     def test_the_settings_of_the_machine_and_replaced_commits_do_not_change_the_result(self) -> None:
         commits = self.change_all_kinds()

@@ -127,15 +127,20 @@ If output removal fails, retry `worktrees.py finish <checkout-path>` after you c
 ### Equal changes on main
 
 A cherry-pick or a new merge can put the changes of a branch on main in other commits. Then no tip of the branch is on main, but its work is.
+"On main" means "in the history of main", as for a commit that main contains. A change that main took and reverted later is on main.
 `equal_changes.on_main` accepts such a tip when each commit of the tip outside main has one of these proofs:
 
-- A commit with one parent: a commit on main outside the history of the tip has the exact same change. The files, the modes, the removed, added and context lines, the spaces and the binary content are equal.
+- A commit with one parent: a commit on main outside the history of the tip has the exact same change. The files, the modes, the removed and added lines, 10 context lines, the spaces and the binary content are equal.
+  Main has at least as many commits with a change as the branch has. So a branch that makes a change, reverts it and makes it again needs that change two times on main.
   In both commits, the lines that each hunk replaces are at only one place in the old file. If not, the same lines can be a change at another place.
 - A merge commit with two parents: Git makes the merge again with no conflict and gets the same tree. `git show --remerge-diff` makes it, and its new objects go to a temporary folder.
 
-All other cases keep the worktree: an empty commit, a commit without a parent, a merge of more than two parents, a shallow repository, a graft file, a `diff` or `merge` setting in the repository config, a Git message or error, and the time limit.
+The proof does not compare the messages of the commits. It does not see a difference that is more than 10 lines away from the change, for example another heading.
+
+All other cases keep the worktree: an empty commit, a commit without a parent, a merge of more than two parents, a shallow repository, a graft file, an `info/attributes` file that is not empty, a `diff` or `merge` setting in the repository config, a Git message or error, and the time limit.
 One proof takes at most `git_timeout_seconds` in `copies.conf`. It does not read the Git config of the machine or the user, and it ignores replace refs.
-The proof runs only for a tip outside main. The sweep uses it for its list and for each check before the removal. `finish` without `--discard` uses it for each branch tip.
+It reads no `.gitattributes` file and no file of the checkout, so each checkout of the repository gives the same answer. A missing object gives no proof.
+The proof runs only for a tip outside main. The sweep uses it for its list and for each check before the removal, and such a worktree has its own removal kind `finished-worktree-equal`. `finish` without `--discard` uses it for each branch tip.
 `end_landed`, unit retirement, numbered copies and `make_worktree.sh` do not use it.
 
 ### Settings template copy

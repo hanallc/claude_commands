@@ -11,7 +11,7 @@ Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
 Use prove <rule> <list> <list> <list> for cargo-berth-output, ended-work-folder, finished-worktree,
-idle-worktree-output, old-unit, retired-unit-run, scratch or session.
+finished-worktree-equal, idle-worktree-output, old-unit, retired-unit-run, scratch or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -5997,7 +5997,7 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
             kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
-            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
+            **FINISHED_WORKTREE_RULES}
 
 
 def prove_main(argv: list[str]) -> int:
@@ -6055,6 +6055,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
         return kinds.FINISHED_WORKTREE
+    if row.reason == FINISHED_WORKTREE_EQUAL_REASON:
+        return kinds.FINISHED_WORKTREE_EQUAL
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
         return kinds.OLD_UNIT
     # A numbered copy name is a decimal number; a worktree short name has another character.
@@ -6124,7 +6126,7 @@ class FirstRun:
         for row in self.rows:
             size = f"{row.size / 2**30:.2f} GiB" if row.size else "not measured"
             print(f"{row.path}\t{size}\t{row.reason}")
-            if kind is removal_approval.RemovalKind.FINISHED_WORKTREE:
+            if kind in FINISHED_WORKTREE_RULES:
                 print(worktree_parts_line(row.path))
         total = sum(row.size for row in self.rows)
         print(f"total: {len(self.rows)} rows, {total / 2**30:.2f} GiB measured")
@@ -6328,6 +6330,13 @@ RETIRED_BUILD_RULE = removal_proof.RemovalProof(
 FINISHED_WORKTREE_REASON = "finished worktree"
 FINISHED_WORKTREE_RULE = removal_proof.RemovalProof(
     "finished-worktree", "finished-worktree-removal-proof.json", frozenset({FINISHED_WORKTREE_REASON}))
+FINISHED_WORKTREE_EQUAL_REASON = "finished worktree, its changes are on main in other commits"
+FINISHED_WORKTREE_EQUAL_RULE = removal_proof.RemovalProof(
+    "finished-worktree-equal", "finished-worktree-equal-removal-proof.json", frozenset({FINISHED_WORKTREE_EQUAL_REASON}))
+FINISHED_WORKTREE_RULES = {
+    removal_approval.RemovalKind.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE,
+    removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL: FINISHED_WORKTREE_EQUAL_RULE,
+}
 
 
 @dataclass(frozen=True)
@@ -6337,6 +6346,17 @@ class FinishedWorktree:
     source: Path
     unit_folder: Path
     path: Path
+    kind: removal_approval.RemovalKind = removal_approval.RemovalKind.FINISHED_WORKTREE
+
+    @property
+    def reason(self) -> str:
+        reason, = FINISHED_WORKTREE_RULES[self.kind].reasons
+        return reason
+
+
+def finished_worktree_kind(row: finished_worktrees.FinishedWorktree) -> removal_approval.RemovalKind:
+    kinds = removal_approval.RemovalKind
+    return kinds.FINISHED_WORKTREE_EQUAL if row.in_other_commits else kinds.FINISHED_WORKTREE
 
 
 def rescue_directory() -> Path:
@@ -6617,16 +6637,16 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 if isinstance(assessment, finished_worktrees.KeptWorktree):
                     print(f"kept {path}: {assessment.reason.value}")
                     continue
-                rows.append(FinishedWorktree(source, unit_folder, path))
-                proof = ", its changes are on main in other commits" if assessment.in_other_commits else ""
-                print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON}{proof})")
+                row = FinishedWorktree(source, unit_folder, path, finished_worktree_kind(assessment))
+                rows.append(row)
+                print(f"kept for a manual removal list: {path} (sweep, {row.reason})")
                 if isinstance(plan, removal_guard.RemovalList):
-                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
+                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, row.reason)
     return rows
 
 
 def worktree_end_marker(path: Path) -> Path:
-    """The file that shows a started end of a finished worktree. It holds the path of the checkout."""
+    """The file that shows a started end of a finished worktree. It holds the path of the checkout and the removal kind."""
     return cargo_output.sweep_state_dir() / "worktree-ends" / worktree_records.record_file(path).name
 
 
@@ -6661,7 +6681,11 @@ def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.Lis
     for marker in sorted((cargo_output.sweep_state_dir() / "worktree-ends").glob("*.json")):
         path = None
         try:
-            path = Path(marker.read_text(encoding="utf-8"))
+            name, _, kind_name = marker.read_text(encoding="utf-8").partition("\n")
+            path = Path(name)
+            kind = removal_approval.RemovalKind(kind_name or removal_approval.RemovalKind.FINISHED_WORKTREE.value)
+            if kind not in FINISHED_WORKTREE_RULES:
+                raise ValueError(f"unexpected removal kind {kind.value}")
             record = worktree_records.read_record(worktree_records.record_file(path))
         except FileNotFoundError:
             # The end deletes the record last, so no part is left.
@@ -6691,10 +6715,11 @@ def unfinished_worktree_ends(plan: removal_guard.RemovalList | removal_guard.Lis
                 print(f"kept {path}: {reason}")
                 failed(path, reason)
             continue
-        rows.append(FinishedWorktree(source, path.parent, path))
-        print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON}, the checkout is removed)")
+        row = FinishedWorktree(source, path.parent, path, kind)
+        rows.append(row)
+        print(f"kept for a manual removal list: {path} (sweep, {row.reason}, the checkout is removed)")
         if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, row.reason)
     return rows
 
 
@@ -6712,7 +6737,7 @@ class WorktreeEndCheck:
         return self.keep_reason()
 
     def keep_reason(self) -> str:
-        """Check that the worktree is still finished, with a complete staff record."""
+        """Check that the worktree is still finished and of the same removal kind, with a complete staff record."""
         row = self.row
         if not build_folders.publication_names((row.path,)):
             raise ValueError("the worktree is outside the publication roots")
@@ -6720,13 +6745,17 @@ class WorktreeEndCheck:
         if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
             raise ValueError("the staff authority snapshot is incomplete")
         work = finished_worktrees.open_work(snapshot)
-        still = finished_worktrees.finished_unit_worktrees(
+        assessed = finished_worktrees.assess_unit_worktrees(
             row.source, row.unit_folder, row.unit_folder.name, snapshot, paths=(row.path,),
             keep_unfinished_work=work)
-        if row.path not in still:
+        still = next((found for found in assessed if isinstance(found, finished_worktrees.FinishedWorktree)
+                      and found.path == row.path), None)
+        if still is None:
             reason = finished_worktrees.open_work_keep_reason(row.path, work)
             detail = f" ({reason.value})" if reason is not None else ""
             return f"it is no longer a finished worktree{detail}"
+        if (kind := finished_worktree_kind(still)) is not row.kind:
+            return f"it is now of the kind {kind.value}"
         return ""
 
     def under_lock(self) -> staff.StaffSnapshot | str:
@@ -6738,7 +6767,8 @@ class WorktreeEndCheck:
         record = worktree_records.read_record(worktree_records.record_file(self.row.path))
         if change := worktrees.head_branch_change(self.row.path, record.branch):
             return change
-        write_text_atomic(worktree_end_marker(self.row.path), str(self.row.path), new_file_mode=0o600)
+        write_text_atomic(worktree_end_marker(self.row.path), f"{self.row.path}\n{self.row.kind.value}",
+                          new_file_mode=0o600)
         return current
 
     def removed(self) -> None:
@@ -6753,8 +6783,8 @@ def remove_finished_worktree(row: FinishedWorktree, hung: set[Path] | None = Non
 
     A repository whose origin reaches the time limit goes into hung.
     """
-    if not FINISHED_WORKTREE_RULE.proved():
-        print(f"kept {str(row.path)!r}: finished worktrees wait for the finished-worktree proof record")
+    if not FINISHED_WORKTREE_RULES[row.kind].proved():
+        print(f"kept {str(row.path)!r}: finished worktrees wait for the {row.kind.value} proof record")
         return 0
     present = os.path.lexists(row.path)
     check = WorktreeEndCheck(row)
@@ -6763,7 +6793,9 @@ def remove_finished_worktree(row: FinishedWorktree, hung: set[Path] | None = Non
         # finish reads origin before it takes a lock. A worktree in use again stops here, without that read.
         reason = check.keep_reason() if present else ""
         result = (worktrees.Kept(row.path, reason) if reason
-                  else finished_worktrees.finish(row.path, recheck=check))
+                  else finished_worktrees.finish(
+                      row.path, recheck=check,
+                      accept_equal_changes=row.kind is removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL))
     except worktrees.WorktreeMoveLockHeld as error:
         result = worktrees.Kept(row.path, removal_guard.single_line(error))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, worktree_records.Refused,
@@ -6804,7 +6836,7 @@ def remove_finished_worktree(row: FinishedWorktree, hung: set[Path] | None = Non
 
 def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListMode, scope: finished_output.SweepScope,
                            steps: StepTimes, *, removing: bool) -> int:
-    """List the finished worktrees and end each one, with the approval of this kind.
+    """List the finished worktrees and end each one, with the approval of its kind.
 
     A sweep after a merge leaves an end that an earlier sweep did not complete to the timer sweep.
     """
@@ -6815,12 +6847,18 @@ def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListM
         rows = [*unfinished, *finished_worktree_rows(plan, scope=scope)]
         if not rows or not removing or not isinstance(plan, removal_guard.RemovalList):
             return status
-        if fault := removal_approval.approval_fault(removal_approval.RemovalKind.FINISHED_WORKTREE):
-            print(f"finished worktree sweep: report only. {fault}.")
+        approved: list[FinishedWorktree] = []
+        for kind in FINISHED_WORKTREE_RULES:
+            listed = [row for row in rows if row.kind is kind]
+            if listed and (fault := removal_approval.approval_fault(kind)):
+                print(f"finished worktree sweep: report only. {fault}.")
+                continue
+            approved.extend(listed)
+        if not approved:
             return status
         _ = plan.publish()
         hung: set[Path] = set()
-        for row in rows:
+        for row in approved:
             if stop_requested():
                 break
             if row.source in hung:
@@ -7546,7 +7584,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                         listing, digest,
                         select=lambda row: row.reason not in (
                             finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON, FINISHED_WORKTREE_REASON,
-                            BERTH_STAGE_REASON, GIT_STAGE_REASON),
+                            FINISHED_WORKTREE_EQUAL_REASON, BERTH_STAGE_REASON, GIT_STAGE_REASON),
                         stop_requested=stop_requested)
             if retirement.approved:
                 with steps.step("retired units"):

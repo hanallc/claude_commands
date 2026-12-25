@@ -308,6 +308,7 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                         cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                         capture_output=True, timeout=timeout, check=False)
                 if head != "HEAD" and read_head() != head:
+                    # The proof was for the old HEAD, so the new one counts as work outside main.
                     return WorktreeKeepReason.HEAD_CHANGED if retired else WorktreeKeepReason.AWAITING_MAIN
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return failure

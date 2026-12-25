@@ -1,9 +1,10 @@
 """Prove that main has the exact changes of a branch tip in other commits.
 
-The proof reads no config outside the repository, and it writes nothing into the repository.
+The proof reads no config outside the repository and no file of the checkout. It writes nothing into the repository.
 """
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 import hashlib
@@ -18,9 +19,12 @@ from scripts.buildlog.repository import checkout_git_environment, repository_git
 
 # Each option fixes a part of the output that config, attributes or a default can change.
 FILE_OPTIONS = ("--raw", "--no-abbrev", "--no-renames", "--no-color", "--ignore-submodules=none")
-PATCH_OPTIONS = ("--patch", "--binary", "--full-index", "--unified=3", "--inter-hunk-context=0",
+PATCH_OPTIONS = ("--patch", "--binary", "--full-index", "--unified=10", "--inter-hunk-context=0",
                  "--diff-algorithm=myers", "--no-indent-heuristic", "--no-renames", "--no-color", "--no-ext-diff",
                  "--no-textconv", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/")
+
+# Git reads the attributes from this tree and not from the checkout. Each SHA-1 repository has the empty tree.
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 class NoProof(ValueError):
@@ -119,7 +123,7 @@ class ProofGit:
         """Run one Git command that only reads. A message on stderr is a doubt."""
         result = subprocess.run(
             ["git", "-C", str(self.repository), "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs",
-             "-c", f"core.attributesFile={os.devnull}", "-c", "core.quotePath=false", *arguments],
+             f"--attr-source={EMPTY_TREE}", "-c", f"core.attributesFile={os.devnull}", "-c", "core.quotePath=false", *arguments],
             input="".join(f"{commit}\n" for commit in commits).encode(), env={**self.environment, **(environment or {})},
             capture_output=True, timeout=max(0.0, self.deadline - time.monotonic()), check=False)
         if result.returncode not in statuses or result.stderr:
@@ -165,31 +169,42 @@ class ProofGit:
 def on_main(repository: Path, tip: str, main: str) -> bool:
     """Tell if main has the exact change of each commit of the tip that is outside main.
 
-    A normal commit needs a commit on main with the same change. A merge commit needs a clean merge
+    Each normal commit needs its own commit on main with the same change. A merge commit needs a clean merge
     that Git makes again with the same tree. A doubt, an error or the time limit gives no proof.
     """
-    environment = {**checkout_git_environment(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}
     try:
-        git = ProofGit(repository, environment, time.monotonic() + repository_git_timeout())
-        shallow, grafts, objects, tip, main = git.run(
-            "rev-parse", "--path-format=absolute", "--is-shallow-repository", "--git-path", "info/grafts",
-            "--git-path", "objects", f"{tip}^{{commit}}", f"{main}^{{commit}}").decode().splitlines()
-        if shallow != "false" or os.path.lexists(grafts):
-            return False
-        # A diff or merge setting of the repository, such as a driver or a textconv program, can change the comparison.
-        if git.run("config", "--name-only", "--get-regexp", r"^(diff|merge)\.", statuses=(0, 1)):
-            return False
-        commits: list[str] = []
-        merges: list[str] = []
-        for line in git.run("rev-list", "--parents", f"{main}..{tip}").decode("ascii").splitlines():
-            commit, *parents = line.split(" ")
-            if len(parents) not in (1, 2):
-                return False
-            (commits if len(parents) == 1 else merges).append(commit)
-        return _have_equal_commits(git, commits, tip, main) and _are_clean_merges(git, merges, objects)
+        with tempfile.TemporaryDirectory(prefix="equal-changes-") as folder:
+            # With the index of the checkout, Git reads the files of the checkout and not their blobs. This one is absent.
+            environment = {**checkout_git_environment(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                           "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C",
+                           "GIT_INDEX_FILE": os.path.join(folder, "index")}
+            git = ProofGit(repository, environment, time.monotonic() + repository_git_timeout())
+            return _has_changes(git, tip, main, folder)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
+
+
+def _has_changes(git: ProofGit, tip: str, main: str, folder: str) -> bool:
+    shallow, grafts, attributes, objects, tip, main = git.run(
+        "rev-parse", "--path-format=absolute", "--is-shallow-repository", "--git-path", "info/grafts",
+        "--git-path", "info/attributes", "--git-path", "objects", f"{tip}^{{commit}}", f"{main}^{{commit}}",
+    ).decode().splitlines()
+    if shallow != "false" or os.path.lexists(grafts):
+        return False
+    # Git has no option that ignores info/attributes.
+    if os.path.exists(attributes) and os.path.getsize(attributes):
+        return False
+    # A diff or merge setting of the repository, such as a driver or a textconv program, can change the comparison.
+    if git.run("config", "--name-only", "--get-regexp", r"^(diff|merge)\.", statuses=(0, 1)):
+        return False
+    commits: list[str] = []
+    merges: list[str] = []
+    for line in git.run("rev-list", "--parents", f"{main}..{tip}").decode("ascii").splitlines():
+        commit, *parents = line.split(" ")
+        if len(parents) not in (1, 2):
+            return False
+        (commits if len(parents) == 1 else merges).append(commit)
+    return _have_equal_commits(git, commits, tip, main) and _are_clean_merges(git, merges, objects, folder)
 
 
 def _have_equal_commits(git: ProofGit, commits: Sequence[str], tip: str, main: str) -> bool:
@@ -209,20 +224,18 @@ def _have_equal_commits(git: ProofGit, commits: Sequence[str], tip: str, main: s
     wanted = set(files.values())
     matches = [commit for commit, changed in git.files(candidates).items() if changed in wanted]
     own = git.changes(commits)
-    equal: dict[bytes, list[Change]] = {change.digest: [] for change in own.values()}
-    for change in git.changes(matches).values():
-        if change.digest in equal:
-            equal[change.digest].append(change)
-    if not all(equal.values()):
+    needed = Counter(change.digest for change in own.values())
+    equal = [change for change in git.changes(matches).values() if change.digest in needed]
+    if not needed <= Counter(change.digest for change in equal):
         return False
-    contents = git.blobs(hunk.blob for change in (*own.values(), *(match for found in equal.values() for match in found))
-                         for hunk in change.hunks)
+    contents = git.blobs(hunk.blob for change in (*own.values(), *equal) for hunk in change.hunks)
 
     def one_place(change: Change) -> bool:
         """Tell if the lines of each hunk are at only one place. At two places, the same lines can be another change."""
         return all(_occurs_once(contents[hunk.blob], hunk.lines) for hunk in change.hunks)
 
-    return all(one_place(change) and any(map(one_place, equal[change.digest])) for change in own.values())
+    # The branch can make a change, revert it and make it again. Then main needs that change two times.
+    return all(map(one_place, own.values())) and needed <= Counter(change.digest for change in equal if one_place(change))
 
 
 def _occurs_once(content: bytes, lines: bytes) -> bool:
@@ -231,16 +244,16 @@ def _occurs_once(content: bytes, lines: bytes) -> bool:
     return first >= 0 and content.find(lines, first + 1) < 0
 
 
-def _are_clean_merges(git: ProofGit, merges: Sequence[str], objects: str) -> bool:
+def _are_clean_merges(git: ProofGit, merges: Sequence[str], objects: str, folder: str) -> bool:
     """Tell if Git makes each merge again with no conflict and with the same tree.
 
     Git then prints only the commit id. It prints each conflict, also when the person kept the tree that Git left.
     With directory renames, Git gives no line for such a conflict, so they are off and that merge has another tree.
+    The new objects go to the temporary folder.
     """
     if not merges:
         return True
-    with tempfile.TemporaryDirectory(prefix="equal-changes-") as folder:
-        output = git.run("-c", "merge.directoryRenames=false", "show", "--stdin", "--remerge-diff", "--raw",
-                         *PATCH_OPTIONS, "--no-show-signature", "--no-notes", "--format=%H", commits=merges,
-                         environment={"GIT_OBJECT_DIRECTORY": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects})
+    output = git.run("-c", "merge.directoryRenames=false", "show", "--stdin", "--remerge-diff", "--raw",
+                     *PATCH_OPTIONS, "--no-show-signature", "--no-notes", "--format=%H", commits=merges,
+                     environment={"GIT_OBJECT_DIRECTORY": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects})
     return sorted(output.decode("ascii").splitlines()) == sorted(merges)

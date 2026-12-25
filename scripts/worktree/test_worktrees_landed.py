@@ -352,10 +352,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 if name == "landed":
                     _ = self.on_main(tree, name)
                 if name == "picked":
-                    checkpoint = self.commit(tree, "code.txt", "picked\n")
-                    self.publish(tree, name)
-                    _ = self.git(self.merge_tree, "cherry-pick", "-x", checkpoint)
-                    _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+                    _ = self.picked_on_main(tree, name)
 
                 result = self.finish_worktree(tree)
 
@@ -705,9 +702,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertTrue(tree.is_dir())
 
     def test_finish_ends_a_clean_checkout_on_main_whose_branch_changed_after_make(self) -> None:
-        for discard in (False, True):
-            with self.subTest(discard=discard):
-                if discard:
+        for case, land, discard in (("landed", self.on_main, False), ("discard", self.on_main, True),
+                                    ("picked", self.picked_on_main, False)):
+            with self.subTest(case=case):
+                if case != "landed":
                     self.setUp()
                 _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                          f"roots.workspace={self.trees}\n")
@@ -715,7 +713,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.make(tree, "renamed")
                 recorded = self.git(self.repository, "rev-parse", "refs/heads/renamed").strip()
                 _ = self.git(tree, "switch", "-c", "renamed-real")
-                _ = self.on_main(tree, "renamed-real")
+                _ = land(tree, "renamed-real")
                 tip = self.git(tree, "rev-parse", "HEAD").strip()
                 saved = (f"refs/rescue/discarded/renamed-real/{tip[:12]}: git push origin {tip}:refs/heads/renamed-real\n"
                          if discard else "")
@@ -729,6 +727,27 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                                                 + f"branch renamed-real here and on origin\n{saved}")
                 self.assert_ended(tree, "renamed-real")
                 self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/renamed").strip(), recorded)
+
+    def test_finish_keeps_equal_changes_with_more_work_at_the_push_url_and_names_only_that_tip(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "picked"
+        self.make(tree, "picked")
+        picked = self.picked_on_main(tree, "picked")
+        push_origin = self.root / "push.git"
+        _ = self.git(self.root, "init", "--bare", str(push_origin))
+        more = self.commit(tree, "more.txt", "more\n")
+        _ = self.git(tree, "push", str(push_origin), "picked")
+        _ = self.git(tree, "reset", "--hard", picked)
+        _ = self.git(self.repository, "remote", "set-url", "--push", "origin", str(push_origin))
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree)
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"picked: work has not reached main (push URL): {more}", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+        self.assertTrue(tree.is_dir())
 
     def test_finish_keeps_a_checkout_whose_changed_branch_is_not_on_main(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",

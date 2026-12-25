@@ -1,7 +1,7 @@
 """Read branch tips and check their Git ancestry."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
 import os
@@ -220,11 +220,13 @@ def read_cleanup_tips(run: git_merge_tree.GitRunner, branch: str, heads: Adverti
 
 
 class NotReached(ValueError):
-    """The branch tips that the target commit does not contain."""
+    """The branch tips that the target commit does not contain, each one with the name of its place."""
 
-    def __init__(self, message: str, tips: tuple[str, ...], target: str) -> None:
-        super().__init__(message)
-        self.tips: tuple[str, ...] = tips
+    def __init__(self, label: str, tips: Sequence[tuple[str, str]], target: str) -> None:
+        sides = ", ".join(side for side, _ in tips)
+        super().__init__(f"work has not reached {label} ({sides}): {', '.join(dict.fromkeys(tip for _, tip in tips))}")
+        self.label: str = label
+        self.tips: Sequence[tuple[str, str]] = tips
         self.target: str = target
 
 
@@ -279,9 +281,7 @@ def require_ancestors(run: git_merge_tree.GitRunner, tips: CleanupTips, target: 
     targets = RetirementTargets(run, "" if on_main else tips.fetch_url)
     unmerged = [(source, tip) for source, tip in tips.commits() if not is_merged(run, tip, targets.with_main((target,)))]
     if unmerged:
-        sides = ", ".join(source for source, _ in unmerged)
-        commits = tuple(dict.fromkeys(tip for _, tip in unmerged))
-        raise NotReached(f"work has not reached {label} ({sides}): {', '.join(commits)}", commits, target)
+        raise NotReached(label, unmerged, target)
 
 
 def require_on_main(run: git_merge_tree.GitRunner, tips: CleanupTips, *, publication: str = "",

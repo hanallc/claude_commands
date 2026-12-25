@@ -35,7 +35,7 @@ from scripts.build_hold import build_hold, cargo_folder
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.direct import verify_target
-from scripts.lib import checkout_safety, folder_publication, output_sweep_request
+from scripts.lib import checkout_safety, equal_changes, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
 from scripts.lib import judged_outputs, removal_approval, scratch, session_folder, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
@@ -1354,7 +1354,8 @@ class FinishedWorktreeTests(unittest.TestCase):
         tools.mkdir()
         write_unconfigured_berth(tools)
         os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
-        write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
+        for rule in sweep.FINISHED_WORKTREE_RULES.values():
+            write_worktree_proof(rule.path())
         origin = self.base / "proof.git"
         self.git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(origin))
         self.git(self.base, "clone", "-q", str(origin), str(self.source))
@@ -1448,12 +1449,69 @@ class FinishedWorktreeTests(unittest.TestCase):
                       + "(sweep, finished worktree, its changes are on main in other commits)\n", printed)
         self.assertEqual(self.parts(), (False, False, False, False), printed)
 
+    def test_a_worktree_that_is_now_of_the_other_kind_stays(self) -> None:
+        kinds = removal_approval.RemovalKind
+        listed = sweep.finished_worktree_rows
+        for old, new, pick in ((kinds.FINISHED_WORKTREE_EQUAL, kinds.FINISHED_WORKTREE, self.push_landed),
+                               (kinds.FINISHED_WORKTREE, kinds.FINISHED_WORKTREE_EQUAL, self.pick_landed)):
+            def list_as_old(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+                            scope: finished_output.SweepScope, kind: removal_approval.RemovalKind = old,
+                            ) -> list[sweep.FinishedWorktree]:
+                return [replace(row, kind=kind) for row in listed(plan, scope=scope) if row.path == landed]
+
+            with self.subTest(new=new.value), mock.patch.object(sweep, "finished_worktree_rows", list_as_old):
+                landed = pick()
+                printed = self.sweep("remove")
+                self.assertIn(f"kept {str(landed)!r}: it is now of the kind {new.value}\n", printed)
+                self.assertEqual(self.parts(), (True, False, True, True), printed)
+
+    def test_a_started_end_with_equal_changes_waits_for_the_approval_of_its_kind(self) -> None:
+        kinds = removal_approval.RemovalKind
+        landed = self.pick_landed()
+        hook = self.base / "proof.git/hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        _ = hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        printed = self.sweep("remove", status=1)
+        self.assertEqual(self.parts(), (False, False, True, True), printed)
+        hook.unlink()
+
+        def fault(kind: removal_approval.RemovalKind) -> str:
+            return "no approval" if kind is kinds.FINISHED_WORKTREE_EQUAL else ""
+
+        with mock.patch.object(removal_approval, "approval_fault", fault):
+            printed = self.sweep("remove")
+        self.assertIn(f"{landed} (sweep, {sweep.FINISHED_WORKTREE_EQUAL_REASON}, the checkout is removed)\n", printed)
+        self.assertIn("finished worktree sweep: report only. no approval.\n", printed)
+        self.assertEqual(self.parts(), (False, False, True, True), printed)
+        printed = self.sweep("remove")
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+
+    def test_a_commit_made_during_the_proof_keeps_the_worktree(self) -> None:
+        landed = self.pick_landed()
+        prove = equal_changes.on_main
+        results: list[bool] = []
+
+        def prove_then_commit(repository: Path, tip: str, main: str) -> bool:
+            proved = prove(repository, tip, main)
+            if repository == landed:
+                results.append(proved)
+                self.git(landed, "commit", "-q", "--allow-empty", "-m", "Late work")
+            return proved
+
+        with mock.patch.object(equal_changes, "on_main", prove_then_commit):
+            printed = self.sweep("remove")
+        self.assertEqual(results, [True])
+        self.assertIn(f"kept {landed}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}\n", printed)
+        self.assertEqual(self.parts(), (True, False, True, True), printed)
+
     def test_one_more_commit_on_the_origin_branch_keeps_a_worktree_with_its_changes_on_main(self) -> None:
         landed = self.pick_landed(built=True)
         self.commit_file("more")
+        more = worktrees.git(landed, "rev-parse", "HEAD").stdout.strip()
         self.git(landed, "reset", "-q", "--hard", "HEAD~1")
         printed = self.sweep("remove")
-        self.assertIn(f"kept {str(landed)!r}: landed: work has not reached main (local, origin): ", printed)
+        self.assertIn(f"kept {str(landed)!r}: landed: work has not reached main (origin): {more}\n", printed)
         self.assertEqual(self.parts(), (True, True, True, True), printed)
 
     def test_a_refused_deletion_on_origin_gives_a_notice_and_the_next_sweep_ends_the_branches(self) -> None:
@@ -1823,6 +1881,18 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(seen, [(False, False, False, False)], printed)
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_worktree_with_equal_changes_is_only_on_the_first_run_list_of_its_own_kind(self) -> None:
+        landed = self.pick_landed()
+        _ = self.sweep("report")
+        for kind, shown in ((removal_approval.RemovalKind.FINISHED_WORKTREE, False),
+                            (removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL, True)):
+            with self.subTest(kind=kind.value), redirect_stdout(printed := io.StringIO()):
+                self.assertEqual(sweep.first_run_main([kind.value]), 0)
+                self.assertEqual(f"{landed}\tnot measured\tfinished worktree, its changes are on main in other commits\n"
+                                 in printed.getvalue(), shown)
+                self.assertEqual("\tbranch here and on origin: landed\n" in printed.getvalue(), shown)
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_the_first_run_list_names_the_four_parts_of_each_finished_worktree(self) -> None:
         landed = self.push_landed(built=True)
         _ = self.sweep("report")
@@ -1836,7 +1906,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     def test_remove_mode_keeps_a_worktree_whose_lock_is_taken_after_the_check(self) -> None:
         landed = self.workspace / "proof/unit/landed"
-        check = finished_worktrees.finished_unit_worktrees
+        check = finished_worktrees.assess_unit_worktrees
         with ExitStack() as held:
             lock = held.enter_context(landed.with_name("landed.lock").open("a"))
             checks: list[tuple[Path, ...] | None] = []
@@ -1844,7 +1914,7 @@ class FinishedWorktreeTests(unittest.TestCase):
             def check_then_take_lock(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                                      paths: tuple[Path, ...] | None = None,
                                      keep_unfinished_work: finished_worktrees.UnfinishedWorkCheck,
-                                     ) -> tuple[Path, ...]:
+                                     ) -> tuple[finished_worktrees.FinishedWorktree | finished_worktrees.KeptWorktree, ...]:
                 # A process takes the checkout lock after the last check, inside finish, and before the removal.
                 found = check(source, unit_folder, unit, snapshot, paths=paths, keep_unfinished_work=keep_unfinished_work)
                 checks.append(paths)
@@ -1852,7 +1922,7 @@ class FinishedWorktreeTests(unittest.TestCase):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return found
 
-            _ = held.enter_context(mock.patch.object(finished_worktrees, "finished_unit_worktrees",
+            _ = held.enter_context(mock.patch.object(finished_worktrees, "assess_unit_worktrees",
                                                      check_then_take_lock))
             output = self.sweep("remove")
 
@@ -1986,10 +2056,16 @@ class FinishedWorktreeTests(unittest.TestCase):
                     self.assertTrue((self.workspace / "proof/unit" / name / ".git").exists())
 
     def test_finished_worktree_proof_requires_three_lists_with_finished_worktrees(self) -> None:
-        rule = sweep.FINISHED_WORKTREE_RULE
-        record = self.base / "sweep/finished-worktree-removal-proof.json"
+        self.check_proof_command(removal_approval.RemovalKind.FINISHED_WORKTREE)
+
+    def test_the_proof_of_equal_changes_requires_three_lists_with_such_worktrees(self) -> None:
+        _ = self.pick_landed()
+        self.check_proof_command(removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL)
+
+    def check_proof_command(self, kind: removal_approval.RemovalKind) -> None:
+        rule = sweep.FINISHED_WORKTREE_RULES[kind]
+        record = self.base / f"sweep/{kind.value}-removal-proof.json"
         record.unlink()
-        kind = removal_approval.RemovalKind.FINISHED_WORKTREE
         self.assertEqual(sweep.proof_state(kind), (str(record), False))
         lists: list[str] = []
         for _index in range(3):
@@ -2000,11 +2076,11 @@ class FinishedWorktreeTests(unittest.TestCase):
         other = removal_guard.RemovalList(removal_guard.Tool.BUILD)
         _ = other.add_manual(removal_guard.Tool.BUILD, self.base / "other", self.base, 1, sweep.IDLE_REASON)
         with redirect_stderr(errors := io.StringIO()):
-            self.assertEqual(sweep.prove_main(["finished-worktree", *lists[:2], str(other.publish())]), 1)
-        self.assertIn("it holds no finished-worktree row", errors.getvalue())
+            self.assertEqual(sweep.prove_main([kind.value, *lists[:2], str(other.publish())]), 1)
+        self.assertIn(f"it holds no {kind.value} row", errors.getvalue())
         self.assertFalse(record.exists())
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(sweep.prove_main(["finished-worktree", *lists]), 0)
+            self.assertEqual(sweep.prove_main([kind.value, *lists]), 0)
         self.assertTrue(rule.proved())
         if sys.platform == "linux":
             with redirect_stdout(printed := io.StringIO()):
@@ -2083,6 +2159,16 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     def test_a_copy_of_the_settings_template_is_finished_for_the_sweep_and_not_for_make(self) -> None:
         landed = self.copy_settings_template()
+        scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
+        for work, finished in ((finished_worktrees.OpenWork(frozenset()), (landed,)),
+                               (finished_worktrees.SKIP_OPEN_WORK, ())):
+            with self.subTest(work=work):
+                self.assertEqual(finished_worktrees.finished_unit_worktrees(
+                    self.source, landed.parent, "unit", staff.snapshot(), read_directories=lambda: scan,
+                    paths=(landed,), keep_unfinished_work=work), finished)
+
+    def test_a_worktree_with_equal_changes_is_finished_for_the_sweep_and_not_for_make(self) -> None:
+        landed = self.pick_landed()
         scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
         for work, finished in ((finished_worktrees.OpenWork(frozenset()), (landed,)),
                                (finished_worktrees.SKIP_OPEN_WORK, ())):
@@ -2544,6 +2630,19 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
         self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
         self.assertNotIn('"copy release"', self.records())
+
+    def test_expired_copy_with_equal_changes_on_main_stays(self) -> None:
+        path, head = self.unpublished_copy(1)
+        _ = (self.source / "other.txt").write_text("other work")
+        _ = commit_repository(self.source, "Other work")
+        _ = (self.source / "source.txt").write_text("unpublished 1")
+        main = commit_repository(self.source, "The same change")
+        self.assertEqual(worktrees.git(self.source, "update-ref", "refs/remotes/origin/main", main).returncode, 0)
+        self.assertTrue(equal_changes.on_main(path, head, "refs/remotes/origin/main"))
+        status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(path)!r}: the worktree has commits outside origin/main", printed)
+        self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
 
     def unpublished_copy(self, number: int) -> tuple[Path, str]:
         path = self.idle_copy(number)
@@ -4532,6 +4631,8 @@ if mode in ("equal", "commits"):
     git(source, "commit", "-q", "--allow-empty", "-m", "Other work")
     git(source, "push", "-q", "origin", "main")
     for name in names:
+        if name == "landed":
+            continue
         (units / name / name).write_text(name)
         git(units / name, "add", name)
         git(units / name, "commit", "-q", "-m", f"Add {name}")
@@ -4668,7 +4769,8 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
-        write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
+        for rule in sweep.FINISHED_WORKTREE_RULES.values():
+            write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / rule.record))
         write_unconfigured_berth(sandbox.host_path(sandbox.home))
         for name in names:
             record_sandbox_worktree(sandbox, name)
@@ -4716,6 +4818,25 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
         self.assertEqual(self.parts(sandbox, "unproved"), (True, True, True, True), printed)
         self.assertIn(f"kept {units / 'unproved'}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}\n", printed)
         self.assertEqual(sandbox.host_path(units / "unproved/more").read_text(), "keep")
+
+    def test_a_worktree_with_equal_changes_waits_for_its_own_approval_and_proof(self) -> None:
+        kind = removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL
+        for missing in ("approval", "proof"):
+            with self.subTest(missing=missing):
+                sandbox = self.sandbox("landed", "picked")
+                if missing == "approval":
+                    sandbox.withdraw(kind)
+                    reason = approval_fault_line(kind, sandbox.home)
+                else:
+                    sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_EQUAL_RULE.record).unlink()
+                    reason = f"finished worktrees wait for the {kind.value} proof record"
+                printed = self.run_sweep(sandbox, "equal", "landed", "picked")
+                self.assertEqual(self.parts(sandbox, "landed"), (False, False, False, False), printed)
+                self.assertEqual(self.parts(sandbox, "picked"), (True, True, True, True), printed)
+                self.assertIn(reason, printed)
+                picked = sandbox.home / "worktrees/proof/unit/picked"
+                self.assertIn(f"kept for a manual removal list: {picked} (sweep, {sweep.FINISHED_WORKTREE_EQUAL_REASON})\n",
+                              printed)
 
     def test_a_commit_made_before_the_removal_keeps_all_four_parts(self) -> None:
         sandbox = self.sandbox("picked")

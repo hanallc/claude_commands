@@ -1195,9 +1195,11 @@ def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHea
         try:
             merged_branch.require_on_main(run, evidence, heads=heads)
         except merged_branch.NotReached as error:
-            if not accept_equal_changes or not all(
-                    equal_changes.on_main(Path(record.repo), tip, error.target) for tip in error.tips):
-                return NotOnMain(path, f"{branch}: {error}", isinstance(evidence.push_tip, merged_branch.PresentTip))
+            proved = {tip for tip in dict(error.tips).values()
+                      if accept_equal_changes and equal_changes.on_main(Path(record.repo), tip, error.target)}
+            if tips := [(side, tip) for side, tip in error.tips if tip not in proved]:
+                left = merged_branch.NotReached(error.label, tips, error.target)
+                return NotOnMain(path, f"{branch}: {left}", isinstance(evidence.push_tip, merged_branch.PresentTip))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         unread = OriginTimedOut if heads.timed_out else CleanupTipsUnread
         return unread(path, f"{branch}: {' '.join(str(error).splitlines())}")

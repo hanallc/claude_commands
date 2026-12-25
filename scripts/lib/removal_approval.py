@@ -36,6 +36,7 @@ class RemovalKind(Enum):
     CARGO_BERTH_OUTPUT = "cargo-berth-output"
     RETIRED_UNIT_BUILD = "retired-unit-build"
     FINISHED_WORKTREE = "finished-worktree"
+    FINISHED_WORKTREE_EQUAL = "finished-worktree-equal"
     IDLE_COPY = "idle-copy"
     SESSION = "session"
     OLD_UNIT = "old-unit"
@@ -59,6 +60,9 @@ KIND_WORDS = {
     RemovalKind.RETIRED_UNIT_BUILD: "build folders of retired units, with a hidden copy of commits that are not on main",
     RemovalKind.FINISHED_WORKTREE:
         "finished worktrees: the checkout, the build folder, the local branch and the branch on origin",
+    RemovalKind.FINISHED_WORKTREE_EQUAL:
+        "finished worktrees whose changes are on main in other commits: "
+        + "the checkout, the build folder, the local branch and the branch on origin",
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",
     RemovalKind.OLD_UNIT: "old build parts",

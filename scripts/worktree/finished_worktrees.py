@@ -396,7 +396,8 @@ def ignored_work(path: Path) -> UncommittedWork | None:
 
 
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
-                 timeout: float | None = None) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
+                 timeout: float | None = None, accept_equal_changes: bool = True,
+                 ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal removes nothing.
 
     Discard skips the checks of the work: uncommitted files and commits that are not on main.
@@ -417,7 +418,7 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
         return worktrees.Kept(path, in_use.value)
     heads = merged_branch.AdvertisedHeads(timeout)
     found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(
-        record, heads, accept_equal_changes=True)
+        record, heads, accept_equal_changes=accept_equal_changes)
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
         return found
     if reason := (worktrees.origin_retention(f"refs/heads/{record.branch}")
@@ -529,13 +530,14 @@ class RemovedOutput:
 
 
 def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None = None,
-           ) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
+           accept_equal_changes: bool = True) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
     A caller that no person started gives a recheck, which finish runs inside its locks. Then finish ends only
     the branch that the record names, and each read of origin has a time limit.
+    Without accept_equal_changes, main must contain each branch tip itself.
     """
     timeout = build_folders.repository_git_timeout() if recheck is not None else None
     discard_line = ""
@@ -567,7 +569,8 @@ def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None 
             return worktrees.Kept(path, reason)
         else:
             adopted = record
-        checked = check_finish(path, adopted, discard=discard, timeout=timeout)
+        checked = check_finish(path, adopted, discard=discard, timeout=timeout,
+                               accept_equal_changes=accept_equal_changes)
         if not isinstance(checked, CheckedFinish):
             return checked
         discard_line = checked.discard_line
@@ -597,7 +600,7 @@ def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None 
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
-    pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes=True)
+    pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes)
     return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)
 

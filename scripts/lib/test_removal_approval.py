@@ -186,7 +186,9 @@ class FirstRunTests(unittest.TestCase):
                              (finished_output.IDLE_WORKTREE_OUTPUT_REASON, RemovalKind.IDLE_WORKTREE_OUTPUT),
                              (finished_output.FINISHED_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
                              (finished_output.IDLE_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
-                             (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT)):
+                             (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (sweep.FINISHED_WORKTREE_REASON, RemovalKind.FINISHED_WORKTREE),
+                             (sweep.FINISHED_WORKTREE_EQUAL_REASON, RemovalKind.FINISHED_WORKTREE_EQUAL)):
             with self.subTest(reason=reason), mock.patch.object(sys, "platform", "linux"):
                 self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(row("/build/a/target", reason, 1))), kind)
         # nate approved build-output for its reasons only.
