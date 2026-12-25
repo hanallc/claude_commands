@@ -24,7 +24,7 @@ The parent is `TMPDIR`, else `CARGO_TARGET_DIR`, else `target` in the root folde
 If the claim fails, the step prints one line and ends with exit 2.
 Verify gives `lint/invoke.sh` its own `verify` tool folder, so a Verify run has one folder.
 The background sweep can outlive the run, so it claims its own `lint-run` folder below its stamp folder.
-Two early files of Verify (`verify-plan.*` and `verify-helper.*`) are in the same parent, because Verify makes them before it claims the folder. Its `verify-exit.*` file is there too, because Verify needs it after the removal of the folder. The `verify-tree` tool folder has the same parent.
+Two early files of Verify (`verify-plan.*` and `verify-helper.*`) are in the same parent, because Verify makes them before it claims the folder. Its `verify-exit.*` and `verify-result.*` files are there too, because Verify needs them after the removal of the folder. After a KILL, these early and late files stay. The `verify-tree` tool folder has the same parent.
 
 AWS uses `<build root>/claude/.aws` for large image work and GPU trial inputs.
 The `cpu-gate-image` tool folder lasts for the upload scope.

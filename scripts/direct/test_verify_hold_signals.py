@@ -473,6 +473,7 @@ class VerifyExitTests(unittest.TestCase):
             "close_verify_session_temp", "stop_verify_step",
         ) + r'''
 RUN_LOG=$1 RUN_LOG_PIDS=() CMD=test held_token=$2 VERIFY_START_DIR=$3
+LINT_TEMP_PARENT=${1%/*}
 RUN_STEP_PID=""
 PY=$VERIFY_START_DIR/../lib/py
 exec 74>"$RUN_LOG.lease"

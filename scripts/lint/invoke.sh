@@ -18,9 +18,14 @@ BUILD_FOLDERS_SCRIPT="$(cd -- "${BASH_SOURCE[0]%/*}/../lib" && pwd)/build_folder
 # The Mac runs have no TMPDIR, so their run folder is in the target folder of the checkout.
 LINT_TEMP_PARENT="${TMPDIR:-${CARGO_TARGET_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/target}}"
 [[ "$LINT_TEMP_PARENT" == /* ]] || LINT_TEMP_PARENT="$PWD/$LINT_TEMP_PARENT"
-if [[ ! -d "$LINT_TEMP_PARENT" && ( -n "${TMPDIR:-}" || "${1:-}" == --prepare-temp ) ]]; then
-    # Later session commands use this inherited TMPDIR after this command exits.
-    "${BUILD_FOLDERS_SCRIPT%/*}/py" "$BUILD_FOLDERS_SCRIPT" stable --path "$LINT_TEMP_PARENT" >/dev/null || return
+if [[ ! -d "$LINT_TEMP_PARENT" ]]; then
+    if [[ -n "${TMPDIR:-}" ]]; then
+        # Later session commands use this inherited TMPDIR after this command exits.
+        "${BUILD_FOLDERS_SCRIPT%/*}/py" "$BUILD_FOLDERS_SCRIPT" stable --path "$LINT_TEMP_PARENT" >/dev/null || return
+    elif [[ "${1:-}" == --prepare-temp ]]; then
+        # `stable` keeps two files beside its folder. They do not belong in a checkout.
+        mkdir -p -- "$LINT_TEMP_PARENT" || return
+    fi
 fi
 # verify.sh needs the temporary parent before it loads the environment.
 [[ "${1:-}" == --prepare-temp ]] && return 0

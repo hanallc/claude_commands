@@ -205,7 +205,23 @@ wait() {
 
     def test_a_killed_verify_without_tmpdir_leaves_its_files_in_the_cargo_target_folder(self) -> None:
         self.fixture.environment["TMPDIR"] = ""
-        self.check_killed_verify(self.fixture.root / "target")
+        target = self.fixture.root / "target"
+        self.check_killed_verify(target)
+        self.assertTrue((target / "verify-tree").is_dir())
+        self.assertEqual(len(list(target.glob("verify-exit.*"))), 1)
+
+    def test_verify_without_tmpdir_makes_only_the_target_folder_in_the_checkout(self) -> None:
+        run, _ = self.prepare_session_test(assigned=False)
+        self.fixture.environment["TMPDIR"] = ""
+        target = self.fixture.root / "target"
+        shutil.rmtree(target)
+        before = set(self.fixture.root.iterdir())
+        result = self.run_verify("--session-dir", str(run), "test", "sample", "--local", "test runs locally", "--no-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        made = {path.name for path in set(self.fixture.root.iterdir()) - before}
+        self.assertIn("target", made)
+        self.assertEqual({name for name in made if name.startswith("target.")}, set())
+        self.assertEqual([path.name for path in target.iterdir() if path.name.startswith(("verify-result.", "verify-exit."))], [])
 
     def check_killed_verify(self, temporary: Path) -> None:
         run, observed = self.prepare_session_test()
@@ -228,6 +244,13 @@ wait() {
         self.assertTrue([path for path in folder.iterdir() if path.name.startswith("lint_invoke.")])
 
     def test_removed_build_folder_is_made_again_from_the_record(self) -> None:
+        self.check_removed_build_folder()
+
+    def test_removed_build_folder_is_made_again_without_tmpdir(self) -> None:
+        self.fixture.environment["TMPDIR"] = ""
+        self.check_removed_build_folder()
+
+    def check_removed_build_folder(self) -> None:
         run, observed = self.prepare_session_test()
         checkout = self.fixture.root.resolve()
         output = (checkout / "target").resolve(strict=True)
