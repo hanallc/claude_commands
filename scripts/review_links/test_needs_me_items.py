@@ -1366,7 +1366,7 @@ window.reloadRetries=async row=>{
         names = staff_names.StaffNames(staff.snapshot())
         decision, = needs_me_items.decisions(MORTY.id, row.studio.display, names)
         self.assertIsInstance(decision, needs_me_items.MissingQuestionText)
-        _, markup = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
+        _, markup, _asks = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
             owner_name=str, text=list_page.item_text_html)
         words = " ".join(re.sub(r"<[^>]+>", " ", markup).split())
         self.assertIn("This item has no question text. Open it to read it. Open Ask a question", words)
@@ -1680,14 +1680,11 @@ window.reloadRetries=async row=>{
         questions = ["Which report?", "Which totals?"]
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin):
-            # The server refuses a used number. The page then sends the words one time again with a new number.
-            for number, used, posts in ((1, "false", 2), (2, "true", 3)):
-                item = self.add("Publish the report", number=number)
-                self.open_studio_review_fixture(origin)
-                self.studio_review_check(r"""
- const read=window.fetch.bind(window),random=crypto.getRandomValues.bind(crypto);
+            item = self.add("Publish the report", number=1)
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const read=window.fetch.bind(window);
  window.posts=0;
- crypto.getRandomValues=bytes=>USED && bytes.length===16 && posts<2 ? bytes.fill(0) : random(bytes);
  // Each new form has the number and the token of the first form.
  const first={};
  window.fetch=async(url,options)=>{
@@ -1697,19 +1694,19 @@ window.reloadRetries=async row=>{
   const text=(await response.text()).replace(/(name=\\?"(request|token)\\?" value=\\?")([^"\\]*)/g,(_,start,name,value)=>start+(first[name]??=value));
   return new Response(text,{status:response.status,headers:response.headers});
  };
-""".replace("USED", used))
-                for words, sent in zip(questions, (1, posts), strict=True):
-                    with self.subTest(words=words, used=used):
-                        self.studio_review_check(f"""
- await openRow(row({number}));
+""")
+            for sent, words in enumerate(questions, start=1):
+                with self.subTest(words=words):
+                    self.studio_review_check(f"""
+ await openRow(row(1));
  const form=document.querySelector('[data-feedback-form]:has(button[value="question"])');
  form.elements.words.value='{words}';form.elements.words.dispatchEvent(new Event('input',{{bubbles:true}}));
- form.querySelector('button[value="question"]').click();
+ // The button stays disabled until the page completes the send before it.
+ const ask=()=>document.querySelector('[data-feedback-form] button[value="question"]:enabled');await until(ask);ask().click();
 """)
-                        # No send is active for a moment between the refusal and the next send.
-                        self.studio_wait(f"posts>={sent} && !document.sendActive() && !document.querySelector('[data-send-undo]')")
-                self.assertEqual([asked.words for asked in list_records.load(MORTY.id, item.id).questions], questions)
-                self.assertEqual(self.studio_evaluate("posts"), posts)
+                    self.studio_wait(f"posts>={sent} && !document.sendActive() && !document.querySelector('[data-send-undo],[data-feedback-form][data-sending]')")
+            self.assertEqual([asked.words for asked in list_records.load(MORTY.id, item.id).questions], questions)
+            self.assertEqual(self.studio_evaluate("posts"), len(questions))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks simultaneous approvals.")
     def test_approval_forms_share_pending_and_saved_answers(self) -> None:

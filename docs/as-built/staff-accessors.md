@@ -79,7 +79,7 @@ Review retries if neither recipient can receive the alert.
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
-| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available (`the_list.question_route`). Only a producer can hold it. |
+| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available or give no answer (`the_list.question_route`). Only a producer can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
@@ -456,6 +456,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/user-prompt-submit-conversation-pause.py` | read | conversation_pause.session_staff reads the row |
 | `scripts/lib/build_copies.py` | read | local_snapshot, RemovedWorktree, StaffUnreadable |
 | `scripts/lib/build_copies_test_support.py` | write | StaffSnapshot(()).encode() writes an empty private fixture. |
+| `scripts/lib/checkout_test_support.py` | none | The fixture adds one import line to `staff.py` in a private copy of the code. It makes no staff calls. |
 | `scripts/lib/conf_fixture.py` | read | None; the pinned `fast_track.conf` text names `staff.json` and `staff.py` in `refused_paths`. |
 | `scripts/lib/finished_output.py` | read | initial_snapshot, by_id, StaffId; a build hold protects the folder of the holder's current session, also on Codex |
 | `scripts/lib/models_registry.py` | read | active finds profile owners and unit namesakes. StaffSnapshot, StaffRow and KnownWorkerRole supply the owner and role. |

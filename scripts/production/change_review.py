@@ -2064,6 +2064,12 @@ class _ItemPublication:
         self.recovered: set[Path] = set()
         self.legacy: dict[tuple[Path, str], str] = {}
         entries = index.entries.get(intent.listing.name, {})
+        def other_item(position: int, key: str, row: Mapping[str, str]) -> bool:
+            """A new record can take the number of a withdrawn entry. The key keeps the first item of the entry after a move."""
+            item = change.item if isinstance(change := changes[position], PublicationChange) else change
+            return (_withdrawn(row) and item.from_record and isinstance(item.work_item, WorkListItem)
+                    and item.work_item.identity in index.items and item_changes.native(key)
+                    and key.split("/")[2] != item.work_item.identity)
         for path, saved in self.journals.items():
             for binding in saved["bindings"]:
                 key = binding["row"]
@@ -2088,15 +2094,19 @@ class _ItemPublication:
                 self.recovered.add(path)
                 self.bindings[position] = binding
                 self.sources[position] = path
-                if key in entries:
+                if key in entries and not other_item(position, key, entries[key]):
                     self.saved[position] = entries[key]
         self.retry |= bool(self.recovered)
         for key, holder in index.holders.items():
             details = cast(new_records.ChangeDetails, index.items[holder].item.record_details[key])
-            if not details.get("withdrawn") and "entry" in details and details["merge"] == merge:
+            if "entry" in details and details["merge"] == merge:
                 position = wanted.get((details["request"], details["entry"]))
                 if position is not None:
-                    _ = self.saved.setdefault(position, index.entries[details["listing"]][key])
+                    row = index.entries[details["listing"]][key]
+                    # A person who withdrew the row answered the change. A live row of the same change goes first.
+                    if (not _unlinked(row) and not other_item(position, key, row)
+                            and (position not in self.saved or _withdrawn(self.saved[position]))):
+                        self.saved[position] = row
         if intent.request_id and not self.retry and len(self.saved) == len(changes):
             raise ChangeReviewError(f"{self.saved[0]['#']}: the add request is already saved")
 
@@ -2140,7 +2150,7 @@ class _ItemPublication:
         """Name the row of each settled change that had its entry before this write."""
         found: dict[str, Visible] = {}
         for i in settled:
-            if isinstance(change := changes[i], PublicationChange) and i in self.saved:
+            if isinstance(change := changes[i], PublicationChange) and i in self.saved and not _withdrawn(self.saved[i]):
                 found[self.saved[i]["#"]] = change.item
         return found
 
@@ -2159,9 +2169,12 @@ class _ItemPublication:
                     self.persist(path)
         if self.retry or self.manual and self.saved and self.bindings:
             written = {row_id(row): row for row in rows}
-            return [_join_cells(_cell(value) for value in self.saved[i].values()) if i in self.saved
-                    else written[self.bindings[i]["row"]] for i in sorted(self.bindings.keys() | self.saved.keys())
-                    if i in self.saved or self.bindings[i]["row"] in written]
+            # A scan does not report a row that a person withdrew. A stopped publication still gets a row that a tool
+            # took back, so this uses _answered. A manual add always gets its row.
+            saved = {i: row for i, row in self.saved.items() if self.manual or not _answered(row)}
+            return [_join_cells(_cell(value) for value in saved[i].values()) if i in saved
+                    else written[self.bindings[i]["row"]] for i in sorted(self.bindings.keys() | saved.keys())
+                    if i in saved or self.bindings[i]["row"] in written]
         return rows
 
 
@@ -2840,7 +2853,7 @@ def _answered(row: Mapping[str, str]) -> bool:
     """
     if not _withdrawn(row):
         return False
-    latest = next((event.words for event in reversed(review_events.decode(_plain(row.get("Review log", ""))))
+    latest = next((event.words for event in reversed(review_events.decode(row.get("Review log", "")))
                    if event.words.startswith(WITHDRAWAL_PREFIX)), "")
     return latest not in ("", WITHDRAWAL_PREFIX + TAKE_BACK_REASON)
 
@@ -5658,8 +5671,8 @@ def _caller_name() -> str:
 def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path, *, off_item: bool = False) -> bool:
     """Close a row as withdrawn and keep its earlier verdict in the log.
 
-    A withdrawn row stays on its List item as withdrawn. off_item also takes the link off the item:
-    a take-back and the repair of an entry on the wrong item use it.
+    A withdrawn row stays on its List item as withdrawn. While the change tables hold the changes,
+    off_item also takes the link off the item. A take-back and the repair of an entry on the wrong item use it.
     """
     reason = _words("reason", words)
     event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)

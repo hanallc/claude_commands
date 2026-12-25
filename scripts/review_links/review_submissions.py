@@ -3168,7 +3168,8 @@ def list_question_reply(key: str) -> QuestionReply | None:
     if read_submission_key(key).kind is not SubmissionKind.QUESTION:
         return None
     path = _located_reply(key).destination.path
-    if not update_registration.list_question_path(path):
+    # With no active List producer the question has no List item, so the answer command cannot find it.
+    if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
         return None
     newest_reply = cast(Callable[[Path], tuple[staff.StaffId, str] | None],
                         import_module("scripts.production.the_list").newest_question_reply)
