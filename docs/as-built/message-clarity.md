@@ -1061,6 +1061,7 @@ New escalate holds retain their registered template and values.
   The command uses the full name when it is unique.
   The command uses the session ID when the name is missing or shared.
   The push has no body.
+  Only a failure without a known account move uses this push and `accounts.restart_waits_for_quota`. After a move, alert 82 goes to the `move-faults` duty holder.
 - `accounts.restart_waits_for_quota` uses the title `{session} did not start: account used up`.
   The body names the account and the reset time. The action names a move to another account or a resume after the reset.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.

@@ -30,6 +30,9 @@ class RestartFailureNotice(TypedDict):
     reference: str
     # Older watchdog records have no failure ID.
     failure_id: NotRequired[str]
+    cause: NotRequired[str]
+    # The move that started this process, when its mover started the stay check.
+    move_batch: NotRequired[str]
     delivered: NotRequired[bool]
 
 

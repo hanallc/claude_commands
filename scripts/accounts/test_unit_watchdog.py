@@ -31,7 +31,7 @@ GIT: str = shutil.which("git") or "git"
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.accounts import accounts, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
+from scripts.accounts import accounts, move_faults, moves, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
 from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
 from scripts.mac_test.mac_ssh_test_support import real_exit_codes
@@ -829,6 +829,7 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = self.enterContext(patch.object(showrunners, "tell", side_effect=self.tell))
         _ = self.enterContext(patch.object(quota_alert, "tell_user", return_value=quota_alert.PushSent()))
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
+        _ = self.enterContext(patch.object(move_faults, "send", return_value=True))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=self.command))
         _ = self.enterContext(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = self.enterContext(patch.object(pane_reader.HerdrReader, "panes", return_value=[]))
@@ -2179,6 +2180,13 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertTrue(notice.get("delivered"))
         _, key = cast(tuple[RenderedPush, str], push.call_args.args)
         self.assertEqual(key, f"resume-ended:{notice.get('failure_id')}")
+
+    def test_a_saved_restart_notice_keeps_its_cause_and_its_move(self) -> None:
+        read = unit_watchdog._read_restart_notice  # pyright: ignore[reportPrivateUsage]
+        old = {"account": "claude3", "generation": "first", "session": "alpha", "reference": "alpha"}
+        self.assertFalse({"cause", "move_batch"} & read(old).keys())
+        notice = read({**old, "cause": "fixture cause", "move_batch": "a" * 32})
+        self.assertEqual((notice.get("cause"), notice.get("move_batch")), ("fixture cause", "a" * 32))
 
     def test_detached_restart_success_clears_the_pending_push(self) -> None:
         _ = self.add_unit("alpha")

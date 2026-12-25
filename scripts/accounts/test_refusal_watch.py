@@ -8,10 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Semaphore
 
 
+from scripts.whoami import note_file
 from scripts.whoami.note_file import note_name
 
-from scripts.production import staff_sources, staff, staff_test_support
-from scripts.message import session_records
+from scripts.production import duty_alert, staff_sources, staff, staff_test_support, unrouted_alert
+from scripts.message import send_result, session_records
 from scripts.message import sessions as status_sessions
 import io
 import fcntl
@@ -41,7 +42,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.accounts.test_stop_move import stage_group_move
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusal_watch, refusals, role_map
 from scripts.accounts.move_test_support import (FakeSessionMoves, MoveCall, make_claude_account, world_home,
                                                write_claude_move_credentials)
 from scripts.agents import stop_resume
@@ -107,6 +108,9 @@ HOLDER = f"pid {os.getpid()}: {shlex.join(sys.argv)}"
 NOW = datetime(2026, 10, 14, 12, tzinfo=timezone.utc)
 FIXTURE_REFRESH_EXPIRY = datetime(2100, 1, 1, tzinfo=timezone.utc)
 SOURCE_LOGIN = "source@example.invalid"
+MESSAGE_SENT = (send_result.send_outcome(0, "SENT: fixture\n"), "")
+MESSAGE_FAILED = (send_result.UnconfirmedSendOutcome(), "fixture failure")
+SEND_MOVE_FAULT = move_faults.send
 FIXED_TEN_MINUTE_HOLD = next_moves.ResolvedHold(10, next_moves.FixedHold(10))
 TARGET_LOGIN = "target@example.invalid"
 def stored_group_labels(path: Path) -> dict[str, str]:
@@ -242,8 +246,13 @@ class RefusalWatchTests(unittest.TestCase):
     owners: list[inventory.Session] = []
     live: list[sessions.SessionRecord] = []
     notifications: list[str] = []
+    left_out: list[str] = []
     moves: FakeSessionMoves = FakeSessionMoves()
     head_deliveries: list[list[quota_alert.Job]] = []
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.move_fault: Mock = Mock()
 
     @override
     def setUp(self) -> None:
@@ -280,8 +289,12 @@ class RefusalWatchTests(unittest.TestCase):
         self.moves = FakeSessionMoves(self.moved)
         _ = self.enterContext(patch.object(stop_resume, "move_sessions", side_effect=self.moves))
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
+        self.move_fault = Mock(return_value=True)
+        _ = self.enterContext(patch.object(move_faults, "send", self.move_fault))
+        _ = self.enterContext(patch.object(move_faults, "receiver", return_value=""))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("unfaked subprocess")))
         self.notifications = []
+        self.left_out = []
         _ = self.enterContext(patch.object(refusal_watch, "_notify_no_room", side_effect=self.notified))
         self.head_deliveries = []
         _ = self.enterContext(patch.object(quota_alert, "load_config", return_value={"always": staff.Duty.QUOTA_NOTICES}))
@@ -465,7 +478,8 @@ class RefusalWatchTests(unittest.TestCase):
                 for path in self.home.rglob("*")
                 if path.is_file() and not path.is_symlink() and path.suffix != ".lock"}
 
-    def notified(self, text: str, _now: datetime) -> bool:
+    def notified(self, text: str, _now: datetime, *, left_out: str = "") -> bool:
+        self.left_out.append(left_out)
         self.notifications.append(text)
         return True
 
@@ -1203,7 +1217,8 @@ class RefusalWatchTests(unittest.TestCase):
                     hold = refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)
                     save_state(refusal_watch.WatchState(sessions={}, notices={},
                         auto_move_holds={head.id: hold, other.id: hold},
-                        auto_move_notices={head.id: "delivered", other.id: "keep"}))
+                        auto_move_notices={head.id: "delivered", other.id: "keep"},
+                        move_fault_notices={head.id: "delivered", other.id: "keep"}))
                     with quota_alert.state_file() as state:
                         state["workers_move_notices"] = {head.id: "delivered", other.id: "keep"}
                     args = (["move", group, "2", "1"] if edit == "move" else
@@ -1219,6 +1234,7 @@ class RefusalWatchTests(unittest.TestCase):
                     saved = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(saved.get("auto_move_holds"), {other.id: hold})
                     self.assertEqual(saved.get("auto_move_notices"), {other.id: "keep"})
+                    self.assertEqual(saved.get("move_fault_notices"), {other.id: "keep"})
                     with quota_alert.state_file() as state:
                         self.assertEqual(state.get("workers_move_notices"), {other.id: "keep"})
                     self.assertEqual([entry for entry in next_moves.read_next_moves() if entry.group == other.group],
@@ -2454,15 +2470,17 @@ class RefusalWatchTests(unittest.TestCase):
                         (self.low_rule(entry.id, target="claude2"),)):
             with (self.subTest(current=current),
                   patch.object(next_moves, "read_next_moves", return_value=current),
-                  patch.object(refusal_watch, "_notify_blocked_head") as notify):
+                  patch.object(refusal_watch, "notify_blocked_next_move") as notify):
                 state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
-                _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False)  # pyright: ignore[reportPrivateUsage]
+                _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False, account_label="claude1")  # pyright: ignore[reportPrivateUsage]
                 notify.assert_not_called()
+                self.move_fault.assert_not_called()
         with (patch.object(next_moves, "read_next_moves", return_value=(entry,)),
-              patch.object(refusal_watch, "_notify_blocked_head", return_value=True) as notify):
+              patch.object(refusal_watch, "notify_blocked_next_move", return_value=True) as notify):
             state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
-            _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False)  # pyright: ignore[reportPrivateUsage]
-            notify.assert_called_once_with(rule, reason, NOW)
+            _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False, account_label="claude1")  # pyright: ignore[reportPrivateUsage]
+            notify.assert_called_once_with("units", "claude3", rule.entry_id, reason, NOW, left_out="")
+            self.move_fault.assert_called_once()
 
     def test_blocked_head_leaves_no_notice_after_a_hand_move_during_the_quota_check(self) -> None:
         path = self.groups()
@@ -2499,9 +2517,185 @@ class RefusalWatchTests(unittest.TestCase):
         next_moves.remove_next_move("units", next_moves.GroupPosition(1))
         state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
         self.assertNotIn(entry.id, state.get("auto_move_notices", {}))
+        self.assertNotIn(entry.id, state.get("move_fault_notices", {}))
         self.next_entries(entry)
         _ = self.cli()
         self.assertEqual(len(self.head_deliveries), 2)
+        self.assertEqual(self.move_fault.call_count, 2)
+
+    def test_a_blocked_queued_move_sends_one_urgent_message_to_the_move_faults_duty(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit-one", host="unit")
+        _ = self.owner("unit-two", host="unit")
+        _ = self.owner("elsewhere", host="herdr", label="claude3")
+        self.next_entries(self.low_rule(target="claude3"))
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 0)
+        with (patch.object(move_faults, "send", SEND_MOVE_FAULT),
+              patch.object(duty_alert, "recipient", return_value=duty_alert.Recipient(staff.StaffId("fixture-holder"))) as route,
+              patch.object(unrouted_alert, "message_outcome", side_effect=(MESSAGE_FAILED, MESSAGE_SENT)) as message):
+            _ = self.cli("--dry-run")
+            message.assert_not_called()
+            for _pass in range(3):
+                _ = self.cli()
+        self.assertEqual(message.call_count, 2)
+        self.assertEqual(message.call_args_list[0], message.call_args_list[1])
+        self.assertEqual({str(cast(object, invocation.args[0])) for invocation in route.call_args_list}, {"move-faults"})
+        address, _sender, text, *options = cast(tuple[str, ...], message.call_args.args)
+        self.assertEqual((address, options[-1]), ("staff:fixture-holder", "--urgent"))
+        # No session was refused, so the pass read no members and the text names no sessions.
+        self.assertNotIn("Sessions:", text)
+        for fact in ("Group: units", "Account to leave: claude1", "Next account: claude3",
+                     "Cause: units 1 → claude3 due, claude3 has 0% left, at or below 1%"):
+            self.assertIn(fact, text)
+        self.assertEqual(len(self.head_deliveries), 1)
+
+    def test_a_refused_group_with_no_room_sends_one_move_fault_and_retries_a_failed_send(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.transcript("unit")
+        for login in ("main@example.invalid", TARGET_LOGIN):
+            refusals.write_refusal(refusals.AccountRefusal("claude", login,
+                refusals.KnownWindow("weekly"), refusals.KnownReset(WEEKLY_RESET), NOW))
+        self.move_fault.side_effect = (False, True)
+        with patch.object(move_faults, "receiver", return_value="staff:fixture-holder"):
+            _ = self.cli("--dry-run")
+            self.move_fault.assert_not_called()
+            for minute in (0, 2, 4):
+                WatchTime.at = NOW + timedelta(minutes=minute)
+                _ = self.cli()
+        self.assertEqual(self.move_fault.call_count, 2)
+        fault = cast(move_faults.MoveFault, self.move_fault.call_args.args[0])
+        self.assertEqual((fault.group, fault.accounts_to_leave, fault.sessions), ("units", ("claude1",), ("owner unit",)))
+        self.assertEqual(self.notifications, [fault.cause])
+        self.assertEqual(self.left_out, ["staff:fixture-holder"])
+
+    def test_the_old_notice_leaves_out_the_receiver_of_the_move_fault(self) -> None:
+        with (patch.object(quota_alert, "recipients", return_value=[]) as recipients,
+              patch.object(quota_alert, "deliver_notice") as deliver):
+            self.assertTrue(send_no_room_notice("fixture", NOW, left_out="staff:fixture-holder"))
+            self.assertTrue(quota_alert.notify_blocked_next_move(
+                "units", "claude3", "fixture", quota_alert.TargetIsCurrentAccount(), NOW, left_out="staff:fixture-holder"))
+        self.assertEqual([cast(object, invocation.args[1]) for invocation in recipients.call_args_list],
+                         ["staff:fixture-holder"] * 2)
+        deliver.assert_not_called()
+
+    def test_an_unavailable_target_sends_only_the_move_fault(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit-one", host="unit")
+        self.next_entries(self.low_rule(target="claude3"))
+        self.reading(SOURCE_LOGIN, 1)
+
+        def unavailable(rule: refusal_watch.AutoMoveRule, *_args: object) -> refusal_watch.BlockedAutoMoveTargets:
+            return refusal_watch.BlockedAutoMoveTargets(((rule, refusal_watch.TargetAccountUnavailable("no readable window")),))
+
+        with patch.object(refusal_watch, "_choose_auto_move_target", side_effect=unavailable):
+            for _pass in range(2):
+                self.assertIn("no readable window", self.cli()[1])
+        self.move_fault.assert_called_once()
+        fault = cast(move_faults.MoveFault, self.move_fault.call_args.args[0])
+        self.assertIn("no readable window", fault.cause)
+        self.assertEqual((fault.next_account, fault.sessions), ("claude3", ()))
+        self.assertEqual(self.head_deliveries, [])
+
+    def test_a_blocked_move_names_the_sessions_that_the_pass_has_read(self) -> None:
+        _ = self.groups()
+        for name, label in (("unit-one", "claude1"), ("unit-two", "claude1"), ("moved", "claude2")):
+            _ = self.owner(name, host="unit", label=label)
+        self.next_entries(self.low_rule(target="claude3"))
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 0)
+        members = refusal_watch._action_group_members()  # pyright: ignore[reportPrivateUsage]
+        _ = refusal_watch.run_auto_moves(NOW, members=members)
+        self.move_fault.assert_called_once()
+        fault = cast(move_faults.MoveFault, self.move_fault.call_args.args[0])
+        self.assertEqual(fault.sessions, ("owner unit-one", "owner unit-two"))
+
+    def refused_group_without_room(self, window: refusals.RefusalWindow) -> None:
+        _ = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.transcript("unit")
+        for login in ("main@example.invalid", TARGET_LOGIN):
+            refusals.write_refusal(refusals.AccountRefusal("claude", login, window,
+                                                          refusals.KnownReset(WEEKLY_RESET), NOW))
+
+    def test_a_changed_use_number_sends_no_second_move_fault_for_a_refused_group(self) -> None:
+        self.refused_group_without_room(refusals.KnownWindow("weekly"))
+        saved = usage_store.load()
+        credit = usage_store.key("Codex", "credit@example.invalid")
+        for minute, balance in enumerate(("10", "9", "8")):
+            saved[credit] = usage_store.StoredUsage(credits=usage_store.StoredCredits(balance=balance, at=NOW.isoformat()))
+            usage_store.write(saved)
+            WatchTime.at = NOW + timedelta(minutes=minute)
+            _ = self.cli()
+        self.assertEqual(len(self.notifications), 3)
+        self.move_fault.assert_called_once()
+
+    def test_a_refused_group_sends_again_after_it_moved(self) -> None:
+        self.refused_group_without_room(refusals.KnownWindow("weekly"))
+        _ = self.cli()
+        self.move_fault.assert_called_once()
+        # The group moved away and came back: the same account has a new selection.
+        later = accounts.GroupTransition("later-move", accounts.HAND_ORIGIN)
+        with patch.object(accounts, "group_transition", return_value=later):
+            _ = self.cli()
+        self.assertEqual(self.move_fault.call_count, 2)
+        keys = [cast(str, invocation.args[1]) for invocation in self.move_fault.call_args_list]
+        self.assertEqual(len(set(keys)), 2)
+
+    def test_a_refused_group_sends_again_for_a_different_window(self) -> None:
+        self.refused_group_without_room(refusals.KnownWindow("weekly"))
+        _ = self.cli()
+        _ = self.transcript("unit", "You've hit your session limit", entry_id="refusal-two")
+        for _pass in range(2):
+            _ = self.cli()
+        self.assertEqual(self.move_fault.call_count, 2)
+        first, second = [cast(str, invocation.args[1]) for invocation in self.move_fault.call_args_list]
+        self.assertIn("weekly", first)
+        self.assertIn("five_hour", second)
+
+    def test_the_watch_sends_no_second_alert_for_the_cause_that_the_quota_check_sent(self) -> None:
+        _ = self.groups()
+        due = NOW + timedelta(days=1)
+        entry = next_moves.ClaudeGroupMove("units-reset", "units", 0, 0, "claude3", NOW, at_reset=next_moves.TargetReset(due))
+        self.next_entries(entry)
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 0, reset=due)
+        path = self.home / "notes/claude1.md"
+        _ = path.write_text(f"---\nlogin: {SOURCE_LOGIN}\nrole: unit\nsessions: 1\nweekly_remaining_usage: 1\n---\n")
+        note = note_file.read_note(path)
+        assert isinstance(note, note_file.Note)
+        with patch.object(note_file, "AGENTS_DIR", self.home / "notes"):
+            _ = refusal_watch.send_waiting_move_faults([note], NOW)
+        self.move_fault.assert_called_once()
+        WatchTime.at = due
+        self.reading(TARGET_LOGIN, 0, at=due, reset=due + timedelta(days=7))
+        self.assertTrue(any("claude3 has 0% left" in line for line in refusal_watch.run_auto_moves(due)))
+        self.move_fault.assert_called_once()
+
+    def test_a_new_five_hour_window_sends_no_second_alert_for_a_waiting_move(self) -> None:
+        _ = self.groups()
+        due = NOW + timedelta(days=1)
+        self.next_entries(next_moves.ClaudeGroupMove(
+            "units-reset", "units", 0, 0, "claude3", NOW, at_reset=next_moves.TargetReset(due)))
+        _ = write_config_fixture(conf.path("accounts"), "claude_credit_accounts=none\n")
+        path = self.home / "notes/claude1.md"
+        _ = path.write_text(f"---\nlogin: {SOURCE_LOGIN}\nrole: unit\nsessions: 1\nweekly_remaining_usage: 1\n---\n")
+        note = note_file.read_note(path)
+        assert isinstance(note, note_file.Note)
+        lines: list[str] = []
+        with (patch.object(note_file, "AGENTS_DIR", self.home / "notes"),
+              patch.object(accounts, "group_model_families", return_value=frozenset({refusals.ModelFamily("opus")}))):
+            for at in (NOW, NOW + timedelta(hours=5)):
+                WatchTime.at = at
+                self.reading(SOURCE_LOGIN, 1, at=at)
+                self.reading(TARGET_LOGIN, 80, five=0, at=at, five_reset=at + timedelta(hours=3))
+                saved = usage_store.load()
+                saved[usage_store.key("Claude", TARGET_LOGIN)]["login_ends_at"] = (NOW + timedelta(days=9)).isoformat()
+                usage_store.write(saved)
+                lines += refusal_watch.send_waiting_move_faults([note], at)
+        self.assertIn("5-hour", " ".join(lines))
+        self.move_fault.assert_called_once()
 
     def test_failed_no_room_delivery_retries_until_it_is_delivered(self) -> None:
         path = self.groups()

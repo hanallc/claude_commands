@@ -80,6 +80,7 @@ Review retries if neither recipient can receive the alert.
 | `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
 | `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
 | `account-faults` | Accounts fault alert 75 |
+| `move-faults` | Move fault alert 82 |
 | `save-faults` | Review and Studio save and load alert 79 |
 | `kept-branches` | `worktrees.py finish` exit 3: the line names the holder, who decides about a pushed branch that is not on main (List 3016). The build folder sweep sends the saved commits of a retired unit to the holder when no live producer is on record. |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
@@ -352,6 +353,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/accounts/account_colors.py` | read | `StaffRow` supplies the role for the color. |
 | `scripts/accounts/account_faults.py` | read | `duty_alert.recipient` with `Duty.ACCOUNT_FAULTS` |
 | `scripts/accounts/accounts.py` | read | `local_snapshot`, `initial_snapshot`, and `authority_snapshot` supply staff rows for account operations. |
+| `scripts/accounts/move_faults.py` | read | `duty_alert.recipient` with `Duty.MOVE_FAULTS` |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
 | `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |
 | `scripts/accounts/pane_moves.py` | read | local_snapshot, WorkerName.parse |

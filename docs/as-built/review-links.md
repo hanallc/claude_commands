@@ -2048,6 +2048,7 @@ A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
+A group move that does not start or does not finish is not in this watch. It sends alert 82 to the `move-faults` duty holder.
 The first alert requires a continuous fault for `fault_bug.after_minutes` minutes.
 If the usage service is busy, refuses the read, or the read fails, the watch also requires a later failed attempt.
 A read in progress keeps the hold but does not confirm another failure.
