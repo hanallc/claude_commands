@@ -376,10 +376,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 owner_writes = nate_filed and assignee == unit.id
                 asked = [not owner_writes, owner_writes] if assignee else [True]
                 self.assertEqual([command in message for message in messages], asked)
-                # The assignee answers first, so its copy has the command.
+                # The assignee answers first, so its copy has the command. The guide of a report is on the line before it.
                 if assignee:
-                    self.assertIn(f"\n\n~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {row.id} ",
-                                  messages[1])
+                    *guide, answer = messages[1].rpartition("\n\n")[2].splitlines()
+                    self.assertTrue(answer.startswith(
+                        f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {row.id} "), messages[1])
+                    guides = int(kind in tuple(new_item_dialog.SubmissionKind) and kind != new_item_dialog.SubmissionKind.QUESTION)
+                    self.assertEqual((len(guide), messages[1].count("Answer with the result or a decision.")), (guides, guides))
                 fix = kind in (new_item_dialog.SubmissionKind.BUG, "enhancement")
                 self.assertEqual(['Start with "Fix:"' in message for message in messages], [fix and ask for ask in asked])
 
@@ -493,10 +496,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertEqual(copy.args[0], f"staff:{assignee.id}")
                         message = cast(str, copy.args[2])
                         self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
-                        self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words + "\n\n" + the_list.question_answer_command(
-                            morty.id, row.id, new_item_dialog.read_submission_key(saved["key"]).item_id
-                            if saved["key"].startswith(new_item_dialog.KEY_PREFIX) else saved["id"])), message)
-                        self.assertNotIn("Answer with", message)
+                        list_reply = review_submissions.list_reply(str(row.report.submission_scope))
+                        assert list_reply is not None and list_reply.guide
+                        self.assertTrue(message.endswith(
+                            "\n\nNate's words:\n" + request.words + "\n\n" + list_reply.guide + "\n"
+                            + the_list.question_answer_command(morty.id, row.id, saved["id"])), message)
+                        self.assertEqual(message.count("Answer with"), 1)
 
     def test_builds_question_receipt_reads_the_saved_list_owner_and_producer(self) -> None:
         case = self.review_fixture()
@@ -3691,8 +3696,12 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(message.count("the_list.py update"), 1)
             row, = the_list.records(morty.id)
             saved_id = cast(dict[str, str], json.loads(filed.body))["id"]
-            self.assertTrue(message.endswith("Nate's words:\n" + request.words + "\n\n"
+            assert isinstance(row.report, list_records.ListReport)
+            list_reply = review_submissions.list_reply(str(row.report.submission_scope))
+            assert list_reply is not None and list_reply.guide
+            self.assertTrue(message.endswith("Nate's words:\n" + request.words + "\n\n" + list_reply.guide + "\n"
                                              + the_list.question_answer_command(morty.id, row.id, saved_id)), message)
+            self.assertEqual(message.count(list_reply.guide), 1)
             send.reset_mock()
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
             send.assert_not_called()

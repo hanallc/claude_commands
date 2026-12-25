@@ -3919,9 +3919,7 @@ def scoped_reply_message(key: str, prefix: str = "") -> OutboundReviewMessage:
     from scripts.review_links import review_submissions
 
     if (reply := review_submissions.list_reply(key)) is not None:
-        # The command stays last.
-        lines = [line for line in (reply.guide, reply.command) if line]
-        return OutboundReviewMessage(prefix + "\n".join(lines) if lines else prefix.rstrip())
+        return OutboundReviewMessage(prefix + reply.text if reply.text else prefix.rstrip())
     wait = review_submissions.sent_item(key).wait
     first = new_item_dialog.read_submission_key(key).item_id
     return OutboundReviewMessage(prefix + reply_command(key, question_record.wait_id(first, wait) if wait > 1 else ""))

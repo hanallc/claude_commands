@@ -3254,6 +3254,11 @@ class ListReply:
     def receiver(self) -> staff.StaffId:
         return self.route[0]
 
+    @property
+    def text(self) -> str:
+        """Return the end of a message to an agent on the route. The command stays last."""
+        return "\n".join(line for line in (self.guide, self.command) if line)
+
 
 def list_reply(key: str) -> ListReply | None:
     """Return the reply of a New item on the List. Return None when it has no List item."""

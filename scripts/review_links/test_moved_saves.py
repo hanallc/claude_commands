@@ -1939,6 +1939,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
             messages[receiver] = message
         return primary, copies
 
+    def assert_reply_text(self, message: str, form: SentForm, reply: review_submissions.ListReply, command: str) -> None:
+        """Check that the message ends with the answer command, and that only a report has the guide, one time."""
+        self.assertEqual(reply.command, command)
+        question = form.kind is new_item_dialog.SubmissionKind.QUESTION
+        self.assertEqual(bool(reply.guide), not question)
+        self.assertTrue(message.endswith("\n\n" + (command if question else reply.guide + "\n" + command)), message)
+        self.assertEqual((message.count("Answer with the result or a decision."), message.count(command)), (0 if question else 1, 1))
+
     def record_order(self, saved: review_submissions.SavedSubmission, identity: str, sent: list[tuple[staff.StaffId, str]]
                      ) -> Callable[..., None]:
         """Check that each order has the full words and the full answer command, and keep it."""
@@ -3563,9 +3571,12 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 primary, copies = self.first_messages()
                 self.assertEqual((list(primary), list(copies)), ([producer.id], [assignee.id]))
                 command = the_list.question_answer_command(keeper, identity, self.first_wait(saved))
-                self.assertTrue(primary[producer.id].endswith("\n\n" + command), primary)
+                reply = review_submissions.list_reply(saved.key)
+                assert reply is not None
+                self.assertEqual(reply.route[:2], (new.id, assignee.id))
                 # The asked agent stays on the route, so it can answer too.
-                self.assertTrue(copies[assignee.id].endswith("\n\n" + command), copies)
+                for message in (primary[producer.id], copies[assignee.id]):
+                    self.assert_reply_text(message, form, reply, command)
 
     def test_the_first_message_goes_to_the_first_agent_of_the_route_with_no_producer_at_work(self) -> None:
         for form in SENT_FORMS:
@@ -3582,7 +3593,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     primary, copies = self.first_messages()
                 self.assertEqual((list(primary), list(copies)), ([assignee.id], [assignee.id]))
                 command = the_list.question_answer_command(keeper, identity, self.first_wait(saved))
-                self.assertTrue(primary[assignee.id].endswith("\n\n" + command), primary)
+                for message in (primary[assignee.id], copies[assignee.id]):
+                    self.assert_reply_text(message, form, reply, command)
 
     def test_a_new_owner_ends_the_wait_of_a_proposal_before_the_move(self) -> None:
         saved, identity, keeper, _ = self.assigned_item(SENT_FORMS[3])
