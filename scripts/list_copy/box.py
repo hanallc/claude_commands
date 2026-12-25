@@ -194,6 +194,33 @@ def make_checkouts(copy: SealedCopy, settings: CopySettings) -> None:
 
 
 @contextmanager
+def same_start(copy: SealedCopy) -> Generator[SealedCopy]:
+    """Give one more unused copy of the same starting records. Call it before the first run on `copy`.
+
+    It reads only the copy, so a later change of the real List makes no difference.
+    """
+    if (copy.work / CLOCK_OFFSET.name).exists():
+        raise ValueError(f"A run already used the copy {copy.folder}.")
+    run = ExitStack()
+    try:
+        name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-", dir=copy.folder.parent))
+        folder = Path(name)
+        layers = tuple(Layer(layer.shared, folder / layer.upper.relative_to(copy.folder),
+                             folder / layer.work.relative_to(copy.folder)) for layer in copy.layers)
+        pairs = [(copy.folder / part, folder / part) for part in ("root", "work", "tmp", "outside-home")]
+        for source, target in (*pairs, *((old.upper, new.upper) for old, new in zip(copy.layers, layers, strict=True))):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _ = subprocess.run(["cp", "-a", "--reflink=auto", str(source), str(target)], check=True)
+        for layer in layers:
+            layer.work.mkdir(mode=0o700)
+        yield replace(copy, folder=folder, layers=layers)
+    finally:
+        # A stop that comes during the removal takes effect after it.
+        with cancellation.deferred_stops():
+            run.close()
+
+
+@contextmanager
 def fresh_copy(settings: CopySettings, *, code: Path = CODE, parent: Path | None = None,
                with_library: bool = True, new_base: bool = False) -> Generator[SealedCopy]:
     """Make a copy from the manifest and remove it at the end of the block."""
