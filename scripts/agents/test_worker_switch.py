@@ -870,10 +870,10 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 paused = worker.restore(source.parent.id)
                 _ = staff.set_hold(source.id, staff.Exited("now", "user", "Fixture exit."))
                 exited = worker.restore(source.parent.id)
-        self.assertEqual((held, paused, exited), (ExitCode.OK, ExitCode.REFUSED, ExitCode.REFUSED), errors.getvalue())
+        self.assertEqual((held, paused, exited), (ExitCode.OK, ExitCode.OK, ExitCode.OK), errors.getvalue())
         self.assertIn(f"{source.name}: not resumed: no-worker mode", output.getvalue())
         for state in ("is paused", "exited"):
-            self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.id}`", errors.getvalue())
+            self.assertIn(f"{source.name}: The worker {state} and stays stopped. Run `agents resume {source.id}`", output.getvalue())
         self.assertTrue(moves.has_open_family_switch(source.id))
         self.assertEqual((len(self.fixture.world.requests), self.prompts), (launches, []))
 
@@ -964,13 +964,55 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                                 ("exited", staff.Exited("now", "user", "Fixture exit."))):
                 with self.subTest(state=state):
                     _ = staff.set_hold(source.id, hold)
-                    before, errors = self.current(source), StringIO()
-                    with redirect_stdout(StringIO()), redirect_stderr(errors):
+                    before = self.current(source)
+                    with redirect_stdout(StringIO()) as output:
                         code = worker.restore(source.parent.id, only=frozenset({source.id}))
-                    self.assertIs(code, ExitCode.REFUSED, errors.getvalue())
-                    self.assertIn(f"{source.name}: The worker {state}. Run `agents resume {source.id}`", errors.getvalue())
+                    self.assertIs(code, ExitCode.OK)
+                    self.assertIn(f"{source.name}: The worker {state} and stays stopped. Run `agents resume {source.id}`",
+                                  output.getvalue())
                     self.assertEqual(self.current(source), before)
         self.assertEqual((self.fixture.world.requests, self.prompts), ([], []))
+
+    def test_a_normal_restore_keeps_a_held_worker_with_an_open_task_stopped(self) -> None:
+        for state, held in (("is paused", staff.Paused("now", "user", "Fixture pause.")),
+                            ("exited", staff.Exited("now", "user", "Fixture exit."))):
+            with self.subTest(state=state), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                source = case.worker("codex")
+                assert isinstance(source.parent, staff.ReportsTo)
+                reason = f"The worker {state} and stays stopped. Run `agents resume {source.id}`"
+                with case.connected(source):
+                    case.fixture.world.end_agent(case.pane(source))
+                    _ = staff.set_hold(source.id, held)
+                    before, report = (case.current(source), case.task(source)), worker.RestoreReport()
+                    with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+                        codes = worker.restore(source.parent.id), worker.restore(source.parent.id, report=report)
+                    self.assertEqual((case.fixture.world.requests, case.prompts), ([], []))
+                    self.assertEqual((codes, errors.getvalue()), ((ExitCode.OK, ExitCode.OK), ""))
+                    self.assertIn(f"{source.name}: {reason}", output.getvalue())
+                    self.assertEqual((report.restored, report.failures, report.skipped), (set(), {}, {source.id: reason}))
+                    self.assertEqual((case.current(source), case.task(source)), before)
+                    code, _, problems = case.resume(source.id)
+                    self.assertEqual((code, len(case.fixture.world.requests)), (0, 1), problems)
+                current = case.current(source)
+                self.assertEqual((current.paused, current.exited), (staff.Active(), staff.Active()))
+                self.assertEqual((case.task(current)["instance_id"], case.task(current)["status"]),
+                                 (before[1]["instance_id"], "active"))
+
+    def test_a_normal_restore_does_not_change_a_held_worker_whose_session_runs(self) -> None:
+        for open_task in (True, False):
+            with self.subTest(open_task=open_task), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                source = case.worker("claude", open_task=open_task)
+                assert isinstance(source.parent, staff.ReportsTo)
+                with case.connected(source), redirect_stdout(StringIO()) as output:
+                    _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
+                    before = case.current(source), dict(case.fixture.world.foreground)
+                    self.assertIs(worker.restore(source.parent.id), ExitCode.OK)
+                    self.assertEqual((case.fixture.world.stops, case.fixture.world.requests, case.prompts), ([], [], []))
+                    self.assertEqual((case.current(source), dict(case.fixture.world.foreground)), before)
+                self.assertIn(f"{source.name}: The worker is paused, but its session runs. Run `agents resume {source.id}`",
+                              output.getvalue())
 
     def test_a_run_result_does_not_start_the_old_session_of_a_parked_worker_with_an_open_change(self) -> None:
         source = self.worker("claude")
@@ -1035,6 +1077,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertTrue(progress_history.record_worker_park(run, source.id, instance, instance, launch=launch))
             self.queue_result(source, instance)
             self.assertTrue(detached_runs.waiting_worker_result(self.current(source), run, self.task(source)))
+            _ = staff.resume(source.id)
             with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
                 assert isinstance(hold, worker_panes.WorkerLockHold)
                 reason = worker.restore_parked_worker(self.current(source), source.parent.id, hold)
@@ -1505,10 +1548,10 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         assert isinstance(source.parent, staff.ReportsTo)
         with self.connected(source):
             self.leave_finished_switch(source, saved=False, hold=staff.Paused("now", "user", "Fixture pause."))
-            launches, claims, errors = len(self.fixture.world.requests), moves.read_member_move_claims(source.id), StringIO()
-            with redirect_stdout(StringIO()), redirect_stderr(errors):
-                self.assertIs(worker.restore(source.parent.id), ExitCode.REFUSED)
-            self.assertIn(f"The worker is paused. Run `agents resume {source.id}`", errors.getvalue())
+            launches, claims = len(self.fixture.world.requests), moves.read_member_move_claims(source.id)
+            with redirect_stdout(StringIO()) as printed:
+                self.assertIs(worker.restore(source.parent.id), ExitCode.OK)
+            self.assertIn(f"The worker is paused and stays stopped. Run `agents resume {source.id}`", printed.getvalue())
             self.assertEqual(moves.read_member_move_claims(source.id), claims)
             with patch.object(quota_state, "no_worker_mode", return_value=True):
                 code, output, _ = self.resume(source.id)

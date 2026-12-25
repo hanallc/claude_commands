@@ -876,6 +876,11 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 
 A retry of the assignment ignores a saved model of the other program.
 A paused worker does not start. If it has an open task, `agents resume <worker>` ends the pause and does this change.
+Only `agents resume <worker>` starts a paused or exited worker. Each other restore and the result of a detached run keep it stopped.
+The restore prints `<worker>: The worker is paused and stays stopped.` and the resume command with the staff ID. It exits 0 if there is no other fault.
+The pause or the exit, the open task and a program change stay as they are. The restore report counts the worker as skipped, not as restored or failed.
+If the session of a paused or exited worker still runs, the restore sends no prompt to it, does not stop it and says that it runs.
+The result of a detached run stays in the queue until the worker resumes.
 `agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
 This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
 If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
@@ -899,7 +904,7 @@ The result of a detached run does not start the old session of a worker with an 
 The result stays in the queue, and the worker gets it after the change.
 These cases keep the change open:
 
-- The worker is paused or exited. A restore that is not `agents resume <worker>` refuses and names that command with the staff ID of the worker.
+- The worker is paused or exited, and the restore is not `agents resume <worker>`.
 - No-worker mode is on and the change starts Codex.
 - A hold on worker starts applies to the program or the account that the change starts.
 - The switch has no saved request and cannot be read. The restore exits 8 and prints the reason.

@@ -3793,6 +3793,13 @@ def _end_hold(row: staff.StaffRow, worker_hold: WorkerHold) -> staff.StaffRow:
     return staff.resume(str(row.id))
 
 
+def _kept_by_hold(row: staff.StaffRow, *, live: bool = False) -> str:
+    """Name the pause or the exit that a normal restore keeps, and the command that ends it."""
+    state = "is paused" if isinstance(row.paused, staff.Paused) else "exited"
+    return (f"The worker {state}{', but its session runs' if live else ' and stays stopped'}. "
+            + f"Run `agents resume {staff.command_reference(row)}`")
+
+
 class ParkedStartRefused(str):
     """No-worker mode or a hold keeps a parked worker stopped."""
 
@@ -3842,6 +3849,11 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
         return state.reason if state is not None else "the pane scan omitted the worker"
     row = state.row
+    if request is RestoreFromRunEvent.CURRENT:
+        request = current_parked_restore_request()
+    restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
+    if staff.is_paused_or_exited(row) and (restore_request is None or restore_request.worker_hold is WorkerHold.KEEP):
+        return ParkedStartRefused(_kept_by_hold(row))
     start = _program_switch().prepare_worker_change(row, hold, close_finished=not staff.is_paused_or_exited(row))
     if isinstance(start, stop_results.ResumeFailed):
         return start.reason
@@ -3855,9 +3867,6 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         return "the saved launch settings are missing or do not match the worker session"
     if quota_state.no_worker_mode() and policy.settings.kind == "codex":
         return ParkedStartRefused("worker capacity excludes Codex")
-    if request is RestoreFromRunEvent.CURRENT:
-        request = current_parked_restore_request()
-    restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
     account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
     if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
         if restore_request is not None:
@@ -4068,9 +4077,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         """Start or finish a change between Claude and Codex. Return false when the normal restore must continue."""
         nonlocal changed
         row = state.row
-        kept_stopped = worker_hold is WorkerHold.KEEP and staff.is_paused_or_exited(row)
         start = _program_switch().prepare_worker_change(
-            row, hold, close_finished=not kept_stopped and not isinstance(state, worker_panes.OpenWorker),
+            row, hold, close_finished=not isinstance(state, worker_panes.OpenWorker),
             by_name=worker_hold is WorkerHold.END)
         if isinstance(start, stop_results.ResumeFailed):
             failed(row, start.reason)
@@ -4078,10 +4086,6 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         if not isinstance(start, stop_results.ProgramChangeStart):
             return False
         family, account = start.family, worker_panes.DestinationWorkerAccount(start.account)
-        if kept_stopped:
-            failed(row, f"The worker {'is paused' if isinstance(row.paused, staff.Paused) else 'exited'}. "
-                   + f"Run `agents resume {staff.command_reference(row)}`", ExitCode.REFUSED)
-            return True
         if workers_held and family == "codex":
             keep_stopped(row)
             return True
@@ -4154,6 +4158,13 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     state = refreshed_state
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed_scan(state)
+                        continue
+                    if worker_hold is WorkerHold.KEEP and staff.is_paused_or_exited(state.row):
+                        reason = _kept_by_hold(state.row, live=isinstance(state, worker_panes.OpenWorker))
+                        if isinstance(report, RestoreReport):
+                            report.skipped[state.row.id] = reason
+                        else:
+                            print(f"{name}: {reason}")
                         continue
                     if moves.has_open_family_switch(current.id) and finish_change(state, hold):
                         continue

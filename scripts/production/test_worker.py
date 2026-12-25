@@ -973,6 +973,17 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertIs(restore(), worker.ExitCode.UNCERTAIN)
         self.assertEqual(pauses, [staff.Active()])
 
+    def test_a_normal_restore_keeps_a_held_idle_worker_with_a_restart_entry_stopped(self) -> None:
+        row = self.idle_restart_worker()
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        for mode in worker.RestoreMode:
+            with self.subTest(mode=mode), self.stopped_start(row) as pauses:
+                report = worker.RestoreReport()
+                self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report, mode=mode),
+                              worker.ExitCode.OK)
+                self.assertEqual((pauses, report.restored, report.failures), ([], set(), {}))
+                self.assertIn("The worker exited and stays stopped.", report.skipped[row.id])
+
     def test_restart_restore_waits_for_the_name_and_dispatch_locks(self) -> None:
         opened = self.opened()
         row = opened.row
@@ -4687,6 +4698,20 @@ class WorkerCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "Fixture stop."):
                 _ = worker.restore_parked_worker(row, parent, hold, request=request)
         self.assertEqual(pauses, [staff.Active()])
+
+    def test_a_run_result_and_a_normal_restore_keep_a_held_parked_worker_stopped(self) -> None:
+        row, parent = self.parked_worker(), self.fixture.parent.id
+        _ = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        reason = f"The worker is paused and stays stopped. Run `agents resume {row.id}`"
+        with self.stopped_start(row) as pauses:
+            with worker_panes.worker_lock(parent, staff.WorkerName.parse(row.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                refused = worker.restore_parked_worker(row, parent, hold)
+            self.assertEqual((refused, pauses), (reason, []))
+            report = worker.RestoreReport()
+            self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=report), worker.ExitCode.OK)
+        self.assertEqual((pauses, report.failures, report.skipped), ([], {}, {row.id: reason}))
+        self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
 
     def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
         row, parent = self.parked_worker(), self.fixture.parent.id
