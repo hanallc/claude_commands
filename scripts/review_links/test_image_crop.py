@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import change_review, list_exchange, list_records, list_settings, staff, the_list
-from scripts.production import list_destination
+from scripts.production import change_review, list_exchange, list_records, list_settings, record_store, staff, the_list
+from scripts.production import list_destination, update_registration
 from scripts.review_links import change_browser, image_store, images, serve
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
@@ -580,6 +580,67 @@ const words = form().elements.feedback.value;
 return [...seen, one('[data-review]').dataset.version, times(words, 'Larger, please.'), times(words, 'Image: ')];
 """), [True, True, "removed", 1, 1])
 
+    def test_the_pane_follows_the_box_when_a_body_read_replaces_the_card(self) -> None:
+        case = self.review_fixture(changes=1)
+        case.use_legacy_change_index()
+        page = case.fixture.temporary / "review.html"
+        _ = page.write_bytes(serve.with_image_tools(browser_markup(case.root).encode()))
+        browser = shared_firefox()
+        with browser.page(page.as_uri(), 1440, 1000):
+            browser.wait_for_load(page.as_uri())
+            self.assertEqual(run_script(browser, """
+const form = () => one('[data-review] [data-review-form]'), times = (text, part) => text.split(part).length - 1;
+one('[data-list-item][data-type=change] .list-toggle').click();
+await whenImage(form);
+const link = await addPicture(form().parentElement, 'red'), before = form(), load = window.fetch;
+link.id = 'picture';
+const index = JSON.parse(one('[data-review-index]').textContent), facts = window.pageRefreshFacts();
+const asked = Promise.withResolvers(), held = Promise.withResolvers();
+// The refresh ends before the press on Crop. Its body read ends while the pane is open.
+window.fetch = async (url, options) => {
+ if (url === '/console/pasted-image') return Response.json({path:'/pictures/0123456789abcdef0123.png'});
+ const address = new URL(url, location.href);
+ if (address.pathname !== location.pathname) return load(url, options);
+ if (!address.searchParams.has('body')) {
+  facts.sequence++;
+  return Response.json({version:'changed', index, facts});
+ }
+ const reply = await load(url, options), text = await reply.text();
+ asked.resolve();
+ await held.promise;
+ return new Response(text.replace('data-review-body', 'data-review-body data-changed'),
+  {headers:{'X-Review-Version':reply.headers.get('X-Review-Version')}});
+};
+document.dispatchEvent(new Event('visibilitychange'));
+await asked.promise;
+await openCrop('#picture');
+const type = words => {
+ const field = pane.querySelector('textarea');
+ field.value = words;
+ field.dispatchEvent(new Event('input', {bubbles:true}));
+};
+type('Larger');
+held.resolve();
+await whenImage(() => form() && form() !== before);
+const seen = [before.isConnected, form().elements.feedback.value, pane.querySelector('textarea').value];
+type('Larger, please.');
+tool('use-crop').click();
+await whenImage(() => saved(pane).length);
+const words = form().elements.feedback.value;
+seen.push(times(words, 'Larger'), times(words, 'Larger, please.'), times(words, 'Image: '), pictures(form()).length);
+// The test does not send the words.
+let pressed = '';
+window.addEventListener('click', event => {
+ const button = event.target.closest('button');
+ if (button?.form !== form()) return;
+ pressed = button.value;
+ event.preventDefault();
+}, true);
+const copy = pane.querySelector('button[value]:not(:disabled)'), wanted = copy?.value;
+copy?.click();
+return [...seen, Boolean(wanted) && pressed === wanted, zoom.open];
+"""), [False, "Larger", "Larger", 1, 1, 1, 1, True, False])
+
 
 @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
 class ListItemCropTests(ListPageFixture):
@@ -604,31 +665,42 @@ const BUTTON=['backgroundColor','color','fontSize','fontWeight','height','minHei
     def test_a_crop_goes_to_the_box_of_its_own_question(self) -> None:
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
         item = self.studio_team_question()
-        other = list_exchange.Exchange(
-            list_exchange.Source.STAFF_QUESTION, f"staff/{DWIGHT.id}/other", "question",
-            list_exchange.Direction.QUESTION_TO_NATE, "Which color?", NOW, DWIGHT.id, list_exchange.Nate.USER,
-            list_exchange.QuestionWithoutAnswer.OPEN)
-        with the_list.lock_exchange_source(other.source_key) as source:
-            _ = the_list.file_exchanges(source, (other,), item.title, owner=DWIGHT.id, members=staff.snapshot(),
-                                        linked=list_destination.ListDestination(MORTY.id, item.number))
+        parts = update_registration.QuestionParts(
+            ask="Which color?", context="The page has two colors.", items=[], choices=["Red.", "Blue."],
+            recommend="Red.")
+        question = update_registration.OutstandingItem(
+            since=NOW.strftime("%Y-%m-%dT%H:%M"), text=parts["ask"], question=update_registration.question_text(parts),
+            asked_by=DWIGHT.id, parts=parts)
+        path = record_store.default_question_folder(MORTY.id) / f"question-{DWIGHT.id}-color.md"
+        record = update_registration.QuestionRecord(path, MORTY.id, DWIGHT.id, question, "open")
+        update_registration.write_question_record(record)
+        # The last question has no saved record, so its card gets no box.
+        for key, words in ((update_registration.staff_question_source_key(record), parts["ask"]),
+                           (f"staff/{DWIGHT.id}/other", "Which size?")):
+            exchange = list_exchange.Exchange(
+                list_exchange.Source.STAFF_QUESTION, key, "question", list_exchange.Direction.QUESTION_TO_NATE,
+                words, NOW, DWIGHT.id, list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN)
+            with the_list.lock_exchange_source(key) as source:
+                _ = the_list.file_exchanges(source, (exchange,), item.title, owner=DWIGHT.id, members=staff.snapshot(),
+                                            linked=list_destination.ListDestination(MORTY.id, item.number))
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(self.add_picture() + r"""
-const detail=await openRow(row(1)),cards=[...detail.querySelectorAll('[data-studio-question-card]')];
-// The other question has no saved record, so its card gets no box.
-const box=()=>detail.querySelector('[data-studio-question-card] textarea[name=feedback]');
-await until(box);
-const card=box().closest('[data-studio-question-card]'),other=cards.find(found=>found!==card);
-check(cards.length===2,'The item has two questions.');
-const otherPicture=await addPicture(other,'blue');
-await cropFrom(await addPicture(card,'red'));
+const detail=await openRow(row(1)),card=words=>[...detail.querySelectorAll('[data-studio-question-card]')]
+ .find(found=>found.textContent.includes(words));
+const first=card('Which layout'),second=card('Which color?'),last=card('Which size?');
+const box=found=>found.querySelector('textarea[name=feedback]');
+await until(()=>box(first) && box(second));
+const lastPicture=await addPicture(last,'blue');
+await cropFrom(await addPicture(second,'red'));
 tool('use-crop').click();
 await until(()=>pictures(detail).length);
-check(pictures(card).length===1 && pictures(detail).length===1,'The crop goes to a different box.');
+check(pictures(second).length===1 && pictures(detail).length===1,'The crop goes to a different box.');
+check(!box(first).value,'The first box has the crop.');
 tool('close').click();
 
-// The box of the first question is not the box of the other question.
-otherPicture.click();
+// The page has the boxes of the other questions, but this card has none.
+lastPicture.click();
 check(tool('crop').hidden,'A card without a box has a Crop tool.');
 """)
 

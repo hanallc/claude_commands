@@ -1571,21 +1571,23 @@ function feedbackFor(link){
  return [...card?.querySelectorAll('textarea[data-paste-image][name]') || []]
   .find(box=>box.closest(CARDS)===card && !box.matches(':disabled,[readonly]') && box.getClientRects().length) ?? null;
 }
-// The page replaces no card while document.feedbackPane is set. Its promise ends when the pane closes.
+// A page refresh waits while document.feedbackPane is set. Its promise ends when the pane closes.
 function holdPane(wanted){
  paneWanted=wanted;
  if(wanted) document.feedbackPane??=Promise.withResolvers();
  else{document.feedbackPane?.resolve();delete document.feedbackPane;}
 }
-// A page refresh before the press on Crop can replace the box. The new box has the same draft key.
+// The page can replace a card. Its new box has the same draft key, and so has the box of the pane.
+// Without a new box on the page, the old box still writes to the draft.
 function liveBox(box){
- return box.isConnected ? box
-  : document.querySelector('textarea[data-paste-image="'+CSS.escape(box.dataset.pasteImage)+'"]');
+ return box.isConnected ? box : document.querySelector(
+  'textarea[data-paste-image="'+CSS.escape(box.dataset.pasteImage)+'"]:not([data-image-zoom-dialog] *)') ?? box;
 }
 // The buttons that send the words of the box.
 const SENDS='.review-actions button:not(.later-menu *),[data-refusal-editor] button,.answer-actions [name=outcome],'
  +'[data-feedback-form] :is([value=question],[value=tell],[value="not works"]),[data-bug-verdicts] [value=works]';
 function sendButtons(){
+ if(!feedback.isConnected) return [];
  return [...feedback.form.querySelectorAll(SENDS)].filter(button=>!button.closest('[hidden]'));
 }
 // Copy the buttons with their parents and the name of their group, so the styles of the page apply.
@@ -1601,6 +1603,7 @@ function copyActions(part,sends){
 let shownActions=null;
 const paneSync=new MutationObserver(syncPane);
 function syncPane(){
+ feedback=liveBox(feedback);
  if(field.value!==feedback.value) field.value=feedback.value;
  const sends=sendButtons(), [actions=null]=sends.length ? copyActions(feedback.form,sends) : [];
  if(shownActions===actions || shownActions?.isEqualNode(actions)) return;
@@ -1614,7 +1617,8 @@ feedbackPane.addEventListener('click',event=>{
  close();press?.click();
 });
 function openPane(){
- const box=feedback, label=make('label');
+ const label=make('label');
+ let box=feedback;
  field=box.cloneNode(false);
  field.id=label.htmlFor='image-zoom-feedback';field.removeAttribute('name');
  label.textContent=box.labels[0]?.textContent || box.getAttribute('aria-label');
@@ -1623,7 +1627,7 @@ function openPane(){
  field.value=box.value;
  const own=field;
  own.addEventListener('input',()=>{
-  box.value=own.value;box.dispatchEvent(new Event('input',{bubbles:true}));
+  box=liveBox(box);box.value=own.value;box.dispatchEvent(new Event('input',{bubbles:true}));
  });
  document.pastedPictures.add(field,[]);
  syncPane();
@@ -1713,7 +1717,7 @@ const pixelScale=()=>image.naturalWidth/image.getBoundingClientRect().width;
 let paneBefore=false;
 function enterCrop(){
  feedback=liveBox(feedback);
- if(!feedback){cropper.hidden=true;dialog.focus({preventScroll:true});return;}
+ if(!feedback.isConnected){cropper.hidden=true;dialog.focus({preventScroll:true});return;}
  paneBefore=paneWanted;holdPane(true);
  keepPlace(middle,layout);
  const scale=pixelScale(), box=image.getBoundingClientRect(), view=frame.getBoundingClientRect();
