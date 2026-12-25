@@ -328,7 +328,7 @@ See [build-memory-admission.md](build-memory-admission.md) for the keep list, en
   If the staff row is also absent, it removes the recipient from the cycle's recipient list.
   Release omits that recipient from `Not reached` and skips it on retry.
   It records `WorkerClosed` when the sender finds a closed Codex worker with no route.
-  The next assignment resumes a closed worker.
+  The next assignment starts a closed worker.
   The notice names each hold, its purpose, and its start time in the user zone.
   For example: `fps hold for frame capture, from 07:33:20 EST`.
   An old cycle without a purpose still names the hold and its start time.
@@ -933,7 +933,12 @@ A wall-clock jump can move a retry deadline because that offset is read once.
 A content key ignores touch-only changes.
 
 A lint key includes the compiler, mend, nightly rustfmt, clippy, and Taplo versions.
-Plain lint shares one key across packages. Verify checks a named package before it returns a cached lint result.
+Plain lint has one key. `LINT_RECORD_SCOPE` adds the package to the record name, or `--all` for the workspace.
+A workspace pass answers the workspace and each package. A package pass answers only that package, because package lint formats only that package and the members that differ from HEAD.
+A failure of mend, Taplo or Clippy answers each plain lint, because these tools read the full workspace. Its record name has no scope.
+A rustfmt failure, or a failure with no known step, answers only the same call.
+A new record removes each record of the other kind with the same key, and its log.
+Verify checks a named package before it returns a cached lint result.
 Per-call version files avoid repeated probes.
 Unknown or empty tool versions prevent reuse and publication.
 `lint_code_key` covers verify.sh, the installed invoke.sh, and the selected lint configuration.

@@ -480,7 +480,7 @@ Run these modules through the queue from the repository root on natedev.
 
 The turn hook closes a completed pane at once after DONE.
 The close retains the staff row and conversation.
-The next assign resumes the conversation in a new pane.
+The next assign in the same run and phase resumes the conversation in a new pane. New work starts an empty conversation.
 The close reads no agent state, dispatch state, transcript, detached run, or foreground activity to permit closure.
 It sends no graceful quit and calls no process check before closure.
 

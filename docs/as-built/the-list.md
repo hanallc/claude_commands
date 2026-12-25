@@ -214,7 +214,7 @@ It clears `start_delay_hours`.
 **Work on now** clears Paused and Blocked. A later end leaves the item Working.
 
 The List saves a `follower-start` notice with the result and then sends it to the owner.
-A close, a Turn into and the filing of an answer source send it after they release their own locks, also if they fail after the write. A lock of their caller can still be held.
+A close, a Turn into, the filing of an answer source and a read on the page send it after they release their own locks, also if they fail after the write. A lock of their caller can still be held.
 A missing owner prevents the notice. A hold prevents it only if the item stays Queued.
 A Task that starts or becomes Scheduled gets its notice even if it has a mark.
 The message names the items before it and gives the state or start time.

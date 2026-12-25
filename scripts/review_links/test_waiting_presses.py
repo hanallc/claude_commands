@@ -18,15 +18,20 @@ from scripts.review_links.waiting_presses import WaitingPress
 LIST_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
 
 # The page loses each answer while "block" is set. The server refuses it with "refuse".
+# The server has it but cannot save it with "fail". With "wait", the server has it and has no result yet.
 LOSE_ANSWERS = r"""
 const networkFetch=window.fetch;
 window.fetch=(path,options={})=>{
  const mode=localStorage.getItem('test-answers');
  const url=new URL(String(path),location.href).pathname;
  if(mode && options.method==='POST' && ANSWER_PATHS.includes(url)){
+  if(mode==='fail' || mode==='wait') return Promise.resolve(Response.json({hold:new Headers(options.headers).get('X-Undo-Request'),seconds:0},
+   {status:202,headers:{'X-Send-Hold':'held'}}));
   if(mode==='refuse') return Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
   return Promise.reject(new TypeError('The reply was lost.'));
  }
+ if((mode==='fail' || mode==='wait') && url.startsWith('/send-hold/') && options.method!=='POST')
+  return Promise.resolve(Response.json({pending:true,save_failed:mode==='fail'},{status:202,headers:{'X-Send-Hold':'pending'}}));
  return networkFetch(path,options);
 };
 """.replace("ANSWER_PATHS", json.dumps([go_ledger.GO_PATH, go_ledger.GO_NO_PATH, *sorted(LIST_PATHS)]))
@@ -201,8 +206,12 @@ class SavedAnswerTests(ListPageFixture):
  await until(()=>dialog.querySelector('[data-list-linked-overlay] .list-ask[data-saved-answer]'));
  // The copied row has its own line in a cell that the dialog does not show.
  const lines=[...dialog.querySelectorAll('[data-saved-text]')].filter(line=>line.getClientRects().length).map(line=>line.textContent);
- check(JSON.stringify(lines)===JSON.stringify([{json.dumps(self.waiting_text("Approved"))}]),'Show one line: '+lines);
+ check(JSON.stringify(lines)===JSON.stringify(['Your answer is not saved yet. The page tries again.']),'Show one line: '+lines);
 """)
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','wait');dispatchEvent(new Event('online'))")
+            self.studio_wait("[...document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]')]"
+                             + ".filter(line=>line.getClientRects().length).map(line=>line.textContent).join()==="
+                             + json.dumps(self.waiting_text("Approved")))
 
             _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
             self.studio_wait(f"{button}?.getClientRects().length")
@@ -227,6 +236,81 @@ class SavedAnswerTests(ListPageFixture):
                 _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
                 if not list_records.load(MORTY.id, item.id).closed:
                     _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    def test_an_answer_does_not_say_saved_before_the_server_has_it(self) -> None:
+        item, _ = self.ask("Publish the change", list_records.AskKind.GO)
+        button = "document.querySelector('[data-stops-now] .stop-row:not([data-saved-answer]) .stop-controls button')"
+        with self.lost_answers(item) as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.studio_click(button)
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            self.reload_studio()
+            # The page draws the row one time. Its text then follows the server without a reload.
+            for mode, text in (("block", "Your answer is not saved yet. The page tries again."),
+                               ("wait", self.waiting_text("Go")),
+                               ("fail", "Your answer is not saved yet. The server tries again."),
+                               ("wait", self.waiting_text("Go"))):
+                with self.subTest(mode=mode):
+                    _ = self.studio_evaluate(f"localStorage.setItem('test-answers','{mode}');dispatchEvent(new Event('online'))")
+                    self.studio_wait("[...document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]')]"
+                                     + f".map(line=>line.textContent).join()==={json.dumps(text)}")
+            _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
+            self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+            self.assertEqual([ask.is_open for ask in list_records.load(MORTY.id, item.id).asks], [False])
+
+    def test_no_window_keeps_the_failure_text_after_the_save_succeeds(self) -> None:
+        item, _ = self.ask("Publish the change", list_records.AskKind.GO)
+        button = "document.querySelector('[data-stops-now] .stop-row:not([data-saved-answer]) .stop-controls button')"
+        failed = "Your answer is not saved yet. The server tries again."
+
+        def wait_for_text(session: str, text: str) -> None:
+            _ = browser.command("Page.bringToFront", {}, session)
+            with patch.object(browser, "session", session):
+                self.studio_wait("[...document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]')]"
+                                 + f".map(line=>line.textContent).join()==={json.dumps(text)}")
+
+        with self.lost_answers(item) as origin:
+            browser, first = self.chrome(), self.chrome().session
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','wait')")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.studio_click(button)
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            self.reload_studio()
+            wait_for_text(first, self.waiting_text("Go"))
+            # The first window reads its next result only after both windows show the failure.
+            _ = self.studio_evaluate("""(()=>{
+ const read=window.fetch;
+ window.fetch=async(path,options)=>{
+  while(String(path).startsWith('/send-hold/') && localStorage.getItem('test-first-waits')) await new Promise(done=>setTimeout(done,20));
+  return read(path,options);
+ };
+ localStorage.setItem('test-first-waits','1');
+})()""")
+
+            browser.open_fixture_tab()
+            _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": LOSE_ANSWERS}, browser.session)
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            wait_for_text(browser.session, self.waiting_text("Go"))
+            # The second window reads the failure one time. Its next read gets no reply.
+            _ = self.studio_evaluate("""(()=>{
+ const read=window.fetch;
+ let reads=0;
+ window.fetch=(path,options)=>!String(path).startsWith('/send-hold/') ? read(path,options)
+  : reads++ ? new Promise(()=>{})
+  : Promise.resolve(Response.json({pending:true,save_failed:true},{status:202,headers:{'X-Send-Hold':'pending'}}));
+})()""")
+            for text in (failed, self.waiting_text("Go")):
+                for session in (first, browser.session):
+                    wait_for_text(session, text)
+                _ = self.studio_evaluate("localStorage.removeItem('test-first-waits')")
+            # End the press before the cleanup closes the item.
+            _ = browser.command("Page.bringToFront", {}, first)
+            with patch.object(browser, "session", first):
+                _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
+                self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
 
     def check_result(self, kind: list_records.AskKind, place: str, *, refused: bool) -> None:
         item, _ = self.ask("Publish the change", kind)
