@@ -2510,13 +2510,15 @@ No paused record or thaw exists.
 `release_overdue(release, now)` decides whether a known release time has passed.
 Status shows `release overdue since HH:MM <zone>` for that hold.
 The hold status and holder text add `, overdue` after the ETA.
-The enforcer sends one overdue message through `send_holder_message`, which also serves `tell_wait_holder`.
-The message names the purpose, release time, continued hold, and commands to release or set a later ETA.
-An accepted send writes an atomic marker under the enforcer's `overdue-notices/` folder.
-The marker identifies the holder, hold start, and release instant across restarts.
-Failed sends retry after at least 60 seconds and use `hold_sender_timeout_seconds` from `build_targets.conf`.
-When no hold remains, the enforcer removes the marker folder.
-The message never changes a hold file or releases a hold.
+The enforcer ends a hold at its release time (`end_holds_at_end_time`).
+It releases the hold and then sends the holder one message through `send_holder_message`, which also serves `tell_wait_holder`.
+The message names the machine, the purpose and the release time, and says that new work can start.
+If a release fails and the hold remains, the enforcer tries again after 60 seconds.
+If the hold has ended but its release notices have an error, the notices stay pending, and the enforcer sends the holder no message.
+A failed message is printed to stderr and is not sent again.
+At its start, the enforcer removes the `overdue-notices/` folder of the former overdue message.
+On natedev, a pass judges the builds once while the holds do not change.
+An old gate from before a `clear` adds one judgment to each pass until the enforcer stops it or it ends.
 `scan` reads state without changes and prints allowed, kept, or would stop, with the owner, reason, and pass time.
 Status and the hold-start audit print kept runs and `--keep <pid>` for runs that would stop.
 A read-only pass after release on 2026-10-28 took 0.585030 seconds over 1,736 processes.
