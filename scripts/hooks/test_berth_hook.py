@@ -1071,6 +1071,25 @@ class BerthHookTests(unittest.TestCase):
         self.quiet_answer(new)
         self.assert_overlap_notice(f"{new}: held by /tmp/worker")
 
+    def test_a_write_after_the_release_of_a_reported_claim_is_checked(self) -> None:
+        lib = self.repo / "src" / "lib.rs"
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+        line = f"cargo-berth reserved src/lib.rs for this worktree (new reservation {RESERVATION})"
+        for held in ([], ["src/held.rs"]):
+            with self.subTest(held=held):
+                _ = lib.write_text("fn b() {}\n")
+                active = self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")
+                _ = (self.root / "answer.json.board").write_text(json.dumps(active))
+                self.hook_answer(line, stop=False, foreign_held_files=held)
+                self.assert_overlap_notice(line)
+                _ = (self.root / "answer.json.board").write_text(json.dumps(self.released_now()))
+                _ = lib.write_text("fn c() {}\n")
+                self.quiet_answer()
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
+
     def test_a_refusal_keeps_the_overlap_report_of_cargo_berth(self) -> None:
         # List 6006: the command also changed a file that no files list has.
         self.open_second_phase()
