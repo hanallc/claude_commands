@@ -29,6 +29,7 @@ from typing import ClassVar, cast, override
 from unittest import mock
 from uuid import uuid4
 
+from scripts.agents import staff_folders
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.buildlog import filesystem
@@ -716,25 +717,123 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(list(plan.rows), judged[:1])
         self.assertIn("the sweep stopped, 4 of 5 not assessed", printed.getvalue())
 
-    def test_the_random_order_sets_the_order_of_the_unused_outputs(self) -> None:
-        paths = tuple(self.build / "proof/unit" / name for name in ("first", "second", "third"))
-        order = [paths[1], paths[2], paths[0]]
+    def judged_in_turn(self, paths: Sequence[Path], stop_at: int = 0) -> list[Path]:
+        """Run the unused outputs of a full sweep, with a stop in the walk of one output. Give the outputs that it started."""
+        stop = sweep.SweepStop()
         judged: list[Path] = []
 
         def assess(path: Path, _rows: removal_guard.RemovalList, _on_failure: object) -> None:
             judged.append(path)
+            stop.requested = len(judged) == stop_at
 
-        with (mock.patch.object(removal_guard, "read"),
-              mock.patch.object(finished_output.UnusedOutputAssessment, "read",
-                                return_value=mock.Mock(assess=assess)),
-              mock.patch("random.sample", return_value=list(order)) as sample):
-            status = sweep.sweep_idle_outputs(
-                finished_output.FinishedBuildFolders(idle_worktree_outputs=paths),
-                removal_guard.RemovalList(removal_guard.Tool.BUILD), 0, sweep.SweepNotices(), removing=False)
-        self.assertEqual(status, 0)
-        sample.assert_called_once_with(paths, len(paths))
-        # The sweep takes the outputs from the end of the list.
-        self.assertEqual(judged, order[::-1])
+        token = sweep.SWEEP_STOP.set(stop)
+        try:
+            with (mock.patch.object(removal_guard, "read"),
+                  mock.patch.object(finished_output.UnusedOutputAssessment, "read",
+                                    return_value=mock.Mock(assess=assess)),
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(sweep.sweep_idle_outputs(
+                    finished_output.FinishedBuildFolders(idle_worktree_outputs=tuple(paths)),
+                    removal_guard.RemovalList(removal_guard.Tool.BUILD), 0, sweep.SweepNotices(),
+                    removing=False, keep_turn=True), 0)
+        finally:
+            sweep.SWEEP_STOP.reset(token)
+        return judged
+
+    def test_a_sweep_continues_with_the_unused_outputs_that_a_stopped_sweep_did_not_assess(self) -> None:
+        """List 6305: a slow output cannot keep the outputs after it from their turn."""
+        a, b, c, d = (self.build / "proof/unit" / name for name in "abcd")
+        paths = (c, a, d, b)
+        # A stop in the walk of a later output gives that output the next turn.
+        self.assertEqual(self.judged_in_turn(paths, stop_at=3), [a, b, c])
+        # A stop in the walk of the first output still gives the turn to the output after it.
+        self.assertEqual(self.judged_in_turn(paths, stop_at=1), [c])
+        self.assertEqual(self.judged_in_turn(paths), [d, a, b, c])
+
+    def test_a_missing_or_bad_turn_record_starts_at_the_first_unused_output(self) -> None:
+        paths = tuple(self.build / "proof/unit" / name for name in "abc")
+        record = judged_outputs.turn_path()
+        self.assertTrue(record.is_relative_to(self.base))
+        self.assertFalse(record.exists())
+        self.assertEqual(self.judged_in_turn(paths), list(paths))
+        for text in (b"", b"\xff\0", b"{}"):
+            with self.subTest(text):
+                _ = record.write_bytes(text)
+                self.assertEqual(self.judged_in_turn(paths), list(paths))
+        with (mock.patch.object(judged_outputs, "write_bytes_atomic", side_effect=OSError("disk full")),
+              redirect_stdout(io.StringIO()) as printed):
+            sweep.save_last_unused_output(paths[0])
+        self.assertEqual(printed.getvalue(), "unused outputs: cannot save the last assessed output: disk full\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "the Mac lists no unused output here")
+    def test_only_a_full_sweep_that_is_no_dry_run_saves_the_turn(self) -> None:
+        source, path = self.old_output()
+        self.git_worktree(source, ahead=False)
+        for dry_run, saved in ((True, None), (False, os.fsencode(path))):
+            with (self.subTest(dry_run=dry_run), mock.patch.object(removal_guard, "read"),
+                  mock.patch.object(finished_output, "assess_whole_folder", self.assess),
+                  redirect_stdout(io.StringIO()) as printed):
+                self.assertEqual(sweep.sweep_unused_folders(dry_run, now=time.time(), lint_settings=conf.read("lint")), 0)
+                record = judged_outputs.turn_path()
+                self.assertEqual(record.read_bytes() if record.exists() else None, saved, printed.getvalue())
+
+    def retired_listing(self) -> tuple[sweep.RetiredBuildSweep, tuple[Path, ...]]:
+        """Give a sweep of the retired unit, and its output in each of three repositories."""
+        repositories = ("other", "proof", "third")
+        for repository in repositories:
+            (self.worktrees / repository / "unit").mkdir(parents=True)
+        folders = tuple(output(self.build, "gone", repo=repository) for repository in repositories)
+        host = conf.local_host_key_name()
+        templates = f"{self.build}/<repo>/<unit>/<short> {self.build}/<repo>/<unit>"
+        _ = write_config_fixture(conf.path("build_folders"), f"removal.path_templates.{host}={templates}\n")
+        guard = removal_guard.read(build_top=self.build, mount_reader=lambda: (Path("/"), self.build),
+                                   names=removal_guard.KnownNames(frozenset(repositories), frozenset({"unit"})))
+        self.publish_empty_queue()
+        _ = self.enterContext(mock.patch.object(sweep.RetiredBuildSweep, "guard", return_value=guard))
+        return sweep.RetiredBuildSweep(self.build, frozenset({"unit"}), sweep.SweepNotices()), folders
+
+    @unittest.skipUnless(sys.platform == "linux", "the Mac skips the retired unit rule")
+    def test_the_listing_of_retired_outputs_reads_the_common_facts_one_time(self) -> None:
+        """List 6305: each folder read the staff homes with 126 Git processes, and it scanned all processes."""
+        retired, folders = self.retired_listing()
+        runners = partial(finished_output.process_uses, proc=str(self.proc))
+        with (mock.patch.object(staff_folders, "authority_published_folders",
+                                wraps=staff_folders.authority_published_folders) as homes,
+              mock.patch.object(tmp_sweep, "removal_process_paths", wraps=tmp_sweep.removal_process_paths) as processes,
+              mock.patch.object(sweep, "process_uses", wraps=runners) as uses,
+              redirect_stdout(io.StringIO()) as printed):
+            retired.assess(finished_output.ALL_SWEEP_FOLDERS, removal_guard.ListMode.PRINT_ONLY, removing=False)
+            self.assertEqual([path for path, step in retired.rows.items() if step is sweep.RetiredBuildStep.OUTPUT],
+                             list(folders), printed.getvalue())
+            self.assertEqual((homes.call_count, processes.call_count, uses.call_count), (1, 1, 1))
+            for reader in (homes, processes, uses):
+                retired.rows.clear()
+                reader.side_effect = OSError("fixture fault")
+                retired.assess(finished_output.ALL_SWEEP_FOLDERS, removal_guard.ListMode.PRINT_ONLY, removing=False)
+                reader.side_effect = None
+                self.assertEqual(retired.rows, {})
+        for folder in folders:
+            self.assertEqual(printed.getvalue().count(f"kept {str(folder)!r}: fixture fault\n"), 3, printed.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "the Mac skips the retired unit rule")
+    def test_a_use_that_starts_after_the_listing_keeps_a_retired_output(self) -> None:
+        retired, folders = self.retired_listing()
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        folder = folders[0]
+        with (mock.patch.object(sweep, "process_uses", partial(finished_output.process_uses, proc=str(self.proc))),
+              redirect_stdout(io.StringIO()) as printed):
+            retired.assess(finished_output.ALL_SWEEP_FOLDERS, plan, removing=False)
+            self.assertIs(retired.rows[folder], sweep.RetiredBuildStep.OUTPUT, printed.getvalue())
+            process = self.process(42, uid=os.geteuid(), cwd=folder)
+            _ = retired.remove_one(folder, sweep.RetiredBuildStep.OUTPUT, retired.guard())
+            shutil.rmtree(process)
+            home = self.worktrees / folder.relative_to(self.build)
+            with mock.patch.object(staff_folders, "authority_published_folders",
+                                   side_effect=lambda: staff_folders.PublishedFolders(iter((home,)), iter(()))):
+                _ = retired.remove_one(folder, sweep.RetiredBuildStep.OUTPUT, retired.guard())
+        self.assertIn(f"kept {str(folder)!r}: pid 42 works in it {folder}\n", printed.getvalue())
+        self.assertIn(f"kept {str(folder)!r}: {finished_output.STAFF_HOME_OUTPUT}\n", printed.getvalue())
+        self.assertEqual((folder / "debug/output").read_text(), CANARY)
 
     def head_commit(self, source: Path) -> str:
         return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True,
@@ -1454,6 +1553,39 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.git(landed, "push", "-q", "origin", "landed")
         self.assertEqual(self.parts(), (True, built, True, True))
         return landed
+
+    def test_each_worktree_that_gets_no_check_has_a_line(self) -> None:
+        """List 6305: the sweep kept these worktrees and printed nothing."""
+        units = self.workspace / "proof/unit"
+        records = self.base / ".local/state/worktrees"
+        output_folder = build_folders.build_root() / "proof/unit"
+        for folder in ("other/unit/work", "proof/departed/work", ".hidden/unit"):
+            (self.workspace / folder).mkdir(parents=True)
+        _ = (units / "fresh/.git").write_text("damaged")
+        (units / "ahead/.git").unlink()
+        self.git(units / "ahead", "init", "-q")
+        for name, change in (("synced", '"unit": "departed"'), ("changed", "{")):
+            record = write_worktree_record(records, units / name, self.source, output_folder / name)
+            _ = record.write_text(record.read_text().replace('"unit": "unit"', change) if name == "synced" else change)
+        landed = write_worktree_record(records, units / "landed", self.source, output_folder / "landed")
+        landed.unlink()
+        landed.symlink_to("missing")
+        printed = self.sweep("report")
+        for path, reason in (
+                (self.workspace / "other", f"{self.base / 'rust/other'}: no main checkout for 'other'"),
+                (self.workspace / "proof/departed", "the staff record has no unit with this name"),
+                (units / "fresh", "cannot read the Git data of the worktree: "),
+                (units / "ahead", f"the folder belongs to a different repository: {units / 'ahead/.git'}"),
+                (units / "synced", f"the worktree record names 'departed', and no unit with this name has a folder in {units.parent}"),
+                (units / "changed", "cannot read the worktree record: "),
+                (units / "landed", "the worktree record is a link that names no file\n")):
+            with self.subTest(path=path):
+                self.assertEqual(printed.count(f"kept {str(path)!r}: {reason}"), 1, printed)
+        self.assertNotIn(".hidden", printed)
+        self.assertNotIn(str(self.workspace / "other/unit"), printed)
+        self.assertNotIn("kept for a manual removal list", printed)
+        Path(os.environ["STAFF_FILE"]).unlink()
+        self.assertIn("kept every finished worktree: cannot read staff record", self.sweep("report"))
 
     def test_a_refused_deletion_on_origin_gives_a_notice_and_the_next_sweep_ends_the_branches(self) -> None:
         landed = self.push_landed()
@@ -3978,6 +4110,19 @@ class JudgedOutputTests(unittest.TestCase):
         self.assertEqual([self.judgments() for _ in range(3)], [1, 0, 0])
         judged_outputs.record_path().unlink()
         self.assertEqual(self.judgments(), 1)
+
+    def test_an_output_with_no_cargo_folder_has_its_own_count(self) -> None:
+        plain = self.output.with_name("plain")
+        (plain / "notes").mkdir(parents=True)
+        records = judged_outputs.JudgedOutputs()
+        for skipped in (0, 1):
+            records.no_cargo = 0
+            with (mock.patch.object(removal_guard, "read"), redirect_stdout(io.StringIO()) as printed):
+                _ = sweep.sweep_leftover_parts((self.output, plain), removal_guard.ListMode.PRINT_ONLY, self.CUTOFF,
+                                               removing=False, judged=records)
+            self.assertEqual((records.skipped, records.no_cargo), (skipped, 1))
+        self.assertEqual(printed.getvalue(), "sweep parts: 1 of 1 outputs have no change since their last judgment; "
+                                             + "1 outputs have no Cargo folder\n")
 
     def test_a_damaged_record_means_a_full_judgment(self) -> None:
         self.assertEqual(self.judgments(), 1)

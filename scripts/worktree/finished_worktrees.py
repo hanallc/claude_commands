@@ -42,11 +42,29 @@ def belongs_to_unit(path: Path, unit_folder: Path, unit: str, snapshot: staff.St
     return path.parent == unit_folder
 
 
-def matches_repository(path: Path, common_dir: Path) -> bool:
+def repository_fault(path: Path, common_dir: Path) -> str:
+    """Give the reason that the path is not a readable worktree of the repository, or an empty text."""
     try:
-        return git_files.at(path).common_dir == common_dir
-    except (OSError, ValueError, RuntimeError):
-        return False
+        found = git_files.at(path).common_dir
+    except (OSError, ValueError, RuntimeError) as error:
+        return f"cannot read the Git data of the worktree: {removal_guard.single_line(error)}"
+    return "" if found == common_dir else f"the folder belongs to a different repository: {found}"
+
+
+def unclaimed_reason(path: Path, unit_folder: Path, snapshot: staff.StaffSnapshot) -> str:
+    """Give the reason that no unit gets a worktree in this unit folder, or an empty text if another unit gets it."""
+    try:
+        record = worktree_records.checkout_record(path)
+    except (OSError, ValueError) as error:
+        return f"cannot read the worktree record: {removal_guard.single_line(error)}"
+    if record is None:
+        return "the worktree record is a link that names no file"
+    for row in snapshot.rows:
+        folder = unit_folder.parent / row.name
+        if row.kind == "unit" and removal_guard.is_real_directory(folder) and belongs_to_unit(path, folder, row.name, snapshot):
+            return ""
+    owner = record.layout.unit if isinstance(record.layout, worktree_records.RecordedWorktreeOutput) else record.owner
+    return f"the worktree record names {owner!r}, and no unit with this name has a folder in {unit_folder.parent}"
 
 
 # HEAD reflog actions that make a commit in the worktree.
@@ -73,7 +91,7 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
     if not paths:
         return ()
     common_dir = git_files.at(source).common_dir
-    if destination in paths and matches_repository(destination, common_dir):
+    if destination in paths and not repository_fault(destination, common_dir):
         # A retry for a registered checkout creates no new worktree.
         return ()
     return finished_unit_worktrees(source, destination.parent, unit, snapshot, read_directories=read_directories,
@@ -269,6 +287,14 @@ class KeptWorktree:
 
 
 @dataclass(frozen=True)
+class SkippedWorktree:
+    """A worktree that gets no check, because the sweep cannot read it or no unit gets it."""
+
+    path: Path
+    reason: str
+
+
+@dataclass(frozen=True)
 class FinishedWorktree:
     path: Path
 
@@ -277,7 +303,7 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
                           read_directories: checkout_safety.ProcessDirectoryScan
                           = checkout_safety.process_directories, paths: tuple[Path, ...] | None = None,
                           keep_unfinished_work: UnfinishedWorkCheck = SKIP_OPEN_WORK,
-                          ) -> tuple[FinishedWorktree | KeptWorktree, ...]:
+                          ) -> tuple[FinishedWorktree | KeptWorktree | SkippedWorktree, ...]:
     """Run the finished-worktree checks and retain each reason a worktree stays."""
     unit_folder = unit_folder.resolve()
     if paths is None:
@@ -286,13 +312,18 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         return ()
     common_dir = git_files.at(source).common_dir
     homes = {path.resolve() for path in snapshot.published_folders(local_machine())}
-    rows: list[FinishedWorktree | KeptWorktree] = []
+    rows: list[FinishedWorktree | KeptWorktree | SkippedWorktree] = []
     read_once = cache(read_directories)
     for path in paths:
         path = path.resolve()
-        if not matches_repository(path, common_dir):
-            continue
-        if not belongs_to_unit(path, unit_folder, unit, snapshot):
+        if claimed := belongs_to_unit(path, unit_folder, unit, snapshot):
+            skipped = repository_fault(path, common_dir)
+        else:
+            skipped = unclaimed_reason(path, unit_folder, snapshot) if path.parent == unit_folder else ""
+        # Git also lists a worktree whose folder is gone.
+        if skipped and os.path.lexists(path):
+            rows.append(SkippedWorktree(path, skipped))
+        if skipped or not claimed:
             continue
         if any(home.is_relative_to(path) for home in homes):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
