@@ -3163,6 +3163,12 @@ def held_list_items() -> Generator[None]:
 
 _kept_items: dict[str, _HeldItem] = {}
 _kept_items_lock = threading.Lock()
+_kept_items_complete = False
+
+
+def full_list_kept() -> bool:
+    """Say if this process keeps the items of a complete read. The first read fills the items one by one."""
+    return _kept_items_complete and bool(_kept_items)
 
 
 def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
@@ -3172,6 +3178,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
     read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
     item uses the kept item too.
     """
+    global _kept_items_complete
     if _held_items.get() is not None:
         return read()
     with _kept_items_lock:
@@ -3184,6 +3191,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
             present = {id(row.item) for row in rows.values()}
             for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
                 del _kept_items[path]
+        _kept_items_complete = True
         return rows
 
 

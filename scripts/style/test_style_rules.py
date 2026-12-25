@@ -9,11 +9,6 @@ from typing import final
 from unittest import mock
 
 from scripts.style import style_rules
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 @final

@@ -368,7 +368,7 @@ progress_history.py aggregate [--percent <N>]
 ```
 
 `review-trial` reports code and UX counts and review times for one phase instance.
-The counts include subagent reviews and UX reviews that are not in the findings ledger. A count is `unknown` when such a review has no readable count. The UX count is also `unknown` when two or more UX reviews name findings.
+The counts include subagent reviews and UX reviews that are not in the findings ledger. A count is `unknown` when such a review has no readable count. The code count is also `unknown` when a subagent review is not closed, was interrupted, or ended with an error. The UX count is also `unknown` when two or more UX reviews name findings.
 [Review regime records](review-regime-trial.md) define its sources, output, and checkpoint parser.
 
 `finish-phase --status stopped`, `finish-run --status stopped`, and `drop-phase` release stopped phase claims with `--keep-work`.

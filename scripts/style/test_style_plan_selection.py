@@ -12,10 +12,11 @@ import io
 import re
 import subprocess
 import unittest
+from collections.abc import Callable, Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from typing import final
+from typing import cast, final
 from unittest import mock
 
 
@@ -25,8 +26,7 @@ from scripts.style import style_proposals
 from scripts.lib import berth_board
 from scripts.style import rules
 from scripts.style import style_ledger
-from scripts.style import unit_files, unit_plans
-from scripts.style.unit_plans import AllCrates
+from scripts.style import unit_files
 from scripts.agents import remote
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_unit_location, recorded_showrunner
@@ -73,11 +73,10 @@ class StylePlanTests(StylePlanFixture):
         _ = self.git("rm", deleted)
         tip = self.commit()
         ledger.set_tip(tip, "style/main")
-        # The old snapshot still names the deleted file; eligibility and size use the current tip.
-        definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-        tickets = style_plan.ranked_candidates(
-            self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), ("modules",),
-            AllCrates(), {"modules": AllCrates()}, style_plan.NoUnitBranch(), frozenset(), definitions, cells)
+        self.assertIn(deleted, {cell.path for cell in cells})
+        self.tip = tip
+        self.unit_takes_tip()
+        tickets = self.queue_tickets(("modules",))
         self.assertEqual({path for ticket in tickets for path in ticket.files}, set(self.sources[1:]))
 
     def test_refill_uses_its_production_when_another_unit_has_the_same_name(self) -> None:
@@ -689,12 +688,7 @@ class StylePlanTests(StylePlanFixture):
         selections: list[set[tuple[str, str]]] = []
         for assignments in partitions:
             self.style_units(assignments)
-            ledger = self.ledger()
-            scopes = unit_plans.family_pilot_scopes(self.doc, self.repo)
-            definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-            tickets = tuple(ticket for assignment in assignments for ticket in style_plan.ranked_candidates(
-                self.repo, ledger, style_plan.BusyFiles(self.board(), frozenset()), assignment.families,
-                unit_plans.AllCrates(), scopes, self.base(), frozenset(), definitions, tuple(ledger.cells())))
+            tickets = tuple(ticket for assignment in assignments for ticket in self.queue_tickets(assignment.families))
             selections.append({(rule, ticket.family) for ticket in tickets for rule in ticket.rules})
         self.assertEqual(selections[0], selections[1])
         self.assertEqual(selections[0], {(rule, family) for family, rule in owned.items()})
@@ -704,27 +698,27 @@ class StylePlanTests(StylePlanFixture):
         self.sync()
         _ = self.held_proposal(read, self.sources[0])
         with self.ledger() as ledger:
-            cell = style_ledger.Cell(read, self.sources[0], "crates/alpha", "C", "names", "stale")
-            definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
-            # Exercise the fallback before any later ticket-selection Git reads can fail.
+            before = ledger.ticket_open(ticket_owner_id("names"))
+            real = cast(Callable[..., object], subprocess.run)
             for code in (errno.EMFILE, errno.ENOENT):
-                with self.subTest(errno=code):
-                    failure = OSError(code, "PRIVATE launch failure")
-                    with (mock.patch.object(style_plan, "_refill_cells", wraps=style_plan._refill_cells) as refill,  # pyright: ignore[reportPrivateUsage]
-                          mock.patch.object(subprocess, "run", side_effect=failure)):
-                        with self.assertRaises(style_ledger.GitReadFailed) as refused:
-                            _ = style_plan._refill_cells(ledger, (cell,), style_plan.NoUnitBranch(),  # pyright: ignore[reportPrivateUsage]
-                                                         "names", AllCrates(), {}, definitions)
-                    refill.assert_called_once()
-                    self.assertIs(refused.exception.__cause__, failure)
-            # An actually removed file cannot prove that this held cell is unchanged.
+                failure = OSError(code, "PRIVATE launch failure")
+
+                def run(command: Sequence[str], *, failed: OSError = failure, **options: object) -> object:
+                    # Only the selection fails. Git still opens the ledger.
+                    if "queue" in command:
+                        raise failed
+                    return real(command, **options)
+
+                with self.subTest(errno=code), mock.patch.object(subprocess, "run", side_effect=run):
+                    with self.assertRaises(OSError) as refused:
+                        _ = self.queue_tickets()
+                    self.assertIs(refused.exception, failure)
+                self.assertEqual(ledger.ticket_open(ticket_owner_id("names")), before)
             _ = self.git("rm", self.sources[0])
-            removed_tip = self.commit()
-            ledger.set_tip(removed_tip, "style/main")
-            result = style_plan._refill_cells(ledger, (cell,), style_plan.NoUnitBranch(),  # pyright: ignore[reportPrivateUsage]
-                                              "names", AllCrates(), {}, definitions)
-            self.assertEqual(result.cells, (cell,))
-            self.assertEqual(result.judged_at_base, frozenset())
+            self.tip = self.commit()
+            ledger.set_tip(self.tip, "style/main")
+            self.unit_takes_tip()
+            self.assertNotIn(self.sources[0], [path for ticket in self.queue_tickets() for path in ticket.files])
 
     def test_slices_preserve_directories_and_split_oversized_directories_with_bounds(self) -> None:
         files: list[str] = []
@@ -733,9 +727,8 @@ class StylePlanTests(StylePlanFixture):
                 path = f"crates/alpha/src/{directory}/file{index:02}.rs"
                 self.write(path, "// source\n" * 200)
                 files.append(path)
-        tip = self.commit()
-        slices = style_plan.read_slices(self.repo, tip, tuple(reversed(files)))
-        self.assertEqual(slices, style_plan.read_slices(self.repo, tip, tuple(files)))
+        slices = self.read_slices(list(reversed(files)))
+        self.assertEqual(slices, tuple(ticket.files for ticket in self.queue_tickets()))
         self.assertEqual({path for group in slices for path in group}, set(files))
         for group in slices:
             self.assertGreaterEqual(len(group), 10)

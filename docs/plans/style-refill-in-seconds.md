@@ -1,8 +1,8 @@
 # Refill in seconds
 
-Status: accepted design (style-unit, 2026-11-12). Phase 1 is next.
+Status: design record (style-unit, 2026-11-12). Rust selects the work. See `docs/plans/cargo-style.md`.
 
-The source review uses checkout `5eb40d6403040cc9ffe9b8eaa849c4758756fbfc`.
+The source review uses checkout `5eb40d6403040cc9ffe9b8eaa849c4758756fbfc`. The Python names in this document are the names at that checkout.
 The measurements come from the design brief dated 2026-11-12.
 This design used no live ledger, refill run, or memory probe on natedev.
 
@@ -44,8 +44,8 @@ It does not belong in every refill.
 
 ## What the source shows
 
-The current entry is `next_phase`, not `_next_phase`.
-The current coverage helpers are `_refill_cells` and `_tickets_from`, not `ranked_candidates`.
+At that checkout, the entry is `next_phase`, not `_next_phase`.
+The coverage helpers are `_refill_cells` and `_tickets_from`, not `ranked_candidates`.
 The brief describes the same repeated work under earlier names.
 
 | Current work | Cause of repeated cost | Replacement |
@@ -299,7 +299,7 @@ Do not replace its logic with a more precise Rust interpretation.
 | `single_impl_traits` | Per-file masked facts and repository-wide contributions for each trait name |
 | `pre_filter` | File blob, pattern, and membership in the shared listed-file universe |
 
-`single_impl_traits` currently uses a regular expression for each declared trait name.
+At that checkout, `single_impl_traits` uses a regular expression for each declared trait name.
 Retain that exact matcher over stored masked-file facts.
 A changed file updates contributions for names that can match its old or new content.
 A new trait name requires contributions from every candidate file in its search set.
@@ -644,7 +644,7 @@ The phase adds finding moves, approval changes, and footprint cases to the compa
 Phase 5 removes the repeated work that the warm profile showed in the selector.
 Each footprint reader has a `FootprintRole`, so readers at different commits keep separate stored footprints.
 The coverage read finds its git objects from its own cells (`SYNCED_CELL_OBJECTS`).
-`judged_at_base` reads its stored comparison, ancestry and code facts.
+In this phase, `judged_at_base` read its stored comparison, ancestry and code facts.
 A stored declaration reading decodes each file's item metadata once.
 `load_rules` reads the repository's manifests once.
 Measured on natedev, paired with the phase base 9e0786fa7 under the same load and MemoryMax=2G:
