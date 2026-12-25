@@ -1569,7 +1569,7 @@ The worker checks a changed path on its next pass.
 If a shared read fails, the worker keeps the current snapshot.
 The worker logs the failure once until a build succeeds.
 After a quiet period, each news request waits up to 10 seconds for the same Review check.
-Before the first snapshot, only one news request at a time waits. The other requests get `not_read` for Review at once.
+Before the first snapshot, only one news request at a time waits. The other requests continue at once.
 The wait ends when the check succeeds or fails.
 The server waits before it takes the List, staff or news locks.
 After that check, news requests use the kept snapshot immediately, even after a save.
@@ -5939,7 +5939,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The producer receives the picture number, file name and path or the reason for a failure.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
-- The × button removes the picture. Undo or a refusal restores the submitted pictures.
+- The × button removes the picture. Undo or a refusal restores the submitted pictures in the open page.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
 - The browser does not upload a picture that nate removes before Send.
 
@@ -5957,7 +5957,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
    On `stale_token`, `save_outbox.py` renews the token for the same draft and recipient.
    If the recipient left, the dialog handles the selection.
 6. **Keep the browser copy.** Store the request before the first POST. Resume the POST, result read or confirmation after a reload.
-   Keep pending pictures until their own replies arrive.
+   Keep each pending picture until its own reply arrives. The time limit stops only the tries.
 7. **Send pictures separately.** File the words first. Use the original hold and picture number for each upload and retry.
    `picture_saves.py` reports an unreadable file by name.
 8. **Keep long text.** Disable the button for a blank required field. New item shortens the title and keeps the full words.
@@ -6219,6 +6219,7 @@ The outer console resumes the entries when a frame closes or the console reloads
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
+An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
 The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
 Cancel, Escape and "Close without saving" do nothing during the wait.
@@ -6265,7 +6266,7 @@ A repeat with the same body uses the same ID.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
 3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
-4. In `confirmed`, the file keeps the request digest, confirmation time and any picture receipts. A repeat starts no new action.
+4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
 List requests and other requests have separate groups. A List stop delays only List actions.
@@ -6285,7 +6286,8 @@ A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/c
 Confirmation removes an applied result from disk or memory and cancels any retry of the result write.
 Confirmation keeps a refusal. Another tab then reads the same refusal and returns the words to the editor.
 The server writes the browser delay once before it records confirmation.
-A repeated confirmation returns 200. A final read has `X-Send-Hold-Outcome: result`.
+A repeated confirmation returns 200. Each successful confirmation gives the time limit for the picture tries in `keep_seconds`.
+A final read has `X-Send-Hold-Outcome: result`.
 After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
 Another tab uses the stored reply or reports success without details. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
@@ -6296,9 +6298,12 @@ The sweep keeps each file that the server cannot read.
 
 The browser sends the picture count in `X-Save-Pictures` with the words.
 A picture that the server refuses stays in the browser. The outbox sends it again. A later save does not wait for it.
-These tries use the same waits as the words and have no limit. The page shows no notice, and the server sends no alert.
+These tries use the same waits as the words. They stop `save.result_keep_days` (30 days) after the press, and the picture stays in the browser.
+A page that loads after that time starts no try. The page shows no notice.
+If a picture is still missing after `save.receipt_alert_minutes` (60 minutes), the server sends one alert. The time starts when the server applies the save.
+After a refusal, the open page takes its pictures back. If that page is closed, the browser keeps them and does not send them.
 The server files the words and starts delivery before any picture arrives.
-The hold keeps the count, destination and results by picture number after the browser confirms the words.
+The hold keeps the count, destination, results by picture number and alert state after the browser confirms the words.
 The same sweep removes missing picture entries and completed receipts with the hold.
 
 The browser can send each file to `POST /console/save-picture` with the query fields `hold`, `number` and `name`. Picture numbers start at 1.
@@ -6754,6 +6759,10 @@ Each save gives one alert, so the later limit gives no second alert.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Kill and settings are such saves.
+An applied save with a missing picture also uses `save.receipt_alert_minutes`. The limit starts when the server applies the save.
+That alert names the item and gives the count of the pictures that arrived.
+It goes to the producer of the item, the recorded recipient of a Kill or the owner of a Mockups image.
+With no known owner, it goes to the holder of `unrouted_alert_recipient`.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.
