@@ -764,14 +764,14 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
             return FinishExit.KEPT.value
 
 
-def checked_paths(repo: str, unit: str, short_name: str, approval: finished_output.UnitNameApproval,
-                  ) -> worktrees.CheckedWorktreePaths:
+def checked_paths(repo: str, unit: str, short_name: str, approval: finished_output.UnitNameApproval, *,
+                  names: removal_guard.KnownNames | None = None) -> worktrees.CheckedWorktreePaths:
     """Ask the removal guard about the output of a new worktree, so that make accepts only what finish can end."""
     checkout = build_folders.worktree_path(repo, unit, short_name)
     root = build_folders.build_root()
     with build_folders.use_build_root(root):
         layout = worktrees.output_record(repo, unit, short_name)
-    guard = removal_guard.read(build_top=root, allow_missing_root=True)
+    guard = removal_guard.read(build_top=root, names=names, allow_missing_root=True)
     if approval is finished_output.UnitNameApproval.WORKTREE_RECORD:
         guard = replace(guard, recorded_output=layout.output)
     if guard.match_planned_path(layout.output) is not removal_guard.Form.SHORT:
@@ -824,7 +824,9 @@ def make_refusal(repo: str, unit: str, short_name: str, snapshot: staff.StaffSna
     if finished:
         return idle_refusal(unit, finished)
     try:
-        _ = checked_paths(repo, unit, short_name, finished_output.UnitNameApproval.WORKTREE_RECORD)
+        # A new read of the staff record can need the network.
+        _ = checked_paths(repo, unit, short_name, finished_output.UnitNameApproval.WORKTREE_RECORD,
+                          names=removal_guard.known_names(snapshot))
     except removal_guard.Refused as error:
         return str(error)
     return ""
