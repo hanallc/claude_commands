@@ -79,6 +79,7 @@ from scripts.list_stop import admission
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
+from scripts.lib.socket_test_support import checkout_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import rebuild_row, counts_row
 from scripts.whoami import github_unlock, run_out, usage_store
@@ -2854,7 +2855,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
         _ = (config / "set_model.conf").write_text(
             "default_effort=high\n# range: 0..\nscreen_wait_seconds=0.01\n"
             + "# range: 0.01..\npane_timeout_seconds=1\n", encoding="utf-8")
-        system = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="account-", dir="/tmp")))
+        system = Path(self.enterContext(checkout_socket_directory()))
         with (config / "build_folders.conf").open("a", encoding="utf-8") as settings:
             _ = settings.write(
                 f"\nroots.system={system}\n"
