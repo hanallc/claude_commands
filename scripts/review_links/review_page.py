@@ -46,6 +46,7 @@ from scripts.review_links import answer_sources, efficiency_reviews, image_store
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.start_order import StartJob
+from scripts.review_links.start_steps import StartSteps, end_build_step, review_build_steps
 from scripts.review_links.studio_cache import PageReaders, SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
@@ -1290,10 +1291,11 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
     if isinstance(item.source, review_items.ChangeSource) and item.source.handed_at is not None:
         requested = item.source.handed_at.astimezone(zone)
         entry['handoff'] = (requested.isoformat(), requested.strftime('%b %d %H:%M %Z'))
-    if (item.state == ReviewState.WAITING and item.waiting_why and (
+    # The row has no space for a picture. The opened card shows it.
+    if (item.state == ReviewState.WAITING and (waiting_why := pasted_image.without_images(item.waiting_why)) and (
             isinstance(item.source, review_items.ChangeSource)
             or isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission))):
-        entry['waitingWhy'] = item.waiting_why
+        entry['waitingWhy'] = waiting_why
     validate_text(entry['title'])
     for value in entry.values():
         if isinstance(value, str):
@@ -1405,15 +1407,21 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
                             efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]) -> SnapshotReviewRecords:
     """Use the prepared Questions for Review cards and List detail."""
     documents = review_items.local_review_documents(members)
+    end_build_step("documents")
     active = review_items.selected_states('active')
     changes = review_items.change_items(root, members, zone=zone, states=active, sources=sources)
+    end_build_step("changes")
     list_publication = ListReviewPublicationInputs.read()
+    end_build_step("List publication")
     reports = review_items.investigation_items(members, zone=zone, sources=sources,
                                                history=list_publication.investigation_history)
+    end_build_step("investigations")
     proposals = review_items.proposal_items(members, documents, zone=zone, states=active, sources=sources,
                                             include_registered=True)
+    end_build_step("proposals")
     efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources,
                                                  prepared_ledgers=efficiency_ledgers)
+    end_build_step("efficiencies")
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
     cards = review_items.ordered([item for item in items if item.state in active or review_items.question_moved(item)], sources, zone)
     for item in reports:
@@ -1426,6 +1434,7 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     cards = [item for item in cards if item.state is not ReviewState.DONE or item.key not in open_keys]
     numbered = review_items.ordered([item for item in items if numbered_review(item)],
                                     sources, zone)
+    end_build_step("order")
     return SnapshotReviewRecords(cards, tuple(numbered), list_publication)
 
 
@@ -1703,10 +1712,12 @@ def prepare_review_questions(root: Path, *,
             path = Path(label)
             if path.parent == folder and path.suffix == ".json" and (path, "") not in sources.notices:
                 sources.loaded(path)
+    end_build_step("actions")
     documents = review_items.local_review_documents(actions.members)
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)
                  else review_items.question_items(actions.members, documents, zone=zone, sources=sources))
+    end_build_step("questions")
     change_folder = change_review.lists_directory()
     ranges = change_review.prepare_reviewed_ranges(
         source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
@@ -1725,6 +1736,7 @@ def prepare_review_questions(root: Path, *,
             if isinstance(error, FileNotFoundError) and stamp != record_store.MISSING_STAMP:
                 raise record_store.ReviewSourceRevisionChanged(str(path)) from error
             indexes[path] = review_items.PreparedEfficiencyLedger(stamp, error)
+    end_build_step("ranges and ledgers")
     return PreparedReviewQuestions(questions, sources, zone, actions, ranges,
                                    tuple((path, owner) for path, owner in ledgers if path in indexes),
                                    indexes, started, read_at)
@@ -1776,6 +1788,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history, item_changes.shown_changes())
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
+    end_build_step("handoffs")
     for item in items:
         path = review_items.source_path(item)
         with guard_source(path, sources, entry=item.id, stage="snapshot"):
@@ -1797,6 +1810,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
             if listed_in_review(item):
                 entries.append(summary)
             records[item.key] = item
+    end_build_step("cards")
     browser = change_page.ReviewBrowser(token, initial)
     settings = conf.read('review_links')
     words_rows = settings.whole('review_words_rows')
@@ -1812,6 +1826,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
           review_items.supplied_efficiency_ledgers(prepared.efficiency_indexes)):
         list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews,
                                             list_publication, handoff_index)
+    end_build_step("List records")
     notices = tuple(sources.notices.values())
     snapshot = ReviewSnapshot('',records,entries,members,
         browser,words_rows,refresh_seconds,request_timeout,card_motion,assets,zone,sources.before_read,later,names,log_max_height,read_at=read_at,
@@ -1822,6 +1837,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
         item_targets=list_records.item_targets, saved_links=list_records.saved_links)
     complete = pack_complete_snapshot(snapshot, prepared.started)
+    end_build_step("page")
     if sources.pending_loads and not actions.unavailable:
         # Review reads card details only when the user opens the card.
         retained = sources.failed_reads | {
@@ -2657,11 +2673,18 @@ class ReviewSnapshotCache:
         self.readers.review.last_build = started
         if self._idle_build:
             cause = f"{self.readers.review.idle_cause()}, {cause}"
-        fresh = build()
+        steps = StartSteps(time.time_ns()) if self.report is not None and not self._builds else None
+        token = review_build_steps.set(steps)
+        try:
+            fresh = build()
+            end_build_step("clean-up")
+        finally:
+            review_build_steps.reset(token)
         self._builds += 1
         if self.report is not None:
             seconds, cpu_seconds = time.monotonic() - started, time.thread_time() - cpu
-            self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
+            parts = f": {steps.parts()}" if steps is not None else ""
+            self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause}){parts}")
         return fresh
 
     def _build_from_stores(self) -> ReviewSnapshot:
@@ -2947,7 +2970,7 @@ def assign_menu(item: ReviewItem, names: staff_names.StaffNames) -> str:
 def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type your words. They go with the button that you press.') -> str:
     field = html.escape(identity, quote=True)
     return (f'<label class="review-words-label" for="{field}">Your words</label>'
-            + f'<textarea id="{field}" name="{name}" rows="{rows}" {pasted_image.ATTRIBUTE} '
+            + f'<textarea id="{field}" name="{name}" rows="{rows}" {pasted_image.ATTRIBUTE}="{field}" '
             + f'placeholder="{html.escape(placeholder, quote=True)}"></textarea>')
 
 
@@ -3197,7 +3220,7 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
                  else inputs.names.html(entry.who, actor_label))
         rows[index] = (f'<li data-log-index="{index}"><time datetime="{time}">'
                        +entry.time.astimezone(inputs.zone).strftime('%b %d %H:%M')+'</time><span>'
-                       +html.escape(words)+(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
+                       +pasted_image.render_joined_words(words, html.escape)+(' <small>— '+actor+'</small>' if actor else '')+'</span></li>')
     if not isinstance(item.source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
         return ''.join(reversed(rows.values()))
     asks = change_page.native_asks(item.log)
@@ -3358,17 +3381,10 @@ class NoMatchingVerdictAction(Enum):
 def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatchingVerdictAction:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if item_changes.moved():
-        kind = change_review.current_verdict(source.row).kind
-        if kind is change_review.ChangeVerdictKind.WORKS:
-            return page_frame.VerdictAction.WORKS
-        if kind is change_review.ChangeVerdictKind.NOT_WORKS:
-            return page_frame.VerdictAction.NOT_FIXED
-        return NoMatchingVerdictAction.ABSENT
-    words = change_review.linked_verdict_words(source.row)
-    if change_review.lands(words):
+    verdict = change_review.current_verdict(source.row)
+    if verdict.kind is change_review.ChangeVerdictKind.WORKS:
         return page_frame.VerdictAction.WORKS
-    if re.match(r'^not works(?:\s|:|$)', words, re.IGNORECASE):
+    if verdict.fault_pressed:
         return page_frame.VerdictAction.NOT_FIXED
     return NoMatchingVerdictAction.ABSENT
 
@@ -3376,7 +3392,7 @@ def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatc
 def linked_change_state(item: ReviewItem) -> ReviewState:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if change_review.linked_reviewed_fault(source.row):
+    if change_review.linked_reviewed_without_works(source.row):
         return review_items.change_state(source.row | {'Verdict': ''}, source.slots)
     return item.state
 
@@ -3586,7 +3602,7 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
             body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
     if (target := inputs.linked_change) is not None:
         authors = dict(target.answerers)
-        for saved in target.questions:
+        for saved in target.shown_questions:
             body.append('<h3>Question from nate</h3>' + time(datetime.fromisoformat(saved.asked_at))
                         + change_browser.answer_html(saved.words))
             if saved.answer is not None:
@@ -3809,7 +3825,7 @@ def render(root: Path, *, show: str = 'open') -> bytes:
 def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *, waiting_why: str,
                 surface: CardSurface = CardSurface.REVIEW) -> bytes:
     """Serve one expanded card with its document styles."""
-    if entry['state'] == ReviewState.WAITING and waiting_why:
+    if entry['state'] == ReviewState.WAITING and (waiting_why := pasted_image.without_images(waiting_why)):
         entry = {**entry, 'waitingWhy': waiting_why}
     settings = json.dumps({'entry': entry, 'titleText': change_page.CODE_SPAN.sub(r"\1", entry['title']),
                            'zone': snapshot.zone.key, 'later': dict(snapshot.later),
@@ -4422,7 +4438,7 @@ WAITING_REASON_STYLE = '.review-waiting-why{display:block;color:var(--ink-3);fon
 
 
 def waiting_reason_html(reason: str) -> str:
-    return WAITING_REASON_START + html.escape(reason) + WAITING_REASON_END if reason else ''
+    return WAITING_REASON_START + pasted_image.render_joined_words(reason, html.escape) + WAITING_REASON_END if reason else ''
 
 
 STYLE = '<style>' + QUESTION_COLOR_RULE + SUBMISSION_EVIDENCE_STYLE + REVIEW_FORM_STYLE + item_links.NUMBER_STYLE + WAITING_REASON_STYLE + '''
@@ -4700,9 +4716,11 @@ function installReviewBody(row,body){
 
 REVIEW_FORM_SCRIPT = REVIEW_SAVE_REPORTS_SCRIPT + r'''
 const reviewDrafts=window.frameElement?.linkedReviewDrafts ?? new Map();
-const reviewFormScope=form=>form.closest('[data-studio-question-card],[data-studio-change]') ?? recordDetails(recordFromDetail(form));
+const reviewFormScope=form=>form.closest('[data-studio-question-card],[data-studio-change]') ?? recordDetails(recordFromDetail(form)) ?? form;
+// A form that left its row still takes the path of a picture, so it keeps the key of its draft.
+const reviewFormKeys=new WeakMap();
 const reviewFormKey=form=>form.elements.studio_item?.value ? form.elements.row.value :
- form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form).dataset.key;
+ form.closest('[data-studio-question-card]')?.dataset.studioQuestionCard ?? recordFromDetail(form)?.dataset.key ?? reviewFormKeys.get(form);
 const reviewFormEdits=new WeakMap();
 let presentReviewDraftCopy=update=>update(),reviewDraftsChanged=()=>{};
 let presentReviewSaveOutcome=()=>{};
@@ -4731,6 +4749,7 @@ function bindReviewForm(form,{zone,settings,send}){
  const remember=event=>rememberReviewDraft(form,event?.detail?.edited!==false);
  const words=form.elements.feedback,later=form.elements.later,assignee=form.elements.assignee;
  const row=recordFromDetail(form);
+ reviewFormKeys.set(form,reviewFormKey(form));
  const stored=reviewDrafts.get(reviewFormKey(form));
  const showFeedbackRetry=data=>{
   let button=form.querySelector('[data-review-feedback-retry]');
@@ -4774,6 +4793,8 @@ function bindReviewForm(form,{zone,settings,send}){
  [words,later,assignee].filter(Boolean).forEach(field=>{
   field.addEventListener('input',update);field.addEventListener('change',update);
  });
+ // A refusal can return words to the draft while the form is not on the page.
+ words.addEventListener('read-draft',()=>showWords(words,reviewDraftWords(reviewFormKey(form))));
  form.addEventListener('submit',event=>{
   event.preventDefault();
   const button=event.submitter;
@@ -4812,7 +4833,8 @@ function rememberReviewDraft(form,edited=false){
  draft.choice=draft.choice || previous?.draft.choice || '';
  if(!edited && previous && Object.keys(draft).every(field=>draft[field]===previous.draft[field])) return previous;
  if(!previous && !draft.feedback && !draft.later && !draft.choice && !draft.assignee) return;
- const edit={draft,itemKey:window.frameElement?.studioItemKey ?? row?.dataset.key};
+ // A form that left its row still saves the path of a picture, so the draft keeps its item.
+ const edit={draft,itemKey:window.frameElement?.studioItemKey ?? row?.dataset.key ?? reviewFormEdits.get(form)?.itemKey};
  const record=stored ?? {cardId:cardId || key,title:row?.querySelector('.review-title')?.title,message:'',notice:null};
  if(previous?.draft.feedback!==draft.feedback){
   record.message='';
@@ -4956,8 +4978,7 @@ function reviewRequestSeconds(){
  return cardSettings ? JSON.parse(cardSettings.textContent).requestTimeoutSeconds :
   Number(page?.dataset.requestTimeoutSeconds) || 10;
 }
-const appendWords=(current,returned)=>[current,returned].filter(Boolean).join('\n\n');
-''' + page_frame.SENT_WORDS_SCRIPT + r'''
+''' + pasted_image.WORDS_SCRIPT + page_frame.SENT_WORDS_SCRIPT + r'''
 function returnReviewWords(map,key,sent,message){
  const record=map.get(key) ?? {};
  const draft=record.edit?.draft;

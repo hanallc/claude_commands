@@ -386,7 +386,7 @@ The server reads Git once at startup and again after each restart.
   - Its modification time is at or after process start, even before the server records its first stamp.
   - Its size or modification time differs from the recorded stamp.
 
-The navigation shows Accounts, Alerts, AWS, Builds, Disks, Jack panel, Machines, Mockups, Placement disk POC, Review, Studio, and Workflows.
+The navigation shows Accounts, Alerts, AWS, Builds, Disks, Jack panel, Machines, Mockups, Placement disk POC, Studio, and Workflows.
 The desktop has no top bar: each page shows its title once, as its own heading.
 The two POC pages use their own layouts and styles. Each has a title and owner control.
 The other pages use `page_frame.STYLE`.
@@ -695,7 +695,7 @@ Older browser folders still accept answers that a page posts to them.
 The server reads it through `conf.read("console")` at each console request.
 Each entry defines `page.<id>.label`, `.icon`, `.title`, and `.url`, and can define `.items`.
 The configuration has no Changes, Investigations or Questions entries or age limits.
-The console renders every configured entry without a skip rule for Review.
+The console renders every configured entry.
 The URL value has the form `python:<module>:<function>`.
 The function takes no arguments and returns a URL path under the review root.
 The console also accepts a full URL from the configured review origin and converts it to a path.
@@ -771,6 +771,23 @@ An old `?page=for-you` link and the old Studio place `#go-requests` open the sam
 The Needs me chip count adds the rows that stop work now.
 While a stop row shows, Needs me hides the empty result and **Show all items**.
 When neither group shows a row, the empty result returns without a reload.
+
+#### Saved answers that wait
+
+A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
+Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
+The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
+`waiting_presses.py` joins two sources:
+
+- The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
+- The browser lists the answers in its own save outbox.
+
+The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
+A press that is only in one browser does not show on a different device before the server has it.
+If the server refuses the answer, the item goes back to its place with its buttons.
+The Needs me chip, the total line and the Studio menu count leave out the saved answers.
+`/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -868,7 +885,6 @@ The New item command uses `for_you.host` in `console.conf` to find the console p
 A navigation entry shows the Lucide `sparkle` icon when its page holds an item added after the user last opened that page.
 An optional `page.<id>.items` key names the page's items function, in the form `python:<module>:<function>`.
 The function takes a `console.NewsRequest` and returns the keys of the items that wait on the page.
-Review uses `review_page.waiting_items` for Open records.
 Mockups uses `images.waiting_images` for registered images without `feedback_at`.
 The Mockups page and its items function share the same waiting-record filter.
 Temporary change images stay outside the Mockups page and its new mark.
@@ -895,11 +911,9 @@ A page with no record takes its present keys, so the first visit marks nothing.
 Opening a page clears its icon at once.
 An item that leaves a page and comes back after the user opens the page shows as new again.
 An items function that fails writes one line to the server log, and its page shows no icon.
-While Review has no snapshot, for example during the first build after a restart, the answer also holds `"not_read": ["review"]` (List 5924).
-The open tab then keeps the Review icon that it has, until an answer has a result for Review. It asks again at its normal time.
-Such an answer does not change the record of Review, also when Review is the open page.
-If the user opens Review during its first build and leaves it before a complete answer, the icon can show again until the next visit to Review.
-The server saves no icons. A tab that opens or loads again during the build thus shows no Review icon until the build ends and the tab asks again.
+An items function returns `console.PageNotRead.NO_RESULT` while it has no result. The answer then also names that page in `"not_read"` (List 5924).
+The open tab keeps the icon that the page has, until an answer has a result for it. It asks again at its normal time.
+Such an answer does not change the record of the page, also when it is the open page.
 In the open sidebar the icon's center lines up with the status dots of unavailable pages.
 In the collapsed rail the icon sits at the top right of the page icon.
 At phone width the menu button shows the icon while any page holds new items.
@@ -970,15 +984,19 @@ The open row's log scrolls in its own area, like the List log, with the same `li
 A refresh, a detail load, or a save result keeps the log's first visible entry at the same place.
 The question cards show at the top of the open item, above the fields (List 1087).
 
-A Review link with `type=for-you` and no action or rebuild key opens Review with Type All.
-Review keeps the requested state or selects Open if the link gives no state.
-Review removes the unused type from the address.
+A Review link with `type=for-you` and no action or rebuild key opens Studio with the Needs me filter.
 An action or rebuild key in `item`, `jump`, `row`, `key`, `filter-key` or `body` opens Needs me in Studio.
 This rule applies to the query and the fragment, with or without a type.
-A direct link opens the console. A link in the Review frame uses the outer console.
+The link opens the console on Studio.
 The Review snapshot reads the action files to report a Bug for each unreadable file.
 The Review index excludes action records. It keeps saved questions about refused actions.
-If the frame shows an error, the console reloads Review at the requested place.
+
+The console menu has no Review entry.
+A console link that names Review, Changes, Questions or Investigations goes through the old addresses.
+If the old addresses keep the link, the server opens its saved place as a full page.
+A console link with no saved Review place opens Studio.
+A console tab from before the removal still posts `open=review`. The server reads it as no page and sends the new menu version.
+The tab then reloads on Studio. Typed words, an open dialog or a running save delay the reload.
 
 `/console/review.html` accepts Review links, including old notices and evidence.
 The server checks the family route for each selected record.
@@ -999,7 +1017,6 @@ The server translates each key in a linked set to its Studio item key.
 It omits filters that have no Studio equivalent.
 A filter without a type or record opens Studio only when all five families use the List.
 The Review body, filed, index and version reads keep their response formats.
-The Review navigation entry uses the Lucide `inbox` icon.
 Selected-row snapshots retain their signed legacy forms.
 
 `review_items.py` reads the existing question, change, investigation, proposal and efficiency stores.
@@ -1428,7 +1445,10 @@ Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 The producer and assignee notices show the List number or the title.
 The reply command keeps the native key so the answer reaches the correct record.
-The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
+One New item message asks for a short summary title, with the exact `the_list.py update --title` command.
+If nate chose a showrunner or a unit as the assignee, that assignee gets this request. If not, the producer gets it.
+When an agent filed its own words, the producer gets it.
+The command has `--source` when the List producer gets the request.
 This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
 A Scheduled item gets no request: its instruction is its title.
@@ -1449,10 +1469,8 @@ The first wait is 1 s. Each next wait is twice as long, up to `new_item.max_rese
 The page also sends again at once when the network returns or when the user returns to the page.
 If the server cannot write the item, it keeps the Send and tries again. The window stays closed.
 If the page loses the server or its result, the window opens again with the words. It shows **Sending…** and no error.
-**Close** hides the window, and the page continues to send. The server files one item.
-**Cancel** ends the sends of the page and clears its draft. It does not tell the server.
-If the server already has the Send, it still files the item and sends the message.
-If the user writes the item again after **Cancel** and presses **Send**, there can be two items.
+**Cancel** is off from **Send** until the Send has its answer. During the repeated Sends, **Close** and Escape only hide the window.
+The page continues to send, and the server files one item.
 After a reload, the page sends each stored draft again without the window.
 Only the first Send of a draft offers **Undo**, unless the reply to that Send was lost.
 A refusal of the fields opens the window with its reason, and the user can edit the draft.
@@ -1461,7 +1479,6 @@ When New item opens with a submitted draft, it checks the filing receipt for tha
 The check only reads the receipt.
 If a receipt exists, the dialog clears the submitted draft and opens with empty words.
 If the check cannot confirm filing, the dialog keeps the submitted fields and sends the original request again by itself.
-**Cancel** clears the submitted draft from the browser.
 Review refreshes when Send succeeds and opens the new item if it matches the current filters.
 Review tells you when the current filters hide the new item.
 A save conflict shows its reason and preserves the current filters.
@@ -1552,7 +1569,7 @@ The worker checks a changed path on its next pass.
 If a shared read fails, the worker keeps the current snapshot.
 The worker logs the failure once until a build succeeds.
 After a quiet period, each news request waits up to 10 seconds for the same Review check.
-Before the first snapshot, only one news request at a time waits. The other requests get `not_read` for Review at once.
+Before the first snapshot, only one news request at a time waits. The other requests continue at once.
 The wait ends when the check succeeds or fails.
 The server waits before it takes the List, staff or news locks.
 After that check, news requests use the kept snapshot immediately, even after a save.
@@ -1590,6 +1607,7 @@ The server retries a delivery claim that fails before sending.
 A rebuild that started before the save must retry.
 The live console writes one journal line for each worker rebuild (List 1104).
 The line gives the rebuild count, the seconds, the CPU seconds of the rebuild thread and the cause.
+The line of the first rebuild also gives the seconds of each large step, in order (`start_steps.py`).
 The cause gives `asked` or the count of moved sources and the first moved path.
 An idle build adds `no reader` and the configured period to the same line.
 
@@ -1676,6 +1694,19 @@ For local production documents, the move uses the same store lookup as the Quest
 This lookup finds current stores and former stores in Git history and production backups.
 The lookup skips document and backup history when the production document's folder is absent.
 When Git reports no repository, the lookup skips history for that Git query.
+Each process keeps in memory the folders that it found in the Git history of a document (`record_store.py`).
+It also saves them in `<showrunner state>/counts/folder-history/`, so that a new process does not read the full history again (List 1128).
+- One file holds the folders, the ref tips and the stamps of the other Git inputs, for example the configuration, for one document, set of refs and Git environment.
+- The Git environment is the real path of the `git` program, `HOME`, `XDG_CONFIG_HOME` and all `GIT_` variables except `GIT_EDITOR`, `GIT_PAGER` and `GIT_SEQUENCE_EDITOR`. Thus sessions with another `PATH` or `GIT_EDITOR` use the same file.
+- A new process uses the file only when these stamps are the same and no added or dropped commit changes the document. Otherwise it reads the Git history.
+- A merge commit does not count as a change, because the log shows no diff for it.
+- A new or removed worktree is a change of the refs. A change below `refs/replace` always makes it read the Git history.
+- A missing, damaged or old file, or saved tips that Git does not know, also makes it read the Git history. A failed save gives no error.
+- It saves the file only after a read of the Git history. A saved file with old ref tips stays as it is.
+- Limit: when a new ref shows a commit that changed the document before a rename, the check looks only for the new name and does not find that commit.
+- The setting `record_store.history_cache_entries` limits the histories in memory and also the files. A save removes the oldest files.
+- A history without ref tips, for example of a checkout's HEAD only, is not saved. A read of a production backup is saved only when the caller tracks its sources.
+
 A discovery read error stops the move and reports the input path.
 For a restored store outside these locations, run this command with its root.
 
@@ -1683,7 +1714,7 @@ For a restored store outside these locations, run this command with its root.
 scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --root <folder>
 ```
 
-Add `--dry-run` to preview the move without writing files or creating folders.
+Add `--dry-run` to preview the move without writing files or creating folders. Only the saved folder histories can change.
 The move skips source notes that vanish during discovery or a read.
 The move requests remote staff records only to resolve an unknown legacy Question owner.
 The server moves legacy proofs under the record writers' locks.
@@ -1904,8 +1935,6 @@ Its log keeps the first visible entry at the same place.
 If the assignee becomes unavailable, Assign keeps the choice and shows “not available”.
 Approve refuses an unavailable assignee.
 Select another option to approve.
-The Review navigation entry marks new Open items.
-Each Review type can set this mark.
 Approved and declined proposals become Done in the shared reader.
 
 Approve and Decline make a proposal or an efficiency Done at once.
@@ -3254,6 +3283,14 @@ Undo brings the row back at once, and the form keeps the words. A failed save al
 The reason above the rows stays after an action on a different item. The next action in the item form or a question card of the item ends it, also from the item dialog.
 For a question from a question card, the reason is “The server did not confirm the save.” if the page cannot confirm the save.
 An answer and a change verdict show the same reason in their card. If a later check finds the save, this reason ends and the List refreshes.
+An answer to a question from an agent takes effect at the press, after the browser stores it. It has no Undo.
+The item leaves Questions to me, the count changes and the focus goes to the next item. This also applies when a different item is open.
+The item stays while it has a different question with no answer. A refresh during the save does not bring the item back.
+If the save fails, the item returns to its place with the words, and the reason shows in the question box.
+If the item is not open, the reason also shows above the rows.
+If the server saves the words of the answer but refuses the answer, the reason shows and the box does not offer the words again.
+A question that is still open then returns with the next refresh.
+**Ask question back** in the box of an agent question does not answer it, so the item keeps its place.
 A row in All or outside Needs me and Question keeps its place, also for a question from a question card.
 The rows that stop work stay away until a complete read has the saved question. A new request of the item shows at once.
 A row outside Needs me keeps its Show chip. It returns to Needs me with New answer when the answer arrives.
@@ -3426,7 +3463,7 @@ In Studio, an item link opens the item dialog and reads a closed item on demand.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.
 An open card updates its links and hover titles when the targets change.
 Filed questions use Review's item lookup for their links and card updates.
-On the Review tab, a link selects Studio and keeps the Review card open.
+On the full Review page, a link opens the console on Studio.
 Each Studio dialog shows one card. A new target replaces the current card.
 When a target covers a Description editor, closing the target restores the editor with its unsaved text and focus.
 This also applies when a Review card replaces the target.
@@ -3770,7 +3807,7 @@ Closing the item removes a start notice but keeps pending user words.
 A List stop lets the current item finish. The next run resumes with pending items.
 A refusal before transport is a failure on every path.
 Tell keeps the parking time.
-Tell clears Needs me in the same write that saves the feedback. Tell moves a Delivered item to Working.
+Tell clears Needs me in the same write that saves the feedback. **Start now** in the owner queue also clears Needs me. Tell moves a Delivered item to Working.
 Close hides the item at once and closes it when the save succeeds.
 Park moves an item to the parked group at once.
 The item stays visible in All if it matches the other filters.
@@ -3840,7 +3877,7 @@ The browser removes each request after confirmed delivery or a final refusal.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
 At startup and each minute, the server retries pending notices and words that need confirmation.
-It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, or is a Studio save notice.
+It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, is a Studio save notice, or is the start message of **Start now**.
 An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
@@ -4519,6 +4556,8 @@ It leaves out Plans and Questions, because they have no place in the queue.
 This keeps the order that the page shows until the move.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
+The item log shows this message as **Start message for**, **Start message sent to** or **Start message could not reach** the owner.
+The message does not count as words of nate.
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
 A failed save puts the row back, shows its reason in the queue head and reads the queue again.
@@ -4706,6 +4745,8 @@ The question card shows the question, so the body omits a description with the s
 A latest status that is empty or repeats the question shows `Answered by <name>.` or nothing.
 When the lead question card shows an answer, the item omits a written Latest status that only repeats it (List 1678).
 A status repeats the answer when each word it adds, except words such as "answer" or "specifies", is in the question or the answer.
+A sentence start that only says who answered and when, such as "`<name>` gave the answer on Nov 29 at 16:40 EST", adds no word.
+The rule matches the form of the sentence and has no list of names.
 A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
@@ -5095,6 +5136,8 @@ The Links box shows a video link without a thumbnail.
 The Links box shows one thumbnail for a picture or two side by side for a pair.
 The Links box and change cards use the same 280-pixel thumbnails and click-to-zoom viewer.
 The Links box shows one row per picture. The first link to that picture supplies the row.
+The picture record also links a picture to its item with `list_item`. A picture without a link in the item text gets its row from that record.
+These rows follow the other links, oldest picture first. Each Studio render reads the images folder one time for them.
 Relative Mockups links and absolute links to the configured console host and port can show pictures.
 The host match ignores letter case.
 Links to other servers stay plain links.
@@ -5279,7 +5322,7 @@ A unit producer belongs to its current staff showrunner.
 A showrunner producer belongs to that showrunner.
 An empty Producer cell belongs to the list's showrunner.
 A rename leaves the Producer cell as saved.
-An unknown id or a broken parent chain belongs to `unrouted`.
+An unknown id, a producer with no current session or a broken parent chain belongs to `unrouted`.
 The page shows its note under the change.
 The router prints the note and change id to stderr.
 A verdict on an unrouted row saves without sending a message or recording a delivery failure.
@@ -5287,16 +5330,18 @@ An unrouted row offers no question control.
 The server refuses its question submissions without saving.
 The Production cell supplies no tab or message recipient.
 The console server logs each unrouted row and sends no alert: `serve.main` sets `change_routing.UnroutedAlertPolicy.LOG_ONLY` before it starts.
-Commands outside the server alert the duty holder about new unrouted rows in the change-review folder.
+Commands outside the server send one alert for each new unrouted row in the change-review folder.
 The list's resolved parent must equal `change_routing.configured_lists_directory().resolve()`.
 The `lists_directory` setting names this folder.
 `CHANGE_REVIEW_DIR` is a test override for the reader folder.
 This override never makes a list real.
 Lists outside this folder print the routing note without sending an alert or writing an alert record.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-`unrouted_alert_recipient` in `config/review_links.conf` names the duty for unrouted alerts.
+When the producer of the row has no current session, the alert goes to the holder of `missing-agent-questions`.
+If that holder has no session, the message waits in its queue.
+`unrouted_alert_recipient` in `config/review_links.conf` names the duty for all other unrouted alerts.
 A routed change goes to this root showrunner when its list has no staff showrunner or its production document is gone.
-An unknown producer id or a broken parent chain keeps the change unrouted.
+An unknown producer id, a producer with no current session or a broken parent chain keeps the change unrouted.
 An unrouted change uses the list's document when available.
 Otherwise, it takes only the root showrunner's document and keeps its owner.
 The page, the verdict and the footer counts use the same owner.
@@ -5909,10 +5954,53 @@ List 707. nate can paste an image into a words box. The image goes with the word
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The producer receives the picture number, file name and path or the reason for a failure.
+  The person who got a question also receives the pictures of that question.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
-- The × button removes the picture. Undo or a refusal restores the submitted pictures.
+- The × button removes the picture. Undo or a refusal restores the submitted pictures in the open page.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
-- The browser does not upload a picture that nate removes before Send.
+- A paste starts an upload to `/console/pasted-image`. The saved path goes into the draft as an `Image:` line.
+- The value of `data-paste-image` is the draft key. All boxes of one draft have the same key.
+- `pasted_image.py` keeps one record for the unsaved pictures of each draft key. One box on the page shows them.
+- If that box leaves the page, the upload continues. The next box with the same key takes the pictures.
+- Other boxes of the draft show only its saved pictures. A paste in one of them moves all unsaved pictures to that box.
+- A send from any box of the draft takes all its unsaved pictures.
+- If a question leaves an open item, its words go to the item message. Its unsaved pictures go with them and upload again.
+- If the upload ends while no box is on the page, the path goes to the old box. Its form saves the draft, and the next box shows the picture.
+- A refusal can return words to the draft while no box is on the page. The old form reads the draft before it saves the path.
+- Returned words do not add the `Image:` marker of a picture alone to other words.
+- A refused file without a box on the page does not hold a page reload.
+- An upload stops when nate removes the picture, sends it, clears the words or leaves the page. A late answer does not put the picture back.
+- **Close item** sends the unsaved pictures of the item message with its words, also from the dialog and with a repeat scope.
+- **Schedule** sends the pictures of the instruction. **Start now**, **Unpark** on a schedule and each other action with a repeat scope end them at the press.
+- The ended pictures return to the draft after Undo, a failed save or an action that the server did not apply.
+- After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
+- The box marks such a picture and shows "The picture is not saved yet. The page tries again."
+- After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
+- A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
+- A reload keeps the saved pictures of the draft and loses a running upload.
+
+Saved words keep the line `Image: <path>`, so the recipient gets the path. The pages show the picture in its place.
+- `pasted_image.render_words` shows saved words on each page. It removes each image line and puts a small preview below the words.
+  `render_joined_words` does the same for words that follow a label or stay on one line. `without_images` gives only the text.
+- It reads two forms: `Image: <path>` and `Picture <number> (<name>) <path>`. The path must end with `pasted/<file>`.
+- A closed code block stays as written. Another address or path stays as text.
+- A box with pictures and no words saves the marker `Image:` as a full line. `review_submissions.PICTURE_MARKER` finds it.
+  The marker never shows. While it has no picture line, the page shows "Picture". The word `Image:` in a sentence stays.
+- A filed question without words has the title "Question about a picture". A New item without words has the title "Picture",
+  after its type if the title has one, for example "Enhancement: Picture".
+- The Log line of a later picture names its question, for example `L5/Q2`. `the_list.shown_questions` adds the picture lines to the words
+  for display on Studio and Review. Mockups reads them from `question_pictures` in the picture record.
+  Studio reads the same record for a filed Mockups question. The saved words, the filed exchange and the signed revision
+  of a change card do not contain these lines. The Log shows such a line with its question, not a second time.
+- A Review question without a List item does not show a picture that arrives after its words. The owner gets the picture path.
+- When the server does not have the file of a picture line, the page shows "Picture not found".
+- "Needs me" and "For you" use it for the words of a question.
+- Mockups uses it for questions, answers and unconfirmed feedback. Studio uses it for item text, the latest status, questions, answers,
+  the Log and the notes of an action that was not applied. A Studio row of unsent words shows "Picture" in place of the image lines.
+- Review uses it for questions, answers, follow-ups and the Log.
+- A Waiting reason, a Review log line and an older follow-up can keep the image path in the middle of a line.
+  `render_joined_words` shows these.
+- The Waiting reason in a Review row and in the heading of its card shows only the words. The Log of the card shows the picture.
 
 ### Ten rules for Studio saves
 
@@ -5928,7 +6016,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
    On `stale_token`, `save_outbox.py` renews the token for the same draft and recipient.
    If the recipient left, the dialog handles the selection.
 6. **Keep the browser copy.** Store the request before the first POST. Resume the POST, result read or confirmation after a reload.
-   Keep pending pictures until their own replies arrive.
+   Keep each pending picture until its own reply arrives. The time limit stops only the tries.
 7. **Send pictures separately.** File the words first. Use the original hold and picture number for each upload and retry.
    `picture_saves.py` reports an unreadable file by name.
 8. **Keep long text.** Disable the button for a blank required field. New item shortens the title and keeps the full words.
@@ -6056,12 +6144,10 @@ Review and Studio keep a card with unsent words visible through refreshes, searc
 If another session closes the item, its row stays until the user sends or deletes the words.
 An open row then says who closed the item and when. **Tell** can send the words. **Ask question** is disabled.
 If the page cannot show the closed card yet, the old card stays and says only "This item is closed."
-The old card also stays while it has a picture that is not saved.
-An open card does not stay if its closed item has an unread reply and the row order is the same. The page then stops the upload.
+The closed card shows at once and takes each picture that is not saved.
 An open card of an open item shows a new detail at once and keeps the words, the caret and each picture in its message box that is not saved.
-A new row for a collapsed open item keeps the old detail while a picture is not saved.
-When the user opens the card, the page reads the current detail. It replaces the old detail after the picture is saved, sent or removed.
-A card and its dialog show the same draft. The dialog shows only the saved pictures of the card.
+A collapsed card also shows its new detail at once. The upload continues, and the card takes the picture when it has a message box again.
+A card and its dialog show the same draft. The dialog shows only the saved pictures of the card. **Tell** in the dialog also takes the pictures that the card uploads.
 The user can collapse the row and open it again to edit the words.
 After a reload, the form follows the original request ID until the outbox receives the result.
 A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.
@@ -6190,6 +6276,7 @@ The outer console resumes the entries when a frame closes or the console reloads
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
+An entry with pictures that no open page can take back stays in the browser, for example after a refusal and a reload.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
 The box is read-only and its buttons are off during that wait: the agent question box of the List page, the Review answer box, the Kill dialog and the wanted vCPU amounts of the AWS page.
 Cancel, Escape and "Close without saving" do nothing during the wait.
@@ -6236,7 +6323,7 @@ A repeat with the same body uses the same ID.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
 3. In `released`, the file holds the response. For a form of a moved record, the result waits until the server clears the save fault, for at most 5 seconds after the reply. A failed result write leaves the request on disk. The page can read the result from memory.
-4. In `confirmed`, the file keeps the request digest, confirmation time and any picture receipts. A repeat starts no new action.
+4. In `confirmed`, the file keeps the request digest, confirmation time, any picture receipts and the state of their alert. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
 List requests and other requests have separate groups. A List stop delays only List actions.
@@ -6256,7 +6343,8 @@ A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/c
 Confirmation removes an applied result from disk or memory and cancels any retry of the result write.
 Confirmation keeps a refusal. Another tab then reads the same refusal and returns the words to the editor.
 The server writes the browser delay once before it records confirmation.
-A repeated confirmation returns 200. A final read has `X-Send-Hold-Outcome: result`.
+A repeated confirmation returns 200. Each successful confirmation gives the time limit for the picture tries in `keep_seconds`.
+A final read has `X-Send-Hold-Outcome: result`.
 After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
 Another tab uses the stored reply or reports success without details. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
@@ -6267,9 +6355,12 @@ The sweep keeps each file that the server cannot read.
 
 The browser sends the picture count in `X-Save-Pictures` with the words.
 A picture that the server refuses stays in the browser. The outbox sends it again. A later save does not wait for it.
-These tries use the same waits as the words and have no limit. The page shows no notice, and the server sends no alert.
+These tries use the same waits as the words. They stop `save.result_keep_days` (30 days) after the press, and the picture stays in the browser.
+A page that loads after that time starts no try. The page shows no notice.
+If a picture is still missing after `save.receipt_alert_minutes` (60 minutes), the server sends one alert. The time starts when the server applies the save.
+After a refusal, the open page takes its pictures back. If that page is closed, the browser keeps them and does not send them.
 The server files the words and starts delivery before any picture arrives.
-The hold keeps the count, destination and results by picture number after the browser confirms the words.
+The hold keeps the count, destination, results by picture number and alert state after the browser confirms the words.
 The same sweep removes missing picture entries and completed receipts with the hold.
 
 The browser can send each file to `POST /console/save-picture` with the query fields `hold`, `number` and `name`. Picture numbers start at 1.
@@ -6567,11 +6658,11 @@ The List and Review pages read the parking settings at each render.
 `later_week_day` is a full English weekday name with an initial capital. It starts at Monday.
 `later_week_time` uses the same format as `later_morning` and starts at 09:00.
 `park_time_step_minutes` is 1 to 60 minutes and starts at 15.
-The duty in `unrouted_alert_recipient` selects the recipient of routing alerts.
+The duty in `unrouted_alert_recipient` selects the recipient of routing alerts, except for a producer with no current session.
 The duty holder takes changes with a missing production document if the holder is a showrunner.
 Otherwise, the showrunner in `console.conf` under `owner.default` takes those changes.
 This owner rule applies to routed changes when the list has no staff showrunner or its production document is gone.
-An unknown producer id or a broken parent chain keeps the change unrouted.
+An unknown producer id, a producer with no current session or a broken parent chain keeps the change unrouted.
 If the list has no document, the unrouted change takes only the root showrunner's document.
 If no document is available for the change or the root showrunner, the page shows the unavailable message.
 `unrouted_alert_retry_seconds` controls repeated alerts.
@@ -6725,6 +6816,10 @@ Each save gives one alert, so the later limit gives no second alert.
 The alert goes to the producer of the item.
 A save without an item goes to the holder of `unrouted_alert_recipient`.
 Kill and settings are such saves.
+An applied save with a missing picture also uses `save.receipt_alert_minutes`. The limit starts when the server applies the save.
+That alert names the item and gives the count of the pictures that arrived.
+It goes to the producer of the item, the recorded recipient of a Kill or the owner of a Mockups image.
+With no known owner, it goes to the holder of `unrouted_alert_recipient`.
 A first message of a New item whose claim fails also uses this limit.
 After the first message of a New item fails, that message gives the alert and its save gives none.
 Before that failure, the save gives its own alert.

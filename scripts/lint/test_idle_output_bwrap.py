@@ -17,10 +17,10 @@ from typing import cast, override
 from scripts.build_queue import admission_records, queue_snapshot
 from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.lib import build_folders, removal_approval
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory
+from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
 from scripts.lint import sweep
 from scripts.lint.test_removal_bwrap import CANARY
-from scripts.lint.test_sweep_finished import VERIFY_ALLOCATE, set_removal_mode
+from scripts.lint.test_sweep_finished import VERIFY_ALLOCATE
 
 UNIT = Path("/build/proof/unit")
 # These names have the form of a target triple.

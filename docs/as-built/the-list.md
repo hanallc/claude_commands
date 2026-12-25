@@ -121,6 +121,8 @@ The owner update counts links to the same folder once.
 It reads and saves the item with the physical folder's keeper.
 When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
 The owner cannot select a folder with `--keeper`.
+The owner can set `--title` one time, on an item that nate filed with New item.
+If a log entry has a title that differs from the filed title, the List refuses the full update.
 An owner or producer update marks a work item unread.
 On a Question, a field update from the owner or producer leaves the unread mark and unread updates unchanged.
 The List sends no message for this update.
@@ -396,7 +398,7 @@ New item saves the full text. The byte limit applies to the whole request.
 The title limit is 100 characters for a Question and 120 for other types.
 If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
 If no word fits, the List cuts the first word. The limit includes the ellipsis.
-The New item message asks the producer for a short summary title.
+If nate chose a showrunner or a unit as the assignee, the New item message asks that assignee for a short summary title. If not, it asks the producer.
 A Scheduled item uses the same title rule for its instruction. Its description and run keep the full instruction.
 The start must be a valid future time. `--preview` checks the start and repeat without saving.
 
@@ -1563,6 +1565,10 @@ If release fails after `mark_seen`, the new keys stay. Each key includes the del
 
 Run `scripts/production/family_move_proof.py changes` only inside a fresh sealed copy.
 The copy needs the change tables. For each merge that proves a destination, include the commit objects for the merge and its second parent.
+
+`scripts/production/check_changes_view.py` compares each change on its live List item with the backup of the stop and the saved change tables.
+It writes no List item and no change table. It writes the files of `--rows` and `--json`, and it can fill the cache of Git ranges in the state folder.
+Its `--help` text gives the options, the permitted classes and the exit codes.
 
 ## Move old questions to List items
 

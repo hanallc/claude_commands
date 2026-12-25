@@ -19,12 +19,11 @@ from scripts.buildlog import index, store
 from scripts.lib import build_folders, conf
 from scripts.lib.process_supervisor import run as managed_run
 from scripts.lib.removal_approval import RemovalKind
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory
+from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import first_marks, sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_idle_output_bwrap import SETUP
-from scripts.lint.test_sweep_finished import set_removal_mode
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file
 

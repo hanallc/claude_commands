@@ -772,8 +772,13 @@ Readers still accept older `weekly` records.
 `refusals.json` keeps one all-model record and one record for each model family for each account.
 A family record has the key `tool:login:family` and a `family` field.
 A newer refusal replaces only the record with the same key.
-A family refusal resolves at its reset.
-Without a known reset, it resolves 7 days after the refusal.
+A refusal of a known window or of a model family resolves at its reset.
+A family refusal without a known reset resolves 7 days after the refusal.
+A refusal also resolves earlier when a fresh reading taken after it shows more than `threshold_percent` in `config/showrunners.conf` left.
+The reset date of the reading has no effect.
+The reading must show this for the refused window, or for each window of the account when the refused window is not known.
+A Fable refusal uses the Fable reading of the account.
+Without a Fable reading, and for each other family, only the time resolves the refusal.
 
 Queued moves use group-local positions and stable internal identities.
 Only the head of each group can run.

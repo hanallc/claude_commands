@@ -58,7 +58,8 @@ If that build fails, its error text goes to `mac-copy.log` beside the record on 
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then refuses each send that cargo-courier could take, and names the row.
-The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value. If the notice fails, the send stays refused and stderr gives the cause.
+If the program of cargo-courier is absent, `send_argv` refuses the send in the same way. It searches the same folders as the staff writer.
+The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the send stays refused and stderr gives the cause.
 The lock check in `send.py` comes before the first row gets the field. It covers the sends with an option that only `send.py` accepts.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
@@ -80,13 +81,13 @@ Review retries if neither recipient can receive the alert.
 | `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
 | `account-faults` | Accounts fault alert 75 |
 | `save-faults` | Review and Studio save and load alert 79 |
-| `kept-branches` | `worktrees.py finish` exit 3: the line names the holder, who decides about a pushed branch that is not on main (List 3016). |
+| `kept-branches` | `worktrees.py finish` exit 3: the line names the holder, who decides about a pushed branch that is not on main (List 3016). The build folder sweep sends the saved commits of a retired unit to the holder when no live producer is on record. |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
 | `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
-| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available or give no answer (`the_list.question_route`). Only a producer can hold it. |
+| `missing-agent-questions` | A New item question of nate goes to the holder when its agent and that agent's producer are not available or give no answer (`the_list.question_route`). The holder also gets a notice when stall watch cannot refuse the permission prompt of another producer. An alert about a change whose producer has no current session also goes to the holder (`change_routing.StaffRouting.unrouted`). Only a producer can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
@@ -449,7 +450,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/hook_dispatch.py` | read | local_by_current_session, StaffSnapshot, Paused, OpenRun. Reads the director's pause and run state. The live Codex role hooks act only for a unit or a showrunner row. `codex_role_start` first gives the row a new thread of its pane through `staff_session_identity.py`. |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
 | `scripts/hooks/post-tool-use-self-edit-watch.py` | read | local_snapshot selects a unit director or a showrunner. snapshot, by_current_session and producer_map find the producer that gets the message. |
-| `scripts/berth/holders.py` | read | local_snapshot; `holder_name` gives the unit name of a reservation holder |
+| `scripts/berth/holders.py` | read | local_snapshot; `holder_name` gives the unit name of a reservation holder to the notices and to the command that shows all holders |
 | `scripts/hooks/berth_edit_check.py` | read | caller_identity, local_snapshot, by_member_reference, owner_of, OpenRun |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
 | `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot, recover_after_restart; finds the current staff ID for review delivery and asks for the messages that a stopped process lost |
@@ -480,8 +481,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
+| `scripts/lint/scratch_references.py` | read | StaffId names the List keeper of an item file |
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
-| `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run |
+| `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.producer_for` and `Duty.KEPT_BRANCHES` find the receiver of a saved commit |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
 | `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
 | `scripts/list_copy/manifest.py` | read | `with_productions` uses `decode_authority_snapshot` on the copied staff file. It selects each local showrunner with a `LiveDoc`, including paused and exited rows. `production_merge_git` identifies each merge worktree and its branch. |
@@ -503,7 +505,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/roster.py` | read | initial_snapshot, runtime_id, supplied_snapshot |
 | `scripts/message/send.py` | write | Resolves recipients and checks receipts. Reserves, starts, and settles test deliveries through the staff authority. |
 | `scripts/message/send_test_support.py` | write | The fixture supplies staff snapshots, publishes a test owner, and checks delivery receipts in a private staff file. |
-| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. snapshot finds the reader of the notice about an unknown mailbox owner. |
+| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. `courier_index.find_courier` gives the path of cargo-courier. |
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
@@ -546,6 +548,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
+| `scripts/production/producer_wakeup.py` | read | snapshot and active select the current producers. StaffId identifies the recipient and the saved time. |
 | `scripts/production/plan_write.py` | read | `snapshot`, `rows_by_id` and `active` check that a producer started the job, and find the recipient of a message. |
 | `scripts/production/plan_approval.py` | read | `snapshot` and `resolve_member_reference` find the owner that a plan line names. |
 | `scripts/production/plan_press.py` | read | StaffId identifies the List keeper for the approved text and the latest Plan press. |
@@ -574,6 +577,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/family_move.py` | read | snapshot gives the staff names for the moved question history; StaffId names the keeper of the List. |
 | `scripts/production/family_move_proof.py` | read | StaffId names the keeper of the List in the sealed copy. |
+| `scripts/production/check_changes_view.py` | read | snapshot gives the staff rows that route each change in the two views. |
 | `scripts/production/proposal_move.py` | read | StaffId (type) names the keeper of the List for each moved proposal. |
 | `scripts/production/proposal_move_proof.py` | read | snapshot and active select the showrunners for the proof in the sealed copy. |
 | `scripts/production/efficiency_move.py` | read | snapshot finds the owner of a nightly finding; StaffId names the keeper of the List. |
@@ -615,7 +619,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/session_staff.py` | read | active, snapshot |
 | `scripts/production/session_work.py` | read | The pane hook supplies the StaffRow. The work text checks the role and pause state. `snapshot` and `by_id` find the row for a read from the Mac. |
 | `scripts/production/refused_actions.py` | write | `snapshot` finds the unit and its showrunner. The scan removes handoff markers after it saves outgoing sessions. |
-| `scripts/production/retired_units.py` | read | `retain_local_staff_read` and `authority_snapshot` supply current staff data. `by_id` checks retirement. `all_rows` and `retirement_cleanup` protect names that staff or open retirements hold. |
+| `scripts/production/retired_units.py` | read | `retain_local_staff_read` and `authority_snapshot` supply current staff data. `by_id` checks retirement. `all_rows` and `retirement_cleanup` protect names that staff or open retirements hold. `ReportsTo` gives the showrunner that the record keeps. |
 | `scripts/production/showrunner_parent.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/showrunner_tree.py` | read | active, snapshot |
 | `scripts/production/showrunners.py` | read | initial_snapshot, runtime_id, snapshot |
@@ -678,7 +682,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/question_answers.py` | read | StaffId (type) identifies the keeper of the question. |
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
 | `scripts/review_links/pause_actions.py` | read | `StaffRow` and `StaffSnapshot` (types) name the unit and the staff file. `member_machine` finds the machine of a stopped worker. |
-| `scripts/review_links/picture_saves.py` | read | `snapshot` finds the item of a Review reply that gets a picture. `StaffId` names the recipient of a picture. |
+| `scripts/review_links/picture_saves.py` | read | `snapshot` finds the item of a Review reply that gets a picture. `StaffId` names the recipient of a picture or of the alert for a missing picture. |
 | `scripts/review_links/receipt_alert.py` | read | `delivery_recorded` checks each receipt. `snapshot`, `by_id` and `active` identify the producer or the duty holder for an alert. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |

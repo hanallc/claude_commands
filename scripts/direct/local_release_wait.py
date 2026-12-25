@@ -7,9 +7,7 @@ except FileNotFoundError:
     pass
 
 import json
-import os
 from pathlib import Path
-import re
 import sys
 from typing import Final, cast
 
@@ -60,20 +58,13 @@ def episode_is_assigned(state_file: Path, episode: str) -> bool:
     return isinstance(destination, dict) and cast(dict[str, object], destination).get("provider") == "local"
 
 
-def watch_paths(holders: Path, release: Path, wake_files: tuple[Path, ...]) -> list[Path]:
-    """Name each path whose change can wake a placement wait."""
-    paths = [holders, release]
-    for directory in (holders, release):
-        try:
-            with os.scandir(directory) as entries:
-                found = sorted(Path(entry.path) for entry in entries)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        for path in found:
-            paths.append(path)
-            if path.is_dir():
-                paths += [path / "current", path / "cycle.json"]
-    return [*paths, *wake_files]
+def watch_paths(holders: Path, wake_files: tuple[Path, ...]) -> list[Path]:
+    """Name each path whose change can wake a placement wait. Only holder files decide a hold, not the release record."""
+    try:
+        found = sorted(holders.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        found = []
+    return [holders, *found, *wake_files]
 
 
 def stamp_line(path: Path) -> str | None:
@@ -86,9 +77,23 @@ def stamp_line(path: Path) -> str | None:
     return f"stamp {path} {seconds}.{nanoseconds:09d} {status.st_ino}"
 
 
+def refresh_lines() -> list[str]:
+    """Name the seconds after which a wait with an episode file asks again; empty when the setting is unusable.
+
+    Each ask sends a new estimate time. Half of `estimate_refresh_seconds` renews it before the estimate expires.
+    """
+    from scripts.lib import conf
+
+    try:
+        seconds = conf.read("build_admission").whole("estimate_refresh_seconds") // 2
+    except (OSError, conf.Unusable):
+        return []
+    return [f"refresh {seconds}"] if seconds > 0 else []
+
+
 def check_local_release(call_id: str, episode: str = "", *, provider_evidence_pending: bool = False,
                         wait_for_assignment: bool = False) -> list[str] | None:
-    """Return None to wake, or the watch and stamp lines the shell compares until a change."""
+    """Return None to wake, or the watch and stamp lines the shell compares until a change, and the refresh line."""
     _ = call_id
     from scripts.build_targets import target_config
     from scripts.build_targets.targets import Held, target_state
@@ -96,24 +101,19 @@ def check_local_release(call_id: str, episode: str = "", *, provider_evidence_pe
     from scripts.buildlog import store
 
     state_file = store.root() / "admission/state.json"
-    wake_files: tuple[Path, ...] = ()
-    if episode:
-        # The service publishes wake signals only for single, safe file names.
-        if episode in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", episode):
-            wake_files = (state_file,)
-        else:
-            marker = state_file.parent / "episodes" / episode
-            # Keep the file watch during startup so a replacement after creation also wakes the shell.
-            wake_files = (marker,) if marker.exists() else (marker, marker.parent)
+    # The service keeps an episode file only for a safe file name. The shell compares the line of that file itself.
+    has_episode_file = store.EPISODE_FILE_NAME.fullmatch(episode) is not None
+    wake_files: tuple[Path, ...] = () if has_episode_file or not episode else (state_file,)
     if provider_evidence_pending:
         wake_files += (state_file.with_name("queue.json"),)
-    paths = watch_paths(build_hold.holder_directory(), build_hold.release_directory(), wake_files)
+    paths = watch_paths(build_hold.holder_directory(), wake_files)
     # Stamp before reading state: a change after the read moves the stamp the shell compares.
     stamps = [line for path in paths if (line := stamp_line(path))] if sys.platform == "linux" else []
     held = isinstance(target_state(target_config.local_target()), Held)
-    if held == wait_for_assignment or (episode and episode_is_assigned(state_file, episode)):
+    if held == wait_for_assignment or (episode and not has_episode_file and episode_is_assigned(state_file, episode)):
         return None
-    return [*(f"watch {path}" for path in paths), *stamps]
+    refresh = refresh_lines() if has_episode_file and sys.platform == "linux" else []
+    return [*(f"watch {path}" for path in paths), *stamps, *refresh]
 
 
 if __name__ == "__main__":

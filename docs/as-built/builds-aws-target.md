@@ -1043,8 +1043,16 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
+`ended_booking_summary` in the history file saves the number of ended bookings, the highest booking number and the longest box time.
+A close writes the booking and this summary in one SQLite transaction.
+SQLite triggers remove the summary after any other change of a booking row.
+A cost check uses the summary to make sure that no ended booking is missing.
+If the summary is absent, damaged or does not match the start record, the check counts all ended bookings.
+The check also counts them if one of these triggers is absent.
+A saved bill read, a refused reservation and a refused recheck read the account and the open bookings, and use the same check.
 The reader selects the ended bookings since the first day without a complete bill.
 A cost floor above its bill adds only the bookings of its own period.
+The longest box time limits how far after that period the reader searches.
 The reader fetches ended bookings in groups.
 The pricing code selects launch terms in groups and applies bill corrections after the last group.
 It adds charges in the version 2 order to preserve the same Decimal rounding.
@@ -1936,7 +1944,13 @@ Settled bills supply the charges for counted gates that have no reserve or recon
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
 The regular publish, Read now, and quota Save use these reads.
-The AWS page can update the existing launch index. Other reports read it without writing to the state directory.
+The AWS page can update the existing launch index.
+The cost report of the Builds page can create or update the index.
+Other reports read it without writing to the state directory.
+The `report_rows` table in the index stores the fields of each journal row that the cost report uses.
+The cost report reads only missing or damaged rows from the journal and saves them in this table.
+It skips the save if the index lock is busy or the journal changed during the read.
+It reads the full journal if the index cannot supply the rows.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.
@@ -2607,6 +2621,29 @@ The queue gets a settled refusal only after the exact claim is free.
 A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 A pinned call prints the refusal reason and exits with status 2.
 
+
+## cargo-style for Python tests
+
+Each revision selects a cargo-liner commit in `config/style_reader.conf` with `cargo_style_commit`.
+Older controllers still skip the cargo-style tests. A new controller refuses a changed revision without the key.
+Before AWS placement, the first Python gate for a commit builds cargo-style and its ticket extension through the natedev queue.
+A gate that can use AWS prepares the pack even when AWS is off.
+If preparation fails while AWS is off, the gate can still run locally.
+A CPU trial prepares only the changed pin before it sets the expiry time.
+A paired trial prepares both pins. An older base without the key runs without cargo-style.
+The scratch task expires if the build stops.
+A lock protects the build until the controller publishes the compressed pack under `cargo-style/` in the AWS target state folder.
+The controller refuses a new Python launch without the pin or its pack.
+Only a saved launch can continue without the pin.
+The pack includes the Nix closure for both files.
+
+The controller uploads one pack per distinct commit under the attempt's source prefix.
+The box downloads each pack while it prepares the guest.
+Root checks the SHA-256 digest and imports the closure before the test user starts.
+Only the Python tests receive the tool folder on PATH.
+Only test modules in `scripts/style/` with a pack receive `STYLE_READER_BINARY` and `STYLE_TEST_FINDING_BINARY` set to the cargo-style program.
+Each side of a paired trial uses its own selection.
+Cargo and Hana boxes receive no pack.
 
 ## Machines page
 

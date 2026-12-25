@@ -370,6 +370,45 @@ def displayed_exchanges(item: ListItem) -> tuple[list_exchange.FiledExchange, ..
     return tuple(saved.values())
 
 
+_QUESTION_PICTURE = re.compile(r"L[0-9]+/(Q[1-9][0-9]*)\n(.+)", re.DOTALL)
+
+
+def question_picture_label(identity: str, question_id: str) -> str:
+    """Name the question of a picture notice, so that the item shows the picture with the question."""
+    return f"{identity}/{question_id}"
+
+
+def latest_question_id(item: ListItem, words: str) -> str:
+    """Find the question that the last ask with these words saved."""
+    return next((entry.what.question_id for entry in reversed(item.log)
+                 if isinstance(entry.what, QuestionRequestReceipt) and entry.what.request.words == words.strip()), "")
+
+
+def question_picture(notice: PageFeedback) -> re.Match[str] | None:
+    """Read the question ID and the picture line of a picture notice."""
+    return _QUESTION_PICTURE.fullmatch(notice.words) if notice.action == "action-words" else None
+
+
+def question_pictures(item: ListItem) -> dict[str, tuple[str, ...]]:
+    """Give the lines of the pictures that arrived after the words of each question or conversation message."""
+    lines: dict[str, dict[str, str]] = {}
+    for entry in item.log:
+        if isinstance(notice := entry.what, PageFeedback) and (picture := question_picture(notice)) is not None:
+            lines.setdefault(picture[1], {})[notice.request] = picture[2]
+    pictures = {question_id: tuple(found.values()) for question_id, found in lines.items()}
+    if pictures and item.conversation is not None:
+        pictures |= {message.id: pictures[message.local_question] for message in item.conversation.messages
+                     if message.local_question in pictures}
+    return pictures
+
+
+def shown_questions(item: ListItem, questions: Iterable[question_record.Question]) -> tuple[question_record.Question, ...]:
+    """Give the questions with their later pictures for display."""
+    pictures = question_pictures(item)
+    return tuple(replace(question, words=question_record.shown_words(question.words, pictures.get(question.question_id, ())))
+                 for question in questions)
+
+
 def _legacy_list_questions(item: ListItem) -> tuple[question_record.Question, ...]:
     conversation = item.conversation
     if conversation is None:
@@ -661,6 +700,16 @@ def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dial
             else new_item_dialog.NoCommandFiling.RECORDED)
 
 
+def _new_item_source(source: str) -> bool:
+    """Tell if an Added source names the New item window or `/new_item`."""
+    return (source in ("nate via New item", "nate via /new_item")
+            or isinstance(new_item_dialog.command_filing_source(source), new_item_dialog.CommandFiling))
+
+
+def nate_filed_with_new_item(item: ListItem) -> bool:
+    return item.requested_by is RequestedBy.NATE and bool(item.log) and _new_item_source(item.log[0].source)
+
+
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
     if not item.log:
@@ -673,8 +722,7 @@ def _original_question_link(log: Iterator[ItemChange]) -> str:
     added = next(log, None)
     if added is None:
         return ""
-    if (not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item")
-            and isinstance(new_item_dialog.command_filing_source(added.source), new_item_dialog.NoCommandFiling)):
+    if not is_page_source(added.source) and not _new_item_source(added.source):
         return ""
     if key := _added_review_link(added):
         return key
@@ -9643,8 +9691,12 @@ def start_eta_command(keeper: staff.StaffId, identity: str) -> str:
     return f'{_LAUNCHER} start {identity} --keeper {shlex.quote(keeper)} --eta "<Mon D HH:MM ZONE>"'
 
 
-def summary_title_request(identity: str, item_type: list_records.ItemType | list_records.NoItemType) -> str:
-    """Ask the producer of a new item to replace its cut title with a short summary title (List 604)."""
+def summary_title_request(identity: str, item_type: list_records.ItemType | list_records.NoItemType, *,
+                          source: str = "") -> str:
+    """Ask the agent that writes the title of a new item to replace its cut title (List 604).
+
+    The List producer must give its name as the `source` of an update.
+    """
     if item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT):
         form = ('Start with "Fix:" and a verb in the imperative, and state the result you want. '
                 + "Give the number now and the number you want when there is one. Never write a fact sentence. "
@@ -9652,7 +9704,7 @@ def summary_title_request(identity: str, item_type: list_records.ItemType | list
     else:
         form = "Use plain words that state the work to do."
     return ("Write a short, clear summary title for this item now. " + form + "\n"
-            + f'`{_LAUNCHER} update --id {identity} --title "<title>"`')
+            + f'`{_LAUNCHER} update --id {identity}{f" --source {shlex.quote(source)}" if source else ""} --title "<title>"`')
 
 
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
@@ -9688,15 +9740,40 @@ def producer_update_allowed(producer: staff.StaffId, scope: staff.StaffId | AllI
     return scope is AllItems.INCLUDED or scope == producer
 
 
-def _check_owner_update_fields(keeper: staff.StaffId, fields: Iterable[str]) -> None:
+def uses_owner_update(member: staff.StaffRow) -> bool:
+    return base_kind(member.kind) in ("showrunner", "unit")
+
+
+def _owner_title_refusal(item: ListItem) -> str:
+    """Say why the owner cannot set the title. An empty string means that the owner can set it."""
+    added = item.log[0].what if item.log else None
+    filed_title = added.fields.get("title", "") if isinstance(added, FieldChange) and added.action == "Added" else ""
+    if not filed_title or not nate_filed_with_new_item(item):
+        return f"The List has no record that nate filed {item.id} with New item. Only its producer can change the title."
+    if any(isinstance(entry.what, FieldChange) and entry.what.fields.get("title", filed_title) != filed_title
+           for entry in item.log):
+        return f"The title of {item.id} is changed already. Only its producer can change it now."
+    return ""
+
+
+def _check_owner_update_fields(keeper: staff.StaffId, item: ListItem, fields: Iterable[str]) -> None:
     allowed = ["latest_status", "next_step", "eta"]
     if _new_model(keeper):
         allowed.append("not_before")
-    refused = sorted("--" + field.replace("_", "-") for field in set(fields).difference(allowed))
-    if refused:
+    title_refusal = _owner_title_refusal(item)
+    if not title_refusal:
+        allowed.insert(0, "title")
+    refused = set(fields).difference(allowed)
+    reasons: list[str] = []
+    if refused.difference({"title"}):
         options = ["--" + field.replace("_", "-") for field in allowed]
-        raise ListError(f"An owner can use only {', '.join(options[:-1])} and {options[-1]}. "
-                        + f"The List refuses {', '.join(refused)}.")
+        names = sorted("--" + field.replace("_", "-") for field in refused)
+        reasons.append(f"An owner can use only {', '.join(options[:-1])} and {options[-1]}. "
+                       + f"The List refuses {', '.join(names)}.")
+    if "title" in refused:
+        reasons.append(title_refusal)
+    if reasons:
+        raise ListError(" ".join(reasons))
 
 
 def _append_evidence(evidence: str, line: str) -> str:
@@ -9778,7 +9855,6 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             remove_not_before: bool = False) -> ListEdit:
     scope: staff.StaffId | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED
     if isinstance(assigned_to, ListOwnerUpdateCaller):
-        _check_owner_update_fields(keeper, changes)
         source = assigned_to.member.name
         scope = assigned_to
     elif assigned_to is not AllItems.INCLUDED:
@@ -9807,6 +9883,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         studio_unpause, unpause_words = False, ""
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        if isinstance(scope, ListOwnerUpdateCaller):
+            _check_owner_update_fields(keeper, item, changes)
         if remove_not_before:
             changes["not_before"] = moment
         if mark_edit.set_marks and changes.get("state", item.state) not in MARKABLE_STATES:
@@ -13333,6 +13411,7 @@ def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, as
 class StudioCount:
     total: int
     incomplete_list: bool
+    saved: int
 
 
 @dataclass(frozen=True)
@@ -13351,23 +13430,51 @@ def studio_request_items(failures: record_store.RecordReadFailures, *,
         sources=failures, aliases=aliases)
 
 
-def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot) -> StudioCount:
-    """Count each action, each Go request and each remaining item that needs nate."""
+def _wait_answers(item: ListItem, members: staff.StaffSnapshot) -> set[str]:
+    """Name each ask and question that keeps the item in Needs me. An empty name is an answer to the item."""
+    waits = {ask.ask_id for ask in needs_me_asks(item, members)}
+    questions: set[str] = set()
+    if has_open_question_to_nate(item):
+        for exchange in displayed_exchanges(item):
+            if (exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN):
+                waits.add(exchange.source_key)
+                questions.add(exchange.question.strip())
+    sentence = separate_needs_me_sentence(item, members)
+    if not waits or ItemMark.NEEDS_ME in item.marks and sentence and sentence not in questions:
+        waits.add("")
+    return waits
+
+
+def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot, *,
+                 answers: Mapping[tuple[staff.StaffId, int], frozenset[str]] | None = None) -> StudioCount:
+    """Count each action, each Go request and each remaining item that needs nate.
+
+    `answers` names the asks of each item whose saved answer waits. `saved` counts the Go requests and items that they answer.
+    """
     folders: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
     rows = studio_request_items(failures, aliases=folders)
     aliases = {alias: names[0] for names in folders.values() for alias in names[1:]}
     stops = {(aliases.get(keeper, keeper), number) for keeper, number in questions}
+    given: dict[tuple[staff.StaffId, int], frozenset[str]] = {}
+    for (keeper, number), names in (answers or {}).items():
+        place = aliases.get(keeper, keeper), number
+        given[place] = given.get(place, frozenset()) | names
     moment = now()
-    total = open_actions
+    total, saved = open_actions, 0
     for row in rows:
         item = row.item
-        total += len(go_requests(item, members))
+        answered = given.get((row.keeper, item.number), frozenset[str]())
+        goes = go_requests(item, members)
+        total += len(goes)
+        saved += sum("" in answered or ask.ask_id in answered for ask in goes)
         if ((row.keeper, item.number) not in stops
                 and needs_nate(item, members, parked=parking_active(item.parked_until, moment),
                                asked_after_park=row.asked_after_park)):
             total += 1
-    return StudioCount(total, bool(failures.unavailable))
+            saved += bool(answered) and ("" in answered or _wait_answers(item, members) <= answered)
+    return StudioCount(total, bool(failures.unavailable), saved)
 
 
 def _waits_for_nate(item: ListItem, *, parked: bool) -> bool:
@@ -14045,7 +14152,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
 
 
 def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) -> PageFeedback:
-    """Save pending feedback and any Tell state change in one locked write."""
+    """Save pending feedback and any state change of a Tell or start message in one locked write."""
     if not feedback.words.strip() or feedback.state != "pending":
         raise ListError("Enter a new request with feedback words.")
     store = item_store(keeper)
@@ -14059,7 +14166,8 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
             raise ListError("this request has no feedback to deliver")
         moment = now()
         before = item
-        if feedback.action == "tell" and item.question_kind is NoQuestionItem.ORDINARY and not isinstance(item.report, ListReport):
+        if ((feedback.action == "tell" or feedback.start_message)
+                and item.question_kind is NoQuestionItem.ORDINARY and not isinstance(item.report, ListReport)):
             if item.state is ItemState.DELIVERED:
                 item = _start_working(item, moment, PAGE_SOURCE)
             elif ItemMark.NEEDS_ME in item.marks:
@@ -14145,7 +14253,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             moment = now()
             if result.typed_words and result.state == "sent" and not result.action_words_unconfirmed:
                 result = replace(result, delivered_at=moment)
-            if result.typed_words or result.state == "pending" or latest.action in (ReportVerdict.NOT_FIXED, "unpause", "not-applied") or latest.studio_save_notice:
+            if result.typed_words or result.state == "pending" or latest.action in (ReportVerdict.NOT_FIXED, "unpause", "not-applied") or latest.studio_save_notice or latest.start_message:
                 log = tuple(replace(entry, what=result) if entry.what == latest else entry for entry in current.log)
             else:
                 log = (*current.log, ItemChange(moment, result, PAGE_SOURCE))
@@ -15487,16 +15595,18 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
     options = cast(dict[str, object], vars(args))
     identity = _cli_item_id(cast(str, args.id))
     keeper = record_store.list_keeper_row(conf.read_or_repository("console"), record, ListError).id
-    _check_owner_update_fields(keeper, (key for key, value in options.items()
-                                        if key not in {"command", "id"} and value is not None
-                                        and value is not ScheduleScope.UNSPECIFIED))
     if not record_store.saved_path_exists(item_store(keeper).path(identity)):
         keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
+    item = list_records.load(keeper, identity)
+    _check_owner_update_fields(keeper, item, (key for key, value in options.items()
+                                              if key not in {"command", "id"} and value is not None
+                                              and value is not ScheduleScope.UNSPECIFIED))
     changes = _cli_changes(args, record)
     # Each caller has its own refusal, so the save of another caller does not clear it (List 2474).
-    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity, caller.member.id), changes)
+    review_keys = _review_cli_fields(console_text.draft_key("list-field", keeper, identity, caller.member.id), changes,
+                                     saved_title=item.title)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record,
                 remove_not_before=options.get("not_before") == "none")
@@ -15726,7 +15836,7 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
         if name in ("queue", "move", "start", "take", "question", "found-work", "question-withdraw", "design-take", "design-restart", "design-ready"):
             return _cli_queue(args, record, caller)
         if name == "update":
-            if base_kind(caller.kind) in ("showrunner", "unit"):
+            if uses_owner_update(caller):
                 _cli_owner_update(args, record, ListOwnerUpdateCaller(caller))
                 return 0
             _check_cli_source_and_evidence(source, add_evidence)

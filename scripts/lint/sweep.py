@@ -6322,6 +6322,8 @@ class RescueNotice:
     ref: str
     commit: str
     titles: str
+    # The address that accepted the message about this commit.
+    sent_to: str = ""
 
     @property
     def branch(self) -> str:
@@ -6334,13 +6336,17 @@ class RescueNotice:
 
     def message(self) -> str:
         command = shlex.join(["git", "-C", self.repository, "branch", self.branch, self.ref])
-        return f"{self.folder} (unit {self.unit})\n{self.titles}\n{command}"
+        return "\n".join([f"{self.folder} (unit {self.unit})", self.titles,
+                          f"Saved in {self.repository} as {self.ref}. This command makes a branch:", command])
 
     def save(self) -> None:
         repo = Path(self.repository)
-        if not worktrees.ref_exists(repo, self.ref):
+        if not self.record.exists():
             write_text_atomic(self.record, json.dumps(asdict(self)), new_file_mode=0o600)
         worktrees.save_discard_tips(repo, self.branch, (self.commit,), "")
+
+    def mark_sent(self, address: str) -> None:
+        write_text_atomic(self.record, json.dumps(asdict(replace(self, sent_to=address))), new_file_mode=0o600)
 
 
 def pending_rescues() -> list[RescueNotice]:
@@ -6428,17 +6434,13 @@ class SweepNotices:
                 digest.update(json.dumps([str(path), stamp, reason]).encode("ascii"))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"lint sweep: notice failed for {path}: {removal_guard.single_line(error)}", file=sys.stderr)
-        rescues = pending_rescues()
-        if not rows and not rescues:
+        if not rows:
             return
-        for notice in rescues:
-            digest.update(json.dumps(asdict(notice)).encode("ascii"))
         key = "sweep-folders:" + digest.hexdigest()
         try:
-            accepted = send_sweep_keep(tuple(rows), key, rescues) if rescues else send_sweep_keep(tuple(rows), key)
+            accepted = send_sweep_keep(tuple(rows), key)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"lint sweep: notice failed for {len(rows) + len(rescues)} folders: {removal_guard.single_line(error)}",
-                  file=sys.stderr)
+            print(f"lint sweep: notice failed for {len(rows)} folders: {removal_guard.single_line(error)}", file=sys.stderr)
             return
         if accepted:
             for marker, state in told.items():
@@ -6446,11 +6448,6 @@ class SweepNotices:
                     write_text_atomic(marker, state, new_file_mode=0o600)
                 except OSError as error:
                     print(f"lint sweep: cannot mark {marker}: {error}", file=sys.stderr)
-            for notice in rescues:
-                try:
-                    notice.record.unlink()
-                except OSError as error:
-                    print(f"lint sweep: cannot clear {notice.record}: {error}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -6462,21 +6459,53 @@ class NoSweepNotices:
 SWEEP_NOTICES: ContextVar[SweepNotices | NoSweepNotices] = ContextVar("SWEEP_NOTICES", default=NoSweepNotices())
 
 
-def send_sweep_keep(rows: tuple[tuple[Path, str], ...], key: str, rescues: Sequence[RescueNotice] = ()) -> bool:
+def send_sweep_keep(rows: tuple[tuple[Path, str], ...], key: str) -> bool:
     recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
     count = len(rows)
     title = "1 build folder needs" if count == 1 else f"{count} build folders need"
     lines = [f"{removal_guard.single_line(str(path))}: {removal_guard.single_line(reason)}" for path, reason in rows]
-    if rescues:
-        copies = "1 hidden copy" if len(rescues) == 1 else f"{len(rescues)} hidden copies"
-        folders = "1 kept folder" if count == 1 else f"{count} kept folders"
-        header = recipient.message(f"{folders} and {copies}.")
-        for index, rescue in enumerate(rescues):
-            lead = "These commits are not on main. Ask the producer whether to use or drop each copy.\n" if not index else ""
-            lines.append(lead + rescue.message())
-        count += len(rescues)
-    else:
-        header = recipient.message(f"{title} a person before removal:")
+    result = send_sweep_notice(recipient, f"{title} a person before removal:", lines, key)
+    if result.returncode not in (0, 1):
+        print(f"lint sweep: notice failed for {count} folders: {failure_detail(result)}", file=sys.stderr)
+        return False
+    return True
+
+
+def saved_commit_recipient(unit: str) -> duty_alert.Recipient:
+    """Find the live producer of a retired unit, or the holder of the kept-branches duty."""
+    from scripts.production import producer_map
+
+    members = staff.snapshot()
+    if parent := retired_units.parent_of(unit):
+        mapped = producer_map.producer_for(parent, members)
+        if isinstance(mapped, producer_map.MappedProducer) and not isinstance(mapped.producer.exited, staff.Exited):
+            return duty_alert.Recipient(mapped.producer.id)
+    return duty_alert.recipient(staff.Duty.KEPT_BRANCHES, members)
+
+
+def send_saved_commits(recipient: duty_alert.Recipient, notices: Sequence[RescueNotice]) -> None:
+    """Send one message about all saved commits of one producer. Raise if the sender does not accept it."""
+    count = len({notice.folder for notice in notices})
+    folders = "1 build folder has" if count == 1 else f"{count} build folders have"
+    header = (f"{folders} commits that are not on main. The sweep saved the commits in Git before it removes each folder. "
+              + "Use or drop each saved copy.")
+    digest = hashlib.sha256(json.dumps([asdict(notice) for notice in notices]).encode("ascii")).hexdigest()
+    try:
+        result = send_sweep_notice(recipient, header, [notice.message() for notice in notices], "sweep-saved:" + digest)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"the sender did not end in {error.timeout:g} seconds") from error
+    # The sender delivers a queued message later. A Python error also gives exit 1, so the output must confirm the queue.
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    queued = isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
+    if result.returncode and not queued:
+        raise ValueError(failure_detail(result))
+
+
+def send_sweep_notice(recipient: duty_alert.Recipient, text: str, lines: Sequence[str],
+                      key: str) -> subprocess.CompletedProcess[str]:
+    """Send one notice. Save the full list in a file if the notice is too long for one argument."""
+    header = recipient.message(text)
+    count = len(lines)
     message = "\n".join([header, *lines])
     # Linux limits one argument, including the final null byte, to 32 pages.
     limit = 32 * os.sysconf("SC_PAGE_SIZE") - 1 if sys.platform == "linux" else 131071
@@ -6490,13 +6519,9 @@ def send_sweep_keep(rows: tuple[tuple[Path, str], ...], key: str, rescues: Seque
             if used + 1 + len(os.fsencode(tail)) > limit:
                 message = "\n".join([header, *lines[:index], tail])
                 break
-    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", message,
-                                                  "--key", key, "--once-per-key", urgent=False),
-                            capture_output=True, text=True, check=False, timeout=send_budget.seconds())
-    if result.returncode not in (0, 1):
-        print(f"lint sweep: notice failed for {count} folders: {failure_detail(result)}", file=sys.stderr)
-        return False
-    return True
+    return subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", message,
+                                                "--key", key, "--once-per-key", urgent=False),
+                          capture_output=True, text=True, check=False, timeout=send_budget.seconds())
 
 
 def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
@@ -6863,6 +6888,8 @@ class RetiredBuildSweep:
     names: frozenset[str]
     notices: SweepNotices
     previews: dict[Path, str] = field(default_factory=dict)
+    heads: dict[Path, checkout_safety.CheckedRetiredHead] = field(default_factory=dict)
+    told: list[RescueNotice] = field(default_factory=list)
     rows: dict[Path, RetiredBuildStep] = field(default_factory=dict)
     outputs: removal_guard.RemovalList = field(default_factory=lambda: removal_guard.RemovalList(removal_guard.Tool.BUILD))
     approved: bool = False
@@ -6973,6 +7000,7 @@ class RetiredBuildSweep:
                     path, path, self.notices.kept_checkouts.__setitem__, delete_started=False, retired=True)
                 if head is not None and head.outside_main:
                     self.rescue(path, head, preview=True)
+                    self.heads[path] = head
             self.rows[path] = RetiredBuildStep.COPY
         elif isinstance(form, build_folders.WorktreeOutput):
             if not build_folders.worktree_removed(form, copy_record.worktree_root()):
@@ -6992,7 +7020,7 @@ class RetiredBuildSweep:
         try:
             worktrees.require_complete_store(repo)
             _ = worktrees.rescue_git(repo, "check-ref-format", ref)
-            titles = worktrees.rescue_git(repo, "log", "--format=%h %s",
+            titles = worktrees.rescue_git(repo, "log", "--format=%H %s",
                                           f"refs/remotes/origin/main..{head.commit}", "--").stdout.rstrip()
             notice = RescueNotice(str(path), path.parent.name, str(repo), ref, head.commit, titles)
             if preview:
@@ -7007,7 +7035,74 @@ class RetiredBuildSweep:
             self.notices.details[path] = detail
             raise finished_output.CopyCheckoutKept(detail) from error
 
+    def announce(self) -> None:
+        """Save each commit that is not on main and tell its producer. A folder stays if the save or the message fails."""
+        for path, head in self.heads.items():
+            if stop_requested():
+                return
+            if path in self.rows:
+                try:
+                    self.rescue(path, head, preview=False)
+                except finished_output.CopyCheckoutKept as error:
+                    self.keep(path, error)
+                    del self.rows[path]
+        recipients: dict[str, duty_alert.Recipient] = {}
+        groups: dict[str, list[RescueNotice]] = {}
+        for notice in pending_rescues():
+            if notice.sent_to:
+                self.told.append(notice)
+                continue
+            try:
+                recipient = saved_commit_recipient(notice.unit)
+            except (OSError, ValueError, staff.StaffRefused) as error:
+                self.keep_untold(notice, error)
+                continue
+            groups.setdefault(recipient.address, []).append(notice)
+            if recipient.missing_duty is not None or recipient.address not in recipients:
+                recipients[recipient.address] = recipient
+        for address, notices in groups.items():
+            if stop_requested():
+                return
+            try:
+                send_saved_commits(recipients[address], notices)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                for notice in notices:
+                    self.keep_untold(notice, error)
+                continue
+            self.told.extend(notices)
+            for notice in notices:
+                try:
+                    notice.mark_sent(address)
+                except OSError as error:
+                    print(f"lint sweep: cannot mark {notice.record}: {error}", file=sys.stderr)
+
+    def keep_untold(self, notice: RescueNotice, error: Exception) -> None:
+        path = Path(notice.folder)
+        self.keep(path, ValueError(f"the message about its commit {notice.commit} failed: {error}"))
+        _ = self.rows.pop(path, None)
+
+    def require_told(self, path: Path, head: checkout_safety.CheckedRetiredHead) -> None:
+        """Keep a folder if its commit is not the commit that the message named."""
+        named = (str(path), str(head.repository), head.commit)
+        if not any((notice.folder, notice.repository, notice.commit) == named for notice in self.told):
+            saved = self.heads.get(path)
+            unchanged = saved is not None and (saved.repository, saved.commit) == (head.repository, head.commit)
+            reasons = checkout_safety.WorktreeKeepReason
+            reason = reasons.COMMIT_UNTOLD if unchanged else reasons.HEAD_CHANGED
+            self.notices.kept_checkouts[path] = reason
+            raise finished_output.CopyCheckoutKept(reason.value)
+
+    def clear_rescues(self) -> None:
+        """Remove the record of each message whose folder is gone."""
+        for notice in self.told:
+            if not os.path.lexists(notice.folder):
+                try:
+                    notice.record.unlink(missing_ok=True)
+                except OSError as error:
+                    print(f"lint sweep: cannot clear {notice.record}: {error}", file=sys.stderr)
+
     def remove(self, scope: finished_output.SweepScope) -> int:
+        self.announce()
         status = 0
         for path, step in self.rows.items():
             if stop_requested():
@@ -7016,6 +7111,7 @@ class RetiredBuildSweep:
                 status |= self.remove_one(path, step, self.guard())
             except (OSError, RuntimeError, ValueError, removal_guard.Refused, staff.StaffRefused) as error:
                 self.keep(path, error)
+        self.clear_rescues()
         if isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
             prune_retirement_records(self.root, self.names)
         return status
@@ -7054,7 +7150,7 @@ class RetiredBuildSweep:
             return finished_output.remove_finished_numbered_copy(
                 finished_output.FinishedNumberedCopy(path), cutoff="any age", on_kept=self.notices.kept_checkouts.__setitem__,
                 on_failure=self.notices.record_failure, require_retirement=check_retirement,
-                save_retired=lambda head: self.rescue(path, head, preview=False))
+                require_saved=lambda head: self.require_told(path, head))
         if step is RetiredBuildStep.UNIT:
             build_folders.prune_build_unit(build_folders.BuildUnitParent(path, path.name), record_prune=check_empty)
         else:

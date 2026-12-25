@@ -6,7 +6,6 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-import os
 from pathlib import Path
 import re
 import sys
@@ -15,7 +14,7 @@ from scripts.alerts import switch
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
 from scripts.build_queue import admission_alerts, loan_starts
 from scripts.buildlog import cgroup_capture, memory, store
-from scripts.lib import agent_scope, conf
+from scripts.lib import agent_scope, conf, journal_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.display_text import display_field
 from scripts.lib.python_startup import runtime_test_proof
@@ -23,8 +22,6 @@ from scripts.lib.python_startup import runtime_test_proof
 
 KERNEL_VICTIM = re.compile(r",task=(.*?),pid=([0-9]+)(?:,|$)")
 PROC = Path("/proc")
-MACHINE_ID = Path("/etc/machine-id")
-JOURNAL_ROOTS = (Path("/var/log/journal"), Path("/run/log/journal"))
 
 
 @dataclass(frozen=True)
@@ -284,19 +281,6 @@ def send_stop(host: str, stop: MemoryStop | DirectTestStop, directory: Path, kil
                                 once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{duty}")
 
 
-def active_journal_files() -> list[Path]:
-    """Name the open system journal when this user can read it; kernel and earlyoom stops are there.
-
-    journalctl fails on a named file it cannot read, but skips unreadable files it finds itself.
-    """
-    try:
-        machine = MACHINE_ID.read_text(encoding="utf-8").strip()
-    except OSError:
-        return []
-    return [path for root in JOURNAL_ROOTS
-            if machine and (path := root / machine / "system.journal").is_file() and os.access(path, os.R_OK)]
-
-
 def watch_once(host: str, now: float) -> None:
     """Advance the cursor after the duty holder accepts every stop in the batch."""
     root = store.root()
@@ -310,7 +294,9 @@ def watch_once(host: str, now: float) -> None:
     # Include the saved entry for its time. The first pass only reads the tail.
     args = [f"--cursor={cursor}" if cursor else "--lines=1", f"--until=@{now:.6f}",
             "--output-fields=MESSAGE,_SYSTEMD_UNIT,_TRANSPORT"]
-    active = [f"--file={path}" for path in active_journal_files()]
+    # Kernel and earlyoom stops are in the open system journal.
+    active = journal_files.file_arguments([file for file in journal_files.readable_files("system")
+                                           if file.open_for_entries])
     entries = memory.journal_entries([*args, *active])
     if active and cursor and isinstance(entries, list) and (not entries or entries[0].cursor != cursor):
         # A rotation moved the saved entry into an archived file. Read all system files once.

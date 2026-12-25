@@ -461,11 +461,6 @@ TEST_CONFIG_DEFAULTS = {
         "page.studio.title=The Studio\n"
         "page.studio.url=python:scripts.review_links.studio_page:page_url\n"
         "page.studio.owner=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a\n"
-        "page.review.label=Review\n"
-        "page.review.icon=inbox\n"
-        "page.review.title=Review\n"
-        "page.review.url=python:scripts.review_links.review_page:page_url\n"
-        "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
         "page.review.owner=20b0427d-945b-4c40-bb24-a6bec83dd648\n"
         "page.placement_disk.label=Placement disk POC\n"
         "page.placement_disk.icon=torus\n"
@@ -859,6 +854,7 @@ TEST_CONFIG_DEFAULTS = {
         "account.claude6=#beffdb\n"
     ),
     "style_reader.conf": (
+        "cargo_style_commit=affdcd5a30ae4c105c9efeaad4d8a42d0c78a43e\n"
         "reader=rust\n"
         "selection=python\n"
         "membership=python\n"

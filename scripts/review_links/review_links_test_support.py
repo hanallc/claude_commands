@@ -70,7 +70,7 @@ from scripts.review_links import (
     reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
-    settings_page, studio_page, staff_names,
+    pasted_image, settings_page, studio_page, staff_names,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
 from scripts.lib.showrunner_state import state_root
@@ -218,9 +218,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "undo_seconds.remove=5\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
-        "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
-        + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-        + "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
+        "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
     _ = write_config_fixture(configuration / "scratch.conf", "record_lock_attempts=3\n")
     _ = write_config_fixture(configuration / "the_list.conf", "# whole: 1..\nmax_tags=3\n")
@@ -3643,10 +3641,7 @@ class ReviewPageFixture(unittest.TestCase):
         _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
-            "page.review.url=python:scripts.review_links.review_page:page_url\n"
-            + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-            + "page.review.icon=inbox\npage.review.title=Review\n"
-            + "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
+            "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
             + "status.reading_delay_seconds=1\nstatus.review.age_limit_seconds=45\n")
         _ = write_config_fixture(config / "review_links.conf",
             "review_words_rows=4\nlater_soon_minutes=60\nlater_morning=09:00\n"
@@ -3677,7 +3672,8 @@ class ReviewPageFixture(unittest.TestCase):
     def check_response_delivery_failure(self, *, lost: bool) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
         receipt = serve.SavedReviewAttempt(
@@ -3797,7 +3793,8 @@ class ReviewPageFixture(unittest.TestCase):
     def long_review_with_response(self) -> str:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         # Exercise the Review response before a List migration.
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
@@ -4132,7 +4129,7 @@ STEPS
 </script>"""
         probe = probe.replace("WAIT_FOR_BROWSER_STATE", WAIT_FOR_BROWSER_STATE).replace("STEPS", steps)
         probe = probe.replace("FRESH_CARD", json.dumps(fresh.decode()).replace('</', '<\\/'))
-        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
+        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=pasted_image.with_assets(card)), [[]])
 
     def long_log_records(self, extra: int = 0) -> list[review_items.ReviewItem]:
         """Return three change rows; change-2 has a log of 40 entries plus extra newer entries."""
@@ -4692,7 +4689,8 @@ STEPS
 
     def file_response(self, owner: staff.StaffId) -> str:
         request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner)
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         return f'question/{owner}/{saved.path.name}'
