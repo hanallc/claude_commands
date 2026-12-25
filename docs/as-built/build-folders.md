@@ -859,7 +859,7 @@ Inside a user namespace root cannot be checked. There the root record is `~/.loc
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and does not read them.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
-Then it prints the approve command with the kind and the list path, and two lines to show nate:
+Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
 `A yes also covers later rows of this kind.` and `<kind words>: <n> rows, <x.xx> GiB (<kind> <first 12 characters of the digest>)`.
 The text in brackets is the list mark. `outside` has no report yet.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
@@ -922,7 +922,7 @@ A row of another reason has no kind and stays: `kept <path>: the reason '<reason
 
 #### nate's typed yes
 
-1. The producer runs `sweep.py first-run <kind>` and shows nate the last two lines in its tab.
+1. The producer runs `sweep.py first-run <kind>` and asks nate for a yes in its tab. One text holds the question and the last two lines of `first-run`, for each kind. It is the last text before the yes.
 2. nate types yes in that tab.
 3. The producer runs `sweep.py approve --words "<nate's exact words>" <kind>=<list> [<kind>=<list> ...]` without sudo.
 
@@ -932,13 +932,13 @@ Each `<list>` is a file in `~/.local/state/removal-lists`, and each kind needs i
 The session is the caller. `--session <id>` names another session.
 The command writes `~/.local/state/removal-yes/<kind>.json` (`scripts/production/removal_yes.py`).
 The yes record holds `kind`, `words`, `time`, `session`, `producer`, `transcript_bytes`, `report`, `first_run_sha256` and the list `rows`.
-The record alone approves nothing. The command and each later removal check make the same check:
+The record alone approves nothing. The command and each later removal check use these rules. The command reads the whole transcript. A later check reads the saved part first:
 
 1. The digest of the rows equals `first_run_sha256`.
 2. The transcript is in the project folder of a producer's worktree. The transcript of a unit, a showrunner or a subagent does not count.
 3. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate. A peer message, a hook text, a pasted block, a script line and a tool result do not count.
 4. The words are a plain yes. The first word is `yes`, `ok`, `okay`, `approve` or `approved`. Each other word is in `removal_yes.OTHER_WORDS`: `for`, `sure`, `to`, `all`, `that's`, `thats`, `it's`, `fine`, `good`, `please`, `delete`, `remove`, `them`, `it`, `go`, `ahead`, `recommended`, `thanks`. Case, dots, commas and brackets do not count. All other text is no yes, also `yes?`, an emoji or the name of a kind. The command prints the words that are not permitted, and the producer asks nate again for a plain yes.
-5. The producer's text between nate's turn before the yes and the yes shows the list mark of each kind. A command, a pasted block and a prompt with no line in the prompt record are also turns.
+5. The last text of the producer before the yes shows the list mark of each kind. A text is one text block. The time gives the order, then the place in the file. The time of a prompt from the queue is the time when nate typed it, from its `enqueue` row. With no such row, nate must type the yes again. A text that is empty or only `—` does not count. The text must be after nate's turn before the yes. A command, a pasted block and a prompt with no line in the prompt record are also turns. If a mark is absent, the producer shows the list line of each kind again in one text and asks again.
 
 A process checks each record one time. It reads only the `transcript_bytes` part, and the whole transcript only if that part does not prove the yes.
 The yes record stops a fault and a wrong record. A program that types into the producer's terminal can forge a yes. Only the root record stops that.

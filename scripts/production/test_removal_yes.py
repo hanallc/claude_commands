@@ -260,12 +260,130 @@ class YesTests(YesCase):
     def test_one_yes_approves_each_kind_in_the_text(self) -> None:
         tab = self.tab()
         lists = [shown(BUILD), shown(SCRATCH)]
-        for item in lists:
-            _ = tab.show(item.mark)
+        _ = tab.show("\n".join(item.mark for item in lists))
         _ = tab.typed("yes to all")
         self.assertEqual(len(removal_yes.approve(PRODUCER, "yes to all", lists)), 2)
         self.assertEqual((self.fault(BUILD), self.fault(SCRATCH)), ("", ""))
         self.assertNotEqual(self.fault(RemovalKind.SESSION), "")
+
+    def test_a_different_question_after_the_list_takes_the_yes(self) -> None:
+        tab = self.tab()
+        _ = tab.show(shown(BUILD).mark)
+        _ = tab.show("Merge the docs change?")
+        self.check_refused(tab, "yes", tab.typed("yes"), reason="last text before the yes does not show (build-output ")
+
+    def test_a_message_of_a_unit_does_not_hide_a_later_question(self) -> None:
+        tab = self.tab()
+        _ = tab.show(shown(BUILD).mark)
+        _ = tab.add({"type": "user", "origin": {"kind": "peer"}, "turnOrigin": "peer",
+                     "message": {"role": "user", "content": "The docs change is ready."}})
+        _ = tab.show("Merge the docs change?")
+        self.check_refused(tab, "yes", tab.typed("yes"), reason="last text before the yes does not show (build-output ")
+
+    def test_two_kinds_in_two_texts_do_not_count(self) -> None:
+        tab = self.tab()
+        _ = tab.show(shown(BUILD).mark)
+        _ = tab.show(shown(SCRATCH).mark)
+        self.check_refused(tab, "yes", tab.typed("yes"), shown(BUILD), shown(SCRATCH),
+                           reason="last text before the yes does not show (build-output ")
+
+    def test_a_text_with_no_words_after_the_list_does_not_count(self) -> None:
+        for text in ("—", " —\n", "", " \n"):
+            with self.subTest(text=text):
+                tab = self.tab()
+                _ = tab.show(shown(BUILD).mark)
+                _ = tab.show("Merge the docs change?")
+                start = tab.transcript.stat().st_size
+                _ = tab.show(shown(BUILD).mark)
+                _ = tab.show(text)
+                _ = tab.typed("yes")
+                _ = removal_yes.approve(PRODUCER, "yes", [shown(BUILD)])
+                self.assertEqual(removal_yes.read_record(BUILD).place,
+                                 transcripts.ByteRange(start, tab.transcript.stat().st_size))
+                self.assertEqual(self.fault(), "")
+
+    def test_the_time_and_then_the_place_in_the_file_give_the_last_text(self) -> None:
+        mark, question = shown(BUILD).mark, "Merge the docs change?"
+        for name, texts, counts in (("same time, list last", ((question, 0), (mark, 0)), True),
+                                    ("same time, question last", ((mark, 0), (question, 0)), False),
+                                    ("list later, question last in the file", ((mark, 1), (question, 0)), True),
+                                    ("question later, list last in the file", ((question, 1), (mark, 0)), False)):
+            with self.subTest(name):
+                tab = self.tab()
+                for text, seconds in texts:
+                    _ = tab.show(text)
+                    tab.rows[-1]["timestamp"] = (tab.clock.replace(second=0) + timedelta(seconds=seconds)).isoformat()
+                    tab.clock -= timedelta(minutes=1)
+                tab.clock += timedelta(minutes=2)
+                moment = tab.typed("yes")
+                if not counts:
+                    self.check_refused(tab, "yes", moment, reason="does not show (build-output ")
+                    continue
+                [path] = removal_yes.approve(PRODUCER, "yes", [shown(BUILD)])
+                with mock.patch.object(transcripts, "open_transcript", side_effect=AssertionError("a whole read")):
+                    self.assertEqual(self.fault(), "")
+                path.unlink()
+
+    def wait_in_queue(self, tab: ProducerTab) -> datetime:
+        return tab.add({"type": "queue-operation", "operation": "enqueue", "content": "yes"})
+
+    def deliver(self, tab: ProducerTab) -> datetime:
+        moment = tab.typed("yes")
+        tab.rows[-1]["promptSource"] = "queued"
+        tab.save()
+        return moment
+
+    def test_a_queued_yes_typed_before_the_list_does_not_count(self) -> None:
+        tab = self.tab()
+        _ = tab.show("Merge the docs change?")
+        typed = self.wait_in_queue(tab)
+        _ = tab.show(shown(BUILD).mark)
+        delivered = self.deliver(tab)
+        self.check_refused(tab, "yes", typed, reason="last text before the yes does not show (build-output ")
+        self.check_refused(tab, "yes", delivered)
+
+    def test_a_queued_yes_typed_after_the_list_counts(self) -> None:
+        tab = self.tab()
+        _ = self.wait_in_queue(tab)
+        _ = self.deliver(tab)
+        start = tab.transcript.stat().st_size
+        _ = tab.show(shown(BUILD).mark)
+        typed = self.wait_in_queue(tab)
+        _ = tab.show("—")
+        _ = tab.show("The docs change is merged.")
+        _ = self.deliver(tab)
+        end = tab.transcript.stat().st_size
+        _ = tab.show("Done.")
+        _ = removal_yes.approve(PRODUCER, "yes", [shown(BUILD)])
+        record = removal_yes.read_record(BUILD)
+        self.assertEqual((record.time, record.place), (typed, transcripts.ByteRange(start, end)))
+        with mock.patch.object(transcripts, "open_transcript", side_effect=AssertionError("a whole read")):
+            self.assertEqual(self.fault(), "")
+
+    def test_a_queued_yes_needs_its_own_queue_row(self) -> None:
+        used: dict[str, Callable[[ProducerTab], object]] = {
+            "no row": lambda tab: tab.show("—"),
+            "a row with no words": lambda tab: tab.add({"type": "queue-operation", "operation": "enqueue"}),
+            "a row that another delivery used": lambda tab: (self.wait_in_queue(tab), self.deliver(tab)),
+            "a prompt that left the queue": lambda tab: (self.wait_in_queue(tab), tab.add({
+                "type": "queue-operation", "operation": "remove", "content": "yes"})),
+        }
+        for name, add in used.items():
+            with self.subTest(name):
+                tab = self.tab()
+                _ = add(tab)
+                _ = tab.show(shown(BUILD).mark)
+                self.check_refused(tab, "yes", self.deliver(tab), reason="nate must type the yes again")
+
+    def test_a_queued_yes_typed_before_a_stop_does_not_count(self) -> None:
+        tab = self.tab()
+        _ = tab.show(shown(BUILD).mark)
+        _ = self.wait_in_queue(tab)
+        _ = removal_approval.write_stop(BUILD)
+        tab.catch_up()
+        _ = self.deliver(tab)
+        with self.assertRaisesRegex(YesRefused, "stopped build-output after this yes"):
+            _ = removal_yes.approve(PRODUCER, "yes", [shown(BUILD)])
 
     def test_only_a_transcript_of_a_producer_counts(self) -> None:
         reason = "is not in the tab of a producer"
@@ -590,8 +708,8 @@ class CommandTests(YesCase):
         return status, printed.getvalue()
 
     def show(self, *kinds: str) -> tuple[ProducerTab, list[str]]:
-        """Show nate the last line of first-run for each kind. Give the KIND=LIST arguments that it printed."""
-        tab, lists = self.tab(), list[str]()
+        """Show nate the last line of first-run for each kind in one text. Give the KIND=LIST arguments that it printed."""
+        tab, lists, marked = self.tab(), list[str](), list[str]()
         for kind in kinds:
             status, printed = self.run_sweep("first-run", kind)
             self.assertEqual(status, 0, printed)
@@ -599,7 +717,8 @@ class CommandTests(YesCase):
             [command] = [line for line in lines if line.startswith("after nate's yes: ")]
             lists.append(shlex.split(command.partition("yes: ")[2])[-1])
             self.assertEqual(lines[-2], "A yes also covers later rows of this kind.")
-            _ = tab.show(lines[-1])
+            marked.append(lines[-1])
+        _ = tab.show("\n".join(marked))
         return tab, lists
 
     def test_the_printed_command_records_the_yes_for_the_list_that_nate_saw(self) -> None:

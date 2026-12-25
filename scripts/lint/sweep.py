@@ -6104,7 +6104,7 @@ class FirstRun:
             return
         print(f"after nate's yes: {SWEEP_COMMAND} approve --words \"<nate's exact words>\" "
               + shlex.quote(f"{kind.value}={self.report}"))
-        print("Show nate the next two lines and ask for a yes:")
+        print("Ask nate for a yes in one text, your last. It holds the next two lines, and those of each other kind:")
         print("A yes also covers later rows of this kind.")
         print(f"{kind.words}: {self.total} {removal_approval.list_mark(kind, self.digest)}")
 

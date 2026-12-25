@@ -1,12 +1,13 @@
 """nate's typed yes for one removal kind (List 6245).
 
 A producer shows nate the list line of a kind in its tab, and nate types yes there. `sweep.py approve --words` saves
-a yes record. The record alone proves nothing. The approve command and each later removal check make the same check:
+a yes record. The record alone proves nothing. The approve command and each later removal check use these rules:
 
 1. The transcript is in the project folder of a producer's worktree. A unit, showrunner or subagent does not count.
 2. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate.
 3. The words are a plain yes: only the words in `YES_WORDS` and `OTHER_WORDS` (`plain_yes_problem`).
-4. The assistant text after nate's turn before this one shows the list mark of the kind.
+4. The last text of the producer before the yes shows the list mark of the kind (`last_text`). nate's turn before the yes
+   ends the search. The time of a prompt from the queue is the time when nate typed it (`turn_times`).
 
 The record holds the list rows, so a changed list or a changed record approves nothing. It also holds the byte range
 of the producer's text and the yes, because a producer transcript can have more than 1 GB.
@@ -16,13 +17,14 @@ Only the root record of `sudo sweep.py approve` stops that.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from itertools import chain
 import json
+from operator import itemgetter
 from pathlib import Path
 import re
 import subprocess
@@ -175,41 +177,82 @@ def producer_transcript(session: str) -> ProducerTranscript:
 def find_yes(source: Path, shown: Sequence[ShownList], wanted: Callable[[TranscriptPrompt], bool], *,
              part: ByteRange = WHOLE_FILE, refresh_queued: bool = False) -> TranscriptPrompt:
     """Give the newest wanted prompt that is nate's yes for each list, or raise YesRefused."""
-    prompts = tuple(transcript_quotes.recorded_prompts(source, refresh_queued=refresh_queued, part=part))
+    recorded = tuple(transcript_quotes.recorded_prompts(source, refresh_queued=refresh_queued, part=part))
+    turns = turn_times(source, part)
+    prompts = [replace(prompt, time=turns.get(prompt.time) or prompt.time) for prompt in recorded]
     found = sorted((prompt for prompt in prompts if wanted(prompt)), key=lambda prompt: prompt.time, reverse=True)
     if not found:
         raise YesRefused("The transcript has no prompt that nate typed with these words.")
     texts = tuple(public_yes.assistant_texts(source, part))
-    turns = tuple(turn_times(source, part))
+    typed = [moment or delivered for delivered, moment in turns.items()]
     problems: list[str] = []
     for prompt in found:
-        previous = max((moment for moment in turns if moment < prompt.time), default=None)
-        seen = "\n".join(text for moment, text in texts
-                         if moment < prompt.time and (previous is None or moment > previous))
-        if not (problem := yes_problem(prompt, seen, shown)):
+        if turns.get(prompt.time, prompt.time) is None:
+            problems.append("The yes waited in the queue, and no row shows when nate typed it: nate must type the yes again.")
+            continue
+        previous = max((moment for moment in typed if moment < prompt.time), default=None)
+        seen = [(moment, text) for moment, text in texts
+                if moment < prompt.time and (previous is None or moment > previous)]
+        if not (problem := yes_problem(prompt, last_text(seen), shown)):
             return prompt
         problems.append(problem)
     raise YesRefused(problems[0])
 
 
-def turn_times(source: Path, part: ByteRange) -> Iterator[datetime]:
-    """Give the time of each turn of nate, also of a command, a paste or a prompt that the prompt record does not hold."""
+def last_text(texts: Sequence[tuple[datetime, str]]) -> str:
+    """Give the last text in time, and then in the file. A text that is empty or only a dash does not count."""
+    said = [(moment, text) for moment, text in texts if text.strip() not in ("", "—")]
+    return max(reversed(said), key=itemgetter(0))[1] if said else ""
+
+
+def turn_times(source: Path, part: ByteRange) -> dict[datetime, datetime | None]:
+    """Give the time when nate typed each turn, by the time of its row. None: no queue row shows when nate typed it.
+
+    A command, a paste and a prompt that the prompt record does not hold are also turns.
+    """
+    turns: dict[datetime, datetime | None] = {}
+    waiting: dict[str, list[datetime]] = {}
+
+    def take(words: str, end: datetime) -> datetime | None:
+        """Use the newest queue row with these words one time."""
+        times = waiting.get(words.strip(), [])
+        if newest := max((moment for moment in times if moment <= end), default=None):
+            times.remove(newest)
+        return newest
+
     for line in transcripts.transcript_lines(source, offset=part.start, end=part.end):
-        if b'"human"' not in line or (row := transcripts.transcript_fields(line)) is None:
+        if b'"human"' not in line and b'"queue-operation"' not in line:
+            continue
+        if (row := transcripts.transcript_fields(line)) is None:
+            continue
+        if row.get("type") == "queue-operation":
+            words, moment = row.get("content"), row_time(row)
+            if isinstance(words, str) and moment:
+                if row.get("operation") == "enqueue":
+                    waiting.setdefault(words.strip(), []).append(moment)
+                else:
+                    _ = take(words, moment)
             continue
         turn = row if human_user_prompt(row) else human_queue_attachment(row)
-        if turn is not None and (moment := row_time(turn) or row_time(row)):
-            yield moment
+        if turn is None or not (moment := row_time(turn) or row_time(row)):
+            continue
+        turns[moment] = moment
+        for prompt in typed_turn(row):
+            queued = take(prompt.full_text, moment)
+            if row.get("promptSource") == "queued":
+                turns[moment] = queued
+    return turns
 
 
-def yes_problem(prompt: TranscriptPrompt, seen: str, shown: Sequence[ShownList]) -> str:
-    """Why the prompt is not a clear yes for each list in the text that nate saw."""
+def yes_problem(prompt: TranscriptPrompt, last: str, shown: Sequence[ShownList]) -> str:
+    """Why the prompt is not a clear yes for each list in the last text that nate saw."""
     if prompt.text != prompt.full_text:
         return "The prompt holds more than the words that nate typed."
     if problem := plain_yes_problem(prompt.text):
         return problem
-    if absent := [item.mark for item in shown if item.mark not in seen]:
-        return f"The text between nate's last prompt and the yes does not show {', '.join(absent)}."
+    if absent := [item.mark for item in shown if item.mark not in last]:
+        return (f"The last text before the yes does not show {', '.join(absent)}. "
+                + "Show nate each list line again in one text and ask again.")
     return ""
 
 
@@ -224,9 +267,11 @@ def plain_yes_problem(text: str) -> str:
 
 
 def yes_place(source: Path, prompt: TranscriptPrompt, shown: Sequence[ShownList]) -> ByteRange:
-    """Give the lines from the last text before the yes that shows each list to the last row that proves the yes."""
-    marks = {item.mark: item.mark.encode() for item in shown}
-    texts: dict[str, ByteRange] = {}
+    """Give the lines from the last text before the yes, which shows each list, to the last row that proves the yes."""
+    marks = [item.mark for item in shown]
+    first = marks[0].encode()
+    delivered = {moment for moment, typed in turn_times(source, WHOLE_FILE).items() if typed == prompt.time}
+    lists: list[tuple[datetime, ByteRange]] = []
     proof: list[ByteRange] = []
     absorbed: dict[str, ByteRange] = {}
     commands: set[str] = set()
@@ -235,26 +280,25 @@ def yes_place(source: Path, prompt: TranscriptPrompt, shown: Sequence[ShownList]
         start, end = end, end + len(line)
         here = ByteRange(start, end)
         # Most lines hold no mark and no prompt. The byte search costs less than a JSON read of each line.
-        for mark, text in marks.items():
-            if text in line and any(mark in said for said in _said_before(line, prompt.time)):
-                texts[mark] = here
+        if first in line:
+            lists.extend((moment, here) for moment, text in public_yes.line_texts(line)
+                         if moment < prompt.time and all(mark in text for mark in marks))
         if b'"human"' not in line and b'"queue-operation"' not in line:
             continue
         if (row := transcripts.transcript_fields(line)) is None:
             continue
         if command := absorbed_command(row):
             absorbed[command] = here
+        if row.get("operation") == "enqueue" and row_time(row) == prompt.time:
+            proof.append(here)
         for words in chain(typed_turn(row), queued_turn(row)):
-            if words.time == prompt.time and words.full_text == prompt.full_text:
+            if words.time in delivered and words.full_text == prompt.full_text:
                 proof.append(here)
                 if isinstance(words, QueuedNateWords):
                     commands.add(words.source_uuid)
-    parts = [*texts.values(), *proof, *(absorbed[command] for command in commands if command in absorbed)]
+    parts = [max(reversed(lists), key=itemgetter(0))[1], *proof,
+             *(absorbed[command] for command in commands if command in absorbed)]
     return ByteRange(min(part.start for part in parts), max(part.end for part in parts))
-
-
-def _said_before(line: bytes, end: datetime) -> list[str]:
-    return [text for moment, text in public_yes.line_texts(line) if moment < end]
 
 
 def approve(session: str, words: str, shown: Sequence[ShownList]) -> list[Path]:
