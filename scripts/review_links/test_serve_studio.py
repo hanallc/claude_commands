@@ -1352,6 +1352,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with (patch.object(change_page, "send_to_staff", side_effect=offline),
               patch.object(change_page, "alert_delivery_failures", return_value=True)):
             code, reply = self.post(studio_page.PAGE_PATH, urlencode({**fields, "action": "tell"}))
+            # The server answers before it sends. The send must fail before the patches end.
+            self.assertTrue(self.list_posts.wait_until_none_run())
         self.assertEqual(code, 200, reply)
         return keeper, item.id, studio_page.PAGE_PATH, urlencode({**fields, "action": "retry-words"})
 
@@ -1375,6 +1377,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 with capture_sender("send_to_staff"), failure, redirect_stderr(StringIO()) as errors:
                     code, reply = self.post(path, retry)
                     self.assertTrue(self.go_posts.wait_until_none_run())
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                 self.assertEqual(code, 200, reply)
                 result = cast(dict[str, object], json.loads(reply))
                 saved = list_records.load(keeper.id, identity)
@@ -1558,12 +1561,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 else:
                     keeper, identity, path, form = self.undelivered_words("Tell")
                     code, reply = self.post(path, form)
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     self.assertEqual(code, 200, reply)
                     self.answer_list_question(keeper, identity, "The menu is ready.")
                     form += self.shown_answer_read(keeper, identity)
                 self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, identity)))
                 sends = sent.call_count
                 self.recover_saved_action(path, form, attempt)
+                self.assertTrue(self.list_posts.wait_until_none_run())
                 saved = list_records.load(keeper.id, identity)
                 self.assertFalse(list_records.unread_answer_ids(saved))
                 words = ([question.words for question in saved.questions] if action == "card" else
@@ -1662,7 +1667,8 @@ changes.observe(document.body,{childList:true,subtree:true,characterData:true});
                 self.assertTrue(evaluate("""
 recordDetails(titleRow()).querySelector('[data-feedback-form] [value="tell"]').disabled
 """))
-                waiting = "Your words are not saved yet. The server tries again."
+                waiting = ("Your words are not saved yet, because of a fault in the Studio. "
+                           + "They stay here until they are saved. You do nothing.")
                 self.assertTrue(evaluate(f"titleWait(()=>waitingText()==={json.dumps(waiting)})"))
             # The page shows no refusal, and the waiting text goes away after the save.
             self.assertEqual(evaluate("""

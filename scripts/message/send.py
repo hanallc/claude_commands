@@ -173,14 +173,14 @@ from scripts.agents import worker_lifecycle
 from scripts.herdr import herdr_types, message_proof as _message_proof
 from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
-from scripts.production import session_staff, staff, unit_lookup, unit_names
+from scripts.production import courier_index, session_staff, staff, unit_lookup, unit_names
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.lib import agent_program, conf, copy_record, file_lock, machines, operation_deadline, peer_reach, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicationFailed, prepared_replacement, sync_folder, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
 from scripts.notify.push_catalog import NEEDS_GO_ASK, NEEDS_GO_TEXT
-from scripts.message import review_hold, send_budget
+from scripts.message import mailbox_guard, review_hold, send_budget
 from scripts.message.review_hold import (
     log_release_wait as log_release_wait, machine as machine, now as now, report_release_error as report_release_error,
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
@@ -1303,6 +1303,14 @@ class UnknownPeerRecipient(RecipientNotReached):
     """The peer could not select a unique recipient before submission."""
 
 
+class MailboxRefused(RecipientNotReached):
+    """send.py does not own the mailbox of the recipient, so it saved and sent nothing."""
+
+
+class MailboxLeft(Result):
+    """The release left the saved messages of a mailbox that send.py does not own."""
+
+
 class RelayNotStarted(RecipientNotReached, RelayTransportFailure):
     """The transport failed before the first byte reached the receiver."""
 
@@ -2268,6 +2276,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         assert entry["key"] is not None
         entry["once_per_key"] = True
     with locked():
+        mailbox_guard.require_old_mailbox(message.to, recipient.value if isinstance(recipient, StableRecipient) else "")
         if isinstance(message, StoppedResultNotice) and not message.still_due_locked():
             return
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2891,6 +2900,8 @@ ONCE_ACCEPTED = "the earlier copy has durable acceptance"
 BROADCAST_RECIPIENT_CHANGED = "the saved recipient is no longer a test role"
 DURABLE_ACCEPTANCE = "durable acceptance. "
 BEFORE_ACCEPTANCE = "delivery did not start. "
+# A peer prints this line on stderr when send.py does not own the mailbox of the recipient.
+MAILBOX_TRANSFERRED = "SEND_MAILBOX_TRANSFERRED"
 ONCE_REMOTE_UNCONFIRMED = "the earlier remote delivery is unconfirmed"
 DIRECTOR_FALLBACK_PREFIX = "director-fallback:"
 
@@ -5837,7 +5848,7 @@ def _recover_relay_replies(at: datetime, registry: sessions.RegistryRead) -> Non
     for path in (STATE / "unresolved-replies").glob("*.jsonl"):
         try:
             _recover_relay_reply(path, at, registry)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, staff.StaffRefused) as error:
             print(f"relay reply recovery: {path}: {error}", file=sys.stderr)
 
 
@@ -5879,6 +5890,9 @@ def _recover_claimed_reply(path: Path, at: datetime, registry: sessions.Registry
                           sent_header=queued_sent_line(entry["time"]), urgent=entry.get("urgent", False))
         live = _live_reply_attempt(message, pid, membership, entry.get("relay_started", ""))
         if live is not None:
+            named = _named_reply(sender, membership)
+            if isinstance(named, ConversationRecipient):
+                mailbox_guard.require_old_mailbox(named.address)
             entry["prior_copies"] = copies + 1
             _write_queue(path, [_new_queue_row(entry)])
             result = relay(live.message, delivery_timeout())
@@ -5912,6 +5926,7 @@ def _recover_claimed_reply(path: Path, at: datetime, registry: sessions.Registry
     with locked():
         if not path.exists():
             return
+        mailbox_guard.require_old_mailbox(address)
         existing = _read_queue_rows(destination)
         if not any(isinstance(row, ReadableQueueRow) and row.message.get("kept_id") == path.stem for row in existing):
             existing.insert(0, _new_queue_row(entry))
@@ -5987,6 +6002,11 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
             elif attempts.get(identity, 0) >= limit:
                 _archive_socket_reply(checkpoint, remaining, row, identity)
             else:
+                try:
+                    mailbox_guard.require_old_mailbox(_saved_mailbox_key(entry))
+                except mailbox_guard.MailboxNotOwned as error:
+                    lines.append(f"socket queue {path}: {error}; left in place")
+                    continue
                 retry.append((row, stamp, identity))
         cutoff = at - timedelta(hours=24)
         if retry and len(retry) == len(remaining) and all(stamp <= cutoff for _, stamp, _ in retry):
@@ -8913,6 +8933,9 @@ def recipient_report(errors: str) -> tuple[str, str]:
     return receiver, "\n".join(diagnostics)
 
 
+PARKED_REFUSED = "REFUSED parked message"
+
+
 def receive_parked_message(body: str) -> int:
     """Save one peer message for the next normal queue read. A lost reply must not duplicate it."""
     entry = _queued_message(loads(body))
@@ -8928,6 +8951,11 @@ def receive_parked_message(body: str) -> int:
     entry["stable_recipient"] = entry["to"]
     key = "parked-peer:" + receipt
     with locked():
+        try:
+            mailbox_guard.require_old_mailbox(entry["to"])
+        except mailbox_guard.MailboxNotOwned as error:
+            print(f"{PARKED_REFUSED}: {error}")
+            return EXIT["refused"]
         states = read_key_states(require_readable=True)
         prior = states.get("peer-results", {"last": {}}).get("peer_results", {}).get(receipt)
         if prior in (None, "limit") and not states.get(key, {"last": {}}).get("once_accepted"):
@@ -8953,7 +8981,7 @@ def transfer_parked_peer(identity: staff.StaffId) -> bool:
         body = row.raw.decode("utf-8")
         code, out, _ = peer_reach.run(entry["peer_host"], [REMOTE + " receive-parked"],
                                       lambda command: run(command, body, delivery_timeout()))
-        if code == EXIT["refused"] and out.strip() == "REFUSED parked message":
+        if code == EXIT["refused"] and out.startswith(PARKED_REFUSED):
             sender_notice = entry.copy()
             _ = sender_notice.pop("director_id", None)
             queue_delivery_notice(sender_notice, staff.authority_snapshot(), "could not receive the transfer")
@@ -9136,6 +9164,15 @@ def remote(message: Message, host: str, options: Options) -> Result:
             with key_states() as states:
                 _ = states[once_key].pop("once_remote", None)
         return UnknownPeerRecipient("refused", reason)
+    if code == EXIT["refused"] and MAILBOX_TRANSFERRED in err.splitlines():
+        reason = f"on {host}: {out.removeprefix('REFUSED: ').removeprefix(BEFORE_ACCEPTANCE).rstrip()}"
+        if options.kept_entry is not None or options.director_release:
+            return Result("retry", reason)
+        if first_attempt and once_key is not None:
+            with key_states() as states:
+                _ = states[once_key].pop("once_remote", None)
+        _save_transport_proof(message.acceptance, "rejected")
+        return MailboxRefused("refused", reason)
     if options.kept_entry is not None or options.director_release:
         if "KEPT_COPY_LIMIT" in err.splitlines():
             return DeliveryLimitReached("retry", "the peer submitted the last permitted copy")
@@ -9991,7 +10028,19 @@ def report_damaged_keys() -> None:
             repeat_guard.warn(f"damaged message keys: {path}: {error}")
 
 
+def _refuse_forwarded_send(options: Options) -> MailboxRefused | None:
+    """Refuse a send from another machine before this machine saves a record of it."""
+    if options.kept_entry is None and (options.peer_receipt or isinstance(options.sender_origin, ForwardedSender)):
+        try:
+            mailbox_guard.require_old_mailbox(options.to)
+        except mailbox_guard.MailboxNotOwned as error:
+            return MailboxRefused("refused", (BEFORE_ACCEPTANCE if options.once_per_key else "") + str(error))
+    return None
+
+
 def send(options: Options) -> Result:
+    if (refused := _refuse_forwarded_send(options)) is not None:
+        return refused
     review_hold.prepare_message_keys(STATE, now())
     report_damaged_keys()
     if options.kept_entry is None and (any((STATE / "unresolved-replies").glob("*.jsonl"))
@@ -10840,6 +10889,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
         return Result("failed", f"{worker.name}: worker holder is unavailable", receiver=staff_queue_key(worker.id))
 
     def send_to_holder(fallback_reason: str, body: str) -> Result:
+        mailbox_guard.require_old_mailbox(staff_queue_key(holder.id))
         address = f"session:{holder.current_session}"
         options = parse(["--here", "--to", address, "--from", sender, "--timeout", str(timeout),
                          "--text", f"Worker {worker.name}: {one_line(fallback_reason)}\n{body}"])
@@ -11016,6 +11066,16 @@ def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
         if row is not None and row.kind != "session":
             return staff_queue_key(row.id)
     return ""
+
+
+def notice_address(address: str) -> str:
+    """Give the notice to the fallback reader when send.py does not own the mailbox of the sender."""
+    try:
+        mailbox_guard.require_old_mailbox(address)
+    except mailbox_guard.MailboxNotOwned as error:
+        report_release_error(address, f"no delivery notice: {error}")
+        return ""
+    return address
 
 
 def origin_stamp(origin: RuntimeSender | ForwardedSender | BatchSender) -> SenderStamp:
@@ -11204,22 +11264,31 @@ def reader_matches(reader: staff.StaffRow, target: str) -> bool:
     return target in addresses
 
 
+def duty_reader(membership: staff.StaffSnapshot, duty: staff.Duty) -> staff.StaffRow:
+    """Return the holder of a duty. Refuse a holder whose mailbox send.py does not own."""
+    holder = staff.require_duty_holder(membership, duty)
+    mailbox_guard.require_old_mailbox(holder)
+    return holder
+
+
 def message_notice_holder(membership: staff.StaffSnapshot) -> staff.StaffRow:
-    """Use the holder of the unrouted alerts while no single member holds the message notices."""
+    """Use the holder of the unrouted alerts while no single member can read the message notices."""
     try:
-        return staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+        return duty_reader(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
     except staff.StaffRefused as refused:
         try:
-            return staff.require_duty_holder(membership, staff.Duty.UNROUTED_ALERTS)
+            return duty_reader(membership, staff.Duty.UNROUTED_ALERTS)
         except staff.StaffRefused:
             raise refused from None
 
 
 def notice_reader(membership: staff.StaffSnapshot, target: str,
                   director: staff.StaffRow | None = None) -> tuple[staff.StaffRow, str]:
+    if director is not None and not mailbox_guard.owns_old_mailbox(director):
+        director = None
     reader = director or message_notice_holder(membership)
     if reader_matches(reader, target):
-        reader = staff.require_duty_holder(membership, staff.Duty.UNROUTED_ALERTS)
+        reader = duty_reader(membership, staff.Duty.UNROUTED_ALERTS)
         if reader_matches(reader, target):
             raise staff.StaffRefused("The reader cannot receive its own failure notice.")
         return reader, "alternate"
@@ -11227,7 +11296,10 @@ def notice_reader(membership: staff.StaffSnapshot, target: str,
 
 
 def second_notice_reader(membership: staff.StaffSnapshot, *used: str) -> staff.StaffRow | None:
-    """Find a duty holder that did not get the notice. While a duty has no holder, raise the refusal and keep the notice."""
+    """Find a duty holder that can read the notice and did not get it.
+
+    While a duty has no holder, raise the refusal and keep the notice.
+    """
     refused: staff.StaffRefused | None = None
     for duty in (staff.Duty.UNROUTED_ALERTS, staff.Duty.MESSAGE_OWNER_NOTICES):
         try:
@@ -11235,7 +11307,7 @@ def second_notice_reader(membership: staff.StaffSnapshot, *used: str) -> staff.S
         except staff.StaffRefused as error:
             refused = error
             continue
-        if not any(reader_matches(reader, address) for address in used):
+        if mailbox_guard.owns_old_mailbox(reader) and not any(reader_matches(reader, address) for address in used):
             return reader
     if refused:
         raise refused
@@ -11253,7 +11325,10 @@ def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: s
     except staff.StaffRefused as error:
         return archive_failed_message(target, sender, body, f"{reason} {error}", receipt, context=context)
     key = f"missing-recipient:{role}:{receipt}"
-    return queue_reader_notice(reader, membership, key, target, sender, reason, body)
+    try:
+        return queue_reader_notice(reader, membership, key, target, sender, reason, body)
+    except mailbox_guard.MailboxNotOwned as error:
+        return archive_failed_message(target, sender, body, f"{reason} {error}", receipt, context=context)
 
 
 class ReaderNoticeRequested(Result):
@@ -11305,7 +11380,8 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
                  and not isinstance(result, (UnconfirmedRepeatDelivery, ArchivedRemoteReply)))
     if result.outcome not in ("failed", "refused") and not uncertain:
         return result
-    if isinstance(result, (StaleContinuation, UnknownPeerRecipient)):
+    if (isinstance(result, (StaleContinuation, UnknownPeerRecipient))
+            or isinstance(result, MailboxRefused) and not options.broadcast_notice):
         if failures:
             message, started, route, _ = failures[-1]
             log(message, result, started, route)
@@ -11343,9 +11419,12 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         if address:
             owner = "peer:" + uuid.uuid4().hex if host else address
             original = replace(message, to=address, text=text, key=options.key, once_per_key=options.once_per_key)
-            enqueue(original, reason, started, recipient=StableRecipient(owner), order=new_queue_order(),
-                    membership=membership, kept_after_busy=True, retry_after_failure=True, peer_host=host,
-                    broadcast_notice=broadcast)
+            try:
+                enqueue(original, reason, started, recipient=StableRecipient(owner), order=new_queue_order(),
+                        membership=membership, kept_after_busy=True, retry_after_failure=True, peer_host=host,
+                        broadcast_notice=broadcast)
+            except mailbox_guard.MailboxNotOwned as error:
+                return MailboxRefused("refused", str(error))
             _ = review_hold.request_kept_delivery(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
     if uncertain:
         reason = f"Delivery remains unconfirmed. Do not resend the message. {reason}"
@@ -11637,6 +11716,18 @@ def log_busy_reservations(key: review_hold.BatchRecipientKey, reason: str, *, on
         repeat_guard.warn(f"batch wait for {key.value}: {error}")
 
 
+def left_mailbox(target: staff.StaffRow | str) -> MailboxLeft | None:
+    """Leave the saved messages of a mailbox that send.py does not own. Wake the owner of a transferred mailbox."""
+    try:
+        mailbox_guard.require_old_mailbox(target)
+    except mailbox_guard.MailboxNotOwned as error:
+        report_release_error(error.member.id, f"saved messages stay: {error}")
+        if error.member.mailbox_owner == staff.MailboxOwner.CARGO_COURIER:
+            courier_index.start_wake(staff.record_path(), staff.courier_mailboxes(error.member))
+        return MailboxLeft("skipped", str(error))
+    return None
+
+
 def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                            urgent_id: str = "", timer_unit: str = "",
                            previous_session: str = "", worker: bool = False) -> Result:
@@ -11708,6 +11799,8 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
         membership = staff.authority_snapshot()
         row = membership.by_id(identity)
         if row is not None:
+            if (left := left_mailbox(row)) is not None:
+                return left
             if (isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
                     or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
                 return missing_producer(key.value, f"staff ID {key.value} has no current producer or showrunner")
@@ -11750,6 +11843,8 @@ def release_legacy_batch_timer(key: review_hold.BatchRecipientKey, unit: str,
 
 
 def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> Result:
+    if (left := left_mailbox(release_owner(key))) is not None:
+        return left
     if not key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
         return release_producer_batch(key, timer_unit=unit)
     try:
@@ -12143,6 +12238,10 @@ def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch,
             result = send(Options(RosterLookup(address), "send.py", "Undeliverable grouped message", notice_key, None,
                                   LocalThenPeer(), delivery_timeout(), "note", NoUserRecipient(), body, None,
                                   once_per_key=True))
+            if result.outcome == "refused":
+                # No mailbox has this notice. The group can settle after the reader gets it.
+                result = keep_for_reader(address, "send.py", body, result.detail, notice_key, staff.authority_snapshot(),
+                                         context=OrdinaryMessage.ORDINARY)
         except (OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused) as error:
             notice_error = notice_error or error
             continue
@@ -12428,6 +12527,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             if row is None and retired is None and owner in membership.retirement_cleanup:
                 return Result("retry", "retirement must recover the director's saved groups")
             if row is not None:
+                if (left := left_mailbox(row)) is not None:
+                    return left
                 if row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
                     return Result("retry", "the director who owns the group is uncertain")
                 _ = locks.enter_context(review_hold.director_release_lock(row.id, key, wake_on_unlock=not stopped))
@@ -12435,6 +12536,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                 current = membership.by_id(row.id)
                 if current is None or current.kind != row.kind or current.awaits_legacy_removal:
                     return Result("retry", "the director changed during group release")
+                if (left := left_mailbox(current)) is not None:
+                    return left
                 row = current
             _ = locks.enter_context(review_hold.director_release_lock(staff.StaffId(key.value), key,
                                                                       wake_on_unlock=not stopped))
@@ -12622,6 +12725,8 @@ def release_director_conversations(conversations: tuple[str, ...], *, schedule: 
             return blocked
         operation_deadline.check()
         attempt = release_director_batch(conversation, schedule=schedule)
+        if isinstance(attempt, MailboxLeft):
+            return attempt
         if not schedule and isinstance(attempt, BatchMessageStateBusy):
             attempt = retry_busy_message_state(review_hold.BatchRecipientKey.director(conversation), attempt, scan=True)
         if isinstance(attempt, DirectorBatchLockBusy) or attempt.outcome not in ("sent", "queued", "kept", "skipped"):
@@ -12653,6 +12758,8 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False)
     for conversation in conversations:
         result = (release_director_batch(conversation, force=True, stopped=True)
                   if stopped else release_director_batch(conversation, force=True))
+        if isinstance(result, MailboxLeft):
+            return
         if not isinstance(result, DirectorBatchUndeliverable) and result.outcome not in ("sent", "queued", "kept", "skipped"):
             print(f"director group for {conversation}: {one_line(result.detail)}", file=sys.stderr)
 
@@ -12677,6 +12784,8 @@ def release_legacy_review(session: str, membership: staff.StaffSnapshot, *, prev
         else:
             authority = staff.authority_snapshot()
             current = authority.by_id(identity)
+            if current is not None and (left := left_mailbox(current)) is not None:
+                return left
             keys = review_keys_for_owner(keys, identity, authority)
             hold = review_hold.NoDirectorPause() if current is None else review_hold.director_pause(current, directory=STATE)
         return release_review_files(keys, selection, hold, grouped=False)
@@ -12745,9 +12854,22 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
         membership = staff.snapshot()
     except staff.StaffUnreadable:
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
-    enqueue(message, RUN_RESULT, now(), recipient=StableRecipient(address), membership=membership,
-            kept_after_busy=True, result_pass=result_pass, result_details=result_details, after_stop=after_stop,
-            run_stopped=run_stopped, result_run=_result_origin.get())
+    try:
+        enqueue(message, RUN_RESULT, now(), recipient=StableRecipient(address), membership=membership,
+                kept_after_busy=True, result_pass=result_pass, result_details=result_details, after_stop=after_stop,
+                run_stopped=run_stopped, result_run=_result_origin.get())
+    except mailbox_guard.MailboxNotOwned as error:
+        # An error here would make the finisher try again without end.
+        report_release_error(identity, f"{run_id}: no result queued: {error}")
+        # A custom done text can omit the exit status and the log path.
+        body = "\n".join([*(line for line in result_details.splitlines() if line not in text), text])
+        row = membership.by_id(identity)
+        # After a stopped pass, the worker cannot give this result to its director. A stopped run needs no director.
+        director = (membership.parent_of(row) if not run_stopped and row is not None and base_kind(row.kind) == "worker"
+                    else None)
+        _ = keep_for_reader(address, "detached-runs", body, str(error), "detached-run:" + run_id, membership, director,
+                            context=OrdinaryMessage.ORDINARY)
+        return
     review_hold.mark_kept(identity)
 
 
@@ -13398,8 +13520,13 @@ def queue_result_staff_error(entry: QueuedMessage, error: staff.StaffUnreadable)
         notice = Message(address, "send.py", "Run result", director_text(entry),
                          RESULT_HANDOFF + entry["kept_id"], once_per_key=True, result_context=handoff_context(entry))
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
-        enqueue(notice, reason, now(), recipient=StableRecipient(address), membership=membership,
-                kept_after_busy=True, after_stop=entry.get("after_stop", False))
+        try:
+            enqueue(notice, reason, now(), recipient=StableRecipient(address), membership=membership,
+                    kept_after_busy=True, after_stop=entry.get("after_stop", False))
+        except mailbox_guard.MailboxNotOwned as refused:
+            # The result stays in its queue until the staff record can supply a route. The next result needs its own try.
+            report_release_error(address, f"{entry['kept_id']}: no result queued: {refused}")
+            return
     if review_hold.request_kept_delivery(director):
         record_once(notice_key)
 
@@ -13458,6 +13585,9 @@ def _deliver_kept(identity: staff.StaffId, tried: KeptTry) -> int | KeptBatchRet
             membership = staff.authority_snapshot()
             row = (membership.session_member(member.conversation) if isinstance(member, ConversationRecipient)
                    else membership.by_current_session(member.conversation))
+        if row is not None and left_mailbox(row) is not None:
+            review_hold.clear_kept_mark(identity)
+            return 0
         lock_id = row.id if row is not None else identity
         # Keep the native queue exclusive with pending and the member exclusive with other drains.
         # Mark the wait first. A return below must not lose the wake at the next unlock.
@@ -14187,7 +14317,7 @@ def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot,
         return
     target = entry["to"]
     director = membership.by_id(entry["director_id"]) if "director_id" in entry else None
-    address = queued_reader(entry, membership)
+    address = notice_address(queued_reader(entry, membership))
     if director is not None or not address or address in (USER, target):
         _ = keep_for_reader(target, entry["from"], entry["text"], reason, failure_notice_key(entry), membership, director,
                             context=entry.get("result_context", OrdinaryMessage.ORDINARY))
@@ -15114,6 +15244,10 @@ def queue_stopped_notice(entry: QueuedMessage, key: str, membership: staff.Staff
 
 def check_kept_notices(member: KeptMember) -> float | None:
     owner = kept_owner(member)
+    try:
+        mailbox_guard.require_old_mailbox(owner)
+    except mailbox_guard.MailboxNotOwned:
+        return None
     entries = [row.message for path in (STATE / "queue").glob("*.jsonl") for row in _read_queue_rows(path)
                if isinstance(row, ReadableQueueRow) and (active_kept(row.message)
                    or row.message.get("after_stop") and director_pending(row.message))
@@ -15198,6 +15332,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
             if not address and "initial_receipt" in entry:
                 native = entry.get("sender_native_id", "")
                 address = native if native.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
+            address = notice_address(address)
             if not address:
                 notice = keep_for_reader(entry["to"], entry["from"], notice_body(entry), reason,
                                          failure_notice_key(entry), membership, context=entry.get("result_context", OrdinaryMessage.ORDINARY))
@@ -15398,8 +15533,14 @@ def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: re
             continue
         text = "\n".join((detail, *recipients[address]))
         notice = Message(address, "send.py", "Saved producer group", text, notice_key, once_per_key=True)
-        enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
-                membership=membership, kept_after_busy=True)
+        try:
+            enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
+                    membership=membership, kept_after_busy=True)
+        except mailbox_guard.MailboxNotOwned as error:
+            # An error here would keep the archived group, and each later group would wait behind it.
+            report_release_error(address, f"group {batch.id}: no notice for its author: {error}")
+            _ = keep_for_reader(key.value, "send.py", text, str(error), notice_key, membership, context=OrdinaryMessage.ORDINARY)
+            continue
         _ = review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
 
 
@@ -15704,6 +15845,10 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             raise UrgentStateBusy(str(error)) from error
         raise
     except (OSError, ValueError, staff.StaffRefused) as error:
+        if isinstance(error, mailbox_guard.MailboxNotOwned) and not stored:
+            if held and held.copies and not held.held:
+                repeat_guard.cancel(STATE / "repeats", reservation_attempt)
+            raise
         if is_director:
             print(f"director group for {row.current_session}: {one_line(str(error))}", file=sys.stderr)
             return held
@@ -15730,6 +15875,17 @@ def release_legacy_before_send(route: DeliveryRoute, recipient: ClaudeRecipientI
             print(f"saved review messages: {error}", file=sys.stderr)
 
 
+def _mailbox_refusal(options: Options, refused: MailboxRefused) -> Result:
+    """Leave saved mail of the old mailbox in its file. Refuse each other send."""
+    saved = bool(options.director_release) or not isinstance(options.producer_release, review_hold.NoReservedMessageBatch)
+    if options.kept_entry is not None:
+        try:
+            mailbox_guard.require_old_mailbox(_saved_mailbox_key(options.kept_entry))
+        except mailbox_guard.MailboxNotOwned:
+            saved = True
+    return Result("retry", refused.detail) if saved else refused
+
+
 def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       delivery_access: ExitStack, notices: ExitStack, *,
                       owner: staff.StaffOwner | UnqualifiedStaffLookup = UnqualifiedStaffLookup.LEGACY) -> Result:
@@ -15753,8 +15909,14 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             except review_hold.DirectorReleaseLockBusy:
                 if not wait.before_delivery:
                     raise
+            except mailbox_guard.MailboxNotOwned as error:
+                print(f"send.py: {error}", file=sys.stderr)
+                _save_transport_proof(options.acceptance, "rejected")
+                return _mailbox_refusal(options, MailboxRefused("refused", str(error)))
             else:
                 _ = delivery_access.enter_context(attempt.pop_all())
+                if isinstance(result, MailboxRefused):
+                    return _mailbox_refusal(options, result)
                 if options.review_delivery and isinstance(options.recipient_identity, LogicalRecipientIdentity):
                     result = review_wait_reason(result, options.key or "", options.recipient_identity.name)
                 return result._replace(not_arrived=wait.not_arrived) if wait.not_arrived else result
@@ -16019,6 +16181,48 @@ def _with_unread_header(message: Message, entry: QueuedMessage | None) -> Messag
                    kept_batch_text=message.kept_batch_text or message.text.endswith(f"Batch receipt: {original_id}"))
 
 
+def _mailbox_targets(options: Options, native_address: str, recipient: StableRecipient,
+                     member: staff.StaffRow | NoStaffRecipient) -> tuple[str, ...]:
+    """Return each address for which the mailbox guard must permit the send."""
+    return (options.to, native_address, recipient.value,
+            staff_queue_key(member.id) if isinstance(member, staff.StaffRow) else "",
+            staff_queue_key(options.selection.staff_id) if isinstance(options.selection, WorkerHolderRecipient) else "")
+
+
+def _current_director(director: staff.StaffRow) -> staff.StaffRow | None:
+    """Read the row again under the conversation lock. Refuse a director whose mailbox send.py does not own."""
+    current = staff.authority_snapshot().by_id(director.id)
+    if current is not None:
+        mailbox_guard.require_old_mailbox(current)
+    return current
+
+
+def _checked_resume_message(message: Message, current: staff.StaffRow | None, delivery: PauseDelivery,
+                            started: datetime) -> Message | Result:
+    """Return the message to send if its key matches the pending resume of the director. Otherwise, return the result."""
+    key = message.key
+    assert key is not None
+    if current is not None and isinstance(current.paused, staff.Paused):
+        return Result("pending", f"{current.name} is paused")
+    pending = current.resume_pending if current is not None else staff.NoPendingResume()
+    if (current is None or isinstance(current.exited, staff.Exited)
+            or not isinstance(pending, staff.ResumePending)):
+        return StaleContinuation("refused", "the key does not match a pending resume continuation")
+    files = review_hold.PauseFiles(current.id, pending.key)
+    expected = files.continuation_key if delivery is PauseDelivery.CONTINUATION else files.followup_key
+    if key != expected:
+        return StaleContinuation("refused", "the key does not match a pending resume continuation")
+    if delivery is not PauseDelivery.FOLLOWUP:
+        return message
+    if not once_accepted(files.continuation_key):
+        return Result("pending", "the resume continuation has no receipt")
+    review_hold.complete_pause_transfers(files, files.followup_key, started.timestamp(), STATE)
+    followup = files.followup()
+    if isinstance(followup, review_hold.NoPauseFollowup):
+        return Result("skipped", ONCE_ACCEPTED)
+    return replace(message, text=f"{review_hold.PAUSE_FOLLOWUP_NOTICE}{followup.path}.")
+
+
 def _send_review_text(options: Options, text: str, membership: staff.StaffSnapshot,
                       delivery_access: ExitStack, notices: ExitStack,
                       owner: staff.StaffOwner | UnqualifiedStaffLookup, urgent_wait: UrgentWait) -> Result:
@@ -16123,6 +16327,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
               if isinstance(options.recipient_identity, LogicalRecipientIdentity) else attempt_recipient)
     window = (timedelta(minutes=options.repeat_minutes) if options.repeat_minutes is not None
               else emergency_lifetime() if emergency else None)
+    write_targets = _mailbox_targets(options, native_address, attempt_recipient, member)
+    mailbox_guard.require_old_mailbox(*write_targets)
     if key and ordinary_review(options):
         session = (conversation_recipient(mailbox).conversation
                    if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox) else worker_session(route))
@@ -16189,9 +16395,15 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if not complete:
                 addresses.append("owner")
             save = partial(enqueue, notice_targets=" ".join(addresses))
-        save(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
-             order=order, membership=membership, mailbox=mailbox, generation=generation,
-             kept_after_busy=kept, attempted=attempted, initial_receipt=initial_receipt, after_stop=stopped_result(options.result_context))
+        try:
+            save(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
+                 order=order, membership=membership, mailbox=mailbox, generation=generation,
+                 kept_after_busy=kept, attempted=attempted, initial_receipt=initial_receipt, after_stop=stopped_result(options.result_context))
+        except mailbox_guard.MailboxNotOwned as error:
+            if attempted:
+                return UncertainRelayDelivery("failed", str(error))
+            _save_transport_proof(queued.acceptance, "rejected")
+            return MailboxRefused("refused", str(error))
         _save_transport_proof(queued.acceptance, "rejected")
         if kept and initial_receipt is not None:
             _ = notices.callback(review_hold.request_kept_delivery, kept_identity(mailbox))
@@ -16227,7 +16439,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             return saved
         kept = queue_claude(message, QueuedHandoff("kept", reason), target, new_queue_order(),
                             attempted=isinstance(result, UnconfirmedRepeatDelivery))
-        if kept.outcome == "failed":
+        if kept.outcome in ("failed", "refused"):
             return kept
         if key is not None and (message.once_per_key or isinstance(target, ConversationRecipient)):
             with key_states() as states:
@@ -16266,7 +16478,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 return keep_after_busy_lock(message, options, director, membership, started, str(error), keeps=keeps)
             if urgent_producer:
                 _ = conversation_lock.enter_context(review_hold.producer_release())
-            current = staff.authority_snapshot().by_id(director.id)
+            current = _current_director(director)
             # Read the batch under the conversation lock, before a due release can remove it.
             if (ordinary_delivery and key and batch_key is not None and not message.once_per_key
                     and review_hold.producer_key_is_saved(batch_key, key, delivery_preview(message.text, urgent=urgent_producer))):
@@ -16310,25 +16522,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         else:
                             batch_guard = result
             if keyed_pause:
-                assert key is not None
-                if current is not None and isinstance(current.paused, staff.Paused):
-                    return Result("pending", f"{current.name} is paused")
-                pending = current.resume_pending if current is not None else staff.NoPendingResume()
-                if (current is None or isinstance(current.exited, staff.Exited)
-                        or not isinstance(pending, staff.ResumePending)):
-                    return StaleContinuation("refused", "the key does not match a pending resume continuation")
-                files = review_hold.PauseFiles(current.id, pending.key)
-                expected = files.continuation_key if pause_delivery is PauseDelivery.CONTINUATION else files.followup_key
-                if key != expected:
-                    return StaleContinuation("refused", "the key does not match a pending resume continuation")
-                if pause_delivery is PauseDelivery.FOLLOWUP:
-                    if not once_accepted(files.continuation_key):
-                        return Result("pending", "the resume continuation has no receipt")
-                    review_hold.complete_pause_transfers(files, files.followup_key, started.timestamp(), STATE)
-                    followup = files.followup()
-                    if isinstance(followup, review_hold.NoPauseFollowup):
-                        return Result("skipped", ONCE_ACCEPTED)
-                    message = replace(message, text=f"{review_hold.PAUSE_FOLLOWUP_NOTICE}{followup.path}.")
+                checked = _checked_resume_message(message, current, pause_delivery, started)
+                if isinstance(checked, Result):
+                    return checked
+                message = checked
             pause_hold = (review_hold.director_pause(current, directory=STATE)
                           if current is not None else review_hold.NoDirectorPause())
             if pause_delivery is PauseDelivery.ORDINARY and key is not None and (
@@ -16887,7 +17084,18 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         return result
 
     urgent_wait.before_delivery = False
-    result = new_message_result if new_message_result is not None else deliver()
+    if new_message_result is not None:
+        result = new_message_result
+    else:
+        try:
+            mailbox_guard.require_old_mailbox(*write_targets)
+            result = deliver()
+        except mailbox_guard.MailboxNotOwned as error:
+            if submitted_copy:
+                result = UncertainRelayDelivery("failed", str(error))
+            else:
+                _save_transport_proof(message.acceptance, "rejected")
+                result = MailboxRefused("refused", str(error))
     save_kept_arrival(options.kept_entry, result)
     if (guard_attempt is not None and guarded.copies and not guarded.held and not submitted_copy
             and result.outcome not in ("sent", "pending")
@@ -17467,6 +17675,8 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *
             notices[identity] = 0.0
 
     def batch(key: review_hold.BatchRecipientKey) -> None:
+        if left_mailbox(release_owner(key)) is not None:
+            return
         reported = False
         try:
             with recipient_release_budget():
@@ -17521,6 +17731,8 @@ def release_requests(folder: Path, failed: dict[Path, tuple[int, int]] | None,
 
 
 def release_inbox_batch(key: review_hold.BatchRecipientKey, args: list[str], owner_unit: str) -> None:
+    if left_mailbox(release_owner(key)) is not None:
+        return
     unit = args[2] if len(args) == 3 else ""
     busy = ""
     try:
@@ -18090,6 +18302,7 @@ def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[s
     path = queue_path(owner)
     delay = conf.read("send").number("session_batch_minutes") * 60
     with locked():
+        mailbox_guard.require_old_mailbox(owner)
         rows = _read_queue_rows(path)
         saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
         for message in search.messages:
@@ -18145,6 +18358,7 @@ def keep_switched_inputs(identity: staff.StaffId, inputs: Iterable[tuple[str, st
     path = queue_path(owner)
     delay = conf.read("send").number("session_batch_minutes") * 60
     with locked():
+        mailbox_guard.require_old_mailbox(owner)
         rows = _read_queue_rows(path)
         saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
         states = read_key_states(require_readable=True)
@@ -18171,6 +18385,14 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
         previous = staff.native_id(args[3])
     except staff.StaffRefused as error:
         raise InvalidUnreadRequest(str(error)) from error
+    try:
+        mailbox_guard.require_old_mailbox(staff_queue_key(identity))
+    except mailbox_guard.MailboxNotOwned as error:
+        if error.member.mailbox_owner != staff.MailboxOwner.CARGO_COURIER:
+            raise
+        # The request ends, so the worker does not read the transcript again.
+        _ = left_mailbox(error.member)
+        return True
     match args[4:]:
         case [host] if host != "--after-exit":
             machine = machine_routes.machine_alias(host)
@@ -18929,6 +19151,8 @@ def main(argv: list[str]) -> int:
                 if options.clears_when:
                     options = options._replace(clears_when=mac_locked_check(options.clears_when))
             result = send(options)
+            if isinstance(result, MailboxRefused) and (options.peer_receipt or isinstance(options.sender_origin, ForwardedSender)):
+                print(MAILBOX_TRANSFERRED, file=sys.stderr)
             if (options.forwarded_kept or options.peer_receipt and not options.review_delivery) and isinstance(
                     result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
                 print("KEPT_COPY_SUBMITTED", file=sys.stderr)

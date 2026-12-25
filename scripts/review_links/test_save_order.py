@@ -79,6 +79,7 @@ class SaveOrderTests(ListPageFixture):
         if "unpark" in (first, second):
             _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=60), source="nate")
         received: list[str] = []
+        configure = self.configure
         lost = threading.Semaphore(0)
         second_saved, second_pressed, outage_ended = threading.Event(), threading.Event(), threading.Event()
 
@@ -142,6 +143,9 @@ class SaveOrderTests(ListPageFixture):
                     return
                 if action in (first, second, "send", "undo"):
                     received.append(action)
+                if action == "send" and undo and fault == "503":
+                    # Only the older save gets the long Undo time.
+                    configure(1)
                 connection, self.rfile = self.rfile, io.BytesIO(body)
                 try:
                     super().do_POST()
@@ -155,9 +159,6 @@ class SaveOrderTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=all")
             if fault != "outage":
                 _ = browser.command("Emulation.setUserAgentOverride", {"userAgent": FIRST_TAB}, first_session)
-                if fault == "unanswered":
-                    # Only the first tab has the short time limit. The newer save then waits for its answer.
-                    self.configure(undo)
                 browser.open_fixture_tab()
                 self.open_studio_review_fixture(origin, "#show=all")
                 _ = browser.command("Page.bringToFront", {}, first_session)
@@ -172,13 +173,18 @@ class SaveOrderTests(ListPageFixture):
                     self.reload_studio()
                     # The older save now waits longer for its next repeat than a new save does.
                     self.assertTrue(lost.acquire(timeout=TEST_HANG_GUARD_SECS) and lost.acquire(timeout=TEST_HANG_GUARD_SECS))
+            # At the front, the second tab copies the older save and repeats it. Each tab then writes its own copy.
+            # The newer save sends the older one first only if the browser has its failure or its Undo.
+            # Wait until the second tab reads that record, so that each copy has it.
+            self.wait_for(f"saveOutbox.waiting()[0]?.{'hold' if fault == 'none' else 'failedAt'}")
+            if fault == "unanswered":
+                # Only the older save has the short time limit. The newer save then waits for its answer.
+                self.configure(undo)
             _ = browser.command("Page.bringToFront", {}, browser.session)
             _ = self.studio_evaluate("""window.failed=[];addEventListener('console-save-failed',({detail})=>{
  failed.push(new URLSearchParams(JSON.parse(localStorage.getItem('console-save:'+detail.id)).body).get('action'));
 });""")
             if fault in ("silent", "unanswered"):
-                # A save on its way does not hold a newer save. Wait for its first timeout.
-                self.wait_for("saveOutbox.waiting()[0].failedAt")
                 # Do the next try at once.
                 _ = self.studio_evaluate("addEventListener('console-save-failed',()=>setTimeout(()=>dispatchEvent(new Event('online'))));")
             if fault == "unanswered":
@@ -245,7 +251,7 @@ class SaveOrderTests(ListPageFixture):
         self.assertEqual(self.check_parked("outage"), ["unpark", "park"])
 
     def test_newer_save_ends_the_undo_time_of_a_lost_save(self) -> None:
-        self.assertEqual(self.check_parked("503", undo=1), ["unpark", "send", "park"])
+        self.assertEqual(self.check_parked("503", undo=60), ["unpark", "send", "park"])
 
     def test_newer_save_ends_a_shown_undo(self) -> None:
         self.assertEqual(self.check_parked("none", undo=60), ["unpark", "send", "park", "undo"])
