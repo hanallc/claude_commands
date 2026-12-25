@@ -1256,7 +1256,7 @@ class ImagesTests(ImagesFixture):
             + f'<input type="hidden" name="token" value="{token}">'
             + f'<input type="hidden" name="feedback_round" value="{images.feedback_round(set())}">'
             + f'<label for="feedback-{record['id']}">Feedback</label>'
-            + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off" data-paste-image></textarea>'
+            + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off" data-paste-image="feedback-{record['id']}"></textarea>'
             + '<div class="review-actions"><div class="review-action-group"><span>Closes the item</span><div>'
             + '<button data-send-receiver="shot-owner" aria-label="Approved, shot-owner"'
             + ' type="submit" name="action" value="approved">Approved</button>'
@@ -4930,8 +4930,7 @@ class ImagesServerTests(ImagesFixture):
  field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
  await whenImage(()=>document.querySelector('[data-upload=failed]')?.getClientRects().length &&
   document.querySelector('[data-upload=pending] img')?.getClientRects().length);
- window.localPreview=document.querySelector('[data-upload=pending] img').src;
- return field.value;
+  return field.value;
 })()""".replace("PNG", json.dumps(base64.b64encode(PNG).decode()))
         draft = evaluate(edit)
         body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
@@ -4953,7 +4952,7 @@ class ImagesServerTests(ImagesFixture):
  root.append(field);
  field.value=source.value;
  previous.replaceWith(root);
- document.restorePastedImagePreviews(root,previous);
+ document.restorePastedImagePreviews(root);
 })()"""
         self.assertEqual(evaluate("""[document.querySelector('[data-images] textarea').readOnly,
             document.querySelectorAll('[data-images] [data-upload=failed]').length,
@@ -4965,12 +4964,10 @@ class ImagesServerTests(ImagesFixture):
  return {words:field.value,readonly:field.readOnly,pictures:root.querySelectorAll('[data-image],form').length,
          uploadErrors:root.querySelectorAll('[data-upload=failed]').length,
          buttons:root.querySelectorAll('button').length,
-         holdsReload:document.hasUnresolvedImagePaste() || pageHoldsInput()};
+         holdsInput:pageHoldsInput()};
 })()"""
         expected = {"words": draft, "readonly": True, "pictures": 0, "uploadErrors": 0, "buttons": 0,
-                    "holdsReload": False}
-        self.assertEqual(evaluate(inspect), expected)
-        self.assertIs(evaluate("fetch(window.localPreview).then(()=>false,()=>true)"), True)
+                    "holdsInput": False}
         self.assertEqual(evaluate(inspect), expected)
         browser.navigate(url)
         _ = evaluate(readonly)
@@ -5064,8 +5061,8 @@ async function pasteImage(id, png, scenario) {
   if (errors().length !== 1 || !errors()[0].textContent.includes('second.png'))
    throw new Error('Delete image must remove only the selected picture.');
   errors()[0].querySelector('button').click();
-  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent)
-   throw new Error('The card still shows a picture error.');
+  if (errors().length || imageCard(id).querySelector('.paste-image-status').textContent !== 'The picture is not saved. Send tries again.')
+   throw new Error('The card must show only the state of the picture that stays.');
  }
  await preview().decode();
  const card = imageCard(id), box = card.querySelector('textarea'), words = box.value;

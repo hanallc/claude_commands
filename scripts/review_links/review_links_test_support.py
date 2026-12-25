@@ -70,7 +70,7 @@ from scripts.review_links import (
     reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
-    settings_page, studio_page, staff_names,
+    pasted_image, settings_page, studio_page, staff_names,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
 from scripts.lib.showrunner_state import state_root
@@ -4130,7 +4130,7 @@ STEPS
 </script>"""
         probe = probe.replace("WAIT_FOR_BROWSER_STATE", WAIT_FOR_BROWSER_STATE).replace("STEPS", steps)
         probe = probe.replace("FRESH_CARD", json.dumps(fresh.decode()).replace('</', '<\\/'))
-        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
+        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=pasted_image.with_assets(card)), [[]])
 
     def long_log_records(self, extra: int = 0) -> list[review_items.ReviewItem]:
         """Return three change rows; change-2 has a log of 40 entries plus extra newer entries."""
