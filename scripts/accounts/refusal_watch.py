@@ -1144,23 +1144,23 @@ def _down_after_move(row: moves.MoveMemberProgress, batch_id: str, record: staff
 
     The saved move request of the session proves that this move took it. A later move saves its own request.
     """
-    identity, family = row.member.reference, "claude"
+    identity, family, member = row.member.reference, "claude", None
     if row.kind is moves.MoveMemberKind.STAFF:
         member = record.by_id(staff.StaffId(identity))
         if member is None or is_test_kind(member.kind) or staff.is_paused_or_exited(member):
             return False
-        if base_kind(member.kind) == "worker" and not member.is_document_worker:
-            from scripts.direct import progress_history
-            from scripts.herdr import worker_panes
-
-            # A worker with no task does not run until its next task.
-            run = worker_panes.worker_run(member, record=record)
-            if isinstance(progress_history.active_dispatch(member.id, run, record=record), progress_history.NoActiveDispatch):
-                return False
         identity, family = str(member.current_session), models_registry.conversation_family(member)
     request = moves.read_latest_request(identity)
     if not isinstance(request, moves.LatestMoveRequest) or request.request_id != batch_id:
         return False
+    if member is not None and base_kind(member.kind) == "worker" and not member.is_document_worker:
+        from scripts.direct import progress_history
+        from scripts.herdr import worker_panes
+
+        # A worker with no task does not run until its next task.
+        run = worker_panes.worker_run(member, record=record)
+        if isinstance(progress_history.active_dispatch(member.id, run, record=record), progress_history.NoActiveDispatch):
+            return False
     if family == "codex":
         return isinstance(herdr.read_conversation(identity, "codex"), herdr.StoppedConversation)
     return isinstance(sessions.session_liveness(identity), sessions.SessionNotLive)
@@ -1173,18 +1173,21 @@ def _user_stopped(progress: moves.MoveProgress) -> bool:
             or (group is not None and moves.group_stop_request(group, progress.batch_id, progress.selection_id) is not None))
 
 
-def _ended_move_fault(progress: moves.MoveProgress, history: tuple[moves.MoveProgress, ...],
-                      record: staff.StaffSnapshot) -> str:
-    """Send alert 82 for one move whose program ended. Return an empty line when no session of it stays down."""
+def _ended_move_fault(progress: moves.MoveProgress, rows: Iterable[moves.MoveMemberProgress],
+                      record: staff.StaffSnapshot) -> list[str]:
+    """Send alert 82 for the sessions of one move that stay down. An error in one row does not hide the others."""
     if _user_stopped(progress):
-        return ""
-    # This check leaves out a row that another operation or a restart holds, and a row that a later move moved.
-    checks = moves.local_move_retry_checks(history, (), {progress.batch_id})
-    down = [row for row in progress.members
-            if isinstance(checks.get((progress.batch_id, row.member.reference)), moves.MoveRetryAllowed)
-            and _down_after_move(row, progress.batch_id, record)]
+        return []
+    lines: list[str] = []
+    down: list[moves.MoveMemberProgress] = []
+    for row in rows:
+        try:
+            if _down_after_move(row, progress.batch_id, record):
+                down.append(row)
+        except ENDED_MOVE_ERRORS as error:
+            lines.append(f"{progress.group}: ended move: {row.member.name}: {' '.join(str(error).splitlines())}")
     if not down:
-        return ""
+        return lines
     names = tuple(sorted(row.member.name or "unnamed session" for row in down))
     sent = move_faults.send(move_faults.MoveFault(
         "the move program ended, and these sessions do not run.", moves.MOVE_ENDED_REASON,
@@ -1192,8 +1195,8 @@ def _ended_move_fault(progress: moves.MoveProgress, history: tuple[moves.MovePro
         accounts_to_leave=tuple(sorted({row.source_account for row in down if row.source_account})),
         next_account=progress.target if isinstance(progress.target, str) else "", sessions=names),
         f"ended-move:{progress.batch_id}")
-    return (f"{progress.group}: the move program ended; {', '.join(names)}: "
-            + ("alert 82 sent" if sent else "alert 82 not delivered"))
+    return [*lines, f"{progress.group}: the move program ended; {', '.join(names)}: "
+            + ("alert 82 sent" if sent else "alert 82 not delivered")]
 
 
 def send_ended_move_faults() -> list[str]:
@@ -1209,14 +1212,16 @@ def send_ended_move_faults() -> list[str]:
                      and row.state.failure_kind is moves.MoveFailureKind.MOVE_ENDED for row in progress.members)]
     if not ended:
         return lines
+    # This check leaves out a row that another operation or a restart holds, and a row that a later move moved.
+    checks = moves.local_move_retry_checks(history, (), {progress.batch_id for progress in ended})
     record = staff.initial_snapshot()
     for progress in ended:
+        rows = [row for row in progress.members
+                if isinstance(checks.get((progress.batch_id, row.member.reference)), moves.MoveRetryAllowed)]
         try:
-            line = _ended_move_fault(progress, history, record)
+            lines += _ended_move_fault(progress, rows, record)
         except ENDED_MOVE_ERRORS as error:
-            line = f"{progress.group}: ended move: {' '.join(str(error).splitlines())}"
-        if line:
-            lines.append(line)
+            lines.append(f"{progress.group}: ended move: {' '.join(str(error).splitlines())}")
     return lines
 
 

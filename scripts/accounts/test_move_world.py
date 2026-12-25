@@ -324,12 +324,15 @@ print("released", flush=True)
                 with self.subTest(name), condition:
                     self.assertEqual(refusal_watch.send_ended_move_faults(), [])
             sender.assert_not_called()
-            # An error in the check of a move is a line of the pass.
-            with patch.object(sessions, "session_liveness", side_effect=staff.StaffRefused("fixture error")):
-                self.assertEqual(refusal_watch.send_ended_move_faults(), ["units: ended move: fixture error"])
-            sender.assert_not_called()
             self.assertEqual(len(refusal_watch.send_ended_move_faults()), 1)
             sender.assert_called_once()
+            # An error in one row is a line of the pass, and the other row still gets its alert.
+            with patch.object(sessions, "session_liveness",
+                              side_effect=[staff.StaffRefused("fixture error"), sessions.SessionNotLive()]):
+                lines = refusal_watch.send_ended_move_faults()
+            self.assertIn("fixture error", lines[0])
+            self.assertIn("alert 82 sent", lines[1])
+            self.assertEqual(len(cast(move_faults.MoveFault, sender.call_args.args[0]).sessions), 1)
 
     def test_a_group_move_of_47_sessions_ends_with_all_moved(self) -> None:
         # Dec 16 13:10 +07: the automatic move of the 47 units off claude5.

@@ -617,11 +617,12 @@ Alert 82 is one urgent message to the holder of the `move-faults` duty. The phon
 The message shows the group, the account to leave, the next account, the qualified names, the cause and the command to retry pending moves.
 A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
 An alert error does not stop the move.
-If the move program dies, it sends no alert. The next refusal watch pass then sends alert 82 for each session of that move that does not run.
-These sessions get no such alert: a paused or exited session, a worker with no task, a session of a move that the user stopped, a session with a newer move request, and a session that a restart or another operation holds.
 The group, the target, the pending sessions and their causes identify the message for repeat suppression.
 The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
+If the move program dies before each session has a result, it sends no alert. The next refusal watch pass then sends alert 82 for each session of that move that does not run.
+These sessions get no such alert: a paused or exited session, a worker with no task, a session of a move that the user stopped, a session with a newer move request, and a session that a restart or another operation holds.
+The batch ID is the key of this alert, because this pass makes no retry.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
