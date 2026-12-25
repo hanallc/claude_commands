@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 from typing import override
@@ -76,6 +78,27 @@ class VerifyLintCommitTests(VerifyLintCacheFixture):
         self.assert_commit_fault(IN_WORKTREE, "check", "+", "lint")
         self.assertIn("# changed during check\n", (self.root / "taplo.toml").read_text(encoding="utf-8"))
 
+    def leave_stopped_mac_fix(self) -> None:
+        """Leave a Mac fix that stopped before it replaced the source file."""
+        del self.environment["TEST_EDIT_DURING"]
+        sibling = self.source.with_name(".lib.rs.mac-fix-test")
+        _ = sibling.write_text("pub fn fixed() {}\n", encoding="utf-8")
+        _ = (self.root / ".git/mac-fix.json").write_text(json.dumps({
+            "state": "commit", "renames": [[f"src/{sibling.name}", "src/lib.rs"]], "removals": [],
+            "digests": {"src/lib.rs": hashlib.sha256(self.source.read_bytes()).hexdigest()},
+        }), encoding="utf-8")
+
+    def test_the_files_of_a_stopped_mac_fix_fail_the_commit(self) -> None:
+        self.add_to_cargo('if arguments[:1] == ["check"]:\n    raise SystemExit(0)\n')
+        for words in (("lint",), ("check", "+", "lint")):
+            with self.subTest(words=words):
+                self.leave_stopped_mac_fix()
+                self.assert_commit_fault(IN_WORKTREE, *words)
+                self.assertEqual(self.source.read_text(encoding="utf-8"), "pub fn fixed() {}\n")
+                self.assertFalse((self.root / ".git/mac-fix.json").exists())
+                self.run_git("restore", "--", "src/lib.rs")
+                self.environment["TEST_EDIT_DURING"] = "mend"
+
     def test_a_format_change_alone_fails_the_commit(self) -> None:
         del self.environment["TEST_EDIT_DURING"]
         # The Cargo stub formats the file only after a Clippy repair pass, and that pass changes no file.
@@ -111,7 +134,7 @@ class VerifyLintCommitTests(VerifyLintCacheFixture):
         before = self.source.read_text(encoding="utf-8")
         result = self.invoke_verify("lint", cwd=self.root)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("Git cannot read the state of the worktree; lint did not start.", result.stderr)
+        self.assertIn("Git cannot read the state of the worktree. This call stops before lint.", result.stderr)
         self.assertEqual(self.source.read_text(encoding="utf-8"), before)
         self.assertEqual(self.saved_results(), [])
 

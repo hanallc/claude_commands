@@ -1702,7 +1702,7 @@ start_lint_commit() {
     LINT_START_COMMIT=""
     LINT_START_FILES=""
     state="$(git --no-optional-locks -C "$VERIFY_REPO_ROOT" status --porcelain=v2 --branch --untracked-files=no)" || {
-        echo 'verify.sh: Git cannot read the state of the worktree; lint did not start.' >&2
+        echo 'verify.sh: Git cannot read the state of the worktree. This call stops before lint.' >&2
         exit 2
     }
     # A branch with no commit has "(initial)" as its id.
@@ -1713,7 +1713,7 @@ start_lint_commit() {
     if [[ "$state" == *$'\n'[!#]* ]]; then
         [[ "${VERIFY_LINT_START:-}" == "$PPID:$commit" ]] || return 0
         LINT_START_FILES="$(changed_commit_files "$commit")" || {
-            echo 'verify.sh: Git cannot compare the files with the commit; lint did not start.' >&2
+            echo 'verify.sh: Git cannot compare the files with the commit. This call stops before lint.' >&2
             exit 2
         }
     fi
@@ -1792,10 +1792,12 @@ STEP_RUNS_ON=natedev_only
 STEP_TARGET_TABLE=""
 HOLD_LINT=0
 
-# Status 101 permits repairs for lint findings and compile errors.
-# A kill or a lint hold prevents repairs.
+# A stop during a Mac fix return leaves a record in the git folder (fix_return.py).
+# A run finishes it before its first step. Only a left record costs a Python call.
 finish_mac_fix() {
     local record
+    # An admission request writes no file. The run that follows it finishes the fix.
+    [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || return 0
     record="$(git rev-parse --git-path mac-fix.json 2>/dev/null)" || return 0
     [[ -e "$record" ]] || return 0
     verify_helper "$VERIFY_START_DIR/../mac_test/fix_return.py" finish --repo-root "$(git rev-parse --show-toplevel)"
@@ -2028,6 +2030,8 @@ if [[ "$CMD" == example-test ]]; then
 fi
 
 
+# Status 101 permits repairs for lint findings and compile errors.
+# A kill or a lint hold prevents repairs.
 first_judgment_permits_repair() {
     [[ "$HOLD_LINT" == 0 && "$1" == 101 && "${RUN_LAST_ATTEMPT_KILLED:-0}" == 0 \
         && "${CLIPPY_DIAGNOSTICS_INCOMPLETE:-0}" == 0 ]] && ! grep -qE "process didn.t exit successfully:.*signal:" "$2"
@@ -2954,8 +2958,6 @@ print_built_binaries() {
     done
 }
 
-# A stop during a Mac fix return leaves a record in the git folder (fix_return.py).
-# The run finishes it before any step reads the tree. Only a left record costs a Python call.
 fi
 
 # Use the same safe characters and single quotes as shlex.join.
@@ -2986,7 +2988,9 @@ if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ON
     FINAL_PASS_START="$("$PY" "$FINAL_PASS_SCRIPT" start "${BASH_SOURCE[0]}")"
     trap 'final_status=$?; finish_verify_run "$final_status"; finish_verify_script_pin; exit "$final_status"' EXIT
 fi
-finish_mac_fix || exit 2
+# Lint finishes a stopped Mac fix after it reads its start state, so it can name the files.
+# In a list that starts at a commit, each other command leaves the fix for lint.
+if [[ "$CMD" != lint && "${VERIFY_LINT_START:-}" != "$PPID:"?* ]]; then finish_mac_fix || exit 2; fi
 # invoke.sh reads prebuild declarations from the same manifest.
 LINT_WORKSPACE_MANIFEST="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/Cargo.toml"
 VERIFY_SETUP="$(verify_helper "$VERIFY_START_DIR/dev_features.py" "$LINT_WORKSPACE_MANIFEST" "$CMD")" || exit 2
@@ -7926,7 +7930,9 @@ case "$CMD" in
         parse_lint_arguments "$@"
         if [[ -n "$PKG" ]]; then require_member "$PKG"; fi
         require_taplo
+        # A writer can change files during the waits before this point.
         start_lint_commit
+        finish_mac_fix || exit 2
         run_lint_sequence
         ;;
     doc)
