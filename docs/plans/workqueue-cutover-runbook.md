@@ -29,7 +29,9 @@ Do this 90 minutes before the start: on Dec 26 at 12:30 +07, for the start at 14
 The commands only read. They do not stop the List and change no data.
 The facts command needs the cutover package of sneezy on main. It reads each server one time.
 
-First compare the checkout on the Mac with natedev:
+First look for a saved answer that did not finish. Use the command and the rule at the start of row 2.
+
+Then compare the checkout on the Mac with natedev:
 
 ```sh
 cd ~/.claude
@@ -119,6 +121,17 @@ If the revision of main changes after the validation, repeat row 1.
 On a machine fault, repair it and repeat row 1. The List still runs the old model.
 
 ## 2. Stop the List
+
+Before each List stop, look for a saved answer that did not finish. This command only reads:
+
+```sh
+find ~/.local/state/showrunner -maxdepth 3 -name '.found-work-*'; echo "find rc=$?"
+```
+
+Expect only the line `find rc=0`.
+If the command prints a file or a different `rc`, do not stop the List. Tell workqueue at once and wait for the answer.
+Nobody removes the file by hand. It holds an answer that the List did not complete.
+With such a file, a save of the List can wait for its own lock (List 6380).
 
 simone tells nate. The director starts one command for rows 2 through 6.
 Run it once. Use the commands in rows 3 through 6 to inspect the result.
