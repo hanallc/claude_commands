@@ -1,12 +1,13 @@
 """Check the parts of the full run that need no box."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import tempfile
 import unittest
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ from scripts.list_copy.full_run import PlanEntry
 from scripts.list_copy.validation_actions import PRODUCER
 from scripts.list_copy.validation_list import FIRST
 from scripts.list_copy.validation_report import EMPTY_FULL_RUN, EMPTY_LIST_REPORT, FullRun, ListReport
+from scripts.list_copy.validation_result import OperationResult, compare, write_report
 from scripts.production.followers import FOLLOW_SOURCE
 from scripts.production.list_records import FieldChange, ItemChange, ItemState
 from scripts.production.test_cutover_plan import BLOCKED, MOMENT
@@ -44,6 +46,10 @@ CUTOVER_REPORT = """# List cutover
 def failed_reviews(_copy: SealedCopy) -> list[str]:
     """Copy no file of the real owners."""
     return ["The marks are missing."]
+
+
+def operation(name: str, title: str = "Read the page.") -> OperationResult:
+    return OperationResult(name, {"task": {"title": title}}, [], {}, {})
 
 
 def list_failures(folder: Path) -> list[str]:
@@ -125,7 +131,8 @@ class FullRunTests(unittest.TestCase):
               patch.object(full_run, "copy_owner_reviews", failed_reviews),
               patch.object(box, "same_start", side_effect=RuntimeError("Git failed.")),
               patch.object(full_run, "cutover_parts", parts)):
-            self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", cutover_only=False, stays=[7]), 1)
+            self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", approved=None,
+                                           cutover_only=False, stays=[7]), 1)
         self.assertEqual(started, ["abc", "The marks are missing.", "7"])
         self.assertEqual(list_failures(folder / "report"), ["The List operations did not end correctly: Git failed."])
         page = (folder / "report/report.html").read_text(encoding="utf-8")
@@ -147,7 +154,7 @@ class FullRunTests(unittest.TestCase):
             return 0
 
         with patch.object(box, "same_start", failed_removal), patch.object(validation, "validate", validate):
-            self.assertFalse(full_run.list_operations(SealedCopy(folder / "copy"), folder))
+            self.assertFalse(full_run.list_operations(SealedCopy(folder / "copy"), folder, None))
         self.assertEqual(list_failures(folder), ["The List operations did not end correctly: The folder is not empty."])
         saved = cast(ListReport, json.loads((folder / "report.json").read_text(encoding="utf-8")))
         self.assertEqual(saved["count"], 5)
@@ -164,6 +171,62 @@ class FullRunTests(unittest.TestCase):
                 self.assertFalse(full_run.add_list_failures(folder, ["Git failed."]))
                 self.assertEqual(list_failures(folder), ["Git failed.", damaged])
 
+    def compared_run(self, approved: Path | None, *, cutover_only: bool = False) -> tuple[int, Path, str]:
+        """Do a full run with two List operations. Give the exit code, the report folder and the errors."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        @contextmanager
+        def same_start(copy: SealedCopy) -> Generator[SealedCopy]:
+            yield copy
+
+        def validate(_copy: SealedCopy, target: Path) -> int:
+            write_report(target, "abc", [operation("rules.1"), operation("rules.2")], expected=2)
+            return 0
+
+        errors = io.StringIO()
+        with (patch.object(subprocess, "check_output", return_value="abc\n"),
+              patch.object(full_run, "copy_owner_reviews", failed_reviews),
+              patch.object(box, "same_start", same_start), patch.object(validation, "validate", validate),
+              patch.object(full_run, "cutover_parts", return_value=True), redirect_stderr(errors)):
+            code = full_run.full(SealedCopy(folder / "copy"), folder, approved=approved, cutover_only=cutover_only, stays=[])
+        return code, folder, errors.getvalue()
+
+    def test_a_run_without_a_compare_has_a_missing_result(self) -> None:
+        approved = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        damaged = approved / "damaged"
+        damaged.mkdir()
+        _ = (damaged / "report.json").write_text('{"operations": ', encoding="utf-8")
+        write_report(approved, "old", [operation("rules.1"), operation("rules.2")], expected=2)
+        for name, given, cutover_only, error in (
+                ("no approved report", None, False, False), ("damaged", damaged, False, True),
+                ("absent", approved / "absent", False, True), ("cutover only", approved, True, False)):
+            with self.subTest(name=name):
+                code, folder, errors = self.compared_run(given, cutover_only=cutover_only)
+                self.assertEqual(code, 0)
+                self.assertEqual("The run did not compare the List operations" in errors, error)
+                page = (folder / "report.html").read_text(encoding="utf-8")
+                self.assertIn("<li>The compare of the List operations with the approved report</li>", page)
+                self.assertNotIn("Ready for your Go", page)
+                if not cutover_only:
+                    self.assertNotIn('"differences"', (folder / "report.json").read_text(encoding="utf-8"))
+
+    def test_a_compare_saves_the_differences(self) -> None:
+        same = [operation("rules.1"), operation("rules.2")]
+        changed = [operation("rules.1", "Old title"), operation("rules.3")]
+        for name, results, differences in (
+                ("equal", same, []), ("different", changed, ["rules.1: records", "rules.3: removed", "rules.2: added"])):
+            with self.subTest(name=name):
+                approved = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                write_report(approved, "old", results, expected=2)
+                code, folder, errors = self.compared_run(approved)
+                self.assertEqual((code, errors), (int(bool(differences)), ""))
+                report = full_run.read_list_report(folder / "report.json") or EMPTY_LIST_REPORT
+                self.assertEqual(report.get("differences"), differences)
+                page = (folder / "report.html").read_text(encoding="utf-8")
+                self.assertNotIn("The compare of the List operations", page)
+                self.assertEqual("3 List operations are different from the approved report." in page, bool(differences))
+                self.assertEqual(compare(folder, folder), 0)
+
     def test_a_time_limit_keeps_the_files_and_the_page(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         copy = SealedCopy(folder / "copy")
@@ -174,7 +237,7 @@ class FullRunTests(unittest.TestCase):
               patch.object(full_run, "copy_owner_reviews", failed_reviews),
               patch.object(SealedCopy, "command", return_value=["box"]),
               patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("box", 1))):
-            self.assertEqual(full_run.full(copy, folder / "report", cutover_only=True, stays=[]), 1)
+            self.assertEqual(full_run.full(copy, folder / "report", approved=None, cutover_only=True, stays=[]), 1)
         for name in ("full.json", OUTBOX.name, "report.html"):
             self.assertTrue((folder / "report" / name).is_file(), name)
 
@@ -203,7 +266,7 @@ class FullRunTests(unittest.TestCase):
                       patch.object(full_run, "copy_owner_reviews", failed_reviews),
                       patch.object(SealedCopy, "command", return_value=["box"]),
                       patch.object(subprocess, "run", side_effect=[end])):
-                    self.assertEqual(full_run.full(copy, folder / "report", cutover_only=True, stays=[]), 1)
+                    self.assertEqual(full_run.full(copy, folder / "report", approved=None, cutover_only=True, stays=[]), 1)
                 saved = cast(FullRun, json.loads((folder / "report/full.json").read_text(encoding="utf-8")))
                 self.assertEqual([row for part in saved["parts"] for row in part["failures"]], expected)
                 page = (folder / "report/report.html").read_text(encoding="utf-8")

@@ -7,6 +7,7 @@ import json
 import re
 import tempfile
 import unittest
+from collections.abc import Sequence
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import cast, override
@@ -20,6 +21,7 @@ from scripts.list_copy.validation_words import NAMED, operation_sentence, readab
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 READY = "Ready for your Go: 0 failures, 0 missing results."
+NO_COMPARE = "The compare of the List operations with the approved report"
 BUILT = [operation.name for operation in NAMED.values() if not isinstance(operation.action, NotBuilt)]
 REFUSED = "after.cycle"
 OTHERS = [name for name in BUILT if name != REFUSED]
@@ -56,9 +58,15 @@ class ReportPageTests(unittest.TestCase):
         for name in ("recording.mp4", "outbox.jsonl", "studio.png"):
             (self.folder / name).touch()
 
-    def page(self, full: FullRun, results: list[OperationResult] | None = None) -> str:
+    def page(self, full: FullRun, results: list[OperationResult] | None = None,
+             differences: Sequence[str] | None = ()) -> str:
+        """Write the page. None gives a run with no compare."""
         write_report(self.folder, REVISION, [passed(name) for name in BUILT] if results is None else results,
                      expected=len(BUILT))
+        if differences is not None:
+            path = self.folder / "report.json"
+            report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            _ = path.write_text(json.dumps({**report, "differences": differences}), encoding="utf-8")
         _ = (self.folder / "full.json").write_text(json.dumps(full), encoding="utf-8")
         return write_page(self.folder).read_text(encoding="utf-8")
 
@@ -73,6 +81,27 @@ class ReportPageTests(unittest.TestCase):
         self.assertIn(f"Completed operations: {len(BUILT)} of {len(BUILT)}.", page)
         self.assertNotIn("<script", page)
         self.assertEqual(re.findall(r'(?:src|href)="([^"]*)"', page), ["studio.png", "studio.png", "recording.mp4"])
+
+    def test_run_without_a_compare_is_not_ready(self) -> None:
+        page = self.page(full_run(), differences=None)
+        self.assertIn("Not ready for Go: 0 failures, 1 missing result.", page)
+        self.assertNotIn("Ready for your Go", page)
+        self.assertIn(f"<li>{NO_COMPARE}</li>", self.section(page, "Failures"))
+        page = self.page(full_run())
+        self.assertIn(READY, page)
+        self.assertNotIn(NO_COMPARE, page)
+
+    def test_differences_from_the_approved_report_are_one_failure(self) -> None:
+        for lines, words, small in (
+                (["rules.1: records", "rules.1: work", "take.1: order"], "2 List operations are", "rules.1: records, work; take.1: order"),
+                (["rules.1: removed"], "1 List operation is", "rules.1: removed")):
+            with self.subTest(lines=lines):
+                page = self.page(full_run(), differences=lines)
+                self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
+                failures = self.section(page, "Failures")
+                self.assertIn(f'<h3 class="bad">{words} different from the approved report.</h3><p class="step">{small}</p>', failures)
+                row = self.section(page, "The six parts").partition("The List operations")[2].partition("</tr>")[0]
+                self.assertIn("Failed", row)
 
     def test_failures_come_before_refusals(self) -> None:
         full = full_run()
@@ -237,7 +266,8 @@ class ReportPageTests(unittest.TestCase):
         _ = path.write_text(json.dumps(report), encoding="utf-8")
         _ = (self.folder / "full.json").write_text(json.dumps(full_run()), encoding="utf-8")
         page = write_page(self.folder).read_text(encoding="utf-8")
-        self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
+        self.assertIn("Not ready for Go: 1 failure, 1 missing result.", page)
+        self.assertIn(f"<li>{NO_COMPARE}</li>", self.section(page, "Failures"))
         self.assertIn("Run the List operations. This failed.", self.section(page, "Failures"))
         row = self.section(page, "The six parts").partition("The List operations")[2].partition("</tr>")[0]
         self.assertIn("Failed", row)

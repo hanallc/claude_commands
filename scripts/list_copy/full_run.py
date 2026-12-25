@@ -27,7 +27,7 @@ from unittest.mock import patch
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import shown_time
-from scripts.list_copy import box, manifest, validation
+from scripts.list_copy import box, manifest, validation, validation_result
 from scripts.list_copy.box import CLOCK_OFFSET, HOME, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, copy_store
 from scripts.list_copy.inside import ScriptedRole, box_browser, outbox, proof_roles
 from scripts.list_copy.proof import Item, Page, need
@@ -185,13 +185,32 @@ def add_list_failures(folder: Path, failures: Sequence[str]) -> bool:
     return not errors
 
 
-def list_operations(copy: SealedCopy, folder: Path) -> bool:
+def compare_operations(approved: Path | None, folder: Path) -> bool:
+    """Save the differences from the approved report in report.json. Give True if the compare found none.
+
+    Without a compare, report.json does not get the key. The page then shows a missing result.
+    """
+    path = folder / "report.json"
+    report = read_list_report(path)
+    if approved is None or report is None or not report["operations"]:
+        return True
+    printed = io.StringIO()
+    with continue_after("The run did not compare the List operations with the approved report"):
+        with redirect_stdout(printed):
+            _ = validation_result.compare(approved, folder)
+        report["differences"] = printed.getvalue().splitlines()
+        write_text_atomic(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    return not report.get("differences")
+
+
+def list_operations(copy: SealedCopy, folder: Path, approved: Path | None) -> bool:
     """Run part (a) in its own copy with the validation clock. A failure does not stop the other parts."""
     code = 1
     failures: list[str] = []
     with continue_after("The List operations did not end correctly", failures), box.same_start(copy) as other:
         code = validation.validate(other, folder)
-    return add_list_failures(folder, failures) and code == 0
+    passed = add_list_failures(folder, failures) and code == 0
+    return compare_operations(approved, folder) and passed
 
 
 def cutover_parts(copy: SealedCopy, folder: Path, revision: str, owner_failures: Sequence[str],
@@ -223,12 +242,12 @@ def add_end_failure(folder: Path) -> None:
             write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def full(copy: SealedCopy, folder: Path, *, cutover_only: bool, stays: Sequence[int]) -> int:
+def full(copy: SealedCopy, folder: Path, *, approved: Path | None, cutover_only: bool, stays: Sequence[int]) -> int:
     """Run all parts, or only parts (b) to (e). Write the page, also after a failure."""
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
     folder.mkdir(parents=True, exist_ok=True)
     try:
-        listed = cutover_only or list_operations(copy, folder)
+        listed = cutover_only or list_operations(copy, folder, approved)
         # The second copy must not get these files. They are not part of the List operations.
         owner_failures = copy_owner_reviews(copy)
         moved = cutover_parts(copy, folder, revision, owner_failures, stays)

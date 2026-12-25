@@ -128,12 +128,19 @@ Run the proof again after a change to `scripts/list_copy/` or to the stores of t
 
 The full run tests the List cutover on a copy of the real records.
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py full --report <folder> --stays <item number>`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py full --report <folder> --approved <approved folder> --stays <item number>`.
 2. Open `<folder>/report.html`.
 
 The command removes the files of an earlier full run from the folder.
 It makes one fresh copy. Before a program runs on it, `box.same_start` gives a second copy with the same start.
 The run removes the second copy after part (a).
+`--approved <approved folder>` names the folder of the approved report. After part (a), the run compares its operations with that report.
+Use a different folder for `--report`, because the run removes the old `report.json` from that folder.
+All differences are one failure on the page. Its small line names each operation and its changed parts.
+Without a compare, the page names the compare as a missing result and is not ready for Go.
+There is no compare without `--approved`, with `--cutover-only`, or if part (a) gives no operation.
+An absent or damaged approved report also gives no compare. The error goes to stderr and stops no part.
+`report.json` holds the result of the compare in `differences`. An empty list means that the reports are equal.
 `--cutover-only` skips part (a) and makes no second copy. The page then shows part (a) as not run.
 `--stays <item number>` names an item for a known fault that the move does not repair. Use it one time for each item.
 Give it for each known fault. Without it, the page names the list of the faults as a missing result and is not ready for Go.
@@ -176,7 +183,8 @@ After all parts passed, the program in the box can still end with a bad exit cod
 The run then adds a failure to the last part in `full.json`, so the page shows it.
 `validation.limit_seconds` limits part (a) and, separately, parts (b) to (e).
 After a failure or the time limit, the run exports its files and writes the page.
-Exit 0 means that each operation and each part passed.
+Exit 0 means that each operation and each part passed, and that a compare found no difference.
+A missing result does not change the exit code. Read the page to see if the run is ready for Go.
 
 ## Validate the List
 

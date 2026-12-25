@@ -112,6 +112,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     complete = commands.add_parser("full", help="test the List cutover on two equal copies and write its page")
     _ = complete.add_argument("--report", type=Path, required=True, help="the folder for the page and its files")
     _ = complete.add_argument("--parent", type=Path, help="the folder that holds the copies during the run")
+    _ = complete.add_argument("--approved", type=Path,
+                              help="the folder of the approved report; without it, the page is not ready for Go")
     _ = complete.add_argument("--cutover-only", action="store_true", help="skip part (a), the List operations")
     _ = complete.add_argument("--stays", action="append", type=int, default=[], metavar="NUMBER",
                               help="the number of an item for a known fault that the move does not repair")
@@ -138,8 +140,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return validation.validate(copy, cast(Path, options.report), part=cast(str, options.part),
                                        first=cast(int, options.first))
         if command == "full":
-            return full_run.full(copy, cast(Path, options.report), cutover_only=cast(bool, options.cutover_only),
-                                 stays=cast(list[int], options.stays))
+            return full_run.full(copy, cast(Path, options.report), approved=cast(Path | None, options.approved),
+                                 cutover_only=cast(bool, options.cutover_only), stays=cast(list[int], options.stays))
         if command == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,
                                   check=False).returncode

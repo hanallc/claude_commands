@@ -129,6 +129,7 @@ class ListReport(TypedDict):
     count: int                        # the operations with a result, also after a time limit
     expected_count: NotRequired[int]  # the operations of the list; an old report does not have it
     parts: NotRequired[list[ListPart]]  # an old report does not have it
+    differences: NotRequired[list[str]]  # "operation: part" from the compare; absent without a compare
     operations: list[ListOperation]
     failures: list[OperationFailure]
     not_built: list[MissingPart]
@@ -138,7 +139,7 @@ class ListReport(TypedDict):
 @dataclass(frozen=True)
 class Problem:
     fault: str               # the page removes the tool part from the main line
-    sentence: str            # what the run tried, or the counts
+    sentence: str            # what the run tried, or the counts; empty if the fault says all
     source: str
 
 
@@ -336,6 +337,19 @@ def _progress(report: ListReport) -> tuple[int, int]:
     return total - len(_unfinished(report)) - _timed_out(report), total
 
 
+def _differences(report: ListReport) -> list[Problem]:
+    """Give one failure for all differences from the approved report."""
+    operations: dict[str, list[str]] = {}
+    for line in report.get("differences", []):
+        name, _, part = line.rpartition(": ")
+        operations.setdefault(name, []).append(part)
+    if not operations:
+        return []
+    words = f"{plural(len(operations), 'List operation')} {'is' if len(operations) == 1 else 'are'}"
+    return [Problem(f"{words} different from the approved report.", "",
+                    "; ".join(f"{name}: {', '.join(parts)}" for name, parts in operations.items()))]
+
+
 def _list_problems(report: ListReport) -> list[Problem]:
     early = {part["name"] for part in report.get("parts", []) if part["count"] < part["expected_count"]}
     problems = [Problem(failure["detail"], failure_sentence(failure["operation"], early=failure["operation"] in early),
@@ -347,7 +361,7 @@ def _list_problems(report: ListReport) -> list[Problem]:
         problems.append(Problem("Some List operations have no result.",
                                 f"{completed} of {total} operations completed." + (f" No result: {names}" if names else ""),
                                 "The List operations"))
-    return problems
+    return problems + _differences(report)
 
 
 def _problems(report: ListReport, full: FullRun) -> list[Problem]:
@@ -387,6 +401,8 @@ def _missing_results(report: ListReport, full: FullRun) -> list[str]:
     missing: list[str] = []
     if report["not_built"]:
         missing.append(f"{plural(len(report['not_built']), 'result')} of the List operations. Part 1 cannot check this yet.")
+    if "differences" not in report:
+        missing.append("The compare of the List operations with the approved report")
     if _passed(full, "cutover"):
         if not full["change_counts"]:
             missing.append("The counts of the changes. They show how many items the move changes.")
@@ -449,7 +465,8 @@ def _failures(problems: Sequence[Problem], missing: Sequence[str]) -> str:
     def card(problem: Problem) -> str:
         plain = _plain(problem.fault)
         tool = f": {problem.fault}" if plain != problem.fault else ""
-        return _card(f'<h3 class="bad">{html.escape(plain)}</h3>', _text(problem.sentence), _text(problem.source + tool, "step"))
+        return _card(f'<h3 class="bad">{html.escape(plain)}</h3>', _text(problem.sentence) if problem.sentence else "",
+                     _text(problem.source + tool, "step"))
 
     content = "".join(map(card, problems)) or _card(_text("There are no failures."))
     if missing:
