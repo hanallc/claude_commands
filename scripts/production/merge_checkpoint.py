@@ -299,7 +299,7 @@ class AsBuiltCommit(NamedTuple):
     """A unit's closing documentation commit after its last phase merged."""
 
 
-UNKNOWN_CODE_FINDINGS = "unknown"
+UNKNOWN_FINDINGS = "unknown"
 
 
 class ReviewTrial(NamedTuple):
@@ -2794,12 +2794,12 @@ def finish_promotion_targets(destinations: production_doc.NoPromotion | producti
 
 
 def review_numbers(line: str) -> ReviewTrial:
-    pattern = (rf"review trial: ux (\d+) findings, code (\d+|{UNKNOWN_CODE_FINDINGS}) findings, "
+    pattern = (rf"review trial: ux (\d+|{UNKNOWN_FINDINGS}) findings, code (\d+|{UNKNOWN_FINDINGS}) findings, "
                + r"review-worker minutes ([\d.]+), "
                + r"ux check minutes ([\d.]+), ux repair minutes ([\d.]+)")
     match = re.fullmatch(pattern, line.strip())
     if match is None:
-        raise Refusal("--review-trial must read: review trial: ux <N> findings, code <N> findings, "
+        raise Refusal("--review-trial must read: review trial: ux <N or unknown> findings, code <N or unknown> findings, "
                       + "review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>")
     return ReviewTrial(match[1], match[2], match[3], match[4], match[5])
 
@@ -2824,8 +2824,8 @@ def record(request: MergeRequest, merge_head: str, tests_green: str) -> None:
                    "--phase", request.phase, "--checkpoint", request.commit,
                    "--regime", request.regime, "--started", request.started, "--merged", merged,
                    "--holds", str(request.holds), "--merge-defects", str(request.merge_defects),
-                   "--ux-findings", numbers.ux_findings,
-                   *(() if numbers.code_findings == UNKNOWN_CODE_FINDINGS else ("--code-findings", numbers.code_findings)),
+                   *(() if numbers.ux_findings == UNKNOWN_FINDINGS else ("--ux-findings", numbers.ux_findings)),
+                   *(() if numbers.code_findings == UNKNOWN_FINDINGS else ("--code-findings", numbers.code_findings)),
                    "--review-minutes", numbers.review_minutes, "--ux-check-minutes", numbers.ux_check_minutes,
                    "--ux-repair-minutes", numbers.ux_repair_minutes]
         if request.excluded:

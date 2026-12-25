@@ -356,7 +356,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    ```
    phase <N> checkpoint <hash> — <title>. Shots: <paths | none, no visible change>. Phase <next> ETA: <HH:MM zone>
-   review trial: ux <N> findings, code <N or unknown> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
+   review trial: ux <N or unknown> findings, code <N or unknown> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
    design check: <pass | N defects, each moved to <phase>> — fresh check on exactly these shots, built from <hash>
    ```
 

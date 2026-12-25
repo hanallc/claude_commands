@@ -44,7 +44,7 @@ from zoneinfo import ZoneInfo
 
 
 BAD_TRIAL = "review trial: none (docs only, director-written)"
-TRIAL_REFUSAL = ("--review-trial must read: review trial: ux <N> findings, code <N> findings, "
+TRIAL_REFUSAL = ("--review-trial must read: review trial: ux <N or unknown> findings, code <N or unknown> findings, "
                  "review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>")
 
 
@@ -609,10 +609,6 @@ class LandQueueTests(unittest.TestCase):
         label, commit = "alpha l1", "a" * 40
         self.assertEqual(self.run_line("add", *self._row_args(label, commit)), (0, "", ""))
         self.assertEqual(self._rows()[label].get("invocation"), self._invocation(label, commit, "L1"))
-
-    def test_add_accepts_an_unknown_code_count(self) -> None:
-        trial = TRIAL.replace("code 3", "code unknown")
-        self.assertEqual(self.run_line("add", *self._row_args("alpha l1", "a" * 40, review_trial=trial)), (0, "", ""))
 
     def test_claim_group_returns_only_the_saved_row_with_a_bad_review_trial(self) -> None:
         broken, valid = ("alpha l1", "a" * 40), ("beta l1", "b" * 40)

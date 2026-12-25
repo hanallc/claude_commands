@@ -367,7 +367,7 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         sha = self.checkpoint()
         alternate = self.run_checkpoint(sha, trial="review trial: UX 2, code 3, review 14 min, UX check 4 min, UX repair 1 min")
         self.assertEqual(alternate.process.returncode, 1)
-        self.assert_stopped_before_merge(alternate, "failed", "review trial: ux <N> findings")
+        self.assert_stopped_before_merge(alternate, "failed", "review trial: ux <N or unknown> findings")
         self.assertIn("input: failed", alternate.process.stdout)
         result = self.run_checkpoint(sha)
         self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
@@ -383,8 +383,8 @@ class MergeCheckpointTests(CheckpointMergeFixture):
 
     def test_an_unknown_code_count_reaches_the_record_without_a_number(self) -> None:
         sha = self.checkpoint()
-        refused = self.run_checkpoint(sha, trial=TRIAL.replace("ux 2", "ux unknown"))
-        self.assert_stopped_before_merge(refused, "failed", "review trial: ux <N> findings")
+        refused = self.run_checkpoint(sha, trial=TRIAL.replace("minutes 14", "minutes unknown"))
+        self.assert_stopped_before_merge(refused, "failed", "code <N or unknown> findings")
         result = self.run_checkpoint(sha, trial=TRIAL.replace("code 3", "code unknown"))
         self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
         review, = self.events("review_regime.py")

@@ -7234,11 +7234,12 @@ with patch.object(fcntl, "flock", admission):
                 ))
 
     def record_subagent_review(self, session: Path, start: int, end: int, result: str,
-                               activity: str = "reviewing the diff", status: str = "completed") -> None:
+                               activity: str = "reviewing the diff", status: str = "completed",
+                               label: str = "Subagent review") -> None:
         def moment(at: int) -> str:
             return datetime.fromtimestamp(at, UTC).isoformat()
 
-        _ = self.run_command("start-activity", "--session-dir", str(session), "--label", "Subagent review",
+        _ = self.run_command("start-activity", "--session-dir", str(session), "--label", label,
                              "--activity", activity, "--started-at", moment(start), at=end)
         _ = self.run_command("finish-activity", "--session-dir", str(session), "--finished-at", moment(end),
                              "--result", result, "--status", status, at=end)
@@ -7261,6 +7262,9 @@ with patch.object(fcntl, "flock", admission):
         self.assertEqual(self.last_recorder_stderr, "")
         start = datetime.fromtimestamp(base + 101, UTC).isoformat()
         self.assertIn("code 2 findings, review-worker minutes 1,", self.run_command(*trial, "--started", start, at=base + 300))
+        # This finding comes from the review before the window, so the second review still adds its own.
+        self.open_subagent_finding(session, base + 210)
+        self.assertIn("code 3 findings, review-worker minutes 1,", self.run_command(*trial, "--started", start, at=base + 300))
 
     def test_review_trial_counts_a_subagent_review_in_the_ledger_once(self) -> None:
         self.write_full_config()
@@ -7271,10 +7275,11 @@ with patch.object(fcntl, "flock", admission):
         self.record_subagent_review(session, base + 100, base + 200, "2 minor")
         self.record_subagent_review(session, base + 110, base + 210, "wrong test expectations")
         self.open_subagent_finding(session, base + 220)
-        self.open_subagent_finding(session, base + 221)
+        self.open_subagent_finding(session, base + 310)
         trial = ("review-trial", "--session-dir", str(session))
-        self.assertIn("code 2 findings,", self.run_command(*trial, at=base + 230))
-        self.record_subagent_review(session, base + 300, base + 400, "all closed, 3 new nits")
+        self.assertIn("code 2 findings,", self.run_command(*trial, at=base + 320))
+        # The second finding opened while this review ran, but it comes from the reviews that had ended.
+        self.record_subagent_review(session, base + 300, base + 400, "all closed, 3 low")
         self.assertIn("code 5 findings,", self.run_command(*trial, at=base + 410))
         # A UX finding or the unit director's own finding does not record the review.
         self.open_subagent_finding(session, base + 415, "--lens", "ux")
@@ -7296,7 +7301,8 @@ with patch.object(fcntl, "flock", admission):
         self.assertEqual(self.run_command(*trial, at=base + 300),
                          "review trial: ux 0 findings, code unknown findings, review-worker minutes 2, "
                          + "ux check minutes 0, ux repair minutes 0")
-        warning, = self.last_recorder_stderr.splitlines()
+        warning, known = self.last_recorder_stderr.splitlines()
+        self.assertEqual(known, "The readable part has 2 code findings.")
         for words in ('"adversary lens"', "Jan 01, 1970, 21:25 UTC", '"approve with fixes"', "findings.py open --phase 3"):
             self.assertIn(words, warning)
         # An entry with the printed detail opens after the next review and still belongs to the first one.
@@ -7316,9 +7322,55 @@ with patch.object(fcntl, "flock", admission):
         trial = ("review-trial", "--session-dir", str(session))
         self.assertIn("code 2 findings, review-worker minutes 3,", self.run_command(*trial, at=base + 400))
         self.assertEqual(self.last_recorder_stderr, "")
-        # The stopped reviews do not end the first review's window.
+        # A stopped review is not the source of a finding.
         self.open_subagent_finding(session, base + 410)
         self.assertIn("code 1 findings,", self.run_command(*trial, at=base + 420))
+
+    def test_review_trial_adds_the_findings_named_by_ux_reviews(self) -> None:
+        self.write_full_config()
+        base = 79_000
+        session = self.start_run("ux-counts", base)
+        self.start_phase(session, base + 10)
+
+        def review(start: int, result: str, status: str = "completed") -> None:
+            self.record_subagent_review(session, base + start, base + start + 60, result, "judging the shots", status, "UX review")
+
+        def trial(at: int) -> str:
+            return self.run_command("review-trial", "--session-dir", str(session), at=base + at)
+
+        review(100, "5 defects, moved to Phase 31")
+        review(200, "", "interrupted")
+        self.assertEqual(trial(300), "review trial: ux 5 findings, code 0 findings, review-worker minutes 2, "
+                         + "ux check minutes 2, ux repair minutes 0")
+        self.assertEqual(self.last_recorder_stderr, "")
+        review(300, "1 defect, not this phase")
+        self.assertIn("ux unknown findings, code 0 findings,", trial(400))
+        warning, known = self.last_recorder_stderr.splitlines()
+        self.assertIn("--caught-by worker --lens ux", warning)
+        self.assertEqual(known, "The readable part has 5 UX findings.")
+        # One UX finding in the ledger settles each UX review of the phase.
+        self.open_subagent_finding(session, base + 410, "--lens", "ux")
+        self.assertIn("ux 1 findings, code 0 findings,", trial(420))
+        self.assertEqual(self.last_recorder_stderr, "")
+
+    def test_a_finding_comes_from_the_last_ended_review_and_its_overlaps(self) -> None:
+        def outside(spans: dict[str, tuple[int, int]], *found: tuple[int, str]) -> str:
+            reviews = [subagent_reviews.CompletedReview(name.lower() * 8, name, "", start, end)
+                       for name, (start, end) in spans.items()]
+            findings = [{"caught_by": "worker", "opened_at": at, "detail": detail} for at, detail in found]
+            return "".join(review.activity for review in subagent_reviews.outside_ledger(reviews, findings))
+
+        apart = {"A": (100, 200), "D": (300, 400)}
+        overlapping = {"A": (100, 200), "B": (110, 210), "C": (205, 300)}
+        for spans, opened, expected in (
+            (apart, 90, "AD"), (apart, 150, "D"), (apart, 200, "D"), (apart, 310, "D"), (apart, 410, "A"),
+            (overlapping, 215, "C"), (overlapping, 310, "A"),
+        ):
+            with self.subTest(spans=spans, opened=opened):
+                self.assertEqual(outside(spans, (opened, "")), expected)
+        both = "subagent review aaaaaaaa and subagent review dddddddd"
+        self.assertEqual(outside(apart, (410, both)), "")
+        self.assertEqual(outside(apart, (410, "subagent review aaaaaaaa")), "D")
 
     def test_named_findings_reads_only_clear_results(self) -> None:
         unreadable = subagent_reviews.NoReadableCount()
@@ -7333,8 +7385,13 @@ with patch.object(fcntl, "flock", admission):
             ("2 minor, both accepted", 2), ("3 low, all repaired", 3), ("Approve. 2 Nits.", 2),
             ("2 medium, 2 low faults", 4), ("one new defect", 1), ("6 style findings", 6), ("0 blocking, 1 low point", 1),
             ("ready; two low points accepted", 2), ("2 nits accepted", 2), ("accepted, 9 closed, 2 minor open", 2),
-            ("1 low stays", 1), ("closed, 1 new minor", 1), ("6 closed, 1 new minor", 1), ("5 accepted, 2 new nits", 2),
+            ("2 medium closed; 1 new low", 1), ("1 low stays, 2 nits", 2),
+            ("closed, 1 new minor", 1), ("6 closed, 1 new minor", 1), ("5 accepted, 2 new nits", 2),
             ("4 of 4 accepted; 1 nit", 1), ("8 findings closed; 1 new finding", 1),
+            ("5 closed, 3 new: 1 medium, 2 low", 3), ("reject: 1 blocker, 5 minor", 6), ("changes: 1 minor, 2 nits", 3),
+            ("1 minor, 4 nits; style pass", 5), ("4 defects", 4), ("5 defects, moved to Phase 31", 5),
+            ("4 defects, all moved", 4), ("4 defects, routed", 4),
+            *((text, 0) for text in ("0 findings: 0 medium, 0 low", "no findings, no blockers", "0 blockers, 0 minor", "style pass")),
             *((text, 0) for text in ("closed", "fixed", "all fixed", "both fixed, no new finding", "4 of 4 fixed", "approve, 4 of 4 closed")),
             *((text, 0) for text in ("clean", "pass", "approve", "approved", "accepted", "ready", "no findings", "0 open")),
             *((text, unreadable) for text in (
@@ -7342,7 +7399,9 @@ with patch.object(fcntl, "flock", admission):
                 "wrong test expectations and missing cause tests",
                 "4 of 5 closed; 1 new medium and 2 low; code can be smaller",
                 "no blocker", "7 closed", "5 accepted", "2 repaired", "3 of 4 fixed", "all repaired", "5 findings: 2 medium", "approve with fixes, no findings",
-                "approve (with fixes)", "1 minor (and two nits)", "5")),
+                "approve (with fixes)", "1 minor (and two nits)", "5", "1 low stays", "2 medium closed",
+                "2 findings, 2 findings", "3 findings; 1 medium, 2 low", "1 medium, 2 low: 3 findings", "5 findings: 2 medium, 4 low",
+                "changes requested", "rejected", "changes: 0 blockers, 0 minor", "all moved", "1 defect, not this phase")),
         )
         for text, expected in cases:
             with self.subTest(text=text):
