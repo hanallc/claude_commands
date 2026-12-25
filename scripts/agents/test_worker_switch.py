@@ -157,6 +157,20 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         with patch.object(herdr, "launch_prepared_agent", side_effect=start):
             yield
 
+    @contextmanager
+    def effort_refuses(self, effort: str) -> Generator[None]:
+        """Start no session with this effort."""
+        launch = cast(Callable[..., herdr.AgentLaunched], herdr.launch_prepared_agent)
+
+        def start(name: str, destination: herdr.ExistingPane, *arguments: object,
+                  configured: member_launch.ConfiguredLaunch, **options: object) -> herdr.AgentLaunched:
+            if configured.effort == effort:
+                return herdr.AgentLaunched(destination.pane, herdr.AgentNotStarted("Fixture agent did not start."))
+            return launch(name, destination, *arguments, configured=configured, **options)
+
+        with patch.object(herdr, "launch_prepared_agent", side_effect=start):
+            yield
+
     def move(self, row: staff.StaffRow, family: staff.NativeFamily, request: str) -> set_model.ProfileMoveResult:
         scope = moves.ProfileMoveScope("worker", row.id)
         target = moves.ProfileMoveTarget("opus" if family == "claude" else "gpt-test", "high")
@@ -785,6 +799,37 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     else:
                         self.assertIsInstance(result, accounts.MoveStarted, result)
                     current = case.check_worker_runs(source, target if target == own else f"{first}1", f"{model}:{effort}")
+                    self.assertEqual(current.current_session, source.current_session)
+
+    def test_a_return_that_never_started_uses_the_corrected_model_row(self) -> None:
+        for first, second, model, own, other, new_row in (
+                ("claude", "codex", "claude:opus", "claude2", "codex2", "codex:gpt-test:high"),
+                ("codex", "claude", "codex:gpt-test", "codex2", "claude2", "claude:opus:high")):
+            # In the last case the corrected start stops near its end. Then the row names the new program.
+            for target, stops in ((own, False), (other, False), (other, True)):
+                with self.subTest(first=first, target=target, stops=stops), ExitStack() as scope:
+                    case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                    source = case.worker("codex" if first == "codex" else "claude")
+                    with case.connected(source):
+                        case.leave_unsaved_switch(source, "codex" if second == "codex" else "claude", "_reserve_profile_destination")
+                        _ = write_registry(case.registry, {"roles": {f"worker.{source.id}": f"{model}:low"}}, update=True)
+                        with case.effort_refuses("low"):
+                            refused = accounts.move(source.name, f"{first}1")
+                            self.assertIn("The account move could not finish it: Fixture agent did not start.", str(refused))
+                            _ = write_registry(case.registry, {"roles": {f"worker.{source.id}": f"{model}:high"}}, update=True)
+                            if stops:
+                                with patch.object(staff, "publish_switch_owner", side_effect=OSError("Fixture stop.")):
+                                    stopped = accounts.move(source.name, f"{first}1")
+                                self.assertIn("The account move could not finish it: Fixture stop.", str(stopped))
+                                _ = write_registry(case.registry, {"roles": {f"worker.{source.id}": new_row}}, update=True)
+                            if target == "codex2":
+                                case.set_workers_role(target)
+                            result = accounts.move(source.name, target)
+                    self.assertIsInstance(result, accounts.MoveStarted if target == own else accounts.MoveStartFailed, result)
+                    if target == other:
+                        self.assertIn(f"writer runs {first}: the model row names {first} again", str(result))
+                        self.assertEqual(len(case.fixture.world.requests), 1)
+                    current = case.check_worker_runs(source, target if target == own else f"{first}1", f"{model}:high")
                     self.assertEqual(current.current_session, source.current_session)
 
     def test_a_move_reports_a_switch_with_no_saved_request_that_failed_before_the_move(self) -> None:
