@@ -56,6 +56,19 @@ Send saves no queue row for a name without a staff row.
 ### A transferred mailbox
 
 A staff row with `"mailbox": "cargo-courier"` is transferred. `mailbox_guard.py` decides if `send.py` can use the mailbox of a row.
+`mailbox_transfer.py start` writes the field only when the old mailbox of the member is empty, so `send.py` delivers the saved mail first.
+The check covers these places:
+
+- The queues, the groups, the pause files, the open claims and the unread requests of the member on this machine.
+- Each unresolved reply. `start` finds the member from the relay sender. If it cannot find the member, it refuses and names the file. `send.py` ends a readable reply after 15 minutes. It never ends a damaged reply, so a person must read that file and remove it.
+- The input of the current session. For Claude, `start` searches the transcript under the pause lock, and then only the new part under the message lock. For Codex, it reads the queue of the daemon under the pause lock.
+- The queues, the unresolved replies and the unread requests on the other machine. That machine runs the same search and returns only paths and addresses, and `start` applies the same rule to them. `start` refuses if that machine does not answer.
+
+The refusal names each file of the queues, the replies and the requests, and the other machine if the file is there. It also tells a person how to continue.
+No program delivers a `peer` row without `peer_host`: the other machine refused it. A person must read the message, send it again and remove the row.
+
+A message with `delivered_unconfirmed` can already be with the member, and `send.py` does not deliver it again. The refusal names its file and the `send.py retire` command that removes it. No command removes such a message for a `codex:` or `peer:` address, so a person removes the row. A person also removes such a row on the other machine.
+
 `send.py` stores and delivers no message for a transferred row, or for a row with an unknown value in this field.
 It reads the field from the record on this machine again before each write, under the lock of the mailbox. If it cannot read the record, it writes as usual.
 The check covers the staff ID, the queue key, and the session or socket address of the member.
@@ -66,7 +79,8 @@ The check covers the staff ID, the queue key, and the session or socket address 
 - For a transferred row, the release also starts `cargo-courier wake --mailbox staff-<id>` one time. If the program is absent, the release prints one line.
 - A result or a notice for the member goes to the reader for failed messages. A transferred member is not a reader.
 - The recovery of unread messages does not run for a transferred row.
-- `send.py pending` and the Codex queue hook still show the saved messages to the member.
+- `send.py pending` and the Codex queue hook still show the saved messages of the queue folder to the member. They read only that folder, so they do not show held groups.
+- The sender of a message that waits in a queue or a group of the member gets no late notice. This can occur only if a person writes the field by hand. `start` prevents it, because it requires an empty mailbox.
 
 ### Shared ad hoc reviews
 
