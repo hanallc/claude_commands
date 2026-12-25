@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.message import Message
+from email.utils import format_datetime
 from threading import Barrier
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
@@ -23,7 +25,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
 
-from scripts.whoami import agent_accounts, usage_store
+from scripts.whoami import agent_accounts, agent_notes, run_out, usage_store
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.whoami.account_test_support import FABLE_LIMIT
@@ -204,6 +206,8 @@ class SharedUsageReadTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}, clear=True))
         _ = self.enterContext(scratch_accounts_config())
+        for module in (agent_notes, run_out):
+            _ = self.enterContext(patch.object(module, "READINGS_LOG", self.home / "readings.jsonl"))
         self.now = datetime(2026, 10, 19, 12, 11, tzinfo=timezone.utc)
         _ = self.enterContext(patch.object(agent_accounts, "command_json", return_value={
             "loggedIn": True, "email": "shared@example.invalid", "authMethod": "claude.ai"}))
@@ -668,6 +672,84 @@ with (patch.object(agent_accounts, 'command_json', return_value={
                 stored = usage_store.load()["shared@example.invalid"]
                 self.assertEqual(stored.get("attempt_outcome"), outcome)
                 self.assertEqual(stored.get("attempted_at"), self.now.isoformat())
+
+    def refused_read(self, code: int, headers: Message) -> tuple[agent_accounts.Report, str]:
+        """Read usage after the last hold and return the report and the error text."""
+        self.now += timedelta(minutes=11)
+        with (patch.object(urllib.request, "urlopen", side_effect=urllib.error.HTTPError(
+                "https://fixture.invalid", code, "private message", headers, io.BytesIO(b"private body"))),
+              redirect_stderr(io.StringIO()) as errors):
+            return self.read(), errors.getvalue()
+
+    def saved_refusals(self) -> list[dict[str, object]]:
+        if not run_out.READINGS_LOG.exists():
+            return []
+        return [cast(dict[str, object], json.loads(line)) for line in run_out.READINGS_LOG.read_text().splitlines()]
+
+    def test_a_refused_read_saves_its_status_and_wait_time(self) -> None:
+        notes = self.home / "rust/hanadocs/agents"
+        notes.mkdir(parents=True)
+        note = notes / "claude4.md"
+        _ = note.write_text("---\nlogin: shared@example.invalid\n---\n")
+        date = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+        past = date - timedelta(days=1)
+        cases = (
+            ("seconds", 429, "120", 120),
+            ("date", 429, format_datetime(date, usegmt=True), date),
+            ("past date", 429, format_datetime(past, usegmt=True), 0),
+            ("absent", 429, None, None),
+            ("bad", 503, "soon", None),
+            ("negative", 503, "-5", None),
+            ("too long", 503, "9" * 5000, None),
+        )
+        for count, (name, code, header, expected) in enumerate(cases, start=1):
+            headers = Message()
+            headers["X-Private"] = "private header"
+            if header is not None:
+                headers["Retry-After"] = header
+            with self.subTest(name=name):
+                started = datetime.now(timezone.utc)
+                _, errors = self.refused_read(code, headers)
+                self.assertEqual(errors, "")
+                records = self.saved_refusals()
+                self.assertEqual(len(records), count)
+                record = records[-1]
+                self.assertEqual(set(record), {"account", "at", "http_status", "retry_after_seconds"})
+                self.assertEqual((record["account"], record["http_status"]), ("claude4", code))
+                at = datetime.fromisoformat(cast(str, record["at"]))
+                self.assertTrue(started <= at <= datetime.now(timezone.utc))
+                self.assertEqual(record["retry_after_seconds"],
+                                 math.ceil((expected - at).total_seconds()) if isinstance(expected, datetime) else expected)
+        kept = [(record["http_status"], record["retry_after_seconds"]) for record in self.saved_refusals()]
+        self.assertEqual((kept[0], kept[3]), ((429, 120), (429, None)))
+        note.unlink()
+        _ = self.refused_read(429, Message())
+        self.assertEqual(self.saved_refusals()[-1]["account"], "unknown")
+        text = run_out.READINGS_LOG.read_text()
+        for private in ("shared@example.invalid", "private", "fixture"):
+            self.assertNotIn(private, text)
+
+    def test_a_refusal_record_error_prints_one_line_and_keeps_the_read(self) -> None:
+        with patch.object(agent_notes, "append_readings", side_effect=OSError("disk full\nmore")):
+            report, errors = self.refused_read(429, Message())
+        self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.RATE_LIMITED_429)
+        self.assertEqual(errors, "usage readings: could not save the refusal; disk full\n")
+        self.assertEqual(usage_store.load()["shared@example.invalid"].get("attempt_outcome"),
+                         agent_accounts.UsageReadOutcome.RATE_LIMITED_429)
+
+    def test_a_refused_read_is_finished_before_its_record_and_survives_missing_headers(self) -> None:
+        def saved_outcome(*_args: object, **_options: object) -> None:
+            self.assertEqual(usage_store.load()["shared@example.invalid"].get("attempt_outcome"),
+                             agent_accounts.UsageReadOutcome.RATE_LIMITED_429)
+
+        with patch.object(agent_notes, "append_readings", side_effect=saved_outcome) as append:
+            _, errors = self.refused_read(429, Message())
+        append.assert_called_once()
+        self.assertEqual(errors, "")
+        report, errors = self.refused_read(429, cast(Message, cast(object, None)))
+        self.assertEqual(report.usage_read_outcome, agent_accounts.UsageReadOutcome.RATE_LIMITED_429)
+        self.assertTrue(errors.startswith("usage readings: could not save the refusal; "))
+        self.assertEqual(errors.count("\n"), 1)
 
     def test_a_late_save_keeps_a_newer_failure_from_live_reads(self) -> None:
         with patch.object(urllib.request, "urlopen", side_effect=self.response):

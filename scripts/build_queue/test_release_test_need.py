@@ -3,17 +3,18 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import product
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 from typing import cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.build_queue import admission_records as records, admission_service as service, step_estimator
+from scripts.build_queue import admission_client as client, admission_records as records, admission_service as service, step_estimator
 from scripts.build_queue import admission_protocol as wire, snapshot_codec as codec
 from scripts.build_queue import admission_state
 from scripts.build_queue.admission_records import ExpectedPeak, GIB, RepositoryIdentity
@@ -26,9 +27,11 @@ HOST = "test-host"
 NOW = datetime(2026, 12, 24, 18, tzinfo=UTC)
 ENDED = "2026-12-23T18:00:00+00:00"
 REPOSITORY = RepositoryIdentity("https://example.org/test/workspace", "workspace", "workspace")
+HANA = RepositoryIdentity("https://example.org/test/hana", "hana", "hana")
 EXACT = "package(hana) & test(one_test)"
 OTHER_FILTER = "package(hana) & test(other_test)"
 PACKAGE = "package(hana)"
+ALL = "all()"
 STOPPED_STATUSES = (101, 137, 4, None)
 DEV_GIB = (11, 12, 13, 14, 14, 15, 15, 16, 17, 17)
 
@@ -71,27 +74,27 @@ class ReleaseTestNeedTests(unittest.TestCase):
                               {name: value for name, value in row.items() if value is not None})
 
     def index_sample(self, arguments: list[str], gib: int, *, step: str = "nextest", call_id: str = "",
-                     crates: int = 2, status: int | None = 0) -> None:
+                     crates: int = 2, status: int | None = 0, repository: RepositoryIdentity = REPOSITORY) -> None:
         with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
             _ = database.execute("CREATE TABLE IF NOT EXISTS steps(host TEXT, repo TEXT, step TEXT, started_at TEXT, "
                                  + "ended_at TEXT, peak_mem_bytes INTEGER, argv TEXT, crates_compiled INTEGER, "
                                  + "repo_identity TEXT, call_id TEXT, status INTEGER, tests_run INTEGER)")
             _ = database.execute("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", (
-                HOST, REPOSITORY.name, step, ENDED, ENDED, gib * GIB, json.dumps(arguments), crates,
-                REPOSITORY.key, call_id, status))
+                HOST, repository.name, step, ENDED, ENDED, gib * GIB, json.dumps(arguments), crates,
+                repository.key, call_id, status))
 
     def fresh_sample(self, arguments: list[str], gib: int, call_id: str, *, status: int | None,
-                     profile: str = "release") -> None:
+                     profile: str = "release", repository: RepositoryIdentity = REPOSITORY) -> None:
         """Write the history row and the index row of one test run that compiled nothing."""
-        self.sample(arguments, gib, call_id=call_id, cargo_profile=profile, status=status)
-        self.index_sample(arguments, gib, call_id=call_id, crates=0, status=status)
+        self.sample(arguments, gib, call_id=call_id, repository=repository, cargo_profile=profile, status=status)
+        self.index_sample(arguments, gib, call_id=call_id, crates=0, status=status, repository=repository)
 
-    def estimate(self, arguments: list[str]) -> ExpectedPeak:
+    def estimate(self, arguments: list[str], *, repository: RepositoryIdentity = REPOSITORY) -> ExpectedPeak:
         config = admission_configuration_fixture()
         profile = step_estimator.step_estimate(
             arguments, str(self.root), records.INFER_FROM_ARGV, NOW, self.root, config.policy,
             first_peak_bytes=12 * GIB, share_percent=10,
-            location=step_estimator.RepositoryLocation(REPOSITORY, "tree")).profile
+            location=step_estimator.RepositoryLocation(repository, "tree")).profile
         assert isinstance(profile, records.StepProfile)
         return profile.peak
 
@@ -209,6 +212,111 @@ class ReleaseTestNeedTests(unittest.TestCase):
         self.sample([*workspace, "--release"], 27, cargo_profile="release")
         self.assertEqual(self.estimate(nextest("--release")), ExpectedPeak(27 * GIB, "measured", 1))
         self.assertEqual(self.estimate(nextest()), ExpectedPeak(14 * GIB, "measured", 1))
+
+    def test_a_hana_test_step_needs_at_least_a_full_run(self) -> None:
+        full = nextest(expression=ALL)
+        for step, narrow in (("nextest", nextest(expression=PACKAGE)), ("nextest", nextest()),
+                             ("test", ["cargo", "test", "-p", "hana", "one_test"]), ("test", ["cargo", "test"]),
+                             ("t", ["cargo", "t"])):
+            for repository, expected in ((HANA, 15 * GIB), (REPOSITORY, GIB // 2)):
+                with self.subTest(narrow=narrow, repository=repository.name):
+                    self.new_history()
+                    self.sample(full, 15, 15, 15, 15, 15, repository=repository)
+                    self.sample(narrow, 0.5, 0.5, 0.5, 0.5, 0.5, step=step, repository=repository)
+                    self.assertEqual(self.estimate(full, repository=repository).bytes, 15 * GIB)
+                    self.assertEqual(self.estimate(narrow, repository=repository).bytes, expected)
+
+    def test_a_hana_test_step_keeps_its_larger_need(self) -> None:
+        self.sample(nextest(expression=ALL), 15, 15, 15, 15, 15, repository=HANA)
+        for step, arguments in (("nextest", nextest()), ("test", ["cargo", "test"])):
+            with self.subTest(step=step):
+                self.sample(arguments, 20, step=step, repository=HANA)
+                self.assertEqual(self.estimate(arguments, repository=HANA), ExpectedPeak(20 * GIB, "measured", 1))
+
+    def test_a_fresh_hana_test_step_keeps_its_small_need(self) -> None:
+        self.sample(nextest(expression=ALL), 15, 15, 15, 15, 15, repository=HANA)
+        self.sample(nextest(), 2, repository=HANA)
+        with mock.patch.object(step_estimator, "is_fresh_test", return_value=True):
+            with self.subTest("no fresh history"):
+                self.assertEqual(self.estimate(nextest(), repository=HANA), ExpectedPeak(2 * GIB, "measured", 1))
+            self.fresh_sample(nextest(), 1, "fresh", status=0, profile="dev", repository=HANA)
+            with self.subTest("fresh history"):
+                self.assertEqual(self.estimate(nextest(), repository=HANA), ExpectedPeak(GIB, "measured", 1))
+
+    def test_a_hana_release_step_adds_the_headroom_once(self) -> None:
+        dev, release = nextest(), nextest("--release")
+        self.sample(nextest(expression=ALL), 15, 15, 15, 15, 15, repository=HANA, cargo_profile="dev")
+        self.sample(dev, 2, repository=HANA, cargo_profile="dev")
+        with self.subTest("no release history"):
+            self.assertEqual(self.estimate(release, repository=HANA), ExpectedPeak(headroom(15 * GIB), "measured", 5))
+        self.sample(release, 3, repository=HANA, cargo_profile="release")
+        with self.subTest("release history of the package only"):
+            self.assertEqual(self.estimate(release, repository=HANA), ExpectedPeak(headroom(15 * GIB), "measured", 5))
+        self.sample(nextest("--release", expression=ALL), 27, repository=HANA, cargo_profile="release")
+        with self.subTest("release history of a full run"):
+            self.assertEqual(self.estimate(release, repository=HANA), ExpectedPeak(27 * GIB, "measured", 1))
+            self.assertEqual(self.estimate(dev, repository=HANA), ExpectedPeak(15 * GIB, "measured", 5))
+
+    def test_other_hana_steps_keep_their_need(self) -> None:
+        for step in ("check", "clippy", "mend", "build"):
+            with self.subTest(step=step):
+                arguments = ["cargo", step, "-p", "hana"]
+                self.sample(["cargo", "nextest", "run"], 15, 15, 15, 15, 15, repository=HANA)
+                self.sample(arguments, 2, step=step, call_id=step, repository=HANA)
+                self.index_sample(arguments, 2, step=step, call_id=step, repository=HANA)
+                self.assertLess(self.estimate(arguments, repository=HANA).bytes, 4 * GIB)
+
+    def test_a_new_estimate_of_a_hana_test_step_keeps_the_full_run_need(self) -> None:
+        self.sample(nextest(expression=ALL), 15, 15, 15, 15, 15, repository=HANA)
+        self.sample(nextest(), 0.5, repository=HANA)
+        policy = admission_configuration_fixture().policy
+        profile: records.InferFromArgv | records.StepProfile | records.ProgramProfile = records.INFER_FROM_ARGV
+        refresh = timedelta(seconds=policy.timing.estimate_refresh_seconds)
+        for now in (NOW, NOW + refresh / 2, NOW + refresh):
+            profile = step_estimator.step_estimate(
+                nextest(), str(self.root), profile, now, self.root, policy, first_peak_bytes=12 * GIB, share_percent=10,
+                location=step_estimator.RepositoryLocation(HANA, "tree")).profile
+            assert isinstance(profile, records.StepProfile)
+            self.assertEqual(profile.peak, ExpectedPeak(15 * GIB, "measured", 5))
+
+    def test_a_local_clone_of_hana_gets_the_full_run_need(self) -> None:
+        source, clone, second = self.root / "p107", self.root / "copy", self.root / "copy2"
+        for arguments in (["init", "-q", str(source)], ["-C", str(source), "remote", "add", "origin", HANA.key],
+                          ["clone", "-q", str(source), str(clone)], ["clone", "-q", str(clone), str(second)]):
+            _ = subprocess.run(["git", *arguments], check=True, capture_output=True)
+        self.sample(nextest(expression=ALL), 15, 15, 15, 15, 15, repository=HANA)
+        for tree in (source, clone, second):
+            with self.subTest(tree=tree.name):
+                repository, _ = step_estimator.git_identity(nextest(), str(tree))
+                assert isinstance(repository, RepositoryIdentity)
+                self.assertEqual((repository.key, repository.name), (HANA.key, HANA.name))
+                self.assertEqual(self.estimate(nextest(), repository=repository), ExpectedPeak(15 * GIB, "measured", 5))
+
+    def test_a_clone_keeps_the_folder_of_its_origin_when_the_source_gives_no_other_key(self) -> None:
+        outer, bare, clone = self.root / "hana", self.root / "hana/tmp/other.git", self.root / "copy"
+        first, second = self.root / "first", self.root / "second"
+        for arguments in (["init", "-q", str(outer)], ["-C", str(outer), "remote", "add", "origin", HANA.key],
+                          ["init", "-q", "--bare", str(bare)], ["clone", "-q", str(bare), str(clone)],
+                          ["init", "-q", str(first)], ["clone", "-q", str(first), str(second)],
+                          ["-C", str(first), "remote", "add", "origin", str(second)]):
+            _ = subprocess.run(["git", *arguments], check=True, capture_output=True)
+        for name, tree, key in (("bare source in a checkout", clone, str(bare).removesuffix(".git")),
+                                ("cycle", first, str(second))):
+            with self.subTest(name):
+                repository, _ = step_estimator.git_identity(nextest(), str(tree))
+                assert isinstance(repository, RepositoryIdentity)
+                self.assertEqual(repository.key, key)
+
+    def test_the_client_sends_the_full_run_need_of_a_hana_test_step(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.root = store.root()
+            self.sample(nextest(expression=ALL), 15, 15, 15, 15, 15, repository=HANA, ended_at=NOW.isoformat())
+            self.sample(nextest(), 0.5, repository=HANA, ended_at=NOW.isoformat())
+            owner = fixture.request().owner
+            with (mock.patch.object(step_estimator, "git_identity", return_value=(HANA, str(fixture.root))),
+                  mock.patch.object(client.CLOCK, "now", return_value=(NOW + timedelta(hours=1)).timestamp())):
+                request = client.step_request(nextest(), str(fixture.root), owner, 0, "", "episode")
+            self.assertEqual(request.profile.peak, ExpectedPeak(15 * GIB, "measured", 5))
 
     def test_fresh_runs_keep_the_histories_apart(self) -> None:
         release = nextest("--release")

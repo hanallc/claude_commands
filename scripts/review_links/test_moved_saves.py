@@ -170,7 +170,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(path.read_bytes(), original)
 
     def test_verdicts_on_each_change_name_reach_the_feature_log(self) -> None:
-        """The feature log reads the name of a new change, of a moved change and of a change that made its item."""
+        """Works reaches the feature log with each form of a change name. Not works saves without it."""
         case, row, keys = self.filed_changes(2)
         path, unit = case.fixture.review_list, case.fixture.unit.id
         self.move_change(case, self.link_changes(case, row, keys), keys)

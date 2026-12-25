@@ -1759,6 +1759,58 @@ window.reloadRetries=async row=>{
             self.assertEqual([asked.words for asked in list_records.load(MORTY.id, item.id).questions], questions)
             self.assertEqual(self.studio_evaluate("posts"), len(questions))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_go_changes_the_count_at_the_press_in_all(self) -> None:
+        _ = self.add("Report 1", number=1)
+        _ = self.request(1)
+        _ = self.request(1)
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const buttons=()=>[...row.querySelectorAll('[data-go-form] button[type=submit]')].filter(button=>button.isConnected);
+ const asks=()=>[...new Set(buttons().map(button=>button.form.elements.ask.value))];
+ const press=ask=>{
+  buttons().find(button=>button.form.elements.ask.value===ask).click();
+  return finishPost;
+ };
+ show('all');
+ const [first,second]=asks(),one=press(first);
+ check(!row.hidden && count()==='1','The item stays in Needs me for its second request.');
+ const two=press(second);
+ check(!row.hidden && count()==='0','The last Go changes the count at the press.');
+ one({needs_me:'true',open_ask:'true'});await flush();
+ check(count()==='0','The reply of the first Go does not return the count.');
+ two({reason:'Disk full.'});
+ await waitForAction(()=>asks().length===1);
+ check(count()==='1' && row.innerText.includes('Disk full.'),'A refused Go returns the count with the reason.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_go_in_the_item_window_keeps_the_new_count(self) -> None:
+        source = self.add("Open the related item", number=1)
+        report = self.add("Report 2", number=2)
+        _ = self.request(2)
+        _ = the_list.update(MORTY.id, report.id, {"marks": frozenset({list_records.ItemMark.PAUSED,
+                                                                     list_records.ItemMark.NEEDS_ME})}, source="morty")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (2,)}, source="morty")
+        self.browser_action_sequence(r"""
+ const count=()=>document.querySelector('#filter-show-needs-me').dataset.filterCount;
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ show('all');
+ await waitForAction(()=>recordDetails(row).querySelector('[data-list-linked-card]'));
+ recordDetails(row).querySelector('[data-list-linked-card]').click();
+ await waitForAction(()=>overlay.querySelector('[data-feedback-form]'));
+ const box=overlay.querySelector('[data-feedback-form]');
+ box.requestSubmit(box.querySelector('[value="unpause"]'));
+ finishPost({item_state:'Working',item_marks:'["Needs me"]',needs_me:'true',open_ask:'true',unread:'false'});
+ await waitForAction(()=>!box.dataset.sending);
+ check(count()==='1','The item waits for the Go.');
+ overlay.querySelector('[data-go-form] button[type=submit]').click();
+ check(requests.length===2 && count()==='0','The Go in the window changes the count at the press: '+count());
+ finishPost({needs_me:'false',open_ask:'false'});
+ await flush();
+ check(count()==='0','The saved Go keeps the count.');
+""", add_item=False, reduced_motion=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks simultaneous approvals.")
     def test_approval_forms_share_pending_and_saved_answers(self) -> None:
         for number in range(1, 4):

@@ -1351,7 +1351,7 @@ class BatchMessageStateBusy(DirectorBatchLockBusy):
 
 
 class RepeatedReleaseBusy(DirectorBatchLockBusy):
-    """The repeats ended with a busy lock. The late messages of each director conversation are reported."""
+    """The repeats ended with a busy lock. The last report of the late messages is complete."""
 
 
 def busy_release(error: review_hold.DirectorReleaseLockBusy) -> DirectorBatchLockBusy:
@@ -3972,13 +3972,56 @@ def relay_transcript_offsets(session: str) -> dict[str, int]:
     return offsets
 
 
-def relay_scan_offset(offsets: dict[str, int] | None, stream: BinaryIO) -> int:
-    """Start at zero for new, replaced, or truncated transcripts."""
-    if not offsets:
+# Record times in a transcript are not exactly in order.
+RELAY_TIME_MARGIN_SECONDS = 300
+
+
+def relay_scan_offset(offsets: dict[str, int] | None, stream: BinaryIO, started: str = "") -> int:
+    """Without a usable saved offset, start near the start time of the attempt, or at zero if it is unknown."""
+    if offsets:
+        status = os.fstat(stream.fileno())
+        offset = offsets.get(f"{status.st_dev}:{status.st_ino}", -1)
+        if 0 <= offset <= status.st_size:
+            return offset
+    if not started:
         return 0
-    status = os.fstat(stream.fileno())
-    offset = offsets.get(f"{status.st_dev}:{status.st_ino}", 0)
-    return offset if 0 <= offset <= status.st_size else 0
+    return transcript_time_offset(stream, datetime.fromisoformat(started).timestamp() - RELAY_TIME_MARGIN_SECONDS)
+
+
+def transcript_time_offset(stream: BinaryIO, start: float) -> int:
+    """Find a line after a record that is older than the start time. Return zero if there is no such record."""
+    from scripts.herdr.worker_panes import TRANSCRIPT_TAIL_CHUNK
+
+    try:
+        low, high = 0, os.fstat(stream.fileno()).st_size
+        while high - low > TRANSCRIPT_TAIL_CHUNK:
+            middle = (low + high) // 2
+            _ = stream.seek(middle)
+            _ = stream.readline()
+            at = None
+            while at is None and stream.tell() < high and (line := stream.readline()):
+                operation_deadline.check()
+                at = transcript_record_time(line)
+            if at is not None and at < start:
+                low = stream.tell()
+            else:
+                high = middle
+    except TimeoutError:
+        raise
+    except OSError:
+        return 0
+    return low
+
+
+def transcript_record_time(line: bytes) -> float | None:
+    from scripts.production import worker_admission
+
+    record = worker_admission.transcript_record(line)
+    stamp = record.get("timestamp") if isinstance(record, dict) else None
+    try:
+        return datetime.fromisoformat(stamp).timestamp() if isinstance(stamp, str) else None
+    except (ValueError, OverflowError):
+        return None
 
 
 def unique_old_receipt(receipt: RelayTranscriptReceipt, timestamp: datetime, body_sha256: str) -> bool:
@@ -4091,8 +4134,8 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt, *, producer: bool
             operation_deadline.check()
             timeout = operation_deadline.remaining()
             with transcripts.open_transcript(source, decode_timeout=None if timeout == math.inf else timeout) as stream:
-                offsets = receipt.get("offsets")
-                offset = relay_scan_offset(offsets, stream)
+                started = "" if source.suffix == ".zst" else receipt.get("sent_at", "")
+                offset = relay_scan_offset(receipt.get("offsets"), stream, started)
                 boundary = (worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL if producer
                             else worker_admission.TranscriptRecordBoundary.ALL_RECORDS)
                 for record in worker_admission.transcript_stream_records(stream, offset=offset, boundary=boundary):
@@ -4307,11 +4350,12 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
     def matches(record: dict[str, object]) -> bool:
         return _director_receipt_in_record(record, receipt["text"])
 
-    return _scan_relay_transcript(receipt["session"], matches, receipt.get("offsets"))
+    return _scan_relay_transcript(receipt["session"], matches, receipt.get("offsets"), receipt.get("sent_at", ""))
 
 
 def _scan_relay_transcript(
     session: str, matches: Callable[[dict[str, object]], bool], offsets: dict[str, int] | None = None,
+    started: str = "",
 ) -> bool | DirectorScanIncomplete | Exception:
     """Return a match, a miss with its completeness, or the first scan error."""
     from scripts.production import worker_admission
@@ -4358,7 +4402,8 @@ def _scan_relay_transcript(
                                     except FileNotFoundError:
                                         incomplete = True
                                         continue
-                                    offset = relay_scan_offset(offsets, stream)
+                                    offset = relay_scan_offset(
+                                        offsets, stream, "" if resolved.suffix == ".zst" else started)
                                     for record in worker_admission.transcript_stream_records(stream, offset=offset):
                                         operation_deadline.check()
                                         if isinstance(record, dict) and matches(record):
@@ -9856,13 +9901,15 @@ def director_attempt_receipt(key: str, session: str, address: str, attempt: Pend
                              entry_id: str) -> RelayTranscriptReceipt:
     saved = attempt.get("postmaster")
     if saved and saved["stage"] == "relay-unconfirmed" and saved["entry_id"] == entry_id and "transcript_receipt" in saved:
-        return saved["transcript_receipt"]
+        receipt = saved["transcript_receipt"].copy()
+        receipt["sent_at"] = attempt["started"]
+        return receipt
     target = attempt.get("recipient")
     conversation = address.removeprefix(SESSION_PREFIX) if address.startswith(SESSION_PREFIX) else session
     if target is not None and target["kind"] != "relay-process":
         conversation = target["conversation"]
     claim = DirectRelayClaim(key, address, entry_id)
-    return RelayTranscriptReceipt(session=conversation, text=relay_batch_receipt_text(claim))
+    return RelayTranscriptReceipt(session=conversation, text=relay_batch_receipt_text(claim), sent_at=attempt["started"])
 
 
 def save_director_retry(state: KeyState, key: str, session: str, address: str, attempt: PendingDelivery,
@@ -9980,8 +10027,8 @@ def once_relay_status(key: str, *, producer: bool = False, require_readable: boo
             scan_started = time.monotonic()
             seconds_left = director_relay_seconds_left(attempt)
             at_limit = seconds_left <= 0
-            receipt = claim.get("transcript_receipt") if claim["stage"] == "relay-unconfirmed" else None
-            if at_limit and receipt is None:
+            receipt = None
+            if at_limit or (claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim):
                 receipt = director_attempt_receipt(key, session, address, attempt, claim["entry_id"])
             if at_limit or (claim["stage"] == "relay-unconfirmed" and _owner_released(claim)):
                 caller_deadline = worker_lifecycle.effective_deadline()
@@ -12404,6 +12451,9 @@ def release_director_conversations(conversations: tuple[str, ...], *, schedule: 
     result = Result("skipped", "no director messages are due")
     blocked: Result | None = None
     for conversation in conversations:
+        if isinstance(blocked, DirectorBatchLockBusy) and time.monotonic() >= worker_lifecycle.effective_deadline():
+            # The caller needs the busy result to report the late messages.
+            return blocked
         operation_deadline.check()
         attempt = release_director_batch(conversation, schedule=schedule)
         if not schedule and isinstance(attempt, BatchMessageStateBusy):
@@ -16849,7 +16899,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
 
 
 def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result, previous_session: str = "",
-                             *, scan: bool = False) -> Result:
+                             *, scan: bool = False, report_each_conversation: bool = False) -> Result:
     if not isinstance(result, BatchMessageStateBusy):
         return result
     limit = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
@@ -16879,12 +16929,15 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(file_lock.LOCK_RETRY_SECONDS, remaining))
+    if result.outcome in ("kept", "retry") and time.monotonic() >= deadline and not isinstance(result, DirectorBatchLockBusy):
+        # The deadline can end a repeat with a plain timeout. The release is not finished.
+        result = DirectorBatchLockBusy(*result)
     if isinstance(result, DirectorBatchLockBusy) and key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
         session = key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX)
         # The first attempt cannot report a conversation that becomes busy or late during the repeats.
         with (suppress(TimeoutError), operation_deadline.within(limit),
               review_hold.try_director_release_locks(wait_for_message_state=True)):
-            for conversation in (session,) if scan else late_report_sessions(session):
+            for conversation in late_report_sessions(session) if report_each_conversation else (session,):
                 report_overdue_messages(review_hold.BatchRecipientKey.director(conversation))
         return RepeatedReleaseBusy(*result)
     return result
@@ -17162,7 +17215,7 @@ def release_inbox_batch(key: review_hold.BatchRecipientKey, args: list[str], own
                 result = release_batch_from_timer(key, unit)
             else:
                 result = release_producer_batch(key, worker=True, previous_session=previous_session)
-            result = retry_busy_message_state(key, result, previous_session)
+            result = retry_busy_message_state(key, result, previous_session, report_each_conversation=True)
             if isinstance(result, DirectorBatchLockBusy):
                 busy = result.detail
     finally:

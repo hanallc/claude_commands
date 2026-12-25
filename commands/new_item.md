@@ -17,10 +17,19 @@ A Bug, Enhancement or Feature skips both checks for every caller.
 For other types, the command checks the session's own words. The default title limit is 200 characters.
 The model can refuse one draft per item. The same refusal includes any title or fixed text findings.
 Keep the same type, assignee and session for the edit.
-Use `enhancement` to change an existing thing. Use `feature` for a new thing.
 The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
+
+## Type
+
+- Bug: functionality is broken or degraded past the defined limits.
+- Enhancement: an improvement of existing functionality.
+- Proposal: work that is not minor, such as a really new feature. This includes such work that you find while you do a long plan.
+- Investigation: a study. Find out and report.
+- Question: nate or an agent asks it. It needs an answer.
+- Task: work with no mockup. It starts when it is ready and ends with a proof.
+- Feature: an old type that nate can ask for. For a really new feature, an agent files a Proposal.
 
 ## Title
 
@@ -58,7 +67,7 @@ If nate chose a showrunner or a unit as the assignee, that assignee writes a sho
 6. Exit 4: the output asks about the name. Nothing is filed. Send nate the output as is. On "yes", do step 3 again with the name that the output guessed. Else use the name he gives.
 7. If the model refuses your own words, revise them and repeat the command.
    On another exit 1 or 2, show nate the error and stop.
-8. If the result line says "this session", do the work now.
+8. If the result line says "this session", do the work now. Found work is an exception: nate starts it.
    Otherwise, return to the open point in plain words only if nate is present.
    While nate waits, let the List carry the result.
 
