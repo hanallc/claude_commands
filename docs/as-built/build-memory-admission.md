@@ -270,11 +270,24 @@ The timer controls polling even when the queue, view, hold, or release files cha
 `placement_wait_command` gives the same wait with no Python process alive between checks (List 2710).
 The caller saves its request and replaces itself with `scripts/lib/wait.sh` (exec).
 The waiter installs its stop traps before it parses arguments or opens the pause pipe.
-At each interval, wait.sh runs `queue_place.py place-once`, which sends the request once.
+At each interval, wait.sh sources `queue_place_step.sh`, which compares the episode line with shell builtins.
+It runs `queue_place.py place-once`, which sends the request once, in these cases:
+
+- the first check
+- a changed line
+- a line other than `waiting <kind>`, or no line
+- an outage
+- a stop
+- half of `estimate_refresh_seconds` since the last ask
+- a clock that went back to before the last ask
+
+After a wait reply, place-once makes a new estimate in two cases: the estimate expired, or a build step has an estimate older than the build history.
+Limit: each finished build makes the line of each waiting build step a bare `waiting`. So it starts one ask in each waiting build step.
 Exit 0 means the request waits. Exit 10 means the grant is in the assignment file.
 Exit 2 means the queue ended the placement with no machine; the `.refused` file holds the reason.
 A stop cancels the placement and writes the `.stopped` file, so no later check asks for a place.
 An outage leaves its start and last line time in the `.outage` file, and the next check continues it.
+While this file exists, each check asks. A waiting run sees an outage only at its next ask.
 `read_placement_end` reads the result from `WAIT_END` and these files.
 The service caches placement waits after each pass.
 It hashes poll bytes with SHA-256 before it fills in the caller identity or resolves the Cargo folder.
@@ -969,6 +982,17 @@ It also holds placement requests, assignments and current attempt keys.
 Each change that a restart needs is on disk before the reply.
 A new caller version, or a newer estimate time of a waiting request, starts no write by itself (List 203).
 The next send of that caller gives both again. They go to disk with the next write, and always before a reload.
+`admission/episodes/<episode>` holds one line for each placement request with a safe name. The wait of that request (`verify.sh`, or `queue_place_step.sh` for a direct command) compares this line, so a change wakes only its own run.
+The line has one of these forms:
+
+- `waiting <kind>`: the service changes the line when the kind of the wait changes, or when the run must ask. The kind is `memory`, or the resource name of a placement resource wait. The line has no reason, holder or position.
+- `waiting`: only a new ask moves the run on. The reply is not a wait, the placement ended, the estimate expired, the estimate of a build step is older than the build history, no queue order holds a fresh test, or the queue configuration is unusable. A new episode also has this line until a pass names its wait.
+- `assigned <provider> <target>`, or `available <provider> <target>` while the attempt may start.
+
+A short passing reason (start spacing, ready) keeps the line of the wait, also a bare `waiting`.
+A `verify.sh` run that gets such a reason in its reply asks again after the short wait time, so its wait text does not keep the old reason.
+A direct command keeps the text of its last ask until the next ask.
+The service replaces a file only when its line changes, and removes the file of an ended request. A restart keeps the line of a wait.
 `SavedPlacementAssignment` retains assignment state, launch permission, exact provider reference, consumed holder identity, and retry decision.
 It also retains a terminal report intent until fresh provider evidence permits settlement.
 The consumption ledger key contains the episode and attempt, independent of the transport request id.
@@ -1778,7 +1802,7 @@ Every other outcome preserves the delivered claim.
 The sender prints each send outcome header to the journal.
 
 A waiting placement whose client stopped asking keeps its place, but it holds no row behind it (List 1188).
-A live placement client asks again each waiting pass. The service keeps the time of each client's last request in memory.
+A live placement asks again when its episode line changes, and at the latest after half of `estimate_refresh_seconds`. A `verify.sh` placement also asks when a hold changes. The service keeps the time of each client's last request in memory.
 A client that has not asked for 2 × `estimate_refresh_seconds` has stopped. The factor 2 is a rule of the code, not a setting.
 A service start or reload keeps no request times. A loaded placement counts from the later of its estimate time
 and the load time less one `estimate_refresh_seconds`. Its client surely asked at its estimate time, so a reload
