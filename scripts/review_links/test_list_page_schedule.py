@@ -4936,20 +4936,30 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_keeps_the_question_request_after_a_service_failure(self) -> None:
         self.browser_action_sequence('''
+ const unreadBefore=row.dataset.unread;
  form.elements.words.value='Which check passed?';
  form.elements.words.dispatchEvent(new Event('input'));
  const attempt=submit('question');
  finishPost({status:503,reason:'Fixture delivery status unavailable'});
  await waitForAction(()=>requests.length===2);
  const retry=requests[1];
- check(!row.hidden && row.dataset.unread==='false' && form.dataset.sending &&
-  form.querySelector('[data-send-status]').hidden && document.querySelector('[data-hidden-action-status]').hidden,
-  'The question stays in progress without an error.');
+ check(!row.hidden,'The row stays during the retry. Its hidden value is '+row.hidden);
+ // The server has not saved the question, so the update is unread again.
+ check(row.dataset.unread==='true','The update is unread during the retry. It is '+row.dataset.unread+
+  '. Before the question it was '+unreadBefore);
+ check(form.dataset.sending,'The question stays in progress. The sending value is '+form.dataset.sending);
+ const sendStatus=form.querySelector('[data-send-status]');
+ check(sendStatus.hidden,'The item shows no error. It says '+sendStatus.textContent);
+ const waiting=document.querySelector('[data-hidden-action-status]');
+ check(!waiting.hidden && waiting.textContent==='Item 1: Your answer is not saved yet. The page tries again.',
+  'The reason shows above the rows during the retry. It says '+waiting.textContent);
  check(retry.get('request')===attempt.id && retry.get('token')===attempt.token &&
   retry.get('words')==='Which check passed?' && retry.toString()===requests[0].toString(),
   'The automatic retry keeps the original signature and words.');
- finishPost({item_state:'Working',parked:'false'});await waitForAction(()=>!form.dataset.sending);
+ finishPost({item_state:'Working',parked:'false',unread:'false'});await waitForAction(()=>!form.dataset.sending);
  check(requests.length===2 && form.elements.words.value==='','The confirmed retry clears the question.');
+ await waitForAction(()=>waiting.hidden && !waiting.textContent);
+ check(row.dataset.unread==='false','The confirmed retry reads the update. It is '+row.dataset.unread);
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

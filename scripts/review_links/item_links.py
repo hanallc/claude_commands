@@ -127,9 +127,10 @@ def row_target(row: list_records.ScannedListRow) -> ItemLinkTarget:
 def change_link(key: str) -> str:
     """Return the item that holds a moved change. A change on no item has no address here."""
     if item_changes.moved():
-        index = item_changes.index()
-        if identity := index.holders.get(key):
-            return row_target(index.items[identity]).studio_url()
+        with item_changes.named((key,)):
+            holder = item_changes.holder(key)
+        if holder is not item_changes.NoChangeHolder.ABSENT:
+            return row_target(holder).studio_url()
     return ""
 
 

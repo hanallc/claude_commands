@@ -7140,7 +7140,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List No size")
-            body = self.rfile.read(length).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(length)).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             if fields.get("delivery-mode") == ["status"]:
                 if self.send_continues(fields):
@@ -7709,7 +7709,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     @staticmethod
     def save_identity(path: str, body: bytes, token: object) -> bytes:
         """Name the action. A new token of a New item draft or a new read of the shown answers keeps its original hold."""
-        if path in CARD_SAVE_PATHS or path in LIST_ACTION_PATHS or path == go_ledger.GO_PATH:
+        if path in CARD_SAVE_PATHS or path in LIST_ACTION_PATHS or path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
             return list_page.split_answer_read(body)[0]
         if path not in NEW_ITEM_PATHS or token is None:
             return body
@@ -8035,6 +8035,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links Review hold {hold_id}: {error}", file=sys.stderr)
             if preview and (progress := server.pause_actions.status(hold_id)):
                 saved = dict(progress)
+            if server.send_holds.save_failed(hold_id):
+                saved = {**saved, "save_failed": True}
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
         elif result is send_hold.HoldState.CONFIRMED:
             self.confirmed_reply()
@@ -8193,7 +8195,7 @@ class StudioSendHolds(send_hold.Holds):
                         and (receipt.kept or saved_read or moved_card(fields.get("row", [""])[0]))):
                     records.recover_kept(attempt, receipt.response.get("words_saved") is True,
                                          str(receipt.response.get("studio_url", "")))
-            if route in CARD_SAVE_PATHS or route in LIST_ACTION_PATHS or route == go_ledger.GO_PATH:
+            if route in CARD_SAVE_PATHS or route in LIST_ACTION_PATHS or route in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
                 try:
                     answer_read = list_page.recover_answer_read(folder.parent, route, body, receipt.status, receipt.response)
                 except Exception as error:

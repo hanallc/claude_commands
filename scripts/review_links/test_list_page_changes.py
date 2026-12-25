@@ -346,6 +346,28 @@ class ListPageTests(ListPageFixture):
                      if pair.exchange_id == "question:feedback4")
             self.assertIs(pair.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
+    def test_a_restart_opens_a_moved_change_without_a_full_read(self) -> None:
+        item, page, status = self.linked_change_records()
+        other = self.add("Check no change")
+        self.move_linked_changes(item, page)
+        item = list_records.load(MORTY.id, item.id)
+        pages: dict[str, Callable[[], str]] = {
+            "Keep the List filters and scroll position": lambda: list_page.render_item_detail(
+                status.root, list_page.ListRecord(MORTY.id, item), status=status, review_records={}).decode(),
+            "Open the console and check the window.": lambda: list_page.linked_change_card(
+                status.root, f"{MORTY.id}/{item.id}", "sdlc/C1")}
+        # Each render makes new request IDs and tokens.
+        token = re.compile(r"\b[0-9a-f]{32,}\b")
+        for words, render in pages.items():
+            with self.subTest(words=words):
+                _ = item_changes.index()
+                expected = token.sub("", render())
+                self.assertIn(words, expected)
+                self.clear_list_memory()
+                with patch.object(list_records, "read_item", wraps=list_records.read_item) as reads:
+                    self.assertEqual(token.sub("", render()), expected)
+                self.assertNotIn(other.id, [cast(str, call.args[1]) for call in reads.call_args_list])
+
     def test_moved_feedback_recovers_before_the_delivery_receipt(self) -> None:
         item, page, status = self.linked_change_records()
         members = staff.snapshot()
