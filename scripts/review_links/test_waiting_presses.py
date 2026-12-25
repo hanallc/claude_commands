@@ -16,6 +16,7 @@ from scripts.review_links.list_page_test_support import load_tests as load_tests
 from scripts.review_links.waiting_presses import WaitingPress
 
 LIST_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+NOT_SAVED = "Your answer is not saved yet. It stays here until it is saved. You do nothing."
 
 # The page loses each answer while "block" is set. The server refuses it with "refuse".
 # The server has it but cannot save it with "fail". With "wait", the server has it and has no result yet.
@@ -206,7 +207,7 @@ class SavedAnswerTests(ListPageFixture):
  await until(()=>dialog.querySelector('[data-list-linked-overlay] .list-ask[data-saved-answer]'));
  // The copied row has its own line in a cell that the dialog does not show.
  const lines=[...dialog.querySelectorAll('[data-saved-text]')].filter(line=>line.getClientRects().length).map(line=>line.textContent);
- check(JSON.stringify(lines)===JSON.stringify(['Your answer is not saved yet. The page tries again.']),'Show one line: '+lines);
+ check(JSON.stringify(lines)===JSON.stringify(['Your answer is not saved yet. It stays here until it is saved. You do nothing.']),'Show one line: '+lines);
 """)
             _ = self.studio_evaluate("localStorage.setItem('test-answers','wait');dispatchEvent(new Event('online'))")
             self.studio_wait("[...document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]')]"
@@ -248,9 +249,9 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
             self.reload_studio()
             # The page draws the row one time. Its text then follows the server without a reload.
-            for mode, text in (("block", "Your answer is not saved yet. The page tries again."),
+            for mode, text in (("block", NOT_SAVED),
                                ("wait", self.waiting_text("Go")),
-                               ("fail", "Your answer is not saved yet. The server tries again."),
+                               ("fail", NOT_SAVED),
                                ("wait", self.waiting_text("Go"))):
                 with self.subTest(mode=mode):
                     _ = self.studio_evaluate(f"localStorage.setItem('test-answers','{mode}');dispatchEvent(new Event('online'))")
@@ -260,10 +261,64 @@ class SavedAnswerTests(ListPageFixture):
             self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
             self.assertEqual([ask.is_open for ask in list_records.load(MORTY.id, item.id).asks], [False])
 
+    def test_a_waiting_press_names_what_is_not_saved(self) -> None:
+        """A Tell and an Ask have words. A button has an answer. The end of the save removes the failure text."""
+        item = self.add("Read the plan")
+        place = {"keeper": str(MORTY.id), "id": item.id}
+        go = {"path": go_ledger.GO_PATH, "body": urlencode({**place, "ask": "A1", "words": "Merge it."}), "button": "Go"}
+        works, tell, question = ({"path": studio_page.PAGE_PATH, "body": urlencode({**place, "action": action, "words": words}),
+                                  "button": button}
+                                 for action, words, button in (("works", "", "Works"), ("tell", "Check it.", "Tell"),
+                                                               ("question", "Is it ready?", "Ask")))
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            # A new page object reads each save, as a page does after a reload.
+            shown = self.studio_evaluate("""(()=>{
+ const [go,works,tell,question]=""" + json.dumps([go, works, tell, question]) + """,key=""" + json.dumps(f"{MORTY.id}/{item.id}") + """;
+ function opened(save){
+  let entries=[],check;
+  const changes=[],window={saveOutbox:{unanswered:()=>entries,active:new Map()},
+   addEventListener:(_name,listener)=>{check=listener;}};
+  window.top=window;
+  const addEventListener=()=>{};
+  """ + waiting_presses.script(LIST_PATHS) + """
+  const presses=createWaitingPresses({resolve:key=>key,changed:ended=>changes.push(ended)});
+  return {
+   scan(state){
+    entries=state ? [{key:'one',id:'one',stored:true,...save,...state}] : [];
+    changes.length=0;
+    check();
+    return [...changes];
+   },
+   text:answer=>savedAnswerText(presses.unsaved(key) ?? presses.find(key,answer)),
+  };
+ }
+ const result={};
+ for(const [name,save,answer] of [['go',go,'A1'],['works',works,''],['tell',tell,'']]){
+  const page=opened(save),lines=result[name]=[];
+  for(const state of [{},{hold:'one',unsavedReason:'save_failed'},undefined]){
+   const changes=page.scan(state);
+   lines.push([page.text(answer),changes]);
+  }
+ }
+ const reasons=['server_error','save_failed','no_answer'];
+ const texts=(save,answer)=>{const page=opened(save);return reasons.map(unsavedReason=>{page.scan({unsavedReason});return page.text(answer);});};
+ result.question=texts(question,'');
+ result.notStored=[[go,'A1'],[works,''],[tell,''],[question,'']].map(([save,answer])=>texts({...save,stored:false},answer));
+ return result;
+})()""")
+        words = "Your words are not saved yet. They stay here until they are saved. You do nothing."
+        open_answer = "Your answer is not saved yet. Keep this page open until it is saved."
+        open_words = "Your words are not saved yet. Keep this page open until they are saved."
+        self.assertEqual(shown, {
+            **{name: [[text, [False]], [text, [False]], [self.waiting_text(button), [True]]]
+               for name, button, text in (("go", "Go", NOT_SAVED), ("works", "Works", NOT_SAVED), ("tell", "Tell", words))},
+            "question": [words, words, "The Studio does not answer. Your words stay here until they are saved. You do nothing."],
+            "notStored": [[open_answer] * 3] * 2 + [[open_words] * 3] * 2})
+
     def test_no_window_keeps_the_failure_text_after_the_save_succeeds(self) -> None:
         item, _ = self.ask("Publish the change", list_records.AskKind.GO)
         button = "document.querySelector('[data-stops-now] .stop-row:not([data-saved-answer]) .stop-controls button')"
-        failed = "Your answer is not saved yet. The server tries again."
 
         def wait_for_text(session: str, text: str) -> None:
             _ = browser.command("Page.bringToFront", {}, session)
@@ -302,7 +357,7 @@ class SavedAnswerTests(ListPageFixture):
   : reads++ ? new Promise(()=>{})
   : Promise.resolve(Response.json({pending:true,save_failed:true},{status:202,headers:{'X-Send-Hold':'pending'}}));
 })()""")
-            for text in (failed, self.waiting_text("Go")):
+            for text in (NOT_SAVED, self.waiting_text("Go")):
                 for session in (first, browser.session):
                     wait_for_text(session, text)
                 _ = self.studio_evaluate("localStorage.removeItem('test-first-waits')")

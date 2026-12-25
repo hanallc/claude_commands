@@ -780,8 +780,12 @@ When neither group shows a row, the empty result returns without a reload.
 A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
 Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
-Until the server has the answer, the text is "Your answer is not saved yet. The page tries again."
-If the server has the answer but cannot save it, the text is "Your answer is not saved yet. The server tries again."
+If the server does not have the answer or cannot save it, the text is "Your answer is not saved yet. It stays here until it is saved. You do nothing."
+For a Tell or an Ask, the text is "Your words are not saved yet. They stay here until they are saved. You do nothing."
+If the browser cannot store the press, a reload loses it. The text is then "Your answer is not saved yet. Keep this page open until it is saved."
+For a Tell or an Ask, it is "Your words are not saved yet. Keep this page open until they are saved."
+Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
+When the save ends, each tab removes the text at once.
 The text of a row follows the state of the answer without a reload.
 An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
 `waiting_presses.py` joins two sources:
@@ -4019,9 +4023,9 @@ Words that the action does not send also keep the row. A row that stays keeps it
   Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
   A Tell or an Ask brings its row back while the server has not saved its words, also after a reload.
   The item then shows one of these texts above its box:
-  - The server cannot save the words: "Your words are not saved yet. The server tries again."
-  - The server does not reply: "The server does not answer. Your words are still here. The page tries again."
-  - The server replies with an error, so it does not have the words: "Your answer is not saved yet. The page tries again."
+  - The server cannot save the words, or it replies with an error: "Your words are not saved yet. They stay here until they are saved. You do nothing."
+  - The server does not reply: "The Studio does not answer. Your words stay here until they are saved. You do nothing."
+  - The browser cannot store the words, for each of these reasons: "Your words are not saved yet. Keep this page open until they are saved."
 
   While the item is not open, the text shows above the rows, with the item number.
   The box shows the words read-only, and Tell and Ask are off. The words are not a draft.
@@ -6074,7 +6078,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - **Schedule** sends the pictures of the instruction. **Start now**, **Unpark** on a schedule and each other action with a repeat scope end them at the press.
 - The ended pictures return to the draft after Undo, a failed save or an action that the server did not apply.
 - After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
-- The box marks such a picture and shows "The picture is not saved yet. The page tries again."
+- The box marks such a picture and shows "The picture is not saved yet. Keep this page open until it is saved."
 - After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
 - A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
 - A reload keeps the saved pictures of the draft and loses a running upload.

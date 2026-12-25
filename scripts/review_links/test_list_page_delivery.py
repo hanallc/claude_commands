@@ -46,9 +46,8 @@ from scripts.review_links.list_page_test_support import (
     load_tests as load_tests,
 )
 
-SAVE_FAILED = "Your words are not saved yet. The server tries again."
-NO_ANSWER = "The server does not answer. Your words are still here. The page tries again."
-NOT_RECORDED = "Your answer is not saved yet. The page tries again."
+NOT_SAVED = "Your words are not saved yet. They stay here until they are saved. You do nothing."
+NO_ANSWER = "The Studio does not answer. Your words stay here until they are saved. You do nothing."
 
 
 class ListPageDeliveryTests(ListPageFixture):
@@ -4325,12 +4324,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.open_studio_review_fixture(origin, "#show=answered")
             with patch.object(send_hold.Holds, "hold", side_effect=send_hold.StoreError("The disk is full.")):
                 self.send_words(item.number, "tell", words)
-                self.wait_for_words(item.number, count=1, line=NOT_RECORDED, words=words, locked=True)
+                self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
             self.wait_for_words(item.number, count=0, line="", words="", locked=False)
             self.assertEqual(sends, ["tell"])
 
     def check_unsaved_words(self, action: str, *, answers: bool = True) -> None:
-        line = SAVE_FAILED if answers else NO_ANSWER
+        line = NOT_SAVED if answers else NO_ANSWER
         for reloads in (0, 2):
             with self.subTest(reloads=reloads):
                 item, words = self.answered_item("Check the page layout"), "Make the line shorter."
@@ -4388,13 +4387,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 with self.failing_saves() as (origin, errors, _, sends):
                     self.open_studio_review_fixture(origin, "#show=answered")
                     self.send_words(item.number, "tell", words)
-                    self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=words, locked=True)
+                    self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
                     if new_tab:
                         # A new tab has the storage of the browser, but not the storage of the closed tab.
                         _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.clear())")
                     if reloads:
                         self.reload_item(item.number)
-                        self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=words, locked=True)
+                        self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=words, locked=True)
                     errors.append(error)
                     # The item keeps the words of an action that was not applied, so the box is empty.
                     self.wait_for_words(item.number, count=1, line="", words="" if kept else words, locked=False)
@@ -4423,7 +4422,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
 """.replace("NUMBER", str(item.number)).replace("WORDS", json.dumps(newer)))
             answered.set()
-            self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=newer, locked=False)
+            self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=newer, locked=False)
             errors.clear()
             self.wait_for_words(item.number, count=0, line="", words=newer, locked=False)
             self.assertEqual(sends, ["tell"])
@@ -4435,7 +4434,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             with self.subTest(action=action):
                 item = self.answered_item("Check the page layout")
                 shown = f"""!document.querySelector('[data-list-item][data-number="{item.number}"]').hidden &&
- document.querySelector('[data-hidden-action-status]').textContent==={json.dumps(f"Item {item.number}: {SAVE_FAILED}")}"""
+ document.querySelector('[data-hidden-action-status]').textContent==={json.dumps(f"Item {item.number}: {NOT_SAVED}")}"""
                 with self.failing_saves() as (origin, errors, answered, _):
                     self.open_studio_review_fixture(origin, "#show=answered")
                     answered.clear()
@@ -4447,7 +4446,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
 """.replace("NUMBER", str(item.number)).replace("WORDS", json.dumps(newer)))
                     answered.set()
-                    self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=newer or words, locked=not newer)
+                    self.wait_for_words(item.number, count=1, line=NOT_SAVED, words=newer or words, locked=not newer)
                     self.studio_review_check("""
  recordDetails(row(NUMBER)).querySelector('[data-feedback-form] [value="ACTION"]').click();
  await until(()=>Object.keys(localStorage).filter(key=>key.startsWith('console-save:')).length===2);
@@ -4477,7 +4476,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             errors.append(OSError("The disk is full."))
             self.send_words(item.number, "tell", "Use a wider column.")
             _ = self.studio_evaluate(close)
-            for reason in (f"Item {item.number}: {SAVE_FAILED}", unread):
+            for reason in (f"Item {item.number}: {NOT_SAVED}", unread):
                 self.studio_wait(f"{status}.includes({json.dumps(reason)})")
             # The words are saved now, but the read fails again.
             errors.clear()

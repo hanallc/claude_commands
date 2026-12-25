@@ -383,7 +383,7 @@ function addPreview(found, file, before) {
  }
  // Without a box on the page, the next try waits for the same box or a new box.
  async function nextTry() {
-  showFailure('The picture is not saved yet. The page tries again.');
+  showFailure('The picture is not saved yet. Keep this page open until it is saved.');
   await new Promise(resolve => setTimeout(resolve, 5000));
   if (!found.box.isConnected) await new Promise(resolve => previews.addEventListener('box-on-page', resolve, {once: true}));
  }

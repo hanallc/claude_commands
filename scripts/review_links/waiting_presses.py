@@ -113,7 +113,7 @@ function waitingPress(entry){
   if(action==='answer-question') answer=fields.get('question_id');
   else if(waitingPressPaths.itemAnswers.includes(action)) answer='';
  }
- return item && typeof answer==='string' ? {item,answer,action:entry.button} : null;
+ return item && typeof answer==='string' ? {item,answer,action:entry.button,words:Boolean(tellOrAsk(entry)),stored:entry.stored} : null;
 }
 /** Read the words of a Tell or an Ask. */
 function tellOrAsk(entry){
@@ -121,7 +121,7 @@ function tellOrAsk(entry){
  const fields=new URLSearchParams(entry.body);
  if(!waitingPressPaths.list.includes(new URL(entry.path,location.origin).pathname) ||
     !['tell','question'].includes(fields.get('action')) || !fields.get('words')) return;
- return {id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),words:fields.get('words')};
+ return {id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),words:fields.get('words'),stored:entry.stored};
 }
 /** Keep the presses that wait: the list of the server and the saves of this browser. */
 function createWaitingPresses({resolve,changed}){
@@ -166,6 +166,8 @@ function createWaitingPresses({resolve,changed}){
    if((save.press || save.words) && !save.own) ended=true;
    if(save.sent) marked=true;
    save.sent=undefined;
+   // The press stays until the list of the server shows its result. It has no failure text then.
+   if(save.press) save.press.unsavedReason=undefined;
   }
   join();
   return {other,ended,marked};
@@ -197,7 +199,8 @@ function createWaitingPresses({resolve,changed}){
   /** Read the words on this item that the server has not saved. */
   unsaved(item){
    const sent=[...saves.values()].map(save=>save.sent).filter(sent=>sent && resolve(sent.item)===item);
-   if(sent.length) return {ids:sent.map(({id})=>id),words:sent.map(({words})=>words).join('\n\n'),unsavedReason:sent[0].unsavedReason};
+   if(sent.length) return {ids:sent.map(({id})=>id),words:sent.map(({words})=>words).join('\n\n'),
+    unsavedReason:sent[0].unsavedReason,stored:sent.every(({stored})=>stored)};
   },
   unsavedItems:()=>new Set([...saves.values()].filter(save=>save.sent).map(save=>resolve(save.sent.item))),
   /** Say if this item has unsaved words during this send. A send with its final reply gives undefined. */
@@ -216,11 +219,15 @@ function nameSavedAsk(box,saved){
  const [from,to]=saved ? ['Needs your ','Your '] : ['Your ','Needs your '];
  if(title.textContent.startsWith(from)) title.textContent=to+title.textContent.slice(from.length);
 }
-function savedAnswerText({action,words,unsavedReason}){
- if(unsavedReason==='no_answer') return 'The server does not answer. Your words are still here. The page tries again.';
- if(unsavedReason==='save_failed') return 'Your '+(words ? 'words are' : 'answer is')+' not saved yet. The server tries again.';
- if(unsavedReason) return 'Your answer is not saved yet. The page tries again.';
- return 'You pressed '+action+'. Your answer is saved and waits. You do not need to do anything.';
+function savedAnswerText({action,words,unsavedReason,stored}){
+ if(!unsavedReason) return 'You pressed '+action+'. Your answer is saved and waits. You do not need to do anything.';
+ // The browser could not store this press, so a reload loses it.
+ if(!stored) return words ? 'Your words are not saved yet. Keep this page open until they are saved.' :
+  'Your answer is not saved yet. Keep this page open until it is saved.';
+ // Only words have the reason 'no_answer'.
+ if(unsavedReason==='no_answer') return 'The Studio does not answer. Your words stay here until they are saved. You do nothing.';
+ return words ? 'Your words are not saved yet. They stay here until they are saved. You do nothing.' :
+  'Your answer is not saved yet. It stays here until it is saved. You do nothing.';
 }
 /** Show in one box that its answer waits, or that the server has not saved it. */
 function showSavedAnswer(box,press,put=line=>box.append(line)){
