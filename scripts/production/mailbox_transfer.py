@@ -468,13 +468,16 @@ def _all_mailboxes(member: staff.StaffRow) -> list[str]:
 
 def _stop_mailboxes(member: staff.StaffRow) -> StoppedMail:
     """Stop each mailbox whose mail is not with send.py. The mark comes first, so a start waits for the end of the stop."""
-    record, stopped = staff.record_path(), StoppedMail([], [], {})
+    record, stopped, present = staff.record_path(), StoppedMail([], [], {}), staff.courier_mailboxes(member)
     for mailbox in _all_mailboxes(member):
         try:
             if courier_index.read_stop(record, mailbox) is courier_index.MailboxStop.TAKEN:
                 continue
             courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING, member.id)
-            stopped.messages.extend(courier_move.stop_mailbox(mailbox))
+            # cargo-courier refuses a mailbox that does not exist and whose conversation is not in the staff record. The name
+            # of a former conversation comes only from its mark, so such a mailbox has no mail.
+            if mailbox in present or courier_index.has_mailbox(mailbox):
+                stopped.messages.extend(courier_move.stop_mailbox(mailbox))
         except (OSError, conf.Unusable) as error:
             stopped.faults[mailbox] = f"{mailbox}: {error}"
         else:
