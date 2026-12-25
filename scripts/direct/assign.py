@@ -881,9 +881,10 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
         if named and isinstance(admission.action, pass_recorder.MatchedDispatch):
             chosen = staff.WorkerName.parse(admission.action.worker_name)
         elif named:
-            chosen = staff_worker.worker_for_name(parent.id, role, named, record, additional_runs=(run,))
+            chosen = staff_worker.worker_for_name(parent.id, role, named, record,
+                                                  work=staff_worker.AssignedPhase(run, phase))
         else:
-            chosen = staff_worker.select_worker(parent.id, role, record, additional_runs=(run,))
+            chosen = staff_worker.select_worker(parent.id, role, record, work=staff_worker.AssignedPhase(run, phase))
         if not isinstance(chosen, staff.WorkerName):
             return staff_worker.startup_result(staff.WorkerName.parse(role), chosen)
         if not role.startswith("astra-"):

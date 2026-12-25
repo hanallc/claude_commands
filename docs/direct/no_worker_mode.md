@@ -11,6 +11,7 @@ Outside the Hana repository, never review your own work.
 A review comes from a fresh subagent that did not write the code. A review never goes to the writer.
 You still do the main review of <DualReview/>. It does not replace a subagent review.
 If a notice or a tool tells you to do the work yourself, follow this document.
+Use a new subagent for each new item or phase. A repair of its own work continues the same subagent.
 Start each subagent in the background. Do not use worktree isolation in the `~/.claude` repository.
 A subagent does not commit, push, merge or send messages. Put this rule in its prompt.
 In the Hana repository, run no subagents: the director does the work itself, reviews included, until nate says more.
@@ -59,7 +60,7 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    "$PY" "$DIRECT/progress_history.py" start-activity --session-dir "${SESSION_DIR}" --label "Subagent code" --activity "Implement phase <id> without workers"
    ```
 
-   Give the Work Order, the authorized paths and the worktree path to a subagent. It writes the code and the tests.
+   Give the Work Order, the authorized paths and the worktree path to a new subagent. It writes the code and the tests.
    Run the Work Order's verification under <VerificationContract/> yourself.
    Finish the activity with `progress_history.py finish-activity --session-dir "${SESSION_DIR}" --status completed --result "<actual result>"`.
    Use `error` for a failed activity.
@@ -93,7 +94,8 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    Use `dispatch` only for the gate's repair batch.
    This command records the batch without launching a worker.
    Keep its existing routing, Astra, and accepted-check requirements.
-   Give the batch to a subagent for repair, then record `findings.py landed --session-dir "${SESSION_DIR}" --phase "<id>"`.
+   Give the batch to the subagent that wrote the code: send it a message, so its conversation continues.
+   If that subagent is not available, give the batch to a new subagent. Then record `findings.py landed --session-dir "${SESSION_DIR}" --phase "<id>"`.
    In this mode, a fresh subagent does the closure review of each repair before `findings.py verdict --session-dir "${SESSION_DIR}" --phase "<id>" --id "<finding>" --state accepted --evidence "<repair and checks>"`.
    Repeat the gate until it reports `converged`.
    The gate accepts zero worker passes.

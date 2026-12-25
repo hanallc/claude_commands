@@ -2607,8 +2607,21 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
     return worker_panes.CloseAllowed()
 
 
+@dataclass(frozen=True)
+class AssignedPhase:
+    """The run and the phase of the work to assign."""
+
+    run: Path
+    phase: str
+
+
+class NoAssignedPhase(Enum):
+    ADD = "the command adds a worker without work"
+
+
 def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot, *,
-                  runs: unit_runs.LauncherRunDirectories | None = None, additional_runs: tuple[Path, ...] = ()) -> (
+                  runs: unit_runs.LauncherRunDirectories | None = None,
+                  work: AssignedPhase | NoAssignedPhase = NoAssignedPhase.ADD) -> (
         WorkerName | worker_panes.StartRefused | worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker):
     """Select a proved idle worker, a resumable worker, or the lowest free name."""
     names = [WorkerName.parse(row.name) for row in record.children(parent, "worker")
@@ -2616,6 +2629,11 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
+    if isinstance(work, AssignedPhase):
+        # The worker that knows this phase repairs its own work.
+        reusable.sort(key=lambda item: worker_panes.last_pass(item.row, work.run, work.phase, record=record)
+                      is not worker_panes.LastPass.THIS_PHASE)
+    additional_runs = (work.run,) if isinstance(work, AssignedPhase) else ()
     if (chosen := _first_reusable(parent, role, record, reusable, runs=runs, additional_runs=additional_runs)) is not None:
         return chosen
     for item in candidates:
@@ -2628,13 +2646,13 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
 
 
 def worker_for_name(parent: StaffId, role: WorkerRole, name: str, record: staff.StaffSnapshot, *,
-                    additional_runs: tuple[Path, ...] = ()) -> WorkerName:
+                    work: AssignedPhase | NoAssignedPhase = NoAssignedPhase.ADD) -> WorkerName:
     """Give an existing worker its own work, and map a new name to a free worker or the lowest free number."""
     named = WorkerName.parse(name)
     if role.startswith("astra-") or worker_admission.find_worker(record, parent, name) is not None:
         return named
     # A worker name is a role and the lowest free number (List 2996).
-    selected = select_worker(parent, role, record, additional_runs=additional_runs)
+    selected = select_worker(parent, role, record, work=work)
     chosen = selected if isinstance(selected, WorkerName) else _free_name(parent, role, record)
     if chosen.value != name:
         print(f"{name}: a worker name is a role and a number. {chosen.value} does this work.", file=sys.stderr)
@@ -2787,11 +2805,11 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
         runs = unit_runs.LauncherRunDirectories({}, {}) if name else _assignment_runs(
             record, parent, role, additional=(session_dir,))
         if not name:
-            chosen = select_worker(parent, role, record, runs=runs)
+            chosen = select_worker(parent, role, record, runs=runs, work=AssignedPhase(session_dir, phase))
         elif name == _free_name(parent, role, record).value:
             chosen = WorkerName.parse(name)
         else:
-            chosen = worker_for_name(parent, role, name, record, additional_runs=(session_dir,))
+            chosen = worker_for_name(parent, role, name, record, work=AssignedPhase(session_dir, phase))
         if not isinstance(chosen, WorkerName):
             if isinstance(chosen, worker_panes.StartRefused) and chosen.reason is worker_panes.StartRefusal.BUSY_ROLE_CHANGE:
                 print(f"{chosen.reason.value}: {chosen.detail}", file=sys.stderr)

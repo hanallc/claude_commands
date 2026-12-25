@@ -103,6 +103,13 @@ class DispatchOwner(StrEnum):
     TURN_SUBMISSION = "turn_submission"
 
 
+class SourceConversation(Enum):
+    """Choose what a new native session receives from the earlier one."""
+
+    HAND_OFF = "a family change gives the new session an extract"
+    LEAVE = "new work starts an empty session"
+
+
 @dataclass(frozen=True)
 class DispatchRecord:
     assignment_id: str
@@ -637,7 +644,8 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
                   start: Callable[[FamilyHandoff], str],
                   dispatch: Callable[[PublishedWorker], SwitchState] | DispatchOwner,
                   cleanup: Callable[[str], CleanupOutcome], request: str = "",
-                  launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME) -> PublishedWorker:
+                  launch_home: staff.SessionHome | staff.HomeUnknown = UNKNOWN_LAUNCH_HOME,
+                  conversation: SourceConversation = SourceConversation.HAND_OFF) -> PublishedWorker:
     """Hold the row through publication and dispatch acceptance, then release it."""
     with worker_operation(allowed):
         handoff: FamilyHandoff = NoFamilyHandoff()
@@ -649,11 +657,12 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         if isinstance(allowed.slot, ExistingWorkerSlot) and row is None:
             raise AdmissionRefused(f"{allowed.slot.row.id}: source staff row is missing")
         backend = staff.backend(row) if row is not None else staff.BACKEND_UNAVAILABLE
-        same = not isinstance(backend, staff.BackendUnavailable) and backend.family == family
+        hand_off = conversation is SourceConversation.HAND_OFF
+        same = hand_off and not isinstance(backend, staff.BackendUnavailable) and backend.family == family
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
-        restored = (restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
+        restored = (restored_handoff(allowed.run, row.id) if hand_off and row is not None and is_test_kind(row.kind)
                     else NoRestoredAssignment.NONE)
         if isinstance(restored, CatchUpHandoff):
             handoff = restored
@@ -674,14 +683,17 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
                     handoff = TranscriptUnavailable(str(error))
         else:
             if row is not None and not same:
-                if restored is NoRestoredAssignment.NONE:
+                if hand_off and restored is NoRestoredAssignment.NONE:
                     handoff = extract_transcript(row, allowed.run, backend)
                 release_source = cast(ReleaseSource, import_module("scripts.agents.stop_resume").release_source)
                 released = release_source(row, backend)
                 if not isinstance(released, SourceReleased):
                     raise AdmissionRefused(released.reason)
                 retry = True
-            if retry and prior.assignment_id != request:
+            if not hand_off:
+                # An earlier family change in this run must not add its extract to the new work.
+                record_dispatch(allowed, request, SwitchState.NO_RECORD)
+            elif retry and prior.assignment_id != request:
                 record_dispatch(allowed, request, SwitchState.CREATION_INTENT_RECORDED)
             with _cleanup_on_failure(cleanup):
                 identity = start(handoff)

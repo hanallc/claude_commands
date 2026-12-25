@@ -3688,7 +3688,8 @@ class TurnEndTests(unittest.TestCase):
                 closed = self.case.fixture.world.closed.copy()
                 self.case.agent.finish_after = 1
                 self.case.agent.notice_failures = int(recovery == "failed notice")
-                with redirect_stderr(io.StringIO()) as errors:
+                with (patch("scripts.agents.stop_resume.release_source", side_effect=self.case.fixture.release_source),
+                      redirect_stderr(io.StringIO()) as errors):
                     result = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), role, self.case.prompt,
                         session_dir=next_run, slot=name, phase="8", kind=role, launcher_command=["next-assign"],
                         reply=next_run / "reply.md", completion_actions=actions)
@@ -3712,9 +3713,13 @@ class TurnEndTests(unittest.TestCase):
                 if recovery == "managed review":
                     self.assertIsNotNone(staff.by_id(row.id))
                     self.assertEqual(errors.getvalue(), "")
-                self.assertIn(pane, self.case.fixture.world.locations)
-                self.assertEqual(self.case.fixture.world.closed, closed)
-                self.assertEqual(worker_panes.worker_run(row), next_run)
+                # Another run is new work, so the old pane closes and the worker has a new session.
+                self.assertNotIn(pane, self.case.fixture.world.locations)
+                self.assertEqual(self.case.fixture.world.closed, [*closed, (pane, "terminal-" + pane)])
+                current = self.case.agent.row(self.case.agent.submitted[-1][0])
+                self.assertEqual(current.id, row.id)
+                self.assertNotEqual(current.current_session, row.current_session)
+                self.assertEqual(worker_panes.worker_run(current), next_run)
 
     def test_restored_stage_one_done_submits_stage_two(self) -> None:
         name = "review"

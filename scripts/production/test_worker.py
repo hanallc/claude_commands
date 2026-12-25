@@ -3770,6 +3770,42 @@ class WorkerCommandTests(unittest.TestCase):
         dispatch_notice.assert_not_called()
         completion_notice.assert_not_called()
 
+    def test_new_phase_dispatch_starts_an_empty_conversation_without_compaction(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        with worker_admission.transcript_source(row, backend).open("a") as stream:
+            _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": 43001, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+        self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+        earlier = self.receipt()
+        self.assertIsInstance(earlier, worker.DispatchComplete)
+        delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        for arguments in (["finish-phase", "--status", "completed"],
+                          ["start-phase", "--phase-id", "9", "--phase-title", "Next phase"]):
+            with (patch.object(sys, "argv", ["progress_history.py", *arguments, "--session-dir", str(self.run_dir)]),
+                  redirect_stdout(io.StringIO())):
+                progress_history.main()
+        following = self.prompt.with_name("next-phase.md")
+        atomic_file.write_text_atomic(following, "Build the next phase.\n")
+        with (patch.object(worker, "_spawn_compaction") as compaction,
+              patch.object(stop_resume, "release_source", side_effect=self.fixture.release_source),
+              redirect_stderr(io.StringIO()) as errors):
+            result = worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse("impl"), "impl", following,
+                session_dir=self.run_dir, slot="impl", phase="9", kind="impl", launcher_command=["assign.sh", str(following)],
+                reply=self.run_dir / "next-reply.md")
+        self.assertIs(result, worker.DispatchSubmission.SUBMITTED, errors.getvalue())
+        pane, line = self.agent.submitted[-1]
+        current = self.agent.row(pane)
+        self.assertEqual(current.id, row.id)
+        self.assertNotEqual(current.current_session, row.current_session)
+        self.assertNotIn("resume", self.fixture.world.requests[-1][1])
+        compaction.assert_not_called()
+        self.assertEqual(self.agent.compactions, [])
+        self.assertTrue(line.startswith("Read the unchanged prompt file "), line)
+        self.assertEqual(worker.dispatch_receipt(current, delivery.line, delivery.completion_id, run=self.run_dir), earlier)
+
     def test_closed_conversation_compacts_before_the_next_dispatch(self) -> None:
         for index, (tokens, failure) in enumerate(((43000, ""), (43001, ""), (43001, "compact unavailable"))):
             with self.subTest(tokens=tokens, failure=failure):
@@ -6078,6 +6114,24 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(worker.select_worker(self.fixture.parent.id, "astra-reviewer", staff.snapshot()),
                          staff.WorkerName.parse(name))
 
+    def test_selector_takes_the_idle_worker_of_the_assigned_phase_first(self) -> None:
+        with (patch.object(sys, "argv", ["progress_history.py", "start-phase", "--phase-id", "9", "--phase-title", "Next phase",
+                                        "--session-dir", str(self.run_dir)]), redirect_stdout(io.StringIO())):
+            progress_history.main()
+        for name, phase in (("impl", "8"), ("impl2", "9")):
+            row = self.opened(name).row
+            instance = progress_history.begin_dispatch(self.run_dir, slot=name, phase=phase, role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt, kind="impl", lens="")
+            progress_history.complete_dispatch(self.run_dir, name, instance)
+            pane_fixtures.final_reply(row, f"The work is complete.\nDONE {instance}")
+        other_run = self.fixture.root / "other-run"
+        for run, phase, expected in ((self.run_dir, "8", "impl"), (self.run_dir, "9", "impl2"),
+                                     (self.run_dir, "10", "impl"), (other_run, "9", "impl")):
+            with self.subTest(run=run.name, phase=phase):
+                self.assertEqual(worker.select_worker(self.fixture.parent.id, "impl", staff.snapshot(),
+                                                      work=worker.AssignedPhase(run, phase)),
+                                 staff.WorkerName.parse(expected))
+
     def test_selector_uses_role_number_order_and_reuses_a_stopped_worker(self) -> None:
         second = self.opened("impl2")
         first = self.opened("impl")
@@ -8199,6 +8253,7 @@ class WorkerCommandTests(unittest.TestCase):
 
         self.agent.finish_after = 1
         with (patch.object(self, "run_dir", canceled_run), patch.object(self, "reply", canceled_run / self.reply.name),
+              patch.object(stop_resume, "release_source", side_effect=self.fixture.release_source),
               redirect_stderr(io.StringIO()) as errors):
             self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED, errors.getvalue())
         pane, _ = self.agent.submitted[-1]

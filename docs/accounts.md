@@ -765,7 +765,7 @@ Without a dispatch pass, the last transcript turn must end with the agent's fina
 Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Closing the idle pane writes no move journal row.
-The next assign resumes the conversation on the group account.
+The next assign starts the worker on the group account. It resumes the conversation only for the same run and phase.
 A busy worker or a kept worker stops at the shell before its conversation resumes on the target account in the same terminal.
 A stopped worker with a held dispatch keeps its terminal.
 A closed worker with an active dispatch resumes its conversation in a new pane.

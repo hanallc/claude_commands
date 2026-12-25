@@ -130,8 +130,10 @@ The list uses `worker_panes.observe` for open, stopped, closed, unknown, and inc
 An unknown pane outside this parent's tabs does not make its absent workers uncertain.
 An unknown pane in a parent's tab, or an unreadable parent pane, can leave absence unproved.
 Use `worker.py end <name>` only for permanent removal.
-The worker command selects idle workers and resumes a stopped worker in its same pane.
-Assign without `--to`. The selector gives the next task to a free worker and skips a held worker.
+Each new item or phase starts an empty conversation for the worker, on Claude and on Codex.
+The worker keeps its staff ID and its name. It knows nothing of its earlier work.
+An assign in the same run and phase continues the conversation, for each role. A repair is such an assign.
+Assign without `--to`. The selector first takes a free worker of this phase, then the first free worker. It skips a held worker.
 It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
 Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 Keep every busy or unknown worker unchanged.
@@ -141,7 +143,7 @@ Exit 0 means submitted. The pass stays active until the turn hook proves complet
 The launcher returns at once. End the director turn after the assigned synchronous review.
 The hook message names the worker, phase, outcome, and reply path.
 Read that reply before the next workflow step.
-A completed pass closes its pane and keeps its staff row and native conversation.
+A completed pass closes its pane and keeps its staff row and native conversation for a repair in the same phase.
 A live detached run keeps the pass active. Its completion uses the same receipt rule.
 A finished run with an absent transcript result permits DONE completion and adds one anomaly line.
 Send no recovery prompt while a run result remains pending.
@@ -163,11 +165,12 @@ Restore resumes only conversations with active dispatches through `worker.py res
 Restore reads the role and active pass from the recorder, then reruns the saved launcher command with `--retry-pass <pass id>`.
 It reads the transcript before input and never submits the same dispatch twice.
 An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
-An idle worker's next assign opens its conversation on the current role account.
+An idle worker's next assign starts it on the current role account.
 A closed worker with no active dispatch has nothing to move.
 `agents set-model workers MODEL EFFORT --member <worker>` changes a running worker between Claude and Codex.
 The worker keeps its staff ID, its pane and its open pass. The new session gets the saved task again.
 A worker with no open pass changes its program at its next assign.
+If the last pass of a worker is unreadable, the assign refuses with one line and starts no conversation.
 An unknown worker supplies no stopped proof. Inspect its named pane.
 Unrelated proved moves can continue.
 A completed restore or move rerun prints `unchanged` and exits 0 without a restart notice.

@@ -35,7 +35,10 @@ Pane launchers call `assign <role> <prompt-file>` with these options:
 - `--early-ready <sentinel>` for a review with two stages
 
 Use `impl`, `test`, `fix`, or `review` as the explicit role.
-Selection uses the first idle or resumable worker in role-number order.
+Selection first takes an idle worker whose last pass has this run and this phase.
+Then it takes the first idle or resumable worker in role-number order.
+An assign with another run or phase starts an empty conversation and keeps the worker's row and name.
+An assign with the same run and phase continues the conversation.
 The first standard assignment creates the default team.
 Each assign opens a new pass and submits its prompt, even with a prompt file that ran before.
 `worker.py restore` retries an open pass with no delivered prompt through `assign.sh --retry-pass`.
