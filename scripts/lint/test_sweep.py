@@ -788,7 +788,8 @@ class SweepTests(SweepCase):
         failure = "cannot remove worktree: Permission denied"
         with (build_folders.independent_publications(),
               mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
-              mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
+              mock.patch.object(finished_worktrees, "assess_unit_worktrees",
+                                return_value=(finished_worktrees.FinishedWorktree(path),)),
               mock.patch.object(finished_worktrees, "check_finish",
                                 return_value=finished_worktrees.CheckedFinish(staff.StaffSnapshot(()))),
               mock.patch.object(worktrees, "head_branch_change", return_value=""),

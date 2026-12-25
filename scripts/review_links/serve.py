@@ -76,7 +76,7 @@ from scripts.review_links import accounts_page, alerts_page, branch_page, change
 from scripts.review_links import console_tune, form_nonce, full_cleanup, go_ledger, item_details, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, waiting_presses, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
+from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_log, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
 from scripts.review_links.start_order import StartJob
 from scripts.whoami import agent_accounts, usage_store
@@ -264,6 +264,7 @@ CONSOLE_DOCUMENTS = {
 
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+PRIORITY_ACTIONS = frozenset(("top", "clear-top"))
 HOLD_ID_HEADER = "X-Send-Hold-Id"
 STORED_LIST_FIELDS = frozenset((b"failure_attempt", list_page.PICTURE_DELETE_SOURCE.encode()))
 FOLLOW_HOLD_PATHS = LIST_ACTION_PATHS | NEW_ITEM_PATHS | frozenset((
@@ -2448,6 +2449,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     direct_save: send_hold.DirectSave | None = None
     # The hold of this save. Its ID differs from the ID of the request when an earlier save already has that ID.
     named_hold: str = ""
+    # The read of the shown answers that this action carries. The first reply of a saved action completes it.
+    answer_read: list_page.ShownAnswerRead | list_page.StoppedAnswerRead | None = None
     error_message_format: str = page_frame.complete_detail(SimpleHTTPRequestHandler.error_message_format.encode()).decode()
 
     @override
@@ -3603,7 +3606,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with reply_tokens.serving(server.store_folder):
                 return action()
         finally:
+            self.answer_read = None
             server.clear_staff_snapshot()
+
+    def take_answer_read(self, body: bytes) -> bytes:
+        """Compare the shown answers before the save, and give the form of the action without them."""
+        action, signed = list_page.split_answer_read(body)
+        if signed:
+            server = cast(ReviewLinksServer, self.server)
+            with server.list_store_access():
+                self.answer_read = list_page.prepare_answer_read(server.root, signed)
+        return action
+
+    def save_answer_read(self, status: int, fields: Mapping[str, object]) -> Mapping[str, object]:
+        """Read the shown answers after the save of the action and before its reply."""
+        read = self.answer_read
+        if read is None or not list_page.action_was_saved(status, fields):
+            return fields
+        self.answer_read = None
+        try:
+            with cast(ReviewLinksServer, self.server).list_store_access():
+                return {**fields, **read.save()}
+        except OSError as error:
+            return {**fields, **list_page.StoppedAnswerRead.failed(error).save()}
 
     def _change_post(self, page: change_page.ReviewPage) -> None:
         server = cast(ReviewLinksServer, self.server)
@@ -4930,12 +4955,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.list_tag_fields(fields)
             return
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
-        # Read the presses before the page. A press that ends between the two reads stays hidden until the next read.
-        waiting = waiting_presses.read(server.send_holds, LIST_ACTION_PATHS)
         if fields.get("detail") == ["1"]:
             self.studio_item_detail(fields.get("item", [""])[0], delivery, request_started,
                                     copy=fields.get("copy") == ["1"])
             return
+        # Read the presses before the page. A press that ends between the two reads stays hidden until the next read.
+        waiting = waiting_presses.read(server.send_holds, LIST_ACTION_PATHS)
         try:
             with server.list_store_access(), server.staff_read_scope():
                 if "report" in fields:
@@ -5166,7 +5191,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def keep_action(self, fields: dict[str, list[str]], reason: str, attempt: str = "",
                     review_hold: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE, *, status: int = 200) -> None:
         server = cast(ReviewLinksServer, self.server)
-        request = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
+        request = self.save_request_id()
         if not send_hold.valid_hold_id(request):
             self.json_response(409, {"reason": reason})
             return
@@ -5599,8 +5624,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def answer_request(self) -> str:
         """Name the send that a Changes page answer belongs to. A repeat of the send has the same name."""
-        hold = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
-        return self.review_save_attempt() or send_hold.action_id(hold)
+        return self.review_save_attempt() or send_hold.action_id(self.save_request_id())
 
     def name_older_form(self, body: bytes) -> str:
         """Name a form that has no request ID. An identical form is the same send until nate sends other words."""
@@ -5708,7 +5732,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         attempt = self.review_save_attempt()
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(size).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(size)).decode("utf-8")
             fields = review_page.review_fields(body)
         except ValueError as error:
             self.browser_failure(400, str(error), error)
@@ -6631,7 +6655,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List request size")
-            body = (self.rfile.read(length) if received is None else received).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(length) if received is None else received).decode("utf-8")
         except ValueError as error:
             self.browser_failure(400, str(error), error)
             return
@@ -6675,6 +6699,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.save_list_action(server, body, fields, attempt, stored=stored, accepted_hold=bool(repair_hold),
                                   repair_hold=repair_hold)
 
+    def end_replaced_press(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]]) -> bool:
+        """Answer an older press that a newer press replaced. Return False when the older press must apply."""
+        answer = server.send_holds.late_press(self.save_request_id(), self.path, body.encode())
+        if answer is press_order.Answer.APPLIES:
+            return False
+        # These two actions put the tag or the next item of the queue in the words field.
+        names_target = fields["action"][0] in (*list_page.ListTagAction, "queue-move")
+        words = [] if names_target else fields.get("words", [])
+        typed = any(text.strip() for text in (*words, *fields.get("schedule_words", [])))
+        if typed or answer is press_order.Answer.REPLACED_WITH_NOTE:
+            self.keep_action(fields, "A newer press already changed this.")
+            return True
+        self.json_response(200, {"state": "saved", "kept": True, "applied": False, "words_saved": False,
+                                 "delivery_pending": False, "detail_unavailable": True})
+        return True
+
     def release_repair_hold(self, server: ReviewLinksServer, body: str) -> None:
         """Record a Not fixed send that needs no Undo time."""
         route = urlsplit(self.path)
@@ -6708,7 +6748,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         token_checked = accepted_hold or self.stored_token_checked()
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
         if action in org_chart.QUEUE_ACTIONS:
-            self.save_queue_action(server, body, token_checked=token_checked)
+            if not self.end_replaced_press(server, body, fields):
+                self.save_queue_action(server, body, token_checked=token_checked)
             return
         try:
             if not fixture and fields.get("action") == ["retry-words"]:
@@ -6720,6 +6761,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 hold_id = server.review_attempts.start_save(attempt)
             if accepted_hold and action != "delete-picture":
                 list_page.validate_held_action(body)
+            if self.end_replaced_press(server, body, fields):
+                return
             with server.list_store_access():
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
@@ -6984,7 +7027,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List Go size")
-            body = self.rfile.read(length).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(length)).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             mode = fields.get("delivery-mode", [""])[0]
             if mode in ("lost", "unsent"):
@@ -7097,7 +7140,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List No size")
-            body = self.rfile.read(length).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(length)).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             if fields.get("delivery-mode") == ["status"]:
                 if self.send_continues(fields):
@@ -7478,6 +7521,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return send_hold.action_id(request)
         return ""
 
+    def save_request_id(self) -> str:
+        """Return the hold ID of this save, direct or replayed."""
+        return self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
+
     def hold_request_id(self) -> str:
         """Return the request ID. A repeated header names no hold."""
         request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
@@ -7656,12 +7703,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
             return ListSignature.check(server.root, fields) if "request" in fields else ListSignature.NOT_REQUIRED
         if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
-            return ListSignature.of(lambda: list_page.check_go(server.root, body.decode()))
+            return ListSignature.of(lambda: list_page.check_go(server.root, list_page.split_answer_read(body)[0].decode()))
         return ListSignature.NOT_REQUIRED
 
     @staticmethod
     def save_identity(path: str, body: bytes, token: object) -> bytes:
-        """A new token for the same New item draft keeps its original hold."""
+        """Name the action. A new token of a New item draft or a new read of the shown answers keeps its original hold."""
+        if path in CARD_SAVE_PATHS or path in LIST_ACTION_PATHS or path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
+            return list_page.split_answer_read(body)[0]
         if path not in NEW_ITEM_PATHS or token is None:
             return body
         return send_hold.draft_identity(body)
@@ -7875,7 +7924,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if self.headers.get_content_type() != "application/x-www-form-urlencoded":
                     self.html_response(400, change_page.document("<p>Use the answer form on the review page.</p>"))
                     return
-                self.store_direct(route, lambda: self._write_post(self.list_post), original)
+                self.store_direct(route, lambda: self._write_post(self.list_post), body)
                 return
         except ValueError as error:
             self.hold_admission_refusal(route.path, 400, str(error))
@@ -7942,7 +7991,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 reason = "The server could not record the hold."
                 if route.path in CARD_SAVE_PATHS:
                     try:
-                        fields = review_page.review_fields(body.decode('utf-8'))
+                        fields = review_page.review_fields(list_page.split_answer_read(body)[0].decode('utf-8'))
                     except ValueError:
                         pass
                     else:
@@ -7986,6 +8035,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links Review hold {hold_id}: {error}", file=sys.stderr)
             if preview and (progress := server.pause_actions.status(hold_id)):
                 saved = dict(progress)
+            if server.send_holds.save_failed(hold_id):
+                saved = {**saved, "save_failed": True}
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
         elif result is send_hold.HoldState.CONFIRMED:
             self.confirmed_reply()
@@ -8040,6 +8091,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if cast(ReviewLinksServer, self.server).send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
                 self.confirmed_reply()
                 return
+        if hold is None:
+            fields = self.save_answer_read(status, fields)
         content = json.dumps(fields).encode("utf-8")
         if self.direct_save is not None and hold is not send_hold.HoldHeader.HELD:
             response = send_hold.HeldResponse(status, "application/json; charset=utf-8", content,
@@ -8118,7 +8171,7 @@ class StudioSendHolds(send_hold.Holds):
         read = cast(send_hold.Check, import_module("scripts.review_links.save_receipts").check)
 
         def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -> send_hold.Receipt:
-            receipt = read(path, headers, body, request_id)
+            receipt = read(path, headers, list_page.split_answer_read(body)[0], request_id)
             if isinstance(receipt, send_hold.Partly) and receipt.missing == "not-applied":
                 note = unapplied_saves.find(folder.parent, request_id)
                 if not isinstance(note, unapplied_saves.Note):
@@ -8142,6 +8195,14 @@ class StudioSendHolds(send_hold.Holds):
                         and (receipt.kept or saved_read or moved_card(fields.get("row", [""])[0]))):
                     records.recover_kept(attempt, receipt.response.get("words_saved") is True,
                                          str(receipt.response.get("studio_url", "")))
+            if route in CARD_SAVE_PATHS or route in LIST_ACTION_PATHS or route in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
+                try:
+                    answer_read = list_page.recover_answer_read(folder.parent, route, body, receipt.status, receipt.response)
+                except Exception as error:
+                    # The action is saved, so an error in the read must not send its form again.
+                    answer_read = list_page.StoppedAnswerRead.failed(error).save()
+                if answer_read:
+                    return replace(receipt, response={**receipt.response, **answer_read})
             return receipt
 
         super().__init__(folder, replay, record_replay=records.record_hold_replay, tracked_paths=tracked_paths | CARD_SAVE_PATHS,
@@ -8185,7 +8246,7 @@ class StudioSendHolds(send_hold.Holds):
             page = fields.get("page", "")
             return frozenset((f"setting/{page if page == machines_page.PAGE else fields.get('key', '')}",))
         action = fields.get("action", "")
-        if action not in org_chart.QUEUE_ACTIONS and action not in ("top", "clear-top"):
+        if action not in org_chart.QUEUE_ACTIONS and action not in PRIORITY_ACTIONS:
             return frozenset()
         try:
             item = list_records.load(staff.StaffId(fields["keeper"]), fields["id"])
@@ -8194,6 +8255,30 @@ class StudioSendHolds(send_hold.Holds):
         if action in org_chart.QUEUE_ACTIONS:
             return frozenset((f"queue/{item.owner}",))
         return frozenset((f"priority/{item.producer}",))
+
+    @override
+    def list_press(self, path: str, body: bytes) -> press_order.ListPress | None:
+        """Describe the press for the rule of a late older press."""
+        if urlsplit(path).path not in LIST_ACTION_PATHS:
+            return None
+        fields = dict(parse_qsl(body.decode(errors="replace")))
+        try:
+            action, keeper, identity = fields["action"], staff.StaffId(fields["keeper"]), fields["id"]
+            if action not in press_order.SETS:
+                return None
+            press = press_order.ListPress(action=action, item=f"{keeper}/{identity}", scope=fields.get("scope", ""),
+                                          producer="", tag="", starts_work=False)
+            if action in list_page.ListTagAction:
+                press["tag"] = list_records.Tag(fields.get("words", "")).text
+            if action in PRIORITY_ACTIONS:
+                item = list_records.load(keeper, identity)
+                press["producer"] = item.producer
+                # The same press gives this answer before and after it starts the work.
+                press["starts_work"] = action == "top" and (
+                    list_page.top_starts_work(keeper, item) or the_list.has_priority_start(item, fields["request"]))
+        except (KeyError, OSError, ValueError):
+            return None
+        return press
 
     def plan_pending(self, hold_id: str) -> bool:
         with self._lock:

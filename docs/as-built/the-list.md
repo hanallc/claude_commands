@@ -140,6 +140,7 @@ The CLI checks that the encoded Studio form can hold the saved Description and a
 The update logs the producer's name or Morty's `--source`.
 Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
+The words of a published change are not report words.
 A List CLI `add` or `update` draft gets one refusal in total, over all fields of the item.
 Each caller has its own draft, so the save of another caller does not clear the refusal.
 A refusal by a length limit, a fixed text rule or the model counts as that refusal.
@@ -213,7 +214,7 @@ It clears `start_delay_hours`.
 **Work on now** clears Paused and Blocked. A later end leaves the item Working.
 
 The List saves a `follower-start` notice with the result and then sends it to the owner.
-A close, a Turn into and the filing of an answer source send it after they release their own locks, also if they fail after the write. A lock of their caller can still be held.
+A close, a Turn into, the filing of an answer source and a read on the page send it after they release their own locks, also if they fail after the write. A lock of their caller can still be held.
 A missing owner prevents the notice. A hold prevents it only if the item stays Queued.
 A Task that starts or becomes Scheduled gets its notice even if it has a mark.
 The message names the items before it and gives the state or start time.
@@ -711,7 +712,10 @@ The header omits empty fields.
 - Each entry in `proofs` holds an ID, time, source, words and a link. The link can be empty.
 - `sections` lists the heading and character count of each extra section between Done when and Log.
 
-The first report sets the item type, description and Delivered check. Studio shows this report.
+The first report that is not a published change sets the item type, description and Delivered check. Studio shows this report.
+A published change is a Change report whose key is in `record_details` (`list_records.held_change_keys`).
+Without another report, the item acts as an item without a report (`list_records.ask_report`).
+The saved Studio row keeps the keys of the published changes, so the row and the full item give the same report.
 The List rejects later reports without a first report.
 The List searches all reports by key, scope or kind. An exact key takes priority over a shared scope.
 Review uses the current key and submission scope for handoff. Saved links also keep the original key.

@@ -819,6 +819,33 @@ holds.result("f"*24, wait=10)
         self.assertEqual(attempts, [0, 1, 3, 4, 5, 6, 7, 8])
         self.assertEqual(sent, [b"row_id=two&move=next", b"row_id=one&move=first", b"row_id=one&move=last"])
 
+    def test_a_save_fails_only_until_the_server_applies_it(self) -> None:
+        scheduled = threading.Event()
+
+        class RetryTimers(Holds):
+            @override
+            def _start_timer(self, hold_id: str, seconds: float) -> None:
+                # The test releases each retry with send_now.
+                super()._start_timer(hold_id, 120 if seconds else 0)
+                if seconds:
+                    scheduled.set()
+
+        # The second reply waits only for a delivery.
+        outcomes = iter((send_hold.failed("Unavailable"), HeldResponse(202, "application/json", b'{"pending":true}'), OK))
+        holds = RetryTimers(self.folder, lambda path, headers, body: next(outcomes),
+                            check=lambda path, headers, body, key: send_hold.NotDone())
+        self.addCleanup(holds.stop_if_idle)
+        key = holds.hold("/review", {}, b"words", 0)["hold"]
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                self.assertTrue(scheduled.wait(TEST_HANG_GUARD_SECS))
+                scheduled.clear()
+                self.assertIs(holds.result(key, wait=0), HoldState.PENDING)
+                self.assertIs(holds.save_failed(key), failed)
+                self.assertTrue(holds.send_now(key))
+        self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), OK)
+        self.assertIs(holds.save_failed(key), False)
+
     def test_changed_words_get_a_stable_id_and_confirmation_removes_only_one_result(self) -> None:
         replays = Replays()
         holds = Holds(self.folder, replays)

@@ -158,6 +158,8 @@ class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
         build = self.root / "build"
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                  build_folders_test_support.worktree_build_root_settings(build))
+        # The private queue service writes the same view file, so it stops before the test publishes its view.
+        caller_admission(self, self.root, self.environment).close()
         publish_queue_view(Path(self.environment["BUILDLOG_DIR"]))
         sweep = subprocess.run([VERIFY.parents[1] / "lib/py", "-c", SWEEP, build], cwd=checkout,
                                env={**self.environment, "PYTHONPATH": str(VERIFY.parents[2])},

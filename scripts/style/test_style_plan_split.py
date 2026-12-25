@@ -27,7 +27,7 @@ from unittest import mock
 
 from scripts.style import approved_renames
 from scripts.style import declarations
-from scripts.style import style_plan, style_config
+from scripts.style import style_plan
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, production_membership, recorded_showrunner, recorded_unit
 from scripts.production import live_units
 from scripts.style import unit_plans
@@ -318,16 +318,6 @@ class StylePlanTests(StylePlanFixture):
                                               unit_plans.PilotCrates(frozenset({"crates/alpha"})),
                                               style_plan.BusyFiles(self.board(), frozenset({paths["busy"], paths["ticketed"]})),
                                               definitions, style_ledger.GitReadCache(self.repo), measured_at)
-            binary = os.environ.get("STYLE_READER_BINARY")
-            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
-                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
-                      mock.patch.object(style_config, "reader_protocol", return_value=1)):
-                    for _ in range(2):
-                        report = style_plan.classify_split(
-                            self.ledger(), "names", self.doc, self.base(), unit_plans.PilotCrates(frozenset({"crates/alpha"})),
-                            style_plan.BusyFiles(self.board(), frozenset({paths["busy"], paths["ticketed"]})),
-                            definitions, style_ledger.GitReadCache(self.repo), measured_at)
-                        self.assertEqual(report, split)
         self.assertEqual(split, style_ledger.RecordedSplit(3, 2, 1, 6, measured_at))
         left = split.ready + split.changed + split.structure + split.other
         output = style_units.table([live_units.LiveUnit("names", None)], {}, doc=self.doc, now=datetime(2026, 10, 28, 12, tzinfo=UTC),
@@ -401,9 +391,9 @@ class StylePlanTests(StylePlanFixture):
         # The helper files each finding after hold(); site evidence consumes the current ledger row.
         findings = ledger.proposal_findings(issue)
         definition = next(item for item in rules.load_rules(self.repo) if item.rule_id == type_rule)
+        self.finish_judging()
         ledger.ticket_add("2001", ticket_owner_id("types"), "read", "types", "crates/alpha", [self.sources[1]], [type_rule])
-        with legacy_overlapping_tickets():
-            ledger.ticket_assign("2001", "style/main")
+        ledger.ticket_assign("2001", "style/main")
         _ = ledger.ticket_base("2001")
         for index, path in enumerate(self.sources[:2]):
             _ = ledger.hold(type_rule, path, 1, "type work", "type", "before", "after", definition.blob,
@@ -429,8 +419,8 @@ class StylePlanTests(StylePlanFixture):
         cache = style_ledger.GitReadCache(self.repo)
         expected = {self.sources[0]: style_proposals.RankWait("names", self.sources[0], "types")}
         self.assertEqual(style_proposals.ranked_work(ledger, (), scopes).waits("names"), expected)
-        self.assertEqual(style_proposals.ranked_work(ledger, (), scopes, reader=cache).waits("names"), expected)
         with style_ledger.Ledger(self.repo, ledger.database, git_cache=cache) as cached_ledger:
+            self.assertEqual(style_proposals.ranked_work(cached_ledger, (), scopes).waits("names"), expected)
             for finding in findings:
                 with self.subTest(path=finding.path):
                     unchanged = finding.path == self.sources[0]
@@ -884,11 +874,6 @@ class RefillRecordingTests(unittest.TestCase):
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.style import unit_files
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 class BranchFileLocationTests(StaffTestCase):

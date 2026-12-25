@@ -1381,7 +1381,9 @@ class WaitingMachines:
         kept: list[str] = []
         reasons: list[str] = []
         off: list[str] = []
-        for name in dict.fromkeys(names):
+        # A permission with no effect names the Mac, which is not in the names of the step (List 6427).
+        without_place = (name for name, reason in excluded.items() if reason == placement.MAC_PERMISSION_WITHOUT_PLACE)
+        for name in dict.fromkeys((*names, *without_place)):
             reason = excluded.get(name) or self.restriction(name)
             if reason:
                 reasons.append(f"{name}: {placement.candidate_reason_words(reason)}")
@@ -3681,6 +3683,9 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     for candidate in step.placement_candidates:
         state = candidate.eligibility
         destination = candidate.destination
+        if state == placement.FixedExclusion(placement.MAC_PERMISSION_WITHOUT_PLACE):
+            reasons[destination.target] = placement.MAC_PERMISSION_WITHOUT_PLACE
+            continue
         if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
             continue
         if repeats_memory_wait(candidate, memory_phrase):
@@ -6741,6 +6746,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     last_refresh_request = ""
     next_report_at = 0.0
     schedule = scheduled_runs.ScheduledRuns()
+    saved_history = configuration.output_folder / scheduled_runs.SAVED_HISTORY_NAME
     timeline = ""
     timeline_refresh = None
     timeline_due = False
@@ -6758,6 +6764,9 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     while True:
         if installed_feed_code_version(args.code_root) != LOADED_FEED_CODE_VERSION:
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
+            # A pending refresh changes the history, so the earlier save stays.
+            if timeline_refresh is None or timeline_refresh.done():
+                schedule.save(saved_history)
             return 1
         now = time.monotonic()
         if now >= next_mac_at and mac_check is None:
@@ -6811,7 +6820,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 if args.once:
                     timeline = schedule_field(schedule.refresh(datetime.now(UTC)))
                 else:
-                    timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
+                    timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC), saved_history)
             if completed is None and timeline_refresh is not None and timeline_refresh.done():
                 completed, timeline_refresh = timeline_refresh, None
             if completed is not None:

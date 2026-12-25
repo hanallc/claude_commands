@@ -16,7 +16,7 @@ from typing import cast, override
 
 from scripts.build_queue import admission_records, queue_snapshot
 from scripts.build_queue.queue_view_test_support import publish_queue_view
-from scripts.lib import build_folders, copy_record, removal_approval
+from scripts.lib import build_folders, copy_record, finished_output, removal_approval
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
 from scripts.lint import sweep
 from scripts.lint.test_removal_bwrap import CANARY
@@ -349,6 +349,8 @@ class IdleOutputProofTests(unittest.TestCase):
             **{name: f"no build tool makes these names: {name}" for name in PERSON_FOLDERS},
             "measure-1": "no build tool makes these names: measure-1",
             "shots": "no build tool makes these names: shots", "homed": "a staff home folder is in this output",
+            **{name: "no build tool makes these names: target" for name in ("target-more", "target-empty", "target-link")},
+            "target-copy": finished_output.LINT_COPY_REASON, "package-copy": finished_output.LINT_COPY_REASON,
             "mounted": "mount between the build root and the path", "mount-below": "mount between the build root and the path",
         }
         fixture = self.parent / "fixture"
@@ -365,12 +367,25 @@ class IdleOutputProofTests(unittest.TestCase):
         shutil.rmtree(self.build / "proof/unit/mount-below")
         shutil.rmtree(self.build / "proof/unit/mounted")
         # The worktree of this output is gone, so an older rule removes it.
-        folders = {name: old_output(self.build, name) for name in (*gone, *reasons, "ended")}
+        folders = {name: old_output(self.build, name) for name in (*gone, *reasons, "ended", "ended-copy")}
+        reasons["ended-copy"] = finished_output.LINT_COPY_REASON
         (folders["mount-below"] / "debug/inner").mkdir()
         for name in ("doc", "package", "tmp", "mend-analyzing", "test-runs", "wasm32-unknown-unknown/debug", "custom"):
             (folders["known"] / name).mkdir(parents=True)
         for lock in ("custom/.cargo-lock", "doc/.lock"):
             _ = (folders["known"] / lock).write_text("")
+        for name in ("known", "target-more", "package-copy"):
+            (folders[name] / "target/package").mkdir(parents=True)
+        _ = (folders["target-more"] / "target/notes.md").write_text(CANARY)
+        for name in ("target-empty", "target-link"):
+            (folders[name] / "target").mkdir()
+        (folders["target-link"] / "target/package").symlink_to(self.sandbox.home / "empty")
+        self.sandbox.host_path(self.sandbox.home / "empty").mkdir()
+        for name, copy in (("target-copy", "target/package/verify-lint-copy"), ("package-copy", "package/verify-lint-copy-17"),
+                           ("ended-copy", "target/package/.verify-lint-copy-17.new")):
+            tree = folders[name] / copy / "tree"
+            tree.mkdir(parents=True)
+            _ = (tree / "notes.md").write_text(CANARY)
         os.utime(folders["new-mark"] / build_folders.COPY_USE_STAMP)
         (folders["no-mark"] / build_folders.COPY_USE_STAMP).unlink()
         mark = folders["link-mark"] / build_folders.COPY_USE_STAMP
@@ -428,7 +443,8 @@ class IdleOutputProofTests(unittest.TestCase):
             self.assertLess(printed.index(f"removed {str(UNIT / 'ended')!r}"),
                             printed.index(f"would remove {UNIT / name}: "), printed)
         self.assert_kept(printed, {name: reason for name, reason in reasons.items() if reason})
-        self.assertIn(f"kept for a manual removal list: {UNIT / 'shots'} (sweep, expired build folder)", printed)
+        for name in ("shots", "target-copy", "package-copy"):
+            self.assertIn(f"kept for a manual removal list: {UNIT / name} (sweep, expired build folder)", printed)
         after = {name: inventory(folders[name]) for name in reasons} | {str(path): inventory(path) for path in others}
         self.assertEqual(after, kept, printed)
         self.assertEqual(inventory(self.worktrees), source, printed)
@@ -466,11 +482,15 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual([inventory(clone) for clone in clones], before, printed)
 
     def test_output_with_test_repositories_of_cargo_berth_goes_only_with_its_own_kind(self) -> None:
-        _ = self.add_worktrees("open")
-        shutil.rmtree(self.build / "proof/unit/open")
+        for path in self.add_worktrees("open", "open-copy").values():
+            shutil.rmtree(path)
         # The worktree of the second output is gone.
         folders = {name: berth_output(self.build, name) for name in ("open", "gone")}
+        copies = {name: berth_output(self.build, name) for name in ("open-copy", "gone-copy")}
+        for path in copies.values():
+            (path / "target/package/verify-lint-copy").mkdir(parents=True)
         before = {name: inventory(path) for name, path in folders.items()}
+        copied = {name: inventory(path) for name, path in copies.items()}
         self.assert_kept(self.sweep(), dict.fromkeys(folders, "waits for the cargo-berth-output proof record"))
         self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
         self.sandbox.withdraw(BERTH)
@@ -486,6 +506,8 @@ class IdleOutputProofTests(unittest.TestCase):
         printed = self.sweep()
         for name, path in folders.items():
             self.assertFalse(path.exists(), f"{name}: {printed}")
+        self.assert_kept(printed, dict.fromkeys(copies, finished_output.LINT_COPY_REASON))
+        self.assertEqual({name: inventory(path) for name, path in copies.items()}, copied, printed)
 
     def test_other_git_data_keeps_an_output_with_test_repositories_of_cargo_berth(self) -> None:
         self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)

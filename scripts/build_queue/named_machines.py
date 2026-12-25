@@ -22,6 +22,7 @@ from scripts.agents import detached_run_record, worker_lifecycle
 from scripts.build_queue import admission_records, admission_wire as wire
 from scripts.build_queue import placement
 from scripts.build_targets import target_config
+from scripts.lib import unit_runs
 from scripts.lib.session_paths import sessions_directory
 from scripts.message import session_records
 from scripts.production import staff
@@ -308,7 +309,8 @@ def _detached_role(path: str, chain: dict[int, str], owner: MemberReader) -> sta
         record = None
     if record is None:
         return NotProducer("a detached run with no readable run record")
-    if chain.get(record["pid"]) != record.get("supervisor_started"):
+    started = record.get("supervisor_started", "")
+    if not started or chain.get(record["pid"]) != started:
         return NotProducer("a detached run whose supervisor is not on its process chain")
     row = owner(record["staff_id"])
     if row is not None and not _in_own_run_folder(Path(path), row, owner):
@@ -317,21 +319,25 @@ def _detached_role(path: str, chain: dict[int, str], owner: MemberReader) -> sta
 
 
 def _in_own_run_folder(path: Path, row: staff.StaffRow, owner: MemberReader) -> bool:
-    """True when the record is in the detached runs folder of the row's open run (producer 15:01, point 4).
+    """True when the record is in the detached runs folder of the row's open run or of its staff folder (producer 15:01, point 4).
 
-    The environment value is the caller's own; only a record that the row's run keeps names that row.
-    A worker's detached run keeps its record in the run folder of its unit, the row it reports to (List 2762).
+    The environment value is the caller's own; only a record in a folder of the row names that row.
+    A run that started with no open run keeps its record in the staff folder, also after an open run starts.
+    The staff folder does not count for a producer: no tool starts a director run for one, so a record there is forged.
+    A worker's detached run can keep its record in the open run folder of its unit, the row it reports to (List 2762).
+    The staff folder of the unit does not count for a worker.
     """
-    folders = [row]
+    holders = [row]
     if row.kind == "worker" and isinstance(row.parent, staff.ReportsTo):
         parent = owner(str(row.parent.id))
         if parent is not None:
-            folders.append(parent)
+            holders.append(parent)
+    folders = [holder.run.path for holder in holders if isinstance(holder.run, staff.OpenRun)]
+    if row.kind != "producer":
+        folders.append(unit_runs.staff_run_folder(str(row.id)))
     try:
         record = path.resolve().parent
-        return any(isinstance(holder.run, staff.OpenRun)
-                   and record == (Path(holder.run.path) / worker_lifecycle.DETACHED_RUNS_DIR).resolve()
-                   for holder in folders)
+        return any(record == (folder / worker_lifecycle.DETACHED_RUNS_DIR).resolve() for folder in folders)
     except OSError:
         return False
 

@@ -11,10 +11,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial as bound
 import json
+from math import isfinite
 import os
+from pathlib import Path
 import re
 from selectors import DefaultSelector, EVENT_READ
 import subprocess
+import sys
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs
@@ -22,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.build_queue.scheduled_run_texts import TIMER_TEXT
 from scripts.lib import background_read, conf, journal_files, machines
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
 from scripts.production import land_runs, staff, list_records
@@ -41,6 +45,10 @@ INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 NIGHTLY_RESULT_ID = re.compile(r"(?<![0-9A-Za-z_-])[0-9a-f]{24}(?![0-9A-Za-z_-])")
 NIGHTLY_OUTPUT = r"(--- [A-Za-z0-9_./-]+\.py exit=[0-9-]+ ---|claude-nightly: (red|green)( \(exit [0-9]+\))?)"
 TRANSIENT_TIMER_PREFIXES = ("producer-batch-", "director-group-")
+# The page server refuses each name that starts with .review-link-, so no browser can read this file.
+SAVED_HISTORY_NAME = ".review-link-timer-history.json"
+# Change this number when the saved fields or the rules of add_boundaries change.
+SAVED_HISTORY_VERSION = 1
 
 type RunStatus = Literal["passed", "failed"]
 
@@ -406,6 +414,17 @@ class ScheduledRuns:
         self.invocations: Invocations = {}
         self.read_at: float | None = None
         self.services: frozenset[str] = frozenset()
+        self.oneshot: frozenset[str] = frozenset()
+        self.did_full_read: bool = False
+
+    def refresh_with_save(self, now: datetime, path: Path) -> Timeline:
+        """Start from the saved history. Save again only after a full read of a service."""
+        if self.read_at is None:
+            self.load(path)
+        timeline = self.refresh(now)
+        if self.did_full_read:
+            self.save(path)
+        return timeline
 
     def refresh(self, now: datetime) -> Timeline:
         timers = read_timers(require_text=False)
@@ -413,13 +432,21 @@ class ScheduledRuns:
         cutoff = at - HISTORY_SECONDS
         services = frozenset(timer.service for timer in timers.known if timer.service.endswith(".service"))
         oneshot = frozenset(timer.service for timer in timers.known if timer.oneshot)
-        new = services - self.services
         retained = services & self.services
+        if self.read_at is not None and (not cutoff <= self.read_at <= at
+                                         or oneshot & retained != self.oneshot & retained):
+            # New records cannot correct this history, so read all of it again.
+            self.invocations, self.read_at, self.services = {}, None, frozenset()
+            retained = frozenset[str]()
+        new = services - retained
         if new:
             self.read_history(new, oneshot, cutoff, at)
         if retained and self.read_at is not None:
-            self.read_new_history(retained, oneshot, max(cutoff, self.read_at), at)
-        self.read_at, self.services = at, services
+            # A record can become visible after a refresh that is later than its time.
+            # A second read of a record changes nothing.
+            since = max(cutoff, self.read_at - journal_files.CLOCK_STEP_SECONDS)
+            self.read_new_history(retained, oneshot, since, at)
+        self.read_at, self.services, self.oneshot, self.did_full_read = at, services, oneshot & services, bool(new)
         windows = {service: (MarkWindow(at - DAY_SECONDS, DAY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)),
                              MarkWindow(cutoff, HISTORY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)))
                    for service in {timer.service for timer in timers.known}}
@@ -457,7 +484,7 @@ class ScheduledRuns:
 
     def read_new_history(self, services: Collection[str], oneshot: Collection[str], since: float,
                          until: float) -> None:
-        """Stream the boundaries since the last refresh from the journal files that can hold them.
+        """Stream the boundaries at or after since from the journal files that can hold them.
 
         Each read fills its own copy of the invocations, so a failed read adds no boundary.
         """
@@ -470,6 +497,81 @@ class ScheduledRuns:
             return invocations
 
         self.invocations = journal_files.read_since(since, read, owner=f"user-{os.getuid()}")
+
+    def save(self, path: Path) -> None:
+        """Save the history of the last good refresh. A failed write changes nothing."""
+        if self.read_at is None:
+            return
+        # A failed refresh can leave runs of a service that has no full read.
+        runs = [[identity, run.service, run.start, run.end, run.status] if isinstance(run, CompletedInvocation)
+                else [identity, run.service, run.start]
+                for identity, run in self.invocations.items() if run.service in self.services]
+        content = json.dumps({"version": SAVED_HISTORY_VERSION, "history_seconds": HISTORY_SECONDS,
+                              "read_at": self.read_at, "services": sorted(self.services), "oneshot": sorted(self.oneshot), "runs": runs},
+                             separators=(",", ":"))
+        try:
+            write_text_atomic(path, content, new_file_mode=0o600)
+        except OSError as error:
+            print(f"The timer history is not saved: {error}", file=sys.stderr)
+
+    def load(self, path: Path) -> None:
+        """Use the saved history only if each value is good. If not, the next refresh does a full read.
+
+        refresh compares read_at and the oneshot services with the present values.
+        """
+        try:
+            saved = json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+            version, read_at = saved.get("version"), saved.get("read_at")
+            if type(version) is not int or version != SAVED_HISTORY_VERSION:
+                raise ValueError("the version is different")
+            if saved.get("history_seconds") != HISTORY_SECONDS:
+                raise ValueError("the length of the history is different")
+            if not isinstance(read_at, float):
+                raise ValueError("the read time is not a number")
+            services, oneshot = saved_services(saved.get("services")), saved_services(saved.get("oneshot"))
+            invocations = saved_invocations(saved.get("runs"), services, read_at)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError) as error:
+            print(f"The saved timer history is not used: {error}", file=sys.stderr)
+            return
+        self.invocations, self.read_at, self.services, self.oneshot = invocations, read_at, services, oneshot
+
+
+def saved_services(value: object) -> frozenset[str]:
+    if not isinstance(value, list):
+        raise ValueError("expected a list of services")
+    services: set[str] = set()
+    for service in cast(list[object], value):
+        if not isinstance(service, str) or not service.endswith(".service"):
+            raise ValueError("expected a service name")
+        services.add(service)
+    return frozenset(services)
+
+
+def saved_invocations(value: object, services: Collection[str], read_at: float) -> Invocations:
+    if not isinstance(value, list):
+        raise ValueError("expected a list of runs")
+    rows = cast(list[object], value)
+    # The runs of one service share one name string.
+    names = {service: service for service in services}
+    invocations: Invocations = {}
+    for row in rows:
+        match row:
+            case [str(identity), str(name), float(start)]:
+                end = start
+                run = RunningInvocation(names.get(name, ""), start)
+            case [str(identity), str(name), float(start), float(end), str(status)] if status in ("passed", "failed"):
+                run = CompletedInvocation(names.get(name, ""), start, end, "failed" if status == "failed" else "passed")
+            case _:
+                raise ValueError("a run has a wrong form")
+        if (INVOCATION_ID.fullmatch(identity) is None or not run.service or not isfinite(start)
+                or not start <= end <= read_at):
+            raise ValueError("a run has a bad value")
+        invocations[identity] = run
+    if len(invocations) != len(rows):
+        raise ValueError("two runs have the same identity")
+    return invocations
 
 
 def add_boundaries(invocations: Invocations, lines: Iterable[bytes], services: Collection[str],
@@ -495,9 +597,9 @@ def add_boundaries(invocations: Invocations, lines: Iterable[bytes], services: C
                                                         "failed" if kind == FAILED else "passed")
 
 
-def start_refresh(reader: ScheduledRuns, now: datetime) -> Future[Timeline]:
+def start_refresh(reader: ScheduledRuns, now: datetime, saved_history: Path) -> Future[Timeline]:
     """Read journal history without delaying the live memory feed."""
-    return background_read.start(bound(reader.refresh, now), "scheduled-runs-refresh")
+    return background_read.start(bound(reader.refresh_with_save, now, saved_history), "scheduled-runs-refresh")
 
 
 def boundary_command(services: Collection[str], since: float, until: float) -> tuple[str, ...]:

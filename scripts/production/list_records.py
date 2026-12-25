@@ -1244,7 +1244,7 @@ class ListItem:
     def repair_revision(self) -> RepairRevision | NoRepairRevision:
         bug = item_type(self) is ItemType.BUG
         if self.state is ItemState.CLOSED or (
-                not bug and (not isinstance(self.report, ListReport) or self.state is not ItemState.DELIVERED)):
+                not bug and (not isinstance(ask_report(self), ListReport) or self.state is not ItemState.DELIVERED)):
             return NoRepairRevision.ABSENT
         facts = (str(self.state_entered), self.next_step, self.owner, self.producer)
         if bug:
@@ -2228,7 +2228,7 @@ def validate_item_text(item: ListItem) -> None:
         validate_one_line(item.needs_me_sentence, "Needs me sentence")
     if item.state is ItemState.CLOSED:
         validate_closing_words(item.closing_words)
-    if item.state is ItemState.DELIVERED and isinstance(item.report, ListReport):
+    if item.state is ItemState.DELIVERED and isinstance(ask_report(item), ListReport):
         validate_one_line(item.next_step, "how to try the repair")
     for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
                         ("evidence", item.evidence), ("done_when", item.done_when)):
@@ -2424,8 +2424,8 @@ def recorded_item_type(item: ListItem) -> ItemType | NoItemType:
     """Read the type from the saved choice, report or native question."""
     if isinstance(item.item_type, ItemType):
         return item.item_type
-    if isinstance(item.report, ListReport):
-        return TYPE_BY_REPORT[item.report.kind]
+    if isinstance(report := ask_report(item), ListReport):
+        return TYPE_BY_REPORT[report.kind]
     if item.question_kind is not NoQuestionItem.ORDINARY:
         return ItemType.QUESTION
     return NoItemType.ABSENT
@@ -2479,6 +2479,25 @@ def read_tags(value: object) -> tuple[Tag, ...]:
 
 def item_reports(item: ListItem) -> tuple[ListReport, ...]:
     return (item.report, *item.later_reports) if isinstance(item.report, ListReport) else ()
+
+
+def _published_change(item: ListItem, report: ListReport) -> bool:
+    return report.kind is ReportKind.CHANGE and report.evidence_key in item.record_details
+
+
+def held_change_keys(item: ListItem) -> tuple[str, ...]:
+    """Give the key of each published change that this item holds."""
+    return tuple(report.evidence_key for report in item_reports(item) if _published_change(item, report))
+
+
+def ask_reports(item: ListItem) -> tuple[ListReport, ...]:
+    """Give each report that is not a published change."""
+    return tuple(report for report in item_reports(item) if not _published_change(item, report))
+
+
+def ask_report(item: ListItem) -> ListReport | NoListReport:
+    """Give the report that this item answers. A published change is not that report."""
+    return next(iter(ask_reports(item)), NoListReport.ABSENT)
 
 
 def report_with_key(item: ListItem, key: str, scope: str = "") -> ListReport | NoListReport:
@@ -3144,6 +3163,12 @@ def held_list_items() -> Generator[None]:
 
 _kept_items: dict[str, _HeldItem] = {}
 _kept_items_lock = threading.Lock()
+_kept_items_complete = False
+
+
+def full_list_kept() -> bool:
+    """Say if this process keeps the items of a complete read. The first read fills the items one by one."""
+    return _kept_items_complete and bool(_kept_items)
 
 
 def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
@@ -3153,6 +3178,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
     read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
     item uses the kept item too.
     """
+    global _kept_items_complete
     if _held_items.get() is not None:
         return read()
     with _kept_items_lock:
@@ -3165,6 +3191,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
             present = {id(row.item) for row in rows.values()}
             for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
                 del _kept_items[path]
+        _kept_items_complete = True
         return rows
 
 
