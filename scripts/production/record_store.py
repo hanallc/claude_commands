@@ -24,7 +24,7 @@ from typing import Literal, NamedTuple, TextIO, cast
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
-from scripts.lib import conf, git_files
+from scripts.lib import after_locks, conf, git_files
 from scripts.lib.file_stamps import FileStamp as FileStamp, MISSING_STAMP as MISSING_STAMP
 from scripts.lib.file_stamps import file_stamp as file_stamp, read_stamp, stat_stamp as stat_stamp
 from scripts.lib.showrunner_state import record_scope, state_root as state_root
@@ -86,7 +86,7 @@ def list_destination_lock() -> Generator[None]:
         yield
         return
     root.mkdir(parents=True, exist_ok=True)
-    with exclusive(lock):
+    with after_locks.lock_scope(), exclusive(lock):
         held.add(lock)
         try:
             yield
@@ -2002,7 +2002,7 @@ class NumberedRecords:
     def locked(self, *, check: Callable[[], object] | None = None) -> Generator[None]:
         lock = self.lock_path()
         lock.parent.mkdir(parents=True, exist_ok=True)
-        with ExitStack() as locks:
+        with after_locks.lock_scope(), ExitStack() as locks:
             try:
                 _ = locks.enter_context(exclusive(lock))
             except BlockingIOError as error:

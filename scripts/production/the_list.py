@@ -89,7 +89,7 @@ from scripts.production.list_records import (
 from scripts.review_links import console_paths, item_links
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
-from scripts.lib import conf, operation_deadline, process_group, stamped_rows
+from scripts.lib import after_locks, conf, operation_deadline, process_group, stamped_rows
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_locked_atomic,
     write_rebuildable_locked_atomic, write_text_atomic,
@@ -532,6 +532,40 @@ def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
         _write_projected_list_item(store, before.id, fields, body)
 
 
+def _sender_name(sender: staff.StaffId | list_exchange.Nate | list_exchange.RecordedAnswerer) -> str:
+    match sender:
+        case list_exchange.Nate():
+            return sender.value
+        case list_exchange.RecordedAnswerer(name):
+            return name
+        case _:
+            member = staff.snapshot().by_id(sender)
+            return member.name if member is not None else sender
+
+
+def _close_changes(store: record_store.NumberedRecords, before: ListItem, after: ListItem, closer: str = "") -> ListItem:
+    """Give Works to each open change when this write closes the item. Each write that can close an item uses this step.
+
+    The caller holds the List lock and saves the result. The cleanup waits for locks that come before the List lock,
+    so it runs after the last lock ends. It reads the change again, so a write that failed changes no check.
+    """
+    if before.state is ItemState.CLOSED or after.state is not ItemState.CLOSED or not after.reviews:
+        return after
+    from scripts.production import change_review, item_changes
+    closer = list_records.shown_source(closer or after.closed_by)
+    if item_changes.moved():
+        after = change_review.with_close_verdicts(after, closer)
+        after_locks.run_after_locks(partial(change_review.finish_close_verdicts, store.owner, before, after))
+        return after
+
+    def record_in_the_tables() -> None:
+        if list_records.load(store.owner, after.id).state is ItemState.CLOSED:
+            change_review.record_close_verdicts(store.owner, after.id, after.reviews, closer)
+
+    after_locks.run_after_locks(record_in_the_tables)
+    return after
+
+
 def open_question_ids(item: ListItem) -> frozenset[str]:
     return frozenset(question.question_id for question in item.questions if question.answer is None)
 
@@ -539,7 +573,7 @@ def open_question_ids(item: ListItem) -> frozenset[str]:
 @contextmanager
 def _question_locks(source: Path, ids: frozenset[str], *, wait: bool = True) -> Generator[None]:
     """Take locks in order. Never wait for a question while holding the List lock."""
-    with ExitStack() as locks:
+    with after_locks.lock_scope(), ExitStack() as locks:
         for identity in sorted(ids):
             lock = locks.enter_context(exclusive(question_record.lock_path(source, identity), wait=wait))
             if lock is LockResult.BUSY:
@@ -646,6 +680,7 @@ def save_message(
                 elif item.question_kind is NoQuestionItem.ORDINARY and changed.state in MARKABLE_STATES:
                     changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, log_source or str(sender))
         changed = _work_change(store, item, changed, moment, log_source or str(sender))
+        changed = _close_changes(store, item, changed, log_source or _sender_name(sender))
         try:
             _save_ask_changes(store, item, changed)
         except AtomicDurabilityUnconfirmed:
@@ -4521,7 +4556,7 @@ class LockedExchangeSource:
 def lock_exchange_source(key: str) -> Generator[LockedExchangeSource]:
     reservation = _exchange_path(key)
     reservation.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive(reservation.with_suffix(".lock")), record_store.list_destination_lock():
+    with after_locks.lock_scope(), exclusive(reservation.with_suffix(".lock")), record_store.list_destination_lock():
         yield LockedExchangeSource(key, reservation)
 
 
@@ -5006,6 +5041,7 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
             ids -= guarded
         with _question_locks(path, ids, wait=False), _keep_list_projection_on_error(store, path):
             changed = _work_change(store, item, changed, now(), PAGE_SOURCE)
+            changed = _close_changes(store, item, changed)
             _save(store, changed)
     else:
         sync_folder(store.folder())
@@ -5254,8 +5290,9 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
             item = saved.item
         if record.status == "closed" and item.state is not ItemState.CLOSED:
             with _question_locks(record.path, open_question_ids(item), wait=False):
-                item = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
-                _save(store, replace(item, question_registration=update_registration.question_metadata(record)))
+                closed = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
+                closed = _close_changes(store, item, closed, record.item.get("closed_by", "the List"))
+                _save(store, replace(closed, question_registration=update_registration.question_metadata(record)))
             return
         elif pending is not None and item.conversation is not None and (record.supersedes or not any(
                 message.recipient is not None and message.words == pending["text"]
@@ -5394,6 +5431,8 @@ def allocate_saved_question(record: update_registration.QuestionRecord, members:
                         if public is not existing:
                             if existing is not None:
                                 public = _work_change(store, existing, public, now(), PAGE_SOURCE)
+                                last = public.conversation.messages[-1:] if public.conversation is not None else ()
+                                public = _close_changes(store, existing, public, _sender_name(last[0].sender) if last else "")
                             _save(store, public)
                         lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
                         write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)
@@ -5476,7 +5515,7 @@ def migrate_question_item(keeper: staff.StaffId, identity: str, origin: NativeQu
         changed = project_question_migration(item, model=list_settings.read_model(store.folder()), submission_question=origin)
         if changed != item:
             with _keep_list_projection_on_error(store, store.path(identity)):
-                _save(store, changed)
+                _save(store, _close_changes(store, item, changed))
 
 
 def investigation_report_kind(record: investigation.Investigation) -> ReportKind | NoListReport:
@@ -6118,14 +6157,6 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                             follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
                             closer=closer)
-    if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
-            and result.item.state is ItemState.CLOSED and result.item.reviews):
-        from scripts.production import change_review, item_changes
-        if item_changes.moved():
-            change_review.finish_close_verdicts(keeper, result.before, result.item)
-        else:
-            change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews,
-                                                closer or list_records.shown_source(result.item.closed_by))
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -6435,11 +6466,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = _record_cleared_question_updates(item, changed, moment)
             if _new_model(keeper):
                 changed = step_events.transition(item, changed, moment, source)
-            if item.state is not ItemState.CLOSED and changed.state is ItemState.CLOSED and changed.reviews:
-                from scripts.production import change_review, item_changes
-                if item_changes.moved():
-                    changed = change_review.with_close_verdicts(
-                        changed, closer or list_records.shown_source(changed.closed_by))
+            changed = _close_changes(store, item, changed, closer)
             validate_item(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())

@@ -67,7 +67,7 @@ from scripts.console_text import check as console_text
 from scripts.notify.review import ConsoleDraft
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic  # noqa: E402
-from scripts.lib import build_folders, conf, main_push_lock, unit_runs  # noqa: E402
+from scripts.lib import after_locks, build_folders, conf, main_push_lock, unit_runs  # noqa: E402
 from scripts.lib import urgency, file_lock  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 
@@ -5135,7 +5135,7 @@ def review_delivery_lock(root: Path, *, wait: bool = True) -> Generator[file_loc
     if lock in held:
         yield file_lock.LockResult.ACQUIRED
         return
-    with file_lock.exclusive(lock, wait=wait) as result:
+    with after_locks.lock_scope(), file_lock.exclusive(lock, wait=wait) as result:
         if result is file_lock.LockResult.BUSY:
             yield result
             return
@@ -7137,8 +7137,8 @@ def with_close_verdicts(item: list_records.ListItem, closer: str) -> list_record
                             day=today(), attempt=attempt or uuid4().hex, who=closer)
             changed, _ = _item_write(item_changes.listing(item, key), key, item, write)
             item = item_changes.finish_validation(changed, key, attempt, verdict)
-        except (ChangeReviewError, KeyError, ValueError) as error:
-            _print_warning(f"{item.id} closes. Could not save Works for {key}: {error}")
+        except Exception as error:  # An old row can hold any value. The close must continue.
+            _print_warning(f"{item.id} closes. Could not save Works for {key}: {type(error).__name__}: {error}")
     return item
 
 
@@ -7173,8 +7173,8 @@ def finish_close_verdicts(keeper: staff.StaffId, before: list_records.ListItem, 
                     _clear_closed_check(root, path, number, attempt, verdict["words"])
             for warning in cleanup.finish(lambda _: None):
                 _print_warning(warning)
-        except (ChangeReviewError, KeyError, OSError, ValueError) as error:
-            _print_warning(f"{item.id} closed. Works is saved for {key}. The cleanup failed: {error}")
+        except Exception as error:
+            _print_warning(f"{item.id} closed. Works is saved for {key}. The cleanup failed: {type(error).__name__}: {error}")
 
 
 def _clear_closed_check(root: Path, path: Path, number: str, attempt: str, verdict: str) -> None:
