@@ -4838,6 +4838,39 @@ class ListPageTests(ListPageFixture):
                          "Answered by morty.")
         self.assertEqual(list_page.answer_state_text(replace(item, questions=()), staff_names.read(), MORTY.id), "")
 
+    def test_a_question_uses_the_answer_of_its_conversation(self) -> None:
+        """List 6335: the filed copy can still wait for an answer that the conversation has."""
+        to_nate, from_nate = list_exchange.ConversationOrigin.TO_NATE, list_exchange.ConversationOrigin.FROM_NATE
+        reviews = Mock(spec=review_page.ReviewCardRecords)
+        reviews.inline_question_targets.return_value = ("target",)
+        shown = self.add("Set the width")
+        for origin, asker, answerer, name in ((to_nate, OWNER.id, list_exchange.Nate.USER, "nate"),
+                                              (from_nate, list_exchange.Nate.USER, DWIGHT.id, DWIGHT.name)):
+            with self.subTest(origin=origin):
+                asks_nate = origin is to_nate
+                key = f"question/{OWNER.id}/copy.md" if asks_nate else "submission/question/copy"
+                filed = list_exchange.FiledExchange(
+                    list_exchange.Source.STAFF_QUESTION if asks_nate else list_exchange.Source.SCOPED_REPLY,
+                    key, "initial" if asks_nate else "followup:1",
+                    list_exchange.Direction.QUESTION_TO_NATE if asks_nate else list_exchange.Direction.ANSWER_TO_NATE,
+                    "Which width fits?", NOW, asker, answerer, list_exchange.QuestionWithoutAnswer.OPEN)
+                ask = list_exchange.Message(list_exchange.exchange_message_id(filed), asker, filed.question, NOW,
+                                            recipient=None if asks_nate else DWIGHT.id)
+                reply = list_exchange.Message("reply", answerer, "Use the width of item 77.", NOW, reply_to=ask.id,
+                                              request="answer", action=list_exchange.ConversationAction.REPLY)
+                kind = list_records.QuestionItemKind.TO_NATE if asks_nate else list_records.QuestionItemKind.FROM_NATE
+                waiting = replace(shown, filed_exchanges=(filed,),
+                                  native_question=list_records.NativeQuestionItem(kind, key),
+                                  conversation=list_exchange.Conversation(origin, ask.id, list_exchange.ConversationTurn.NATE, (ask,)))
+                assert waiting.conversation is not None
+                answered = replace(waiting, conversation=replace(waiting.conversation, messages=(ask, reply)))
+                for item, status, numbers, targets in ((waiting, "", [], ("target",) if asks_nate else ()),
+                                                       (answered, f"Answered by {name}.", [77], ())):
+                    entry = list_page.ListRecord(MORTY.id, item)
+                    self.assertEqual(list_page.answer_state_text(item, staff_names.read(), MORTY.id), status)
+                    self.assertEqual(list_page.prose_references(entry)[0], numbers)
+                    self.assertEqual(list_page.inline_question_targets(entry, reviews), targets)
+
     def test_log_marks_historical_question_events_with_bold_labels_and_the_question_class(self) -> None:
         item = self.add("Show historical questions")
         question = question_record.Question("Q2", NOW.isoformat(), "Which check failed?")

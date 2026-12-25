@@ -2083,7 +2083,7 @@ def prose_markups(entry: ListRecord) -> Iterator[str]:
         texts.append((question.words, False))
         if question.answer is not None:
             texts.append((question.answer.text, False))
-    for exchange in item.filed_exchanges:
+    for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST:
             continue
         texts.extend(((exchange.question, False), (exchange.question, True)))
@@ -2114,7 +2114,7 @@ def resolve_prose_targets(keeper: staff.StaffId, links: ListLinks, numbers: Iter
 def inline_question_targets(entry: ListRecord, reviews: ReviewRecords | LinkedReviewRead) -> tuple[item_links.ItemLinkTarget, ...]:
     if entry.item.state is list_records.ItemState.CLOSED or not isinstance(reviews, review_page.ReviewCardRecords):
         return ()
-    keys = {exchange.source_key for exchange in entry.item.filed_exchanges
+    keys = {exchange.source_key for exchange in the_list.displayed_exchanges(entry.item)
             if exchange.source is not list_exchange.Source.LIST
             and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
             and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN}
@@ -3435,7 +3435,7 @@ def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames
     The log row of that answer shows its time, so the status shows no time.
     """
     answers: list[tuple[datetime | None, str]] = []
-    for exchange in item.filed_exchanges:
+    for exchange in the_list.displayed_exchanges(item):
         if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
             actor = exchange.answerer
             who = actor.name if isinstance(actor, list_exchange.RecordedAnswerer) else owner_name(names.members, staff.StaffId(actor))
