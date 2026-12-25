@@ -1097,7 +1097,21 @@ If the process scan is not complete, the program writes no list.
 
 The program prints a summary of each group: the count, the size, what it is, what is not in it, and three examples. Then it prints each path that stays, with the reason.
 The rows have the reason `outside the folder model, no work of a person`. `sweep.py prove outside` uses `outside-removal-proof.json`.
-No code removes a path of this kind yet, also after a yes.
+
+`scripts/lint/outside_sweep.py remove` removes the paths of the approved list on natedev, and no other path. The sweep timer does not start it.
+It needs `removal.mode = remove`, the proof record of `outside`, and nate's yes. The yes must be newer than each stop of the kind.
+The yes holds the rows of one list. A new yes for `outside` replaces the earlier yes, so finish the first list before a second one.
+Each path gets all checks again immediately before its removal, and two more checks:
+
+1. Its fingerprint is the same as in the list. So no entry in the path changed after the list.
+2. No program holds a lock on it, if it is a file. The program holds the lock itself while it removes the file.
+
+The removal takes only the entries that the last check read. A new or changed entry stops the removal of that path.
+The program reads the permission, the folders that must stay and the files in use again for each path.
+One read counts only for as long as it took. A read of the files in use takes about 1.4 seconds.
+It prints `removed`, or `stays` with the reason, for each path that exists. The totals at the end also count the paths that were gone.
+`sweep.py stop outside`, a changed yes record, a signal or an incomplete process scan ends the run before the next removal.
+If a removal stops in the middle of a folder, the rest of that folder stays and needs a new list.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
