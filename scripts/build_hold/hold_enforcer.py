@@ -815,6 +815,14 @@ def stop_queued_runs(
     except (OSError, ValueError) as error:
         print(f"{target} work is unreadable; clear waits: {error}", file=sys.stderr)
         return
+    # Skip the judgment when nothing can stop. A direct clear (None) stops gates of any age.
+    # A drain has the cutoff 0, so nothing can stop.
+    latest_cutoff = math.inf if before is None else max(before.values(), default=0)
+    if not any(process.uid == uid and int(process.identity.start_time) < latest_cutoff
+               and (stopped is None or process.identity not in stopped)
+               and (is_waiting_gate(process) if selected is None else process.identity in selected)
+               for process in processes.values()):
+        return
     for decision in decide_builds(processes, holders, uid, enforcer_pid, claimed, drain=True, selected=selected):
         if (not isinstance(decision, WouldStopBuild)
                 or not target
@@ -1175,10 +1183,9 @@ def decide_builds(
         enforcer = processes[enforcer_pid]
         protected = frozenset(item.identity for item in (enforcer, *build_hold.audit_ancestors(enforcer, processes)))
     decisions: list[BuildDecision] = []
-    for process in sorted(processes.values(), key=lambda item: (len(build_hold.audit_ancestors(item, processes)), item.identity.pid)):
-        matches = is_build_like(process) if selected is None else process.identity in selected
-        if process.uid != uid or not matches:
-            continue
+    matching = [process for process in processes.values() if process.uid == uid
+                and (is_build_like(process) if selected is None else process.identity in selected)]
+    for process in sorted(matching, key=lambda item: (len(build_hold.audit_ancestors(item, processes)), item.identity.pid)):
         ancestors = build_hold.audit_ancestors(process, processes)
         owner = build_hold.audit_owner(process, ancestors)
         names = {process.executable, Path(process.argv[0]).name if process.argv else process.command}

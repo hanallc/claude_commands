@@ -881,9 +881,10 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
         if named and isinstance(admission.action, pass_recorder.MatchedDispatch):
             chosen = staff.WorkerName.parse(admission.action.worker_name)
         elif named:
-            chosen = staff_worker.worker_for_name(parent.id, role, named, record, additional_runs=(run,))
+            chosen = staff_worker.worker_for_name(parent.id, role, named, record,
+                                                  work=staff_worker.AssignedPhase(run, phase))
         else:
-            chosen = staff_worker.select_worker(parent.id, role, record, additional_runs=(run,))
+            chosen = staff_worker.select_worker(parent.id, role, record, work=staff_worker.AssignedPhase(run, phase))
         if not isinstance(chosen, staff.WorkerName):
             return staff_worker.startup_result(staff.WorkerName.parse(role), chosen)
         if refusal := staff_worker.task_refusal(worker_admission.find_worker(record, parent.id, chosen.value)):
@@ -1179,7 +1180,7 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
         reply = staff_worker.consultation_reply(client, current.pane, source, question)
         write_text_atomic(Path(args.reply_file), reply + "\n")
         result = 0
-    except side_pane.SidePaneRefused as error:
+    except (side_pane.SidePaneRefused, worker_panes.LaunchPolicyRefused) as error:
         print(str(error), file=sys.stderr)
         result = worker_panes.ExitCode.REFUSED
     except (herdr_types.HerdrFailure, conf.Unusable, OSError, ValueError, subprocess.SubprocessError) as error:

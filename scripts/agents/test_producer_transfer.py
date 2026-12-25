@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import os
-import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator
@@ -22,6 +21,7 @@ from scripts.agents import pane_record, producer_transfer, remote, restart, shut
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folders, models_registry, folder_publication
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import staff
@@ -145,7 +145,8 @@ class ProducerTransferTests(unittest.TestCase):
                 world = fixture.world
                 workspace, build = world.folder.parent, world.case.root / "build"
                 if not managed:
-                    outside = Path(scope.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+                    # The private tree of the test run can hold the whole TMPDIR. The socket folder is outside it.
+                    outside = Path(scope.enter_context(shared_socket_directory())).resolve()
                     workspace, build = outside / "worktrees", outside / "build"
                     account_home = world.case.root / "account-home"
                     account_home.mkdir()

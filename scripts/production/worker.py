@@ -1963,6 +1963,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         finally:
             if enrolled and record_status:
                 os.environ[progress_history.ASSIGN_STATUS_FILE_ENV] = record_status
+        worker_admission.forget_replaced_session(session_dir, current.name)
         saved = pass_recorder.dispatch_delivery(worker_panes.worker_pass(started.row, session_dir))
         if not saved.line:
             dispatch_id = dispatch_id or instance
@@ -2566,6 +2567,10 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
             delivery = pass_recorder.dispatch_delivery(passed)
             if receipt is None or receipt.completion_id != delivery.completion_id or receipt.line != delivery.line:
                 continue
+            if receipt.worker_session and receipt.worker_session != row.current_session:
+                # The current session cannot hold a reply to a pass of another session.
+                reusable.add(receipt.instance_id)
+                continue
             result = dispatch_receipt(row, receipt.line, receipt.completion_id, run=directory, pane_pass=receipt,
                                       require_transcript=True)
             if isinstance(result, DispatchEvidenceUnknown):
@@ -2623,8 +2628,29 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
     return worker_panes.CloseAllowed()
 
 
+@dataclass(frozen=True)
+class AssignedPhase:
+    """The run and the phase of the work to assign."""
+
+    run: Path
+    phase: str
+
+
+class NoAssignedPhase(Enum):
+    ADD = "the command adds a worker without work"
+
+
+def _phase_order(last: worker_panes.LastPass | worker_panes.LastPassUnreadable) -> int:
+    """Put the worker of this phase first, and the worker of another open phase last."""
+    if last is worker_panes.LastPass.THIS_PHASE:
+        return 0
+    # That worker can still get a repair, so it keeps its conversation if another worker is free.
+    return 2 if last is worker_panes.LastPass.OPEN_PHASE or isinstance(last, worker_panes.LastPassUnreadable) else 1
+
+
 def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot, *,
-                  runs: unit_runs.LauncherRunDirectories | None = None, additional_runs: tuple[Path, ...] = ()) -> (
+                  runs: unit_runs.LauncherRunDirectories | None = None,
+                  work: AssignedPhase | NoAssignedPhase = NoAssignedPhase.ADD) -> (
         WorkerName | worker_panes.StartRefused | worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker):
     """Select a proved idle worker, a resumable worker, or the lowest free name. Skip a paused or exited worker."""
     names = [WorkerName.parse(row.name) for row in record.children(parent, "worker")
@@ -2632,6 +2658,12 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
+    if isinstance(work, AssignedPhase):
+        # One selection reads the state and the history ledger of a run one time.
+        read, history = cache(worker_panes.run_state), cache(worker_panes.run_history)
+        reusable.sort(key=lambda item: _phase_order(worker_panes.last_pass(
+            item.row, work.run, work.phase, record=record, read=read, history=history)))
+    additional_runs = (work.run,) if isinstance(work, AssignedPhase) else ()
     if (chosen := _first_reusable(parent, role, record, reusable, runs=runs, additional_runs=additional_runs)) is not None:
         return chosen
     for item in candidates:
@@ -2644,13 +2676,13 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
 
 
 def worker_for_name(parent: StaffId, role: WorkerRole, name: str, record: staff.StaffSnapshot, *,
-                    additional_runs: tuple[Path, ...] = ()) -> WorkerName:
+                    work: AssignedPhase | NoAssignedPhase = NoAssignedPhase.ADD) -> WorkerName:
     """Give an existing worker its own work, and map a new name to a free worker or the lowest free number."""
     named = WorkerName.parse(name)
     if role.startswith("astra-") or worker_admission.find_worker(record, parent, name) is not None:
         return named
     # A worker name is a role and the lowest free number (List 2996).
-    selected = select_worker(parent, role, record, additional_runs=additional_runs)
+    selected = select_worker(parent, role, record, work=work)
     chosen = selected if isinstance(selected, WorkerName) else _free_name(parent, role, record)
     if chosen.value != name:
         print(f"{name}: a worker name is a role and a number. {chosen.value} does this work.", file=sys.stderr)
@@ -2809,11 +2841,11 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
         runs = unit_runs.LauncherRunDirectories({}, {}) if name else _assignment_runs(
             record, parent, role, additional=(session_dir,))
         if not name:
-            chosen = select_worker(parent, role, record, runs=runs)
+            chosen = select_worker(parent, role, record, runs=runs, work=AssignedPhase(session_dir, phase))
         elif name == _free_name(parent, role, record).value:
             chosen = WorkerName.parse(name)
         else:
-            chosen = worker_for_name(parent, role, name, record, additional_runs=(session_dir,))
+            chosen = worker_for_name(parent, role, name, record, work=AssignedPhase(session_dir, phase))
         if not isinstance(chosen, WorkerName):
             if isinstance(chosen, worker_panes.StartRefused) and chosen.reason is worker_panes.StartRefusal.BUSY_ROLE_CHANGE:
                 print(f"{chosen.reason.value}: {chosen.detail}", file=sys.stderr)
@@ -4226,7 +4258,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             if restore_idle(state, hold, selected_row):
                                 continue
                             if only != "all" and report is None:
-                                print(f"{name}: closed; its next assign resumes it")
+                                print(f"{name}: closed; its next assign starts it")
                             if isinstance(report, RestoreReport):
                                 report.skipped[state.row.id] = "The worker has no active dispatch"
                             continue
@@ -4366,7 +4398,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         elif restore_idle(state, hold, selected_row):
                             continue
                         if only != "all" and report is None:
-                            print(f"{name}: closed; its next assign resumes it")
+                            print(f"{name}: closed; its next assign starts it")
                         if isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "The worker has no active dispatch"
                         continue

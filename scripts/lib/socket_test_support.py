@@ -101,6 +101,24 @@ def short_socket_directory(prefix: str = SHORT_SOCKET_PREFIX) -> ShortSocketDire
 
 
 @contextmanager
+def checkout_socket_directory() -> Generator[str]:
+    """Give a private socket folder when the fixture configuration has no folder settings.
+
+    The settings of the checkout apply to the start and the removal of the folder, not to the body.
+    """
+    from unittest.mock import patch
+
+    settings = {"CONF_DIR": str(conf.repository_root() / "config")}
+    with patch.dict(os.environ, settings):
+        folder = short_socket_directory()
+    try:
+        yield folder.name
+    finally:
+        with patch.dict(os.environ, settings):
+            folder.cleanup()
+
+
+@contextmanager
 def shared_socket_directory() -> Generator[str]:
     """Give a private subfolder of one protected folder that this process holds until it ends.
 

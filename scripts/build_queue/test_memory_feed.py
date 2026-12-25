@@ -2,7 +2,7 @@
 from __future__ import annotations
 from scripts.build_queue import admission_state, approved_moves
 from scripts.copies import remote_copy_records
-from scripts.review_links.browser_test_support import Chrome, assert_status_states, chrome_page_dom, shared_chrome
+from scripts.review_links.browser_test_support import Chrome, assert_status_states, shared_chrome
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
@@ -44,8 +44,8 @@ from scripts.build_queue import (
     queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, memory_trace, rustc_cpu
-from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
+from scripts.build_queue import ci_runs, kill_action, memory_trace, program_memory_feed, rustc_cpu
+from scripts.build_queue.memory_files import PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_targets import target_config, targets
@@ -61,7 +61,7 @@ from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.mac_test import eligibility, mac_cpu
-from scripts.lib import conf, process_start, process_stop, test_hang_guard, waits
+from scripts.lib import conf, journal_files, process_start, process_stop, test_hang_guard, waits
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
 from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
@@ -96,6 +96,8 @@ STEVE_JOURNAL = memory_feed.steve_journal
 
 
 STEVIE = Path("/fixture/bin/stevie")
+CHART_STARTED = 10 * 86_400 - 600
+CHART_POLICY = replace(TRACE_POLICY, max_samples_per_run=512, max_bytes_per_run=65_536, points_per_phase=128)
 
 
 def set_outside_cpu(root: Path, pid: int, cpu: tuple[int, int, int, int], *, parent: int | None = None) -> None:
@@ -938,11 +940,27 @@ class MemoryFeedTests(MemoryFeedFixture):
     def test_token_commands_use_configured_waits(self) -> None:
         _ = (self.root / "waits.conf").write_text(
             "# range: 5e-324..\nstevie_pool.seconds=0.75\n# whole: 1..\nsize.fast.seconds=7\n")
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run:
+        with (mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run,
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ())):
             _ = STEVIE_OUTPUT(STEVIE)
             _ = REQUEST_TOKEN_DUMP()
             _ = STEVE_JOURNAL(20)
         self.assertEqual([cast(float, call.kwargs["timeout"]) for call in run.call_args_list], [0.75, 7, 7])
+
+    def test_steve_journal_reads_all_files_after_a_named_file_fails(self) -> None:
+        folder = self.root / "journal/fixture-machine"
+        folder.mkdir(parents=True)
+        (folder / "system.journal").touch()
+        machine = self.root / "machine-id"
+        _ = machine.write_text("fixture-machine\n")
+        replies = [subprocess.CompletedProcess((), 1, "", "Failed to open files"),
+                   subprocess.CompletedProcess((), 0, "steve lines\n", "")]
+        with (mock.patch.object(subprocess, "run", side_effect=replies) as run,
+              mock.patch.object(journal_files, "MACHINE_ID", machine),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", (folder.parent,))):
+            self.assertEqual(STEVE_JOURNAL(20), "steve lines\n")
+        named, full = (cast(tuple[str, ...], call.args[0]) for call in run.call_args_list)
+        self.assertEqual(named, (*full, f"--file={folder / 'system.journal'}"))
 
     def test_token_command_timeouts_keep_the_feed_reasons(self) -> None:
         reload_timeout = subprocess.TimeoutExpired(memory_feed.STEVE_DUMP_COMMAND, 8)
@@ -951,6 +969,7 @@ class MemoryFeedTests(MemoryFeedFixture):
 
         journal_timeout = subprocess.TimeoutExpired("journalctl", 8)
         with (mock.patch.object(subprocess, "run", side_effect=journal_timeout),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ()),
               mock.patch.object(memory_feed, "steve_journal", STEVE_JOURNAL)):
             self.assertEqual(memory_feed.newest_token_holders(10),
                              memory_feed.TokenHoldersUnknown(f"unreadable steve journal · {journal_timeout}"))
@@ -982,6 +1001,23 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(memory_feed.token_holders(journal), memory_feed.TokenHolders({60: 3, 61: 2}))
         self.assertIsInstance(memory_feed.token_holders("1763270011.0 natedev steve[1304]: Device closed by PID 5\n"),
                               memory_feed.TokenHoldersUnknown)
+
+    def test_a_systemd_line_inside_a_steve_dump_does_not_hide_its_holders(self) -> None:
+        steve_lines = (
+            "1763270010.000000 natedev steve[1304]: steve: currently 26 tokens available out of 31\n",
+            "1763270010.000001 natedev steve[1304]:   PID 60 (cargo build) holds 3 tokens:\n",
+            "1763270010.000003 natedev steve[1304]:   PID 61 holds 2 tokens:\n",
+        )
+        systemd_line = "1763270010.000002 natedev systemd[1]: Reloaded Share build slots among every cargo on the machine.\n"
+
+        def journalctl(command: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
+            lines = steve_lines if "--identifier=steve" in command else (*steve_lines[:2], systemd_line, *steve_lines[2:])
+            return subprocess.CompletedProcess(command, 0, "".join(lines), "")
+
+        with (mock.patch.object(subprocess, "run", side_effect=journalctl),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ()),
+              mock.patch.object(memory_feed, "steve_journal", STEVE_JOURNAL)):
+            self.assertEqual(memory_feed.newest_token_holders(10), memory_feed.TokenHolders({60: 3, 61: 2}))
 
     def test_an_incomplete_steve_dump_gives_way_to_the_complete_one_before_it(self) -> None:
         complete = textwrap.dedent("""\
@@ -1033,32 +1069,74 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual({row["pid"]: row["tokens"] for row in rows(idle) if "tokens" in row}, {pid: 0})
         self.assertTrue(all("tokens" not in row for row in rows(known) if not local(row)))
 
-    def test_program_memory_main_publishes_a_single_reservation(self) -> None:
-        now = 10 * 86_400
-        started = now - 8
-        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", TRACE_POLICY)
-        writer = store.start(memory_trace.TraceHeader("live-trace", "a" * 64, (now - 6) * 1000, 2000, 10))
-        _ = writer.append(memory_trace.CompileSample(2000, 7, memory_trace.CargoProgress(1, 2), "hana"))
-        reservation: admission_records.Reservation = {
-            **fixture_reservation(101, 10, step="nextest"), "repo": "hana", "reservation_id": "live-trace",
-            "scoped": True, "admitted_at": datetime.fromtimestamp(started, UTC).isoformat(),
-        }
-        memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
-        step = admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
-            pid=101, run=LiveBuildRun(101, "live-trace", started), started_at=started)
-        inputs = admission_records.QueueInputs([], (step,), (reservation,),
+    def start_chart_trace(self, name: str) -> memory_trace.TraceWriter:
+        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        writer = store.start(memory_trace.TraceHeader(name, "a" * 64, CHART_STARTED * 1000, 2000, 10))
+        _ = writer.append(memory_trace.CompileSample(0, 7 * admission_records.GIB, memory_trace.CargoProgress(1, 2), "hana"))
+        return writer
+
+    def publish_charts(self, *running: str) -> dict[str, Path]:
+        """Publish one reading with these runs. Return the chart file that each row names."""
+        reservations: list[admission_records.Reservation] = []
+        steps: list[admission_records.RunningStep] = []
+        for pid, name in enumerate(running, 101):
+            reservations.append({
+                **fixture_reservation(pid, 10, step="nextest"), "repo": "hana", "reservation_id": name,
+                "scoped": True, "admitted_at": datetime.fromtimestamp(CHART_STARTED, UTC).isoformat()})
+            memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
+            steps.append(admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
+                pid=pid, run=LiveBuildRun(pid, name, CHART_STARTED), started_at=CHART_STARTED))
+        queue = gate.queue_read_from(admission_records.QueueInputs([], tuple(steps), tuple(reservations),
             admission_records.HostMemory(30 * admission_records.GIB, 60 * admission_records.GIB),
-            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), now)
-        queue = gate.queue_read_from(inputs, admission_policy_fixture())
-        with (mock.patch.object(memory_trace, "read_policy", return_value=TRACE_POLICY),
+            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), CHART_STARTED + 600), admission_policy_fixture())
+        with (mock.patch.object(memory_trace, "read_policy", return_value=CHART_POLICY),
               mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queue))):
             self.assertEqual(memory_feed.main(["--once"]), 0)
         page = cast(memory_feed.MemoryPage, json.loads((self.output / "memory.json").read_text()))
-        row = next(cast(memory_feed.RunRow, row) for row in page["walk"] if row["pid"] == 101)
-        view = row.get("program_memory")
-        assert view is not None
-        self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
-        self.assertEqual(view["live"]["compile"]["peak"], [2000, 7])
+        self.assertTrue(page["ok"])
+        self.assertNotIn("read_error", page)
+        charts = [self.output / row["program_memory"] for row in page["walk"] if "program_memory" in row]
+        return {path.stem: path for path in charts}
+
+    def test_each_running_row_names_its_own_chart_file(self) -> None:
+        writer = self.start_chart_trace("run-0")
+        for index in range(1, 128):
+            _ = writer.append(memory_trace.CompileSample(index * 2000, 7 * admission_records.GIB + index,
+                                                         memory_trace.CargoProgress(1, 2), "hana"))
+        _ = writer.append(memory_trace.TestStarted(256_000, 10))
+        for index in range(128):
+            _ = writer.append(memory_trace.TestSample(256_000 + index * 2000, 7 * admission_records.GIB + index))
+        names = [f"run-{index}" for index in range(12)]
+        for name in names[1:]:
+            _ = writer.path.with_stem(name).write_text(writer.path.read_text().replace("run-0", name))
+        folder = self.output / "program_memory"
+        charts = self.publish_charts(*names)
+        self.assertEqual(set(charts), set(names))
+        self.assertEqual(set(folder.iterdir()), set(charts.values()))
+        for name, path in charts.items():
+            with self.subTest(name=name):
+                view = cast(program_memory_feed.ProgramMemoryView, json.loads(path.read_text()))
+                self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
+                self.assertEqual(view["live"]["compile"]["peak"], [254_000, 7 * admission_records.GIB + 127])
+        written = charts["run-0"].stat()
+        # The other runs ended. The chart of the last run did not change, so the feed does not write it.
+        kept = self.publish_charts("run-0")["run-0"].stat()
+        self.assertEqual((kept.st_ino, kept.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
+        self.assertEqual(list(folder.iterdir()), [charts["run-0"]])
+
+    def test_a_chart_that_cannot_be_written_costs_only_its_own_row(self) -> None:
+        for name in ("damaged", "blocked"):
+            _ = self.start_chart_trace(name)
+        folder = self.output / "program_memory"
+        (folder / "blocked.json").mkdir(parents=True)
+        _ = (folder / "damaged.json").write_bytes(b"\xff")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            charts = self.publish_charts("damaged", "blocked")
+        self.assertEqual(charts, {"damaged": folder / "damaged.json"})
+        self.assertIn("live", cast(dict[str, object], json.loads((folder / "damaged.json").read_text())))
+        for action in ("write", "remove"):
+            self.assertEqual(errors.getvalue().count(f"builds: cannot {action} a program memory chart:"), 1)
 
     def test_the_feed_shows_why_token_counts_are_unknown_when_steve_refuses_a_dump(self) -> None:
         reading = reservation_reading()
@@ -1227,7 +1305,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             for action, label, _icon, _ids in sections])
         self.assertEqual(re.findall(r'class="lucide lucide-([a-z-]+)"', actions), [icon for _action, _label, icon, _ids in sections])
         main = page[page.index("<main"):page.index("</main>")]
-        positions = [main.index(f'id="{element}"') for element in ("pill", "build-limits", "targets", "barwrap")]
+        positions = [main.index(f'id="{element}"') for element in ("pill", "targets", "barwrap")]
         self.assertEqual(positions, sorted(positions))
         self.assertEqual(page.count(page_frame.CONSOLE_DIALOG_ASSETS), 1)
         for action, label, _icon, ids in sections:
@@ -1257,30 +1335,11 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "No leftover processes.")
 
-    def test_build_limits_card_is_above_memory_card_in_chrome(self) -> None:
-        chrome = shutil.which("google-chrome")
-        if chrome is None:
-            self.skipTest("Chrome is required for the Builds page layout check.")
-        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None, "USD"))
-        with mock.patch.object(queue_snapshot, "read_view_snapshot",
-                               return_value=fixture_published_view(reservation_reading())):
-            reading = memory_feed.page_json(memory_feed.reading(limit_source=lambda _: background))
-        probe = """
-<output id="result"></output>
-<script>
-render(__READING__);
-const limits = document.getElementById("build-limits").getBoundingClientRect();
-const memory = document.getElementById("barwrap").closest(".card").getBoundingClientRect();
-document.getElementById("result").textContent =
-  limits.height > 0 && memory.height > 0 && limits.bottom <= memory.top;
-</script>
-""".replace("__READING__", reading)
-        page = self.root / PAGE_NAME
-        _ = page.write_text(self.expected_page(0).replace("</body>", probe + "</body>"))
-        result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
-        self.assertEqual(output, "true")
+    def test_builds_page_and_feed_have_no_build_limits(self) -> None:
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(captured_reading())):
+            feed = cast(dict[str, object], json.loads(memory_feed.page_json(memory_feed.reading())))
+        self.assertNotIn('id="build-limits"', memory_feed.page_document(1))
+        self.assertNotIn("build_limits", feed)
 
     def test_converted_rows_show_their_hosts_without_charging_remote_memory_locally(self) -> None:
         baseline = reservation_reading()
@@ -1635,6 +1694,16 @@ document.getElementById("result").textContent =
                     self.assertEqual((available.targets, available.off), ((), expected))
         self.assertEqual(machines.off_targets(), ["mac", "claude-aws", "aws"])
 
+    def test_a_mac_permission_with_no_effect_changes_only_the_reason(self) -> None:
+        # List 6427: the Mac is not in the names of the step, so it does not become a target or an off machine.
+        switches = {"natedev": limits_view.TargetSwitch("enabled", "off", True)}
+        excluded = {"natedev": "off", "mac": placement.MAC_PERMISSION_WITHOUT_PLACE}
+        off = memory_feed.WaitingMachines(switches, {}, ()).available(("natedev",), excluded)
+        self.assertEqual(off, memory_feed.RunsOn(
+            (), "natedev: the target is off · mac: " + placement.MAC_PERMISSION_WITHOUT_PLACE, ("natedev",)))
+        ready = memory_feed.WaitingMachines({}, {}, ()).available(("natedev",), {**excluded, "natedev": ""})
+        self.assertEqual((ready.targets, ready.off), (("natedev",), ()))
+
     def test_restored_candidates_count_named_and_unnamed_waits(self) -> None:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
@@ -1688,8 +1757,7 @@ document.getElementById("result").textContent =
         ):
             with self.subTest(cause=cause, local=local, guest=guest):
                 host, mac, scaler = gate_candidates(guest)
-                hosts = tuple(replace(host, eligibility=state, destination=replace(host.destination, slot=slot))
-                              for slot, state in enumerate(local))
+                hosts = tuple(replace(host, eligibility=state) for state in local)
                 candidates = (*hosts, mac, replace(scaler, eligibility=aws))
                 row, = self.placement_wait_page("/fixture/claude_commands", candidates, reason=cause)["waiters"]
                 self.assertEqual(row.get("because"), because)
@@ -1903,6 +1971,36 @@ document.getElementById("result").textContent =
                 page = memory_feed.reading()
                 self.assertEqual({row["pid"]: row.get("kill_ref") for row in page["walk"]},
                                  {50: expected, 710001: expected})
+
+    def test_a_ci_row_without_a_recorded_run_asks_github_until_its_job_is_known(self) -> None:
+        # List 1010: the pinned copy on natedev sends no run, and the Mac row of the user hana-ci has no runner either.
+        _ = write_config_fixture(self.root / "build_admission.conf", "ci_label=hana CI · {runner} · {job}\n")
+        inputs = reservation_reading(project="hana").explanation.decided_from
+        now = inputs.now
+        github = admission_records.GitHubRun("hanallc/hana", 4242, 2)
+        run = kill_action.CiRunCandidate(50, "", github, "hana-linux-2", "natedev", now - 30)
+        known = ci_runs.RunnerJobs(now, (ci_runs.RunnerJob(github, "hana-linux-2", "natedev", now - 60),
+                                         ci_runs.RunnerJob(github, "hana-macos", "mac", now - 60)))
+        step = replace(inputs.running[0], ci_runner="hana-linux-2", started_at=now - 30)
+        build = queue_view.MacBuild(710001, "", now - 20, "cargo nextest run", "hana",
+                                    queue_view.MacBuilding(), gate_label=queue_view.MacGateLabel.CI)
+        cases: tuple[tuple[str, admission_records.RunningStep, tuple[queue_view.MacBuild, ...], ci_runs.RunnerJobs,
+                           bool, dict[int, str | None]], ...] = (
+            ("no answer", step, (build,), ci_runs.RunnerJobs(), True, {50: None, 710001: None}),
+            ("known job", step, (build,), known, False, {50: run.reference, 710001: run.reference}),
+            ("no CI row", inputs.running[0], (), ci_runs.RunnerJobs(), False, {}))
+        for name, row, builds, jobs, asks, expected in cases:
+            reading = gate.queue_read_from(replace(inputs, running=(row,)), admission_policy_fixture())
+            with (self.subTest(name),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(queue_view, "read_mac_builds", return_value=queue_view.MacBuildReading(now, builds)),
+                  mock.patch.object(ci_runs, "saved_answer", return_value=jobs),
+                  mock.patch.object(ci_runs.RunnerJobsRefresh, "update") as update,
+                  mock.patch.object(memory_feed, "host_name", return_value="natedev")):
+                page = memory_feed.reading(ci_jobs_refresh=ci_runs.RunnerJobsRefresh())
+                self.assertEqual(update.called, asks)
+                if expected:
+                    self.assertEqual({entry["pid"]: entry.get("kill_ref") for entry in page["walk"]}, expected)
 
     def test_a_cargo_step_of_a_copies_command_has_the_kill_of_that_command(self) -> None:
         # List 1010: Cargo runs in a shell command of copies.py, so Kill stops copies.py.
@@ -4895,6 +4993,21 @@ class BuildsMergeGroupTests(unittest.TestCase):
                     [["All 3 changes", "failed", "fail", False], ["main, without the changes", "passed", "pass", True],
                      ["Changes 1 to 2", "in test", "run", True]], 1, "this row", "No action is needed from you."])
 
+    def test_the_merge_tree_has_a_search_heading_only_while_a_search_runs(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const group = fixtureReading.walk.find(row => row.merge_group).merge_group;
+          const heading = (tests, hold = '') => {
+            const box = document.createElement('div');
+            box.innerHTML = tipRowsHtml(mergeGroupFields({...group, tests, hold}, fixtureReading.read_at));
+            return [box.querySelector('.merge-tree strong')?.textContent ?? null, box.querySelectorAll('.merge-node').length];
+          };
+          const root = {label: 'All 3 changes', parent: null, current: true, state: 'in test', description: ''};
+          const failed = {...root, state: 'failed', current: false};
+          return [heading([root]), heading([failed, {...root, label: 'Changes 1 to 2', parent: 0}]),
+            heading([failed, {...failed, label: 'main', parent: 0}], 'main fails its tests')];
+        })()"""), [[None, 1], ["Search for the change that fails", 2], [None, 2]])
+
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()
         self.assertEqual(self.evaluate(browser, """(() => {
@@ -5216,12 +5329,6 @@ def write_browser_fixture(folder: Path) -> None:
         readings["missing_cap"] = readings["missing_use"] = replace(
             base, explanation=replace(base.explanation, room=missing_room))
         pages: dict[str, object] = {}
-        pages["lane_limits"] = json.loads(memory_feed.page_json(fixture.lane_limits_page()))
-        pages["lane_target_switches"] = json.loads(memory_feed.page_json(fixture.lane_limits_page(target_switches=True)))
-        pages["lane_limits_gpu_active"] = json.loads(memory_feed.page_json(
-            fixture.lane_limits_page(gpu_slots="0", aws_gpu_running=True)))
-        pages["lane_limits_mac_unavailable"] = json.loads(memory_feed.page_json(
-            fixture.lane_limits_page(mac_rules_unavailable=True)))
         pages["handler_tip"] = json.loads(memory_feed.page_json(fixture.handler_mac_page()))
         pages["handler_tip_unknown"] = json.loads(memory_feed.page_json(
             fixture.owner_machine_page(unit_labels.UnitLabels("director", unit="handler"))))

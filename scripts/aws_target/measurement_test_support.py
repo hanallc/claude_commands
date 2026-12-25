@@ -148,7 +148,7 @@ class MeasurementFixture(CostFixture):
             "kind": "ssh_attempt", "v": 1, "id": name, "host": "natedev",
             "at": store.utc_iso(NOW), "call_id": "fallback-call", "target": "aws",
             "repo_identity": REPOSITORY, "queued_at": NOW - 300,
-            "departed_at": NOW - 200, "slot": 1, "outcome": "passed",
+            "departed_at": NOW - 200, "outcome": "passed",
             "completion": "confirmed", "cleanup": "confirmed", "unresolved_count": 0,
             "evidence_at": NOW, "step": "test", "argv": COMMAND, "duration_s": 200,
         }

@@ -452,7 +452,7 @@ class MachinePermissionRequest(CallerCode):
 
 @dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602).
+    """verify.sh asks which machine a producer pinned the caller's run to (List 2602).
 
     `run` is the verify run that asks; a run that was in line at the grant gets no pin (L3152).
     """
@@ -480,6 +480,8 @@ class MachinePermission:
     `member_id` is the holder (the unit of a worker). `named_id` is the staff member that the producer named.
     A permission that names a worker covers only that worker; one that names its holder covers the holder's workers (L3152).
     An empty `named_id` is a permission saved before L3152, and it covers the holder's workers.
+    `without_place` names the episodes that the permission did not pin, because the Mac lane for their
+    repository is missing or 0 (List 6427). The producer hears it at the first one that was not in line at the grant.
     """
     member_id: str
     member: str
@@ -491,6 +493,7 @@ class MachinePermission:
     older: tuple[str, ...] = ()
     pinned: RunIdentity | NoRun = NO_RUN
     named_id: str = ""
+    without_place: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -668,7 +671,7 @@ class MachinePermissionGranted:
 
 @dataclass(frozen=True)
 class MachinePin:
-    """The machine a producer pinned the caller's next run to; empty when no permission waits (List 2602)."""
+    """The machine a producer pinned the caller's run to; empty when the run holds no permission and can take none (List 2602)."""
     machine: str
     producer: str = ""
     words: str = ""

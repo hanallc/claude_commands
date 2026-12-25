@@ -244,12 +244,12 @@ def notify_build_queue(text: str, *, identity: OutageMessage | RepairMessage = R
     try:
         duty = staff.Duty.BUILD_QUEUE_ALERTS
         recipient = duty_alert.recipient(duty)
-        command = session_send.send_argv("--to", recipient.address, "--from", "Mac idle watch",
-                                         "--text", recipient.message(text), urgent=False)
+        options: tuple[str, ...] = ()
         if isinstance(identity, OutageMessage):
             window = outage_repeat_minutes(identity.since, identity.now, mac_idle_alert.read_idle_config())
-            command.extend(["--key", identity.key, "--repeat-minutes", str(window),
-                            "--recipient-key", f"duty:{duty}"])
+            options = ("--key", identity.key, "--repeat-minutes", str(window), "--recipient-key", f"duty:{duty}")
+        command = session_send.send_argv("--to", recipient.address, "--from", "Mac idle watch",
+                                         "--text", recipient.message(text), *options, urgent=False)
         sent = subprocess.run(command, capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
         if sent.returncode != push_texts.SEND_RETRY_EXIT and sent.returncode in (0, 1):
             return True
@@ -277,8 +277,13 @@ def repair_message(call: VerifyCall, cause: str) -> str:
 
 
 @dataclass(frozen=True)
-class NatedevJobOnMac:
-    """A local or CI job is working on the Mac."""
+class LocalWorkOnMac:
+    """A queue step or other local work runs on the Mac."""
+
+
+@dataclass(frozen=True)
+class GitHubJobOnMac:
+    """Only a GitHub job works on the Mac, so an idle outage of the queue continues."""
 
 
 @dataclass(frozen=True)
@@ -346,7 +351,7 @@ def fresh_work_on_host(paths: MacIdlePaths, claims: tuple[mac_test.HeldClaim, ..
 
 
 def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
-             ) -> NatedevJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable:
+             ) -> LocalWorkOnMac | GitHubJobOnMac | IdleMac | MacUnreachable | MacStateUnreadable:
     """Read saved work before checking claim owners. Do not contact the Mac."""
     from scripts.mac_test import eligibility, mac_test
 
@@ -357,10 +362,10 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
         live = tuple(claim for claim in claims
                      if claim.record.get("remote_host", host) == host and mac_test.run_holds_work(claim.record))
         block = mac_test.read_block(paths.mac_state / "block.json")
-        if (isinstance(work, NoFreshMacWork) and any("work_idle_since" not in claim.record for claim in live)
-                or isinstance(block, mac_test.PendingMacBlock)
-                and isinstance(block.waiting_on, mac_test.WaitingOnCiMacJob)):
-            return NatedevJobOnMac()
+        if isinstance(work, NoFreshMacWork) and any("work_idle_since" not in claim.record for claim in live):
+            return LocalWorkOnMac()
+        if isinstance(block, mac_test.PendingMacBlock) and isinstance(block.waiting_on, mac_test.WaitingOnCiMacJob):
+            return LocalWorkOnMac() if isinstance(work, FreshMacWork) else GitHubJobOnMac()
         retry = eligibility.read_retry_window(eligibility.retry_deadline_path(paths.mac_state), now)
         if isinstance(retry, eligibility.UnreadableBackoff):
             return MacStateUnreadable(retry.reason)
@@ -370,7 +375,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
         failure = eligibility.read_failed_probe(paths.mac_state, now)
         if isinstance(work, FreshMacWork) and (
                 isinstance(failure, eligibility.NoFailedProbe) or failure.written_at <= work.probe_started_at):
-            return NatedevJobOnMac()
+            return LocalWorkOnMac()
         if isinstance(retry, eligibility.RetryWindow):
             return MacUnreachable(retry.until)
         if isinstance(failure, eligibility.NoFailedProbe):
@@ -384,7 +389,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
         if waiting_for_mac:
             config = mac_test.read_config()
             if config.ci_repo and isinstance(mac_test.ci_activity(config), mac_test.CiMacJobRunning):
-                return NatedevJobOnMac()
+                return GitHubJobOnMac()
         if isinstance(failure, eligibility.FailedProbe):
             return MacUnreachable(failure.until)
         return FreeMac(sum(mac_test.run_is_kept(claim.record) for claim in claims))
@@ -519,7 +524,12 @@ def calls_past_wait_limit(paths: MacIdlePaths, calls: tuple[VerifyCall, ...], no
 
 
 def watch_once(paths: MacIdlePaths, now: float) -> None:
-    """Save the one idle reading, notify its outage and repair free-Mac waits."""
+    """Save the one idle reading, notify its outage and repair free-Mac waits.
+
+    An idle outage ends when a queue step works on the Mac, when no step waits, or when the Mac is off.
+    An install hold with its own alert also ends it. A GitHub job or a lost connection does not.
+    """
+    from scripts.build_queue import mac_install_hold
     from scripts.mac_test import eligibility, mac_test
 
     with mac_test.lock_if_available(paths.state / "watch.lock") as acquired:
@@ -528,16 +538,29 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
         idle_file = paths.state / "idle.json"
         has_steps = any(step_record.record_directory().glob("*.json"))
         live: dict[int, LiveProcess] = {}
-        calls = waiting_calls(paths, live) if has_steps else ()
-        reading = mac_work(paths, now, waiting_for_mac=bool(calls))
+        all_calls = waiting_calls(paths, live) if has_steps else ()
+        reading = mac_work(paths, now, waiting_for_mac=bool(all_calls))
         mirror_busy = eligibility.active_mirror_busy(paths.mac_state, now)
         settings = mac_idle_alert.read_idle_config()
-        calls = calls_past_wait_limit(paths, calls, now, settings.alert_seconds)
+        calls = calls_past_wait_limit(paths, all_calls, now, settings.alert_seconds)
         previous = mac_idle_alert.read_alert(paths.state / "alert.json")
         saved: mac_idle_alert.SavedAlert = {"version": 1, "written": now, "state": "busy", "since": 0.0, "changed": 0.0,
-            "waiting": len(calls), "cause": "", "holder": "", "detail": "", "until": 0.0,
+            "waiting": len(calls), "all_waiting": len(all_calls), "cause": "", "holder": "", "detail": "", "until": 0.0,
             "messaged": False}
         kept: mac_idle_alert.SavedAlert | None = None
+        # The machine switch is the one switch: a Mac that is off gets no message (List 2531).
+        switched_off = mac_test.machine_switched_off("mac")
+        silent = switched_off or mac_install_hold.alerted_install_holds_mac(paths.admission)
+        outage_ends = silent or not all_calls
+        outage: mac_idle_alert.SavedAlert | None = None
+        if isinstance(previous, dict):
+            if "silent_at" in previous:
+                saved["silent_at"] = min(previous["silent_at"], now)
+            outage = previous.get("continuing_outage", previous)
+            if outage["state"] != "idle":
+                outage = None
+        if silent:
+            saved["silent_at"] = now
         if isinstance(mirror_busy, eligibility.MirrorBusyBackoff):
             saved["mirror_busy"] = {"repository": mirror_busy.repository, "until": mirror_busy.until}
         if isinstance(reading, MacUnreachable | MacStateUnreadable):
@@ -550,8 +573,17 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                 saved["state"], saved["until"] = "unreachable", reading.until
             else:
                 saved["state"], saved["detail"] = "unreadable", reading.reason
-        elif isinstance(reading, NatedevJobOnMac) or "mirror_busy" in saved:
-            idle_file.unlink(missing_ok=True)
+            if outage is not None and not outage_ends:
+                saved["continuing_outage"] = outage
+            elif not all_calls:
+                # The outage ends in this pass, so the next idle outage needs its own message.
+                saved["silent_at"] = now
+        elif isinstance(reading, LocalWorkOnMac | GitHubJobOnMac) or "mirror_busy" in saved:
+            if (isinstance(reading, GitHubJobOnMac) and "mirror_busy" not in saved
+                    and outage is not None and not outage_ends):
+                saved["continuing_outage"] = outage
+            else:
+                idle_file.unlink(missing_ok=True)
         else:
             idle = read_record(idle_file)
             since = idle.get("since")
@@ -572,8 +604,8 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                             claim.record.get("work_idle_since"), claim.path, "work_idle_since").timestamp()
                         latest_idle = max(latest_idle, min(now, work_idle_since))
                 since = latest_idle
-            if isinstance(previous, dict) and previous["state"] == "idle" and int(previous["since"]) == int(since):
-                kept = previous
+            if outage is not None and int(outage["since"]) == int(since):
+                kept = outage
             saved["since"] = since
             saved["state"] = "idle"
             if isinstance(reading, FreeMac):
@@ -594,23 +626,25 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                     label = labels.get(reading.delivery.name)
                     saved["holder"] = label.session if label is not None else reading.holder
                 write_record(idle_file, {"since": since, "owner": owner})
-        if any(call.local_reason == "disk" for call in calls):
+        # A pass with only younger steps keeps the disk cause, so the outage does not change.
+        cause_calls = calls or all_calls
+        if any(call.local_reason == "disk" for call in cause_calls):
             # Disk is the cause only when no other step waits for the free Mac.
-            if saved["cause"] == "free" and all(call.local_reason == "disk" for call in calls):
+            if saved["cause"] == "free" and all(call.local_reason == "disk" for call in cause_calls):
                 saved["cause"] = "disk"
             saved["detail"] = with_disk_note(saved["detail"])
-        saved["changed"] = saved["since"]
-        if kept is not None:
+        wait_start = mac_idle_alert.message_wait_start(saved)
+        saved["changed"] = wait_start
+        if saved["state"] == "idle" and outage_ends:
+            saved["changed"] = now
+        elif kept is not None:
             saved["changed"] = (kept["changed"]
                                 if (kept["cause"], kept["holder"]) == (saved["cause"], saved["holder"]) else now)
             if outage_key(kept) == outage_key(saved):
                 saved["messaged"] = kept["messaged"]
         write_record(paths.state / "alert.json", saved)
-        # The machine switch is the one switch: a Mac that is off gets no message (List 2531).
-        if mac_test.machine_switched_off("mac"):
-            return
-        if (saved["state"] not in ("idle", "unreachable")
-                or now - saved["since"] < settings.alert_seconds or not calls):
+        if (switched_off or saved["state"] not in ("idle", "unreachable")
+                or now - wait_start < settings.alert_seconds or not calls):
             return
         # Only wait evidence and repairs need the process ancestry.
         live = processes(paths.proc)

@@ -24,13 +24,32 @@ process_start() {
     print -r -- "${(j: :)${=stamp}}"
 }
 label=user
+# The Mac runner names a file for the gate's answer. The real program does not get the name, so it cannot write the answer.
+# The lint step (invoke.sh) writes `ready` first, and `passed` or `failed` when a started program ends.
+gate_report=${MAC_GATE_REPORT:-} gate_before=''
+unset MAC_GATE_REPORT
+[[ ! -r $gate_report ]] || gate_before=$(< "$gate_report")
+report_gate() {
+    [[ -z $gate_report ]] || { print -r -- "$1" > "$gate_report" } 2>/dev/null || rm -f -- "$gate_report"
+}
 if (( agent_call )); then
     source ${gate_source:h}/../../lib/conf.sh
     # A refusal about the placement names the queue route; a failed check names its cause only.
     refuse() {
+        report_gate ${3:-refused}
         local refusal=$(conf_value mac_gate refusal_exit_code) || exit 2
         print -u2 -r -- "mac cargo gate refused: $1${2-; run it through mac_queue_run.py}"
         exit $refusal
+    }
+    # The check gave no answer about the placement. The runner can repeat the step only when each
+    # earlier program of the step ended with success, so every other word gives a plain refusal.
+    refuse_link() {
+        local answer=refused
+        case $gate_before in
+            ready|link_failed) answer=link_failed ;;
+            passed|link_failed_after_start) answer=link_failed_after_start ;;
+        esac
+        refuse "$1" '' $answer
     }
     placement=${MAC_PLACEMENT:-}
     [[ $placement == ?*/?* ]] || refuse 'no placement'
@@ -39,6 +58,12 @@ if (( agent_call )); then
     [[ -n $episode && -n $attempt && $episode != *[^A-Za-z0-9._-]* && $attempt != *[^A-Za-z0-9._-]* ]] || refuse 'no placement'
     mkdir -p "$state/checks" || exit 2
     recheck=$(conf_value mac_gate placement_recheck_seconds) || exit 2
+    # mac needs no configuration read. Another name must be a configured macOS target.
+    is_mac_target() {
+        [[ $1 != mac ]] || return 0
+        [[ -n $1 && $1 != *[^a-z0-9_-]* ]] || return 1
+        [[ $(conf_value build_targets "platform.$1" 2>/dev/null) == macos ]]
+    }
     parse_answer() {
         local answer_text=$1 answer_status=$2
         local -a fields
@@ -46,7 +71,7 @@ if (( agent_call )); then
         [[ $answer_text != *$'\n'* ]] || return 1
         (( $#fields == 6 )) || return 1
         case $answer_status in
-            0) [[ $fields[1] == current && $fields[2] == mac ]] || return 1 ;;
+            0) [[ $fields[1] == current ]] && is_mac_target "$fields[2]" || return 1 ;;
             1) [[ $fields[1] == closed || $fields[1] == unknown ]] || return 1
                reason=$fields[6]; [[ -n $reason ]] || return 1 ;;
             *) return 1 ;;
@@ -80,9 +105,15 @@ if (( agent_call )); then
         error_text=$(< "$errors")
         rm -f -- "$answer" "$timed_out" "$errors"
         if ! parse_answer "$answer_text" "$check_status"; then
-            (( ! timer_fired )) || refuse "no answer in ${limit}s" ''
+            (( ! timer_fired )) || refuse_link "no answer in ${limit}s"
             (( check_status > 1 )) || refuse 'invalid placement answer' ''
-            refuse "placement check failed with status $check_status${error_text:+: ${error_text##*$newline}}" ''
+            failure="placement check failed with status $check_status${error_text:+: ${error_text##*$newline}}"
+            # 255 is the SSH status of a lost link. Status 2 also covers a refusal and wrong arguments,
+            # so only the `unreachable` record of the client names a service that gave no answer.
+            if (( check_status == 255 )) || [[ $check_status == 2 && $answer_text == $'unreachable\t-\t-\t-\t-\t-' ]]; then
+                refuse_link "$failure"
+            fi
+            refuse "$failure" ''
         fi
         [[ -z $reason ]] || refuse "$reason"
         print -r -- "$EPOCHREALTIME"$'\t'"$placement" > "$cache_file.$$"
@@ -131,4 +162,6 @@ if (( ! recorded )); then
     mv -f -- "$state/records/$$.new" "$state/records/$$"
     export MAC_GATE_RECORD=$$
 fi
+# A failed or refused program, and a lost word, stay in the file for the rest of the step.
+[[ $gate_before != (ready|started|passed|link_failed|link_failed_after_start) ]] || report_gate started
 exec "$real_program" "$@"

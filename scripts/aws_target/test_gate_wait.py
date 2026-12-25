@@ -24,7 +24,7 @@ from unittest import mock
 from scripts.aws_target import cloud_gate, gate_wait, gate_wait_test_support as fixture, ledger, s3_presign
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.aws_target.box_log import BoxPage
-from scripts.aws_target.cloud_gate_test_support import (FakeGateAws, FixtureArtifacts, fixture_deployment, fixture_request,
+from scripts.aws_target.cloud_gate_test_support import (FakeGateAws, FixtureArtifacts, fixture_deployment, fixture_pack, fixture_request,
     fixture_result)
 from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING
 from scripts.aws_target.ledger_test_support import CostFixture, numeric_settings, override_fixture_settings
@@ -62,6 +62,7 @@ class GateWaitTests(CostFixture):
         self.folder = self.root / 'attempt'
         self.folder.mkdir()
         _ = (self.folder / 'source.bundle').write_bytes(b'private bundle')
+        _ = fixture_pack(self.state)
         cloud_gate.save(self.folder / 'request.json', fixture_request(now))
         cloud_gate.save(self.folder / 'deployment.json', fixture_deployment())
         self.result = json.dumps(fixture_result(now))

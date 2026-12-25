@@ -7,6 +7,7 @@ except FileNotFoundError:
 
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -27,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from itertools import batched, chain
 from pathlib import Path
-from threading import get_ident
+from threading import Lock, get_ident
 from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
@@ -136,9 +137,17 @@ def lock_message_state(directory: Path, *, timeout: float | None = None) -> Gene
         wait = remaining if wait is None else min(wait, remaining)
     if timeout is not None:
         wait = timeout if wait is None else min(timeout, wait)
-    if (wait is not None or _producer_release.get()) and _pause_locks.get():
+    producer_wait = _producer_release_wait.get()
+    due_release = _director_message_lock_wait.get() is not None or producer_wait is not None
+    if (wait is not None or due_release) and _pause_locks.get():
         operation_deadline.check()
-        with file_lock.exclusive(path, wait=False) as acquired:
+        # Only a due release waits under a conversation lock. Other callers try one time.
+        limits = [limit for limit in (wait, producer_wait) if limit is not None]
+        seconds = min(limits) if due_release else 0.0
+        if seconds > 0:
+            seconds = operation_deadline.remaining(min(seconds, release_state_wait_seconds()))
+        with (file_lock.exclusive_within(path, seconds) if seconds > 0
+              else file_lock.exclusive(path, wait=False)) as acquired:
             if acquired is file_lock.LockResult.BUSY:
                 raise MessageStateBusy(f"the lock {path.name} is busy")
             yield
@@ -222,27 +231,94 @@ def _key_line(key: str, value: object) -> bytes:
     return (json.dumps(key) + ":" + json.dumps(value, separators=(",", ":"))).encode("ascii")
 
 
-def _read_changes(path: Path) -> tuple[dict[str, object], bytes]:
-    """Return the readable changes and the damaged lines. One bad line must not stop every send."""
+@dataclass(frozen=True)
+class KeyBaseVersion:
+    """Identify one version of a base file."""
+
+    path: Path
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def of(cls, path: Path, source: os.stat_result) -> KeyBaseVersion:
+        return cls(path, source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns, source.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class ParsedChanges:
+    """The complete lines of a changes file and their values. Do not edit the values."""
+
+    lines: bytes
+    values: dict[str, object]
+
+
+class SharedKeyFiles:
+    """Hold the last large base and its parsed changes for all threads."""
+
+    def __init__(self) -> None:
+        self.load_lock: Lock = Lock()
+        self.bases: dict[KeyBaseVersion, bytes] = {}
+        self.changes: ParsedChanges = ParsedChanges(b"", {})
+
+
+_shared_keys = SharedKeyFiles()
+
+
+def _read_base(path: Path, stream: io.BufferedReader, source: os.stat_result) -> bytes:
+    """Read each version of a large base one time in this process."""
+    if source.st_size < LARGE_KEY_FILE:
+        return stream.read()
+    version = KeyBaseVersion.of(path, source)
+    # Only a local file read occurs under this lock. The caller can hold the message state lock.
+    with _shared_keys.load_lock:
+        saved = _shared_keys.bases.get(version)
+        if saved is not None:
+            return saved
+        data = stream.read()
+        if len(data) == source.st_size and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+            _shared_keys.bases = {version: data}
+        return data
+
+
+def _read_changes(path: Path, *, share: bool = False) -> tuple[dict[str, object], bytes]:
+    """Return the readable changes and the damaged lines. One bad line must not stop every send.
+
+    With `share`, all threads use the same values. The caller must not edit them.
+    """
     try:
-        stream = path.open("rb")
+        data = path.read_bytes()
     except FileNotFoundError:
         return {}, b""
-    changes: dict[str, object] = {}
+    parsed = _shared_keys.changes if share else ParsedChanges(b"", {})
+    if not data.startswith(parsed.lines):
+        # A join removed the file that contained the parsed lines.
+        parsed = ParsedChanges(b"", {})
+    added: dict[str, object] = {}
     damaged = b""
-    with stream:
-        for line in stream:
-            if not line.endswith(b"\n"):
-                break
-            try:
-                row = cast(object, json.loads(line))
-            except (ValueError, RecursionError):
-                row = None
-            if isinstance(row, dict):
-                changes.update(cast(dict[str, object], row))
-            else:
-                damaged += line
-    return changes, damaged
+    start = end = len(parsed.lines)
+    stream = io.BytesIO(data)
+    _ = stream.seek(start)
+    for line in stream:
+        if not line.endswith(b"\n"):
+            break
+        end += len(line)
+        try:
+            row = cast(object, json.loads(line))
+        except (ValueError, RecursionError):
+            row = None
+        if isinstance(row, dict):
+            added.update(cast(dict[str, object], row))
+        else:
+            damaged += line
+    if end == start:
+        return parsed.values, b""
+    values = {**parsed.values, **added}
+    if share and not damaged:
+        _shared_keys.changes = ParsedChanges(data[:end], values)
+    return values, damaged
 
 
 def _save_damaged(directory: Path, lines: bytes) -> None:
@@ -511,8 +587,9 @@ def read_message_keys(directory: Path, *, require_readable: bool = False, state:
                     continue
                 with stream:
                     source = os.fstat(stream.fileno())
-                    data = stream.read()
-                    changes, damaged = _read_changes(directory / "keys.changes")
+                    data = _read_base(path, stream, source)
+                    large = source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER)
+                    changes, damaged = _read_changes(directory / "keys.changes", share=large)
                     if damaged and attempt < 2:
                         # A writer can replace an incomplete line during this read. The caller can hold the lock.
                         continue
@@ -522,7 +599,7 @@ def read_message_keys(directory: Path, *, require_readable: bool = False, state:
                         continue
                     if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
                         continue
-                    if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                    if large:
                         return MessageKeyRecords(data, changes, damaged=bool(damaged))
                     decoded = cast(object, json.loads(data))
                     if changes:
@@ -728,13 +805,19 @@ def remember_legacy_hold_owner(identity: StaffId, session: str) -> bool:
     return True
 
 
-def staff_legacy_review_keys(identity: str, *sessions: str) -> tuple[LegacyReviewHoldKey, ...]:
+def staff_legacy_review_keys(identity: str, *sessions: str, require_readable: bool = False) -> tuple[LegacyReviewHoldKey, ...]:
+    """Find the old review holds of a member. An unreadable folder gives one line, or the error with `require_readable`."""
     directory = _legacy_hold_owner_directory(identity)
     try:
+        if require_readable and _legacy_hold_directory().exists():
+            # The search for the migrated groups does not report an unreadable folder.
+            _ = os.listdir(_legacy_hold_directory())
         retained = sorted(path.name for path in directory.iterdir() if not path.name.startswith("."))
     except FileNotFoundError:
         retained = []
     except OSError as error:
+        if require_readable:
+            raise
         print(f"saved review messages: {directory}: {error}", file=sys.stderr)
         retained = []
     pattern = f"{MIGRATED_BATCH_PREFIX}{quote(identity, safe='')}:*.json"
@@ -916,17 +999,21 @@ def limit_message_wait(deadline: float) -> Generator[None]:
         _message_deadline.reset(token)
 
 
-_producer_release: ContextVar[bool] = ContextVar("producer_release", default=False)
+_producer_release_wait: ContextVar[float | None] = ContextVar("producer_release_wait", default=None)
 
 
 @contextmanager
-def producer_release() -> Generator[None]:
-    """Try shared state without a wait. Keep the normal producer file locks."""
-    token = _producer_release.set(True)
+def producer_release(*, wait_for_message_state: bool = False) -> Generator[None]:
+    """Limit the wait for shared state under a conversation lock. Keep the normal producer file locks."""
+    wait = batch_retry_seconds() if wait_for_message_state else 0.0
+    outer = _producer_release_wait.get()
+    if outer is not None:
+        wait = min(outer, wait)
+    token = _producer_release_wait.set(wait)
     try:
         yield
     finally:
-        _producer_release.reset(token)
+        _producer_release_wait.reset(token)
 
 
 _director_message_lock_wait: ContextVar[float | None] = ContextVar("director_message_lock_wait", default=None)
@@ -1900,6 +1987,10 @@ def batch_retry_seconds() -> int:
     return conf.read("send").whole("director_batch_retry_seconds")
 
 
+def release_state_wait_seconds() -> float:
+    return conf.read("send").number("release_state_wait_seconds")
+
+
 def _timer_invocation(invocation: list[str]) -> tuple[list[str], list[str]]:
     names = ("XDG_STATE_HOME", "CONF_DIR", "SHUTDOWN_STATE_DIR")
     environment = [f"{name}={os.environ[name]}" for name in names if name in os.environ]
@@ -1989,10 +2080,20 @@ def _has_release_timer(state: RecipientBatchState) -> bool:
 
 
 def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
-    """Replace the service that owns the worker or restore a missing timer."""
+    """Replace the service that owns the worker or restore a missing timer.
+
+    A mailbox that send.py does not own gets no new timer.
+    """
+    from scripts.message import mailbox_guard
+
     with try_director_release_locks(), _locked(key.state_path):
         state = _read_state(key.state_path)
         if not (state.messages or state.reservations or _pause_transfer_needs_recovery(key, state)):
+            return
+        owner = state.director_owner
+        try:
+            mailbox_guard.require_old_mailbox(key.value, "" if isinstance(owner, NoDirectorBatchOwner) else owner)
+        except mailbox_guard.MailboxNotOwned:
             return
         if not unit:
             scheduled = _schedule_pending(key, state, time())
@@ -2607,8 +2708,12 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED,
                           director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED,
                           ) -> AlreadyKeptForReview | ProducerReleaseTime:
+    # The guard imports this module.
+    from scripts.message import mailbox_guard
+
     path = key.state_path
     with _locked(path):
+        mailbox_guard.require_old_mailbox(key.value, "" if isinstance(director_owner, NoDirectorBatchOwner) else director_owner)
         state = _read_state(path)
         if (wait is BatchWait.DIRECTOR and state.saved
                 and (state.generation != generation or (

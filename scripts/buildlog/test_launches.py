@@ -97,8 +97,13 @@ class LaunchTests(unittest.TestCase):
             str(self.worktree),
         ], check=True)
         (self.worktree / "crates" / "app").mkdir(parents=True)
+        # The report reads the account settings from the home folder and not from CONF_DIR.
+        home = base / "home"
+        (home / ".claude").mkdir(parents=True)
+        (home / ".claude/config").symlink_to(os.environ["CONF_DIR"])
         self.environment = {
             **os.environ,
+            "HOME": str(home),
             "BUILDLOG_DIR": str(self.root),
             "BUILDLOG_TRANSCRIPTS": str(transcripts),
         }

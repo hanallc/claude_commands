@@ -1,7 +1,8 @@
 """Test admission at the after-merge gate caller."""
 
 from collections.abc import Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +16,7 @@ from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message.courier_result_test_support import CourierResult, FAILED, HELD, UNCERTAIN, UNKNOWN
 from scripts.production import after_merge_gate, checkpoint_gate, land_queue, staff
 
 
@@ -39,7 +41,7 @@ class AfterMergeGateTests(unittest.TestCase):
             record = urgent_record(root)
             record["result"] = "red"
             checkpoint_gate.save_record(path, record)
-            members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner")}
+            members = {name: SimpleNamespace(name=name, id=name) for name in ("unit", "owner")}
             with (mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}, clear=True),
                   mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
@@ -49,6 +51,29 @@ class AfterMergeGateTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             for call in send.call_args_list:
                 self.assertNotIn("HERDR_BIN", cast(dict[str, str], call.kwargs["env"]))
+
+    def test_only_an_uncertain_result_stops_the_second_try_and_a_later_delivery_sends_again(self) -> None:
+        members = {name: SimpleNamespace(name=name, id=name) for name in ("unit", "owner")}
+        sent = subprocess.CompletedProcess([], 0, "SENT: delivered\n", "")
+        for reply, tries in ((UNCERTAIN, 1), (UNKNOWN, 2), (FAILED, 2), (HELD, 2), (CourierResult(5, "PENDING: active\n"), 2),
+                             (CourierResult(1, "QUEUED: offline\n"), 2), (CourierResult(1, ""), 2)):
+            failed = subprocess.CompletedProcess([], reply.exit_code, reply.text, "")
+            with (self.subTest(text=reply.text), TemporaryDirectory() as temporary,
+                  redirect_stdout(io.StringIO()) as output,
+                  mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
+                  mock.patch.object(subprocess, "run", side_effect=[*[failed] * tries, sent]) as send):
+                path = Path(temporary) / "gate.json"
+                record = urgent_record(Path(temporary))
+                record["result"] = "green"
+                checkpoint_gate.save_record(path, record)
+                checkpoint_gate.send_result(path, record)
+                self.assertEqual(send.call_count, tries)
+                self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], [])
+                stopped = "no second try: " + " ".join(reply.text.splitlines())
+                self.assertEqual(output.getvalue().count(stopped), 1 if reply is UNCERTAIN else 0)
+                checkpoint_gate.send_result(path, record)
+                self.assertEqual(send.call_count, tries + 1)
+                self.assertEqual(checkpoint_gate.read_record(path)["delivered_to"], ["showrunner"])
 
     def test_a_bypass_failure_reaches_all_three_sessions_once(self) -> None:
         for result in ("red", "blocked"):
@@ -61,14 +86,14 @@ class AfterMergeGateTests(unittest.TestCase):
                 record["result"] = result
                 record["detail"] = "merge test 1 failed"
                 checkpoint_gate.save_record(path, record)
-                members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner", "producer")}
+                members = {name: SimpleNamespace(name=name, id=name) for name in ("unit", "owner", "producer")}
                 with (mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
                       mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
                     checkpoint_gate.send_result(path, record)
                     checkpoint_gate.send_result(path, record)
                 commands = [cast(list[str], call.args[0]) for call in send.call_args_list]
                 self.assertEqual([command[command.index("--to") + 1] for command in commands],
-                                 ["session:unit", "session:owner", "session:producer"])
+                                 ["staff:unit", "staff:owner", "staff:producer"])
                 for command in commands:
                     self.assertIn("--urgent", command)
                     for text in ("merge test 1", "tip tip", str(root / "gate.log"), "git revert --no-edit -m 1 abc"):
@@ -82,7 +107,7 @@ class AfterMergeGateTests(unittest.TestCase):
             record["bypass"] = checkpoint_gate.BypassMerge(commit="abc", producer="", item="L9", commands="revert")
             record["result"] = "red"
             checkpoint_gate.save_record(path, record)
-            members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner", "producer")}
+            members = {name: SimpleNamespace(name=name, id=name) for name in ("unit", "owner", "producer")}
             with (mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
                   mock.patch.object(land_queue, "order_producer", side_effect=["missing", "missing", "", "", "producer"]) as lookup,
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
@@ -95,7 +120,7 @@ class AfterMergeGateTests(unittest.TestCase):
                 checkpoint_gate.send_result(path, record, land_queue.order_producer)
                 self.assertEqual(send.call_count, 3)
                 self.assertEqual(lookup.call_args_list, [mock.call("L9")] * 5)
-                self.assertIn("session:producer", str(send.call_args))
+                self.assertIn("staff:producer", str(send.call_args))
 
     def test_only_the_first_verify_command_receives_the_copy_assignment(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -214,8 +239,8 @@ class AfterMergeGateTests(unittest.TestCase):
             _ = write_config_fixture(root / "build_targets.conf",
                 "targets=mac-linux,natedev\nkind.natedev=invalid\n")
             members = {
-                "owner": SimpleNamespace(name="showrunner", current_session="owner-session"),
-                "unit": SimpleNamespace(name="unit", current_session="unit-session"),
+                "owner": SimpleNamespace(name="showrunner", id="owner-id"),
+                "unit": SimpleNamespace(name="unit", id="unit-id"),
             }
             with (mock.patch.dict(os.environ, {"CONF_DIR": str(root)}),
                   mock.patch.object(build_folders, "repo_word", return_value="claude"),
@@ -233,7 +258,7 @@ class AfterMergeGateTests(unittest.TestCase):
             self.assertEqual(record["delivered_to"], ["unit", "showrunner"])
             notices = [cast(list[str], call.args[0]) for call in send.call_args_list]
             self.assertEqual([argv[argv.index("--to") + 1] for argv in notices],
-                             ["session:unit-session", "session:owner-session"])
+                             ["staff:unit-id", "staff:owner-id"])
             for argv in notices:
                 notice = argv[argv.index("--text") + 1]
                 self.assertIn("After-merge gate blocked: unit; tip tip; test:", notice)

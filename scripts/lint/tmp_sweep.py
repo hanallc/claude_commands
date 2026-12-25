@@ -22,7 +22,7 @@ which runs this sweep when its last run started RUN_INTERVAL_SECONDS (one hour) 
 It also lists idle hand folders that agents leave in the memory root (MEMORY_ROOT).
 The published list goes into nate's approval of each kind (List 2858). sweep.row_kind gives
 retired runs the kind `retired-unit-run` and folders of ended work the kind `ended-work-folder`.
-Dataclass code uses `dataclass-code`. Only a whole scratch folder of an ended session uses `scratch`.
+Dataclass code uses `dataclass-code`. Only the scratch folder of an ended session that holds no file uses `scratch`.
 Other rows have no removal kind.
 The sweep sends no notice and asks nobody. Nobody removes a listed entry by hand.
 `tmp_sweep.py [--dry-run]` runs it at once and sends no notice.
@@ -59,8 +59,8 @@ too. The sweep checks it for vetted manual removal after its named run ends. In 
 wide root) every other empty folder this user owns, also one that holds only folders, is an entry
 too, whatever its name, and uses the configured folder removal age instead. A folder a system tool owns (SYSTEM_TEMP_NAMES,
 SYSTEM_TEMP_PREFIXES; an empty EMPTY_PREFIXES one aside), another root and a
-folder that holds one stay. A folder in /tmp that holds something is
-folder_audit.py's, which checks it for unsaved git work first. Roots are real paths on both machines.
+folder that holds one stay. A folder in /tmp that holds something stays,
+because it can hold work. Roots are real paths on both machines.
 The sweep lists an entry for vetted manual removal only if both conditions apply:
 
   * nothing in it changed for IDLE_SECONDS. A change is the newer of mtime and
@@ -90,8 +90,11 @@ The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in it
 A live session keeps smaller entries there. Reads do not change mtime.
 Use three clean tmp sweep lists for `sweep.py prove scratch`.
 A whole session scratch folder must have a full session id and stay idle for `tmp_sweep.task_idle_seconds`.
-A running session or any staff row with that current session keeps the folder.
-A worker, process, KEEP file, unsaved Git work or separate bare repository also keeps it.
+A folder that holds a file, a link or a socket at any depth gets no row of the kind `scratch` (List 748).
+A running session keeps the folder. A staff row with that id or that current session keeps it too.
+A worker or a process also keeps it.
+A path into the folder in an issue, a note or a List record keeps it too (scratch_references.py, List 6245).
+If the sweep cannot read these files, it keeps every session folder.
 The sweep checks again under the removal locks and records each removal as `ended session scratch`.
 Idle entries in a live scratchpad keep their session id and tier B or clone label. The sweep only lists them.
 The sweep keeps entries when it cannot read the session record or the entry.
@@ -124,7 +127,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
@@ -138,7 +141,6 @@ from urllib.parse import unquote, urlparse
 from scripts.lib import build_folders, checkout_safety, conf, copy_record, file_lock, git_files, removal_approval, removal_guard, removal_proof, scratch, session_folder, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
-from scripts.lib.scratch import delete_sweep_tree
 from scripts.lib.python_startup.sitecustomize import dataclass_code_root, dataclass_code_usable  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.message import sessions  # noqa: E402
@@ -149,9 +151,8 @@ from scripts.lint import ended_work
 from scripts.worktree import worktree_records
 
 if TYPE_CHECKING:
+    from scripts.lint import scratch_references
     from scripts.production import staff
-
-delete_tree = delete_sweep_tree
 
 GIB = 1 << 30
 HOUR_SECONDS = 3600
@@ -259,6 +260,7 @@ PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
 WORKER_USES = "a live worker uses it"
 UNSAVED_WORK = "it holds unsaved git work"
+NOT_EMPTY = "the folder holds a file or too many folders"
 GIT_TIMEOUT_SECONDS = 10
 NO_PROC = "no /proc or lsof to show which processes use it"
 PROCESS_SCAN_INCOMPLETE = "process use scan is incomplete"
@@ -490,8 +492,11 @@ def default_roots(tmp_root: str = TMP_ROOT, run_roots: Sequence[str] | None = No
 
 
 def judged_memory(entry: os.DirEntry[str]) -> bool:
-    """An entry of a memory root that this user owns, that is no link and that no system library owns."""
-    if entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
+    """An entry of a memory root that this user owns and that is no link.
+
+    The names of system libraries and the parent of the test run folders do not count.
+    """
+    if entry.name == build_folders.TEST_RUNS_NAME or entry.name.startswith(MEMORY_SYSTEM_PREFIXES):
         return False
     try:
         return not entry.is_symlink() and entry.stat(follow_symlinks=False).st_uid == os.getuid()
@@ -1203,18 +1208,17 @@ def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_
                          classify_fd_access=False, read_runner_uses=read_runner_uses)
 
 
-def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...], *,
-                           ignored_self_fds: frozenset[int] = NO_IGNORED_FDS) -> ProcessUsesKnown | ProcessUsesUnavailable:
+def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
     """Read this user's processes. Use lsof only when the proc table is absent.
 
     The proc table hides the paths of system processes, so a scan of all users is never complete.
     A process that ends during the scan can refuse a read, so an incomplete scan repeats once.
     """
-    uses = process_paths(proc, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds)
+    uses = process_paths(proc, prefix, user_processes_only=True)
     if isinstance(uses, ProcessUsesKnown) and process_scan_failure(uses):
-        uses = process_paths(proc, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds)
+        uses = process_paths(proc, prefix, user_processes_only=True)
     if type(uses) is ProcessUsesUnavailable:
-        return lsof_paths(prefix, require_complete=True, ignored_self_fds=ignored_self_fds)
+        return lsof_paths(prefix, require_complete=True)
     return uses
 
 
@@ -1810,6 +1814,7 @@ class RunData(RemovableEntry):
 
 @dataclass(frozen=True, kw_only=True)
 class EndedScratch(RunData):
+    """The scratch folder of an ended session. It holds only folders."""
     session: str
 
 
@@ -1967,35 +1972,27 @@ def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
         yield entry
 
 
-# These modules use the process and Git checks in this module.
-class SocketAudit(Protocol):
-    LIVE_SOCKET: str
-
-    def bound_sockets(self) -> frozenset[str] | None: ...
-    def live_socket(self, path: Path, bound: frozenset[str] | None) -> bool: ...
-
-
-class SessionGitCheck(Protocol):
-    def ended_folder_contents(self, folder: Path, held: ExitStack, *, bare_only: bool) -> str | int: ...
-
-
+# finished_output uses the process and Git checks in this module.
 class ScratchRemovalLog(Protocol):
     def record_sweep_removal(self, target: str, cause: Literal["ended session scratch"], bytes_freed: int,
                              extent: Literal["whole"], at: float) -> bool: ...
 
 
 def scratch_staff_guard(session: str, record: staff.StaffSnapshot) -> str:
+    """Why the staff record keeps the folder, or an empty string. A member keeps its staff id in a new conversation."""
     from scripts.production import staff
 
     if record.completeness is not staff.StaffCompleteness.COMPLETE:
         return "incomplete staff record"
     if any(row.current_session == session for row in record.all_rows):
         return "a staff row names this session"
+    if any(row.id == session for row in record.all_rows):
+        return "a staff row has this id"
     return ""
 
 
 def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | PaneRunsUnreadable,
-                  workers: WorkerUse) -> KeptEntry | EndedScratch:
+                  workers: WorkerUse, references: Callable[[], scratch_references.References]) -> KeptEntry | EndedScratch:
     """Check an idle session folder after the shared ownership and process checks."""
     if isinstance(panes, PaneRunsUnreadable) or workers.unreadable_records:
         return KeptEntry(str(path), UNREADABLE)
@@ -2005,22 +2002,24 @@ def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | Pane
         identity = path.lstat()
         if not stat.S_ISDIR(identity.st_mode) or path.resolve(strict=True) != path:
             return KeptEntry(str(path), UNREADABLE)
-        if reason := keep_marker(path, "KEEP"):
-            return KeptEntry(str(path), reason)
-        audit = cast(SocketAudit, cast(object, import_module("scripts.lint.folder_audit")))
-        if audit.live_socket(path, audit.bound_sockets()):
-            return KeptEntry(str(path), audit.LIVE_SOCKET)
-    except (OSError, ValueError):
+    except OSError:
         return KeptEntry(str(path), UNREADABLE)
-    git = git_work(path)
-    if git is not GitWork.SAVED:
-        return KeptEntry(str(path), git.value)
-    session_sweep = cast(SessionGitCheck, cast(object, import_module("scripts.lint.session_sweep")))
-    bare = session_sweep.ended_folder_contents(path, ExitStack(), bare_only=True)
-    if isinstance(bare, str):
-        return KeptEntry(str(path), bare)
+    if not holds_no_file(str(path)):
+        return KeptEntry(str(path), NOT_EMPTY)
+    if reason := references().keep_reason(path.name):
+        return KeptEntry(str(path), reason)
     return EndedScratch(str(path), str(path.parent), newest, size, ENDED_SCRATCH_REASON,
                         identity=identity, session=path.name)
+
+
+def read_references() -> scratch_references.References:
+    """Read which session folders the notes and the List name."""
+    from scripts.lint import scratch_references
+
+    found = scratch_references.read()
+    if found.fault:
+        report_fault(f"{found.fault}; keeping the folders of ended sessions")
+    return found
 
 
 class SweepScope(Enum):
@@ -2029,7 +2028,6 @@ class SweepScope(Enum):
 
 def judge_entries(roots: Roots, now: float, proc: str, *,
     scope: SweepScope | EndedScratch = SweepScope.ALL,
-    ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     pane_use: PaneRunUse | PaneRunsUnreadable | ReadPaneRuns = ReadPaneRuns.CURRENT,
@@ -2047,7 +2045,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         return
     # The scan keeps only paths under the roots' common folder (/tmp), which entry_uses then sorts.
     prefix = os.path.join(os.path.commonpath((*roots.all(), *(os.path.dirname(unit) for unit in roots.units))), "")
-    paths = process_uses_with_lsof(proc, prefix, ignored_self_fds=ignored_self_fds)
+    paths = process_uses_with_lsof(proc, prefix)
     if failure := process_scan_failure(paths):
         for root in roots.all():
             for entry in roots.entries(root, unreadable_copies=unreadable_copies):
@@ -2098,6 +2096,8 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     uses = entry_uses(paths.paths, judged + pairs)
     # A temporary folder holds the Claude scratch tree whose project folders are roots.
     scratch_trees = frozenset(map(os.path.dirname, roots.projects))
+    # Only the first candidate starts the read. The check before each removal reads the changed files again.
+    references = cache(read_references)
     for root in judged:
         if isinstance(scope, EndedScratch) and root != scope.root:
             continue
@@ -2169,7 +2169,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
             if (root in roots.projects + roots.sessions and SESSION_ID.fullmatch(entry.name)
                     and entry.is_dir(follow_symlinks=False)
                     and newest <= now - lint_settings.whole("tmp_sweep.task_idle_seconds")):
-                yield ended_scratch(path, newest, size, pane_use, workers)
+                yield ended_scratch(path, newest, size, pane_use, workers, references)
                 continue
             if landed_remote_check:
                 with scratch.judgment_lock(path) as idle:
@@ -2316,13 +2316,12 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
 
     current_size = entry.size
 
-    def recheck(tree: build_folders.CheckedRemovalTree) -> None:
+    def recheck(_tree: build_folders.CheckedRemovalTree) -> None:
         nonlocal current_size
         if reason := scratch.borrower_reason(path):
             raise ValueError(reason)
         if isinstance(entry, EndedScratch):
-            entries = judge_entries(default_roots(), now, proc, scope=entry,
-                                    ignored_self_fds=frozenset(tree.child_lease_fds))
+            entries = judge_entries(default_roots(), now, proc, scope=entry)
             current = next(entries, KeptEntry(entry.path, UNREADABLE))
             if not isinstance(current, (KeptEntry, EndedScratch)):
                 raise ValueError("the session folder no longer qualifies")
@@ -2361,7 +2360,10 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
         live = running_session_ids()
         if live is None or entry.session in live:
             raise ValueError(NO_SESSIONS if live is None else SESSION_RUNS)
-        tree.remove(repair_access=False)
+        if not holds_no_file(str(tree.path)):
+            raise ValueError(NOT_EMPTY)
+        # A file that comes after the check stops the removal and stays.
+        tree.remove(removable=build_folders.RemovableEntries.FOLDERS_ONLY)
         removed_stage = tree.path.name
 
     try:

@@ -150,12 +150,12 @@ class TaskPromptSent(Enum):
 
 
 def _has_transcript(row: staff.StaffRow) -> bool:
-    """A session that got no prompt can have no transcript."""
+    """Treat an unreadable or unknown session as one with no transcript."""
     backend = staff.backend(row)
     if isinstance(backend, staff.BackendUnavailable):
         return False
     try:
-        return worker_admission.transcript_source(row, backend).is_file()
+        return worker_admission.has_transcript(row, backend)
     except (OSError, ValueError):
         return False
 

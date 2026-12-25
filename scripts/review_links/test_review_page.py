@@ -1000,7 +1000,8 @@ window.fetch=(url,options)=>{
         owner = self.ready_submission_recipient()
         request = replace(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           words='Which layout should I use?')
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -2467,14 +2468,31 @@ function installCardTransport(view){
 
     def test_each_worker_build_writes_one_report_line_with_its_count_seconds_and_cause(self) -> None:
         lines: list[str] = []
+        pack = review_page.pack_complete_snapshot
+
+        def slow_pack(snapshot: review_page.ReviewSnapshot, started: float) -> review_page.ReviewSnapshot:
+            time.sleep(0.3)
+            return pack(snapshot, started)
+
+        _ = self.enterContext(patch.object(review_page, 'pack_complete_snapshot', slow_pack))
         cache = review_page.ReviewSnapshotCache(self.root, report=lines.append)
         self.addCleanup(cache.close)
         _ = cache.get()
-        built = len(lines)
-        cache.invalidate()
-        cache.synchronize()
-        self.assertEqual(len(lines), built + 1)
-        self.assertRegex(lines[built], rf'^Review build {built + 1}: \d+\.\d\d s, CPU \d+\.\d\d s \(asked\)$')
+        while len(lines) < 2:
+            built = len(lines)
+            cache.invalidate()
+            cache.synchronize()
+            self.assertEqual(len(lines), built + 1)
+        first = re.fullmatch(r'Review build 1: (\d+\.\d\d) s, CPU \d+\.\d\d s \(asked\): (.+)', lines[0])
+        assert first is not None, lines[0]
+        steps = [part.rpartition(' ') for part in first[2].split(', ')]
+        self.assertEqual([name for name, _, _ in steps], [
+            'actions', 'questions', 'ranges and ledgers', 'documents', 'changes', 'List publication', 'investigations',
+            'proposals', 'efficiencies', 'order', 'handoffs', 'cards', 'List records', 'page', 'clean-up'])
+        self.assertGreaterEqual(float(steps[-2][2]), 0.3)
+        # Each shown number is rounded. A pause outside the steps can only make their sum smaller than the total.
+        self.assertLessEqual(sum(float(seconds) for _, _, seconds in steps), float(first[1]) + 0.1)
+        self.assertRegex(lines[1], r'^Review build 2: \d+\.\d\d s, CPU \d+\.\d\d s \(asked\)$')
 
     def test_send_rejects_a_snapshot_built_before_publication(self) -> None:
         owner = self.ready_submission_recipient()
@@ -3950,6 +3968,23 @@ function installCardTransport(view){
                          [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
         self.assertEqual([call.args[4] for call in project.call_args_list], [frozenset({'question/missing'})] * 2)
 
+    def test_an_item_detail_reads_the_question_history_only_for_a_missing_copy(self) -> None:
+        keeper, identity, key, current, archive = self.linked_question_copies()
+
+        def scopes(copy: Path) -> list[object]:
+            with patch.object(review_items, 'question_items', wraps=review_items.question_items) as read:
+                detail = list_page.render_item_detail(
+                    self.root, list_page.ListRecord(keeper, list_records.load(keeper, identity)),
+                    status=self.status, review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+            shown = next(item for item in list_page.read_linked_reviews(self.root, members=staff.snapshot())
+                         if review_items.source_path(item) == copy)
+            self.assertIn(f'list-copy={review_page.list_review_copy(shown)}', detail)
+            return [call.kwargs['history_scope'] for call in read.call_args_list if key.rpartition('/')[2] in str(call.kwargs)]
+
+        self.assertEqual(scopes(current.path), [record_store.HistoryScope.CHECKOUT])
+        current.path.unlink()
+        self.assertEqual(scopes(archive), [record_store.HistoryScope.CHECKOUT, record_store.HistoryScope.ALL])
+
     def test_deferred_list_updates_use_question_checkout_before_history(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
         snapshot = review_page.build_snapshot(self.root)
@@ -4129,6 +4164,13 @@ function installCardTransport(view){
             with self.subTest(key=key):
                 link = review_page.ListReviewLink(key, review_page.list_review_copy(linked[key]))
                 self.assertIs(unpublished.resolve_list_link(self.root, link).state, state)
+        for name in ('linked-notes.md', 'linked-notes.txt'):
+            with self.subTest(name=name):
+                other = source.with_name(name)
+                _ = other.write_text('# Notes\nThis file is no Proposal.\n' if other.suffix == '.md' else author_left)
+                for wrong in (review_items.proposal_record_key(other), f'proposal/backlog: {other}: A row that left'):
+                    self.assertEqual(review_items.records_by_key(self.root, wrong, snapshot.members), [])
+                    self.assertFalse(list_page.removed_proposal(wrong))
 
     def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
         keeper, identity, report, _ = self.completed_list_investigation()

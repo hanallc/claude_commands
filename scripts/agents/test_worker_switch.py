@@ -245,8 +245,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         failure = herdr_types.HerdrFailure("fixture", "Fixture stop.")
         fence = staff.fence_switch_owner
 
-        def fence_and_stop(expected: staff.StaffRow) -> staff.StaffRow:
-            _ = fence(expected)
+        def fence_and_stop(expected: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
+            _ = fence(expected, new_family=new_family)
             raise failure
 
         name = "fence_switch_owner" if at == "after the fence" else at
@@ -1437,7 +1437,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def test_a_detached_move_of_a_worker_that_resumed_without_work_gives_the_plain_reason(self) -> None:
         cases: tuple[tuple[Callable[[str], accounts.SessionMoveOutcome], str], ...] = (
             (lambda member: accounts.SessionMoveRefused(member, "nothing to move", 0), "nothing to move"),
-            (accounts.SessionIdlePaneClosed, "idle pane closed; the next assign resumes its conversation"))
+            (accounts.SessionIdlePaneClosed, "idle pane closed; the next assign starts it"))
         for outcome, reason in cases:
             with self.subTest(reason), self.held_worker("claude", HOLDS[0]) as (case, source, account):
                 case.stop_and_hold(source, HOLDS[0])

@@ -3,24 +3,30 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shutil
 import threading
+from contextlib import redirect_stderr
 from dataclasses import replace
-from http.client import RemoteDisconnected
+from datetime import UTC, datetime
+from http.client import HTTPResponse, RemoteDisconnected
+from io import StringIO
 from pathlib import Path
 from typing import cast, final
 from unittest.mock import patch
 from urllib.parse import urlencode
+from urllib.request import urlopen
 from uuid import uuid4
 
 from scripts.build_queue import admission_wire, kill_action
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import the_list
+from scripts.production import list_destination, list_records, producer_map, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_page, image_store, images, list_page, new_item_dialog, pasted_image, review_link, review_page, review_submissions, send_hold, serve,
+    answer_sources, change_page, image_store, images, list_page, list_question_delivery, new_item_dialog, pasted_image,
+    picture_saves, review_link, review_page, review_submissions, send_hold, serve, staff_names, studio_page,
 )
 from scripts.review_links.review_links_test_support import (
     ReviewLinksServerFixture, capture_fields, capture_sender, setUpModule as setUpModule,
@@ -57,7 +63,8 @@ class PictureSaveTests(ReviewLinksServerFixture):
             with review_submissions.scoped_submission(scoped) as item:
                 self.assertEqual(item.details.images, ())
                 self.assertIn(request.words, item.saved().words)
-            self.assertEqual(self.held_http("POST", f"/send-hold/{hold}/confirm", b"")[0], 200)
+            status, _, reply = self.held_http("POST", f"/send-hold/{hold}/confirm", b"")
+            self.assertEqual((status, reply), (200, {"keep_seconds": send_hold.result_keep_seconds()}))
         self.server.shutdown()
         self.finish_background_writes()
         attachment_root = review_link.review_root()
@@ -118,6 +125,101 @@ class PictureSaveTests(ReviewLinksServerFixture):
                 restarted.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
+    def save_pictures(self, path: str, fields: dict[str, str], *contents: bytes) -> None:
+        """Send each picture after the words of one save, as the browser does."""
+        holds = self.server.send_holds
+        hold = send_hold.new_hold_id()
+        with holds.direct(path, {send_hold.PICTURES_HEADER: str(len(contents))}, urlencode(fields).encode(), hold) as save:
+            assert isinstance(save, send_hold.DirectSave)
+            save.result = send_hold.HeldResponse(200, "application/json", b"{}")
+        holds.confirm(hold)
+        for number, content in enumerate(contents, 1):
+            url = pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": number, "name": f"gate{number}.png"})
+            self.assertEqual(self.held_http("POST", url, content, headers={"Content-Type": "image/png"})[0], 200)
+
+    def studio_questions(self, keeper: str, item: str) -> str:
+        """Return the questions in the Studio detail of one item, without its log."""
+        query = urlencode({"item": f"{keeper}/{item}", "detail": "1"})
+        address = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}?{query}"
+        with cast(HTTPResponse, urlopen(address, timeout=TEST_HANG_GUARD_SECS)) as response:
+            page = response.read().decode()
+        return "".join(re.findall(r'<section class="page-question".*?</section>', page, re.DOTALL))
+
+    def test_studio_question_shows_the_picture_that_arrives_after_its_words(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        keeper = self.configure_list_keeper()
+        picture = base64.b64decode(PNG)
+        status = self.server.delivery_status
+        source = self.root / "gate.png"
+        _ = source.write_bytes(picture)
+        for words, contents in (("Image:", (picture,)), ("Why is this gate red?", (picture, picture)), ("Image:", (b"",))):
+            for place in ("Studio", "Mockups", "Review"):
+                item = the_list.add(keeper.id, "Move the gate", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+                with (self.subTest(words=words, place=place), capture_sender("send_message") as sent,
+                      patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+                    if place == "Studio":
+                        request = list_records.PageRequest("ask", "question", words)
+                        _ = list_question_delivery.ask_question(keeper.id, item.id, request, status)
+                        self.save_pictures(list_page.PAGE_PATH, {"keeper": keeper.id, "id": item.id, "action": "question",
+                                                                 "words": words}, *contents)
+                    elif place == "Review":
+                        row = "investigation/gate"
+                        destination = list_destination.ListDestination(keeper.id, item.number)
+                        _ = list_question_delivery.ask_work(keeper.id, item.id, row, keeper.id, words, status)
+                        with patch.object(the_list, "review_fallback_destination", return_value=destination):
+                            self.save_pictures(review_page.PAGE_PATH, {"row": row, "outcome": "question", "feedback": words}, *contents)
+                    else:
+                        image = image_store.register_file(source, images.images_root(self.root), owner=keeper.id, subject="Gate",
+                                                          list_item=item.id, list_keeper=keeper.id)["id"]
+                        _ = images.ask_question(self.root, image, words, status)
+                        self.save_pictures(images.PAGE_PATH, {"image": image, "action": "question", "feedback": words}, *contents)
+                    self.assertEqual(sent.call_count, len(contents))
+                    self.assertIn("Picture 1 (gate1.png)", cast(str, sent.call_args_list[0].args[2]))
+                    saved = list_records.load(keeper.id, item.id)
+                    self.assertEqual([question.words for question in saved.questions], [words])
+                    shown = self.studio_questions(keeper.id, item.id)
+                    self.assertNotIn("Image:", shown)
+                    self.assertNotIn("/pasted/", shown.replace("/console/pasted-image", ""))
+                    self.assertEqual(shown.count("data-image-zoom"), sum(map(bool, contents)))
+                    self.assertEqual("Why is this gate red?" in shown, words != "Image:")
+                    self.assertEqual("could not read" in shown, not contents[0])
+
+    def test_filed_mockups_question_keeps_the_picture_that_arrives_after_its_words(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        keeper = self.configure_list_keeper()
+        picture = base64.b64decode(PNG)
+        source = self.root / "gate.png"
+        _ = source.write_bytes(picture)
+        image = image_store.register_file(source, images.images_root(self.root), owner=keeper.id, subject="Gate")["id"]
+        _ = images.ask_question(self.root, image, "Image:", self.server.delivery_status)
+        with (capture_sender("send_message") as sent,
+              patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+            self.save_pictures(images.PAGE_PATH, {"image": image, "action": "question", "feedback": "Image:"}, picture)
+        self.assertEqual(sent.call_args.args[0], f"staff:{keeper.id}")
+        images.answer_question(self.root, image, "Q1", "The gate waits.")
+        answer_sources.file_saved_picture(self.root, image)
+        item, = the_list.records(keeper.id)
+        with self.subTest("title"):
+            self.assertEqual(item.title, "Question about a picture")
+        with self.subTest("The history move compares these words."):
+            self.assertEqual([exchange.question for exchange in item.filed_exchanges], ["Image:"])
+        card, = list_page.filed_exchange_cards(item, datetime.now(UTC), staff_names.read(), frozenset())
+        self.assertIn("data-image-zoom", card.markup)
+        self.assertNotIn("Image:", card.markup)
+
+    def test_a_failed_question_lookup_keeps_the_review_destination(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Move the gate", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+        destination = list_destination.ListDestination(keeper.id, item.number)
+        for fault in (OSError("No read."), staff.StaffRefused("No staff.")):
+            with (self.subTest(fault=fault), capture_sender("send_message") as sent,
+                  patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image),
+                  patch.object(the_list, "review_fallback_destination", side_effect=[fault, destination])):
+                self.save_pictures(review_page.PAGE_PATH, {"row": "investigation/gate", "outcome": "question", "feedback": "Why?"},
+                                   base64.b64decode(PNG))
+                self.assertEqual(sent.call_count, 1, "The late picture is lost.")
+
     def test_preview_and_discard_leave_no_save_to_repeat(self) -> None:
         self.server.verified_tailscale_address = self.server.bound_address
         token = self.server.new_item_token
@@ -163,6 +265,31 @@ class PictureSaveTests(ReviewLinksServerFixture):
                 ("kill", kill_action.PATH, {"reference": run.reference, "kill_number": "0"}, {"result": result}),
                 ("pending", images.PAGE_PATH, {}, {}),
                 ("delivered", images.PAGE_PATH, {}, {}))
+        alert_labels = {"list": f"{item.id} Move the gate", "question": question, "kill": "Builds Kill " + run.reference}
+        unknown = send_hold.UnknownDestination(kind="unknown", path="/elsewhere")
+        self.assertEqual(picture_saves.alert_owner(self.root, unknown), (producer_map.NO_ROW, "/elsewhere"))
+        # A missing record has no owner. A read fault goes up, so the next check tries again.
+        listed = send_hold.ListPicture(kind="list", keeper=keeper.id, item="L999")
+        parts = filing.key.split("/")
+        absent = "/".join((*parts[:3], "Q999", *parts[4:]))
+        missing: tuple[tuple[send_hold.PictureDestination, str], ...] = (
+            (listed, "L999"),
+            (send_hold.QuestionPicture(kind="question", image="absent", question="absent"), "absent"),
+            (send_hold.ReviewPicture(kind="review", row=f"question/{owner.id}/absent.md"), f"question/{owner.id}/absent.md"),
+            (send_hold.FiledSubmission(kind="submission", submission=absent), absent))
+        for target, name in missing:
+            with self.subTest(missing=target["kind"]), redirect_stderr(StringIO()):
+                self.assertEqual(picture_saves.alert_owner(self.root, target), (producer_map.NO_ROW, name))
+        with patch.object(list_records, "load", side_effect=PermissionError("not readable")), self.assertRaises(PermissionError):
+            _ = picture_saves.alert_owner(self.root, listed)
+        # A damaged row that is not related to the Review save does not stop its alert.
+        other = the_list.folder(keeper.id) / f"{item.id}.md"
+        whole = other.read_bytes()
+        _ = other.write_text("Unreadable List row.")
+        with redirect_stderr(StringIO()):
+            self.assertEqual(picture_saves.alert_owner(self.root, send_hold.ReviewPicture(kind="review", row=row)),
+                             (producer_map.NO_ROW, row))
+        _ = other.write_bytes(whole)
         for kind, path, fields, reply in cases:
             with (self.subTest(destination=kind), capture_sender("send_message") as sent,
                   patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
@@ -185,6 +312,14 @@ class PictureSaveTests(ReviewLinksServerFixture):
                     assert isinstance(save, send_hold.DirectSave)
                     save.result = send_hold.HeldResponse(200, "application/json", json.dumps(reply).encode())
                 holds.confirm(hold)
+                recipient, label = picture_saves.alert_owner(self.root, holds.pictures(hold)["target"])
+                if kind in alert_labels:
+                    self.assertEqual((recipient, label), (keeper.id if kind == "list" else owner.id, alert_labels[kind]))
+                elif kind in ("pending", "delivered"):
+                    self.assertEqual((recipient, label), (owner.id, fields["image"]))
+                else:
+                    self.assertIn(recipient, (owner.id, keeper.id), label)
+                self.assertIn(hold, holds.picture_waits())
                 for number, content, expected in ((1, data, "stored"), (2, b"", "unreadable")):
                     url = pasted_image.PICTURE_PATH + "?" + urlencode(
                         {"hold": hold, "number": number, "name": f"gate{number}.png"})
@@ -194,6 +329,7 @@ class PictureSaveTests(ReviewLinksServerFixture):
                     status, _, response = self.held_http("POST", url, content, headers=headers)
                     self.assertEqual((status, response.get("result")), (200, expected), response)
                     self.assertEqual(self.held_http("POST", url + "x", b"", headers=headers)[2], response)
+                self.assertNotIn(hold, holds.picture_waits())
                 if kind == "pending":
                     assert answer is not None
                     self.assertEqual(sent.call_count, 0)
@@ -203,7 +339,7 @@ class PictureSaveTests(ReviewLinksServerFixture):
                 for name in ("gate1.png", "gate2.png"):
                     self.assertEqual(messages.count(name), 1, messages)
                 if kind == "kill":
-                    self.assertEqual(sent.call_args.args[0], f"session:{owner.current_session}")
+                    self.assertEqual(sent.call_args.args[0], f"staff:{owner.id}")
                 if kind == "question":
                     view = images.image_review(self.server.delivery_status, image_store.read_record(directory / question))
                     saved, = view.record.get("questions", [])

@@ -59,8 +59,23 @@ from scripts.production.development_roles import (
 if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
+    import subprocess
 
 PAUSE_MESSAGE_KINDS: tuple[BaseKind, ...] = ("unit", "showrunner", "producer")
+
+
+class MailboxOwner(StrEnum):
+    """The program that saves and delivers the mail for `staff:<id>` of one row."""
+
+    SEND_PY = "send.py"
+    CARGO_COURIER = "cargo-courier"
+
+
+@dataclass(frozen=True)
+class UnknownMailboxOwner:
+    """The row names an owner that this copy does not know. No sender can use the row."""
+
+    value: object
 
 
 class Duty(StrEnum):
@@ -91,14 +106,23 @@ class Duty(StrEnum):
     CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
     ACCOUNT_FAULTS = "account-faults"
+    MOVE_FAULTS = "move-faults"
     SAVE_FAULTS = "save-faults"
     # The receiver of the line that `worktrees.py finish` prints for a pushed branch that is not on main.
     KEPT_BRANCHES = "kept-branches"
     # The showrunner whose name fills the agent values of push text examples (List 3021).
     SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
+    # The producer that answers a New item question when the asked agent and its producer are gone (List 5816).
+    MISSING_AGENT_QUESTIONS = "missing-agent-questions"
+    # The unit that delivers urgent messages to each family (List 6211).
+    CLAUDE_DELIVERY = "claude-delivery"
+    CODEX_DELIVERY = "codex-delivery"
 
 
-SHOWRUNNER_DUTIES = frozenset((Duty.SAMPLE_ALERT_MESSAGE_AGENT,))
+# Only one kind of staff can hold each of these duties.
+DUTY_KINDS: Mapping[Duty, Kind] = {Duty.SAMPLE_ALERT_MESSAGE_AGENT: "showrunner", Duty.MISSING_AGENT_QUESTIONS: "producer"}
+# The holder of a delivery duty runs on the family that it delivers to.
+DELIVERY_FAMILY: Mapping[Duty, NativeFamily] = {Duty.CLAUDE_DELIVERY: "claude", Duty.CODEX_DELIVERY: "codex"}
 
 
 @dataclass(frozen=True)
@@ -774,6 +798,20 @@ def _read_ownership(fields: Mapping[str, object]) -> RecordedOwnership | LegacyO
 
 
 @dataclass(frozen=True)
+class NoDeliveryGeneration:
+    """The member holds no delivery duty."""
+
+
+def _read_delivery_generation(fields: Mapping[str, object], name: str) -> int | NoDeliveryGeneration:
+    if "delivery_generation" not in fields:
+        return NoDeliveryGeneration()
+    generation = fields["delivery_generation"]
+    if type(generation) is not int or generation < 1:
+        raise StaffUnreadable(f"{name}: delivery_generation must be an integer of 1 or more")
+    return generation
+
+
+@dataclass(frozen=True)
 class OwnerReceipt:
     staff_id: StaffId
     native_session: StaffId
@@ -981,6 +1019,8 @@ class StaffRow:
     code_mode: CodeMode | NoCodeMode = field(default_factory=NoCodeMode, kw_only=True)
     duties: tuple[Duty, ...] = field(default=(), kw_only=True)
     unknown_duties: tuple[str, ...] = field(default=(), kw_only=True)
+    # Only _publish_delivery_generations gives this number to a row.
+    delivery_generation: int | NoDeliveryGeneration = field(default_factory=NoDeliveryGeneration, kw_only=True)
     former_names: tuple[str, ...] = field(default=(), kw_only=True)
     ownership: RecordedOwnership | LegacyOwnership = field(default_factory=LegacyOwnership, kw_only=True)
     owner_receipts: tuple[OwnerReceipt, ...] = field(default=(), kw_only=True)
@@ -1009,6 +1049,14 @@ class StaffRow:
     @property
     def is_document_worker(self) -> bool:
         return self.is_live_document_worker or self.kind == "test_worker" and isinstance(self.job_binding, DocumentJobBinding)
+
+    @property
+    def mailbox_owner(self) -> MailboxOwner | UnknownMailboxOwner:
+        """Read the optional `mailbox` field. A row without the field keeps its mail with send.py."""
+        if "mailbox" not in self.unknown_fields:
+            return MailboxOwner.SEND_PY
+        value = self.unknown_fields["mailbox"]
+        return MailboxOwner.CARGO_COURIER if value == MailboxOwner.CARGO_COURIER else UnknownMailboxOwner(value)
 
     @property
     def current_and_former_names(self) -> tuple[str, ...]:
@@ -1063,6 +1111,8 @@ class StaffRow:
             value["code_mode"] = True
         if self.duties or self.unknown_duties:
             value["duties"] = [*(duty.value for duty in self.duties), *self.unknown_duties]
+        if isinstance(self.delivery_generation, int):
+            value["delivery_generation"] = self.delivery_generation
         if self.former_names:
             value["former_names"] = list(self.former_names)
         if isinstance(self.ownership, RecordedOwnership):
@@ -1099,7 +1149,7 @@ class StaffRow:
         parsed_home = SessionHome(Path(home)) if isinstance(home, str) and Path(home).is_absolute() else HomeUnknown()
         known_fields = {"id", "kind", "name", "parent", "current_session", "worktree", "doc", "paused", "exited", "run", "unit_type"}
         known_fields.update(("top_item", "top_item_revision", "priority_generation", "resume_pending", "former_names"))
-        known_fields.add("duties")
+        known_fields.update(("duties", "delivery_generation"))
         raw_duties = fields.get("duties", [])
         if not isinstance(raw_duties, list):
             raise StaffUnreadable(f"{name}: duties must be a list")
@@ -1193,6 +1243,7 @@ class StaffRow:
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, showrunner_log=showrunner_log, code_mode=code_mode,
                    duties=tuple(duties), unknown_duties=tuple(unknown_duties),
+                   delivery_generation=_read_delivery_generation(fields, name),
                    ownership=ownership, owner_receipts=receipts, job_binding=binding, delivery_receipts=deliveries,
                    delivery_settlements=settlements, pending_deliveries=pending_deliveries,
                    former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
@@ -1892,6 +1943,29 @@ def is_owner() -> bool:
     from scripts.agents import remote
 
     return remote.is_staff_host()
+
+
+def record_command(script: str, argv: list[str], local: Callable[[list[str]], int]) -> int:
+    """Run a record command on the staff owner before the local handler takes any locks."""
+    if is_owner():
+        return local(argv)
+    from scripts.lib import ssh_command
+    path = Path(script)
+    return ssh_command.forward(f"{path.parent.name}/{path.name}", argv, record=True,
+                               label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+
+
+def owner_path(path: Path) -> str:
+    """Write a path of the home folder so that natedev finds its own copy. The command there expands it."""
+    home = Path.home()
+    return f"~/{path.relative_to(home).as_posix()}" if path.is_relative_to(home) else str(path)
+
+
+def owner_read(script: str, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """Ask natedev for a fact that the Mac cannot see. Raise ssh_command.OwnerSilent without an answer."""
+    from scripts.lib import ssh_command
+    path = Path(script)
+    return ssh_command.read(f"{path.parent.name}/{path.name}", argv, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
@@ -2844,7 +2918,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
     import shlex
     import subprocess
     from scripts.agents import worker_lifecycle
-    from scripts.lib import ssh_text
+    from scripts.lib import peer_reach, ssh_text
 
     if arguments[:2] == ["ensure", "worker"] or arguments[0] in ("update-current-session", "ensure-worker"):
         arguments = [*arguments, "--row-write"]
@@ -2852,13 +2926,12 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         arguments = [*arguments, "--worker-row"]
     timeout = _wait_seconds("remote_seconds")
     removes_retired_unit = arguments[0] == "remove-retired-unit"
-    command = ["ssh", "-o", "BatchMode=yes", machine,
-               "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
-               + shlex.join([*arguments, "--json"])]
+    work = "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py " + shlex.join([*arguments, "--json"])
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL if input_text is None else None,
-                              input=input_text, capture_output=True,
-                              text=True, timeout=timeout, check=False)
+        done = peer_reach.confirmed_process(
+            machine, ("ssh", "-o", "BatchMode=yes", machine), work,
+            lambda argv: subprocess.run(argv, stdin=subprocess.DEVNULL if input_text is None else None,
+                                        input=input_text, capture_output=True, text=True, timeout=timeout, check=False))
     except UnicodeError as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -3041,6 +3114,19 @@ def local_snapshot() -> StaffSnapshot:
     return _load()
 
 
+def local_recipient(target: str) -> StaffRow | UnresolvedStaffName:
+    """Find the row for a staff address, staff ID, path or unique name in this machine's record.
+
+    A `session:`, `codex:`, `uds:` or `worker:` address names another mailbox and no row.
+    """
+    record = local_snapshot()
+    kind, separator, identity = target.partition(":")
+    if separator:
+        row = record.by_id(StaffId(identity)) if kind == "staff" else None
+        return row if row is not None else UnresolvedStaffName.UNLISTED
+    return record.by_path(target) or record.resolve_member_reference(target)
+
+
 def wait_for_writes() -> None:
     """Read the local record after pending staff transactions finish."""
     from scripts.agents import worker_lifecycle
@@ -3197,10 +3283,22 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     _copy_to_mac()
 
 
+MAC_COPY_LOCK = "mac-copy.lock"
+
+
 def _copy_to_mac(*, detached: bool = True) -> None:
     """Send the latest default record under one lock, outside the writing process."""
     import subprocess
     from scripts.agents import remote
+    from scripts.lib import peer_reach
+    from scripts.production import courier_index
+
+    def send(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        sent = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              check=False)
+        if sent.returncode in (124, 137):
+            raise OSError(f"ssh timed out after {seconds:g} s")
+        return sent
 
     try:
         if "STAFF_FILE" in os.environ or remote.local_machine() != OWNER_MACHINE:
@@ -3227,20 +3325,25 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
     exit 1
 }
 mv -f "$temporary" "$directory/staff.json"
+PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+''' + f"program={shlex.quote(courier_index.courier_program())}\n" + '''if command -v "$program" >/dev/null; then
+    "$program" staff-index build --staff "$directory/staff.json" >/dev/null || {
+        echo "the Mac has the new record, but no new cargo-courier index" >&2
+        exit 1
+    }
+fi
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
+        machine = remote.other_machine()
         # The holder keeps the lock if the copier exits before SSH.
-        result = subprocess.run([
-            "flock", str(path.with_name("mac-copy.lock")), "sh", "-c",
-            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$2" "$3" < "$4"',
-            "sh", str(seconds), remote.other_machine(), command, str(path),
-        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
-        if result.returncode in (124, 137):
-            raise OSError(f"ssh timed out after {seconds:g} s")
+        result = peer_reach.confirmed_process(machine, (
+            "flock", str(path.with_name(MAC_COPY_LOCK)), "sh", "-c",
+            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$3" "$4" < "$2"', "sh", str(seconds), str(path), machine,
+        ), command, send)
         if result.returncode:
             reason = " ".join(result.stderr.split()) or f"ssh exited {result.returncode}"
             raise OSError(reason)
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
         print(f"staff: Mac copy failed: {' '.join(str(error).split())}", file=sys.stderr)
 
 
@@ -3345,6 +3448,16 @@ def recover_after_restart(row: StaffRow) -> None:
     from scripts.agents import remote
 
     _request_unread(row.id, row.current_session, remote.local_machine(), datetime.now(timezone.utc).isoformat())
+    if not _can_take_mail(row) or not _courier_members([row]):
+        return
+    from scripts.production import courier_index
+
+    try:
+        mailboxes, mailboxes_to_wake = courier_mailboxes(*_courier_members(local_snapshot().all_rows)), courier_mailboxes(row)
+        courier_index.add_wakes(record_path(), mailboxes_to_wake)
+        courier_index.start_due(record_path(), mailboxes, mailboxes_to_wake)
+    except (OSError, ValueError, StaffRefused) as error:
+        courier_index.report_no_start(error)
 
 
 def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
@@ -3369,6 +3482,148 @@ def _recover_previous_session(row: StaffRow, membership: StaffSnapshot) -> None:
         _request_unread(row.id, row.current_session, owner.host)
 
 
+def _delivery_owner(row: StaffRow) -> tuple[object, ...]:
+    """The facts that an earlier delivery process of this holder used."""
+    return (row.current_session, _profile_registry().member_family(row), row.home, member_machine(row),
+            isinstance(row.exited, Exited))
+
+
+def _require_kept_delivery_family(previous: StaffRow, row: StaffRow) -> None:
+    """Refuse each staff write that moves a holder to another family. An earlier fault does not stop other writes."""
+    family = _profile_registry().member_family(row)
+    if previous.id == row.id and _profile_registry().member_family(previous) != family:
+        for lock in delivery_locks(row, leaving_for=family):
+            raise StaffRefused(lock.refusal)
+
+
+def _publish_delivery_generations(original: Sequence[StaffRow], proposed: list[StaffRow]) -> None:
+    """Give a delivery holder a new number when its owner facts change. A duty never gets the same number again."""
+    for index, row in enumerate(proposed):
+        generation: int | NoDeliveryGeneration = NoDeliveryGeneration()
+        duty = next((value for value in row.duties if value in DELIVERY_FAMILY), None)
+        if duty is not None:
+            previous = next((member for member in original if duty in member.duties), row)
+            _require_kept_delivery_family(previous, row)
+            generation = previous.delivery_generation
+            if not isinstance(generation, int):
+                generation = 1
+            elif previous.id != row.id or _delivery_owner(previous) != _delivery_owner(row):
+                generation += 1
+        if row.delivery_generation != generation:
+            proposed[index] = replace(row, delivery_generation=generation)
+
+
+def _find_courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
+    """The one rule for the wakes, the restore, their due files, their notices and the scan timer of cargo-courier.
+
+    A row of this machine is a member if cargo-courier owns its mail, or if mail waits in one of its two mailboxes there. Such
+    mail stays after a rollback. A wrong machine setting raises `conf.Unusable`.
+    """
+    from scripts.production import courier_index
+
+    has_mailboxes = courier_index.has_mailboxes()
+    members = [row for row in rows if has_mailboxes or row.mailbox_owner is MailboxOwner.CARGO_COURIER]
+    if not members:
+        return []
+    from scripts.agents import remote
+
+    members = [row for row in members if same_worktree_host(member_machine(row), remote.local_machine())]
+    waiting = courier_index.find_waiting(name for row in members if row.mailbox_owner is not MailboxOwner.CARGO_COURIER
+                                         for name in courier_mailboxes(row))
+    return [row for row in members if row.mailbox_owner is MailboxOwner.CARGO_COURIER
+            or not waiting.isdisjoint(courier_mailboxes(row))]
+
+
+def _courier_members(rows: Iterable[StaffRow]) -> list[StaffRow]:
+    """The same members, or none and one line on stderr for a wrong machine setting."""
+    from scripts.lib import conf
+    from scripts.production import courier_index
+
+    try:
+        return _find_courier_members(rows)
+    except conf.Unusable as error:
+        courier_index.report_no_start(error)
+        return []
+
+
+def check_courier_work() -> None:
+    """The cargo-courier work of the scan timer: build an index that a staff write left failed or old, and send owed notices.
+
+    It starts no wake and no restore. It reads only the record of this machine, and it waits for no staff write.
+    """
+    from scripts.agents import worker_lifecycle
+    from scripts.production import courier_index
+
+    if _file_override():
+        return
+    path, index_notice = _file(), None
+    if courier_index.needs_build(path):
+        # A staff writer that holds the lock builds the index itself.
+        with (suppress(BlockingIOError), _record_lock_path(path).open("a", encoding="utf-8") as lock,
+              _release_staff_lock_on_exit(lock)):
+            worker_lifecycle.acquire_flock(lock, mode=fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A writer can build the index before this process has the lock.
+            if courier_index.needs_build(path):
+                index_notice = courier_index.refresh_with_notice(path)
+    deadline = time.monotonic() + courier_index.NOTICE_WAIT_SECONDS
+    try:
+        # A wrong machine setting must stop here: an empty list removes the due files.
+        members = _find_courier_members(local_snapshot().all_rows)
+        courier_index.send_due_notices(path, courier_mailboxes(*members), deadline)
+    finally:
+        # The index notice runs beside the others. A failed send is tried again after the notice pause.
+        _ = courier_index.ends_well(index_notice, deadline)
+
+
+def needs_courier_scan() -> bool:
+    """True when the scan timer must run for cargo-courier on this machine.
+
+    The machine that writes the staff record always needs it, because each later staff write can leave work.
+    Another machine needs it only for its own members.
+    """
+    from scripts.lib import conf
+    from scripts.production import courier_index
+
+    if _file_override():
+        return False
+    try:
+        return is_owner() or bool(_find_courier_members(local_snapshot().all_rows))
+    except conf.Unusable as error:
+        courier_index.report_no_start(error)
+        return False
+    except StaffUnreadable:
+        # The caller reads the record next and reports its fault.
+        return False
+
+
+def courier_mailboxes(*rows: StaffRow) -> list[str]:
+    """The mailbox names of cargo-courier for each row: its staff mailbox, and the mailbox of its current conversation."""
+    names: list[str] = []
+    for row in rows:
+        names.append(f"staff-{row.id}")
+        if row.current_session:
+            prefix = "codex" if _profile_registry().conversation_family(row) == "codex" else "session"
+            names.append(f"{prefix}-{row.current_session}")
+    return names
+
+
+def _can_take_mail(row: StaffRow) -> bool:
+    return isinstance(row.paused, Active) and isinstance(row.exited, Active)
+
+
+def _mailboxes_to_wake(original: StaffSnapshot, proposed: Sequence[StaffRow]) -> list[str]:
+    """The mailboxes of the members that cargo-courier can deliver to after this write, but not before it in the same session.
+
+    A change of the owner also wakes them. After a rollback, only a member with waiting mail is in the list.
+    """
+    ready = [row for row in _courier_members(proposed) if _can_take_mail(row)]
+    if not ready:
+        return []
+    before = {row.id: (row.current_session, row.mailbox_owner)
+              for row in _courier_members(original.all_rows) if _can_take_mail(row)}
+    return courier_mailboxes(*(row for row in ready if before.get(row.id) != (row.current_session, row.mailbox_owner)))
+
+
 def _staff_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
@@ -3381,6 +3636,7 @@ def _staff_transaction(
         cleared_test_model_keys: frozenset[str] = _NO_KEYS) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
+    from scripts.production import courier_index
 
     path = _file()
     try:
@@ -3401,6 +3657,10 @@ def _staff_transaction(
                 if prior_publication != receipt:
                     raise StaffRefused(f"{publication.operation}: staff publication was {prior_publication.outcome}")
             result = edit(proposed, pending, cleanup, proofs)
+            returned = proposed.index(result) if isinstance(result, StaffRow) and result in proposed else None
+            _publish_delivery_generations(original.all_rows, proposed)
+            if returned is not None:
+                result = cast(_Result, cast(object, proposed[returned]))
             for row in original.all_rows:
                 if not (row.duties or row.unknown_duties):
                     continue
@@ -3435,18 +3695,31 @@ def _staff_transaction(
                         if any(identity[14:15] == "5" for identity in (row.id, row.current_session)):
                             raise StaffRefused("fixture runtime id cannot enter the real staff record")
             proposed.sort(key=lambda row: row.id)
+            # Row equality ignores the unknown fields, and the mailbox owner is the one of them that a writer changes.
+            mailbox_owners_unchanged = ([row.mailbox_owner for row in proposed]
+                                        == [row.mailbox_owner for row in original.all_rows])
+            mailboxes_to_wake: list[str] = []
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
-                    and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
+                    and mailbox_owners_unchanged and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
                     and proofs == original.priority_request_proofs and receipts == original.publication_receipts
                     and updated is original):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
+                # This branch does not store a change of the other unknown fields.
+                proposed = list(original.all_rows)
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
             else:
+                # Before the store, so that a stop after it does not lose a wake.
+                mailboxes_to_wake = _mailboxes_to_wake(original, proposed)
+                courier_index.add_wakes(path, mailboxes_to_wake)
                 _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
+            # In the lock, so that an older index never replaces a newer one.
+            courier_index.refresh(path)
+        if members := _courier_members(proposed):
+            courier_index.start_due(path, courier_mailboxes(*members), mailboxes_to_wake)
         # Only a committed replacement of an existing session needs recovery.
         for member in proposed:
             prior = original.rows_by_id.get(member.id)
@@ -4539,6 +4812,29 @@ def set_home(identity: StaffId, home: SessionHome, *, only_unknown: bool = False
     return _transaction(edit)
 
 
+def set_mailbox_owner(checked: StaffRow, owner: MailboxOwner) -> StaffRow:
+    """Record the program that owns the mail of the checked member. Only the staff authority writes it."""
+    if not is_owner():
+        raise StaffRefused(f"{checked.id}: only the staff authority {OWNER_MACHINE} can write the mailbox owner")
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, checked.id)
+        if row.current_session != checked.current_session:
+            raise StaffRefused(f"{row.name} ({row.id}): the session changed during the check. Run the command again")
+        if row.mailbox_owner != checked.mailbox_owner:
+            raise StaffRefused(f"{row.name} ({row.id}): the mailbox owner changed during the check. Run the command again")
+        if row.mailbox_owner is owner:
+            return row
+        fields = {name: value for name, value in row.unknown_fields.items() if name != "mailbox"}
+        if owner is MailboxOwner.CARGO_COURIER:
+            fields["mailbox"] = owner.value
+        changed = replace(row, unknown_fields=fields)
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _record_transaction(lambda rows, _pending, _cleanup: edit(rows), report_unchanged=False)
+
+
 def set_run(identity: StaffId, run: OpenRun) -> StaffRow:
     """Record the member's open run through the row transaction."""
     if not is_owner():
@@ -4844,11 +5140,14 @@ def end_live_switch(expected: StaffRow) -> StaffRow:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
-def fence_switch_owner(expected: StaffRow) -> StaffRow:
-    """Fence the expected native owner until a verified switch publishes a successor."""
+def fence_switch_owner(expected: StaffRow, *, new_family: str = "") -> StaffRow:
+    """Fence the expected native owner until a verified switch publishes a successor.
+
+    With a new family, a holder of a delivery duty of the other family gets no fence.
+    """
     owner = _switch_ownership(expected)
     if not is_owner():
-        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {}))
+        return StaffRow.from_json(_remote_owner_write("fence-switch", expected, {"new_family": new_family}))
     fenced = replace(expected, ownership=replace(owner, fenced=True))
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -4857,6 +5156,8 @@ def fence_switch_owner(expected: StaffRow) -> StaffRow:
             _check_switch_version(row, fenced)
             return row
         _check_switch_version(row, expected)
+        for lock in delivery_locks(row, leaving_for=new_family) if new_family else ():
+            raise StaffRefused(lock.refusal)
         changed = replace(row, ownership=fenced.ownership)
         rows[rows.index(row)] = changed
         return changed
@@ -5506,6 +5807,8 @@ class _ProfileRegistry(Protocol):
 
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
+    def member_family(self, row: StaffRow) -> Literal["claude", "codex", "assigned"]: ...
+    def conversation_family(self, row: StaffRow) -> Literal["claude", "codex"]: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def showrunner_profile_read_keys(self, staff_id: str, named_key: str) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
@@ -7127,8 +7430,10 @@ def settle_priority_request(key: PriorityRequestKey,
 
 def forget_retired_producer_state(row: StaffRow) -> None:
     """Remove the retired producer's idle locks."""
-    for key in (row.id, "producer-first-" + row.name, "producer-marker-" + row.name.casefold()):
-        _prune_slot_file(key)
+    _prune_slot_file(row.id)
+    for name in row.current_and_former_names:
+        _prune_slot_file("producer-first-" + name)
+        _prune_slot_file("producer-marker-" + name.casefold())
 
 
 class DutyMove(NamedTuple):
@@ -7136,10 +7441,98 @@ class DutyMove(NamedTuple):
     destination: str
 
 
+def _duty_kinds(duty: Duty) -> tuple[Kind, ...]:
+    if kind := DUTY_KINDS.get(duty):
+        return (kind,)
+    return ("unit",) if duty in DELIVERY_FAMILY else ("unit", "showrunner", "producer")
+
+
+def duty_move_command(duty: Duty) -> str:
+    return f"agents duty move {duty} --to STAFF"
+
+
+class DeliveryLock(NamedTuple):
+    """A delivery duty keeps its holder on one family, because mail of that family waits for the holder."""
+
+    name: str
+    duty: Duty
+
+    @property
+    def family(self) -> str:
+        return DELIVERY_FAMILY[self.duty].capitalize()
+
+    @property
+    def move_command(self) -> str:
+        return duty_move_command(self.duty)
+
+    @property
+    def refusal(self) -> str:
+        return (f"{self.name} delivers mail for {self.family}. Choose a {self.family} model, "
+                f"or move the duty first: {self.move_command}.")
+
+    @property
+    def left_out(self) -> str:
+        return (f"{self.name} stays on {self.family}, because it delivers mail for {self.family}. "
+                f"To change it, move the duty first: {self.move_command}.")
+
+    @property
+    def exited(self) -> str:
+        return (f"Urgent mail for {self.family} waits until {self.name} runs again or the duty moves: "
+                f"{self.move_command}.")
+
+
+def delivery_locks(row: StaffRow, *, leaving_for: str = "") -> tuple[DeliveryLock, ...]:
+    """The locks of a delivery holder. With a new family, only the locks that forbid it."""
+    return tuple(DeliveryLock(row.name, duty) for duty in row.duties
+                 if duty in DELIVERY_FAMILY and leaving_for != DELIVERY_FAMILY[duty])
+
+
+def require_delivery_family(member: StaffId, family: str) -> None:
+    """Refuse a program change that takes a delivery holder off the family of its duty."""
+    row = authority_snapshot().by_id(member)
+    for lock in delivery_locks(row, leaving_for=family) if row is not None else ():
+        raise StaffRefused(lock.refusal)
+
+
+def require_delivery_holder(row: StaffRow, duty: Duty) -> None:
+    """Refuse a holder that is not proved to run on the family of the duty."""
+    family = DELIVERY_FAMILY.get(duty)
+    if family is None:
+        return
+    if isinstance(row.ownership, RecordedOwnership) and row.ownership.fenced:
+        raise StaffRefused(f"{row.name} changes its program now. {duty} needs a unit on {family.capitalize()}.")
+    actual = _profile_registry().member_family(row)
+    if actual != family:
+        reason = f"The family of {row.name} is unknown" if actual == "assigned" else f"{row.name} runs on {actual.capitalize()}"
+        raise StaffRefused(f"{reason}. {duty} needs a unit on {family.capitalize()}.")
+
+
 def can_take_duty(row: StaffRow, duties: Iterable[Duty] = ()) -> bool:
-    """Tell if the row can hold each duty. Only a showrunner holds a showrunner duty."""
-    kinds = ("showrunner",) if SHOWRUNNER_DUTIES.intersection(duties) else ("unit", "showrunner", "producer")
-    return row.kind in kinds and _current_staff_row(row) and not isinstance(row.exited, Exited)
+    """Tell if the row can hold each duty. A duty can limit the kind and the family of its holder."""
+    if row.kind not in ("unit", "showrunner", "producer") or not _current_staff_row(row) or isinstance(row.exited, Exited):
+        return False
+    try:
+        for duty in duties:
+            if row.kind not in _duty_kinds(duty):
+                return False
+            require_delivery_holder(row, duty)
+    except StaffRefused:
+        return False
+    return True
+
+
+def _duty_recipient(record: StaffSnapshot, duty: Duty, to: str, *, holder: StaffId | None = None) -> StaffRow:
+    """Return the member that can take the duty from the holder, or refuse it."""
+    new = record.resolve_member_reference(to)
+    kinds = _duty_kinds(duty)
+    if (not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new)
+            or new.kind not in kinds):
+        allowed = kinds[0] if len(kinds) == 1 else "unit, showrunner, or producer"
+        raise StaffRefused(f"{to}: choose an active {allowed} by staff ID or unique name")
+    require_delivery_holder(new, duty)
+    if new.id == holder:
+        raise StaffRefused(f"{to}: choose another staff member to take the duty")
+    return new
 
 
 def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) -> DutyMove:
@@ -7160,15 +7553,9 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
     def edit(rows: list[StaffRow], _pending: set[StaffId], _cleanup: dict[StaffId, RetirementCleanupReceipt]) -> DutyMove:
         record = StaffSnapshot(tuple(rows))
         old = duty_holder(record, duty)
-        new = record.resolve_member_reference(to)
-        if not isinstance(new, StaffRow) or to not in (new.id, new.name) or not can_take_duty(new, (duty,)):
-            kinds = "showrunner" if duty in SHOWRUNNER_DUTIES else "unit, showrunner, or producer"
-            raise StaffRefused(f"{to}: choose an active {kinds} by staff ID or unique name")
-        if expected_holder is not None:
-            if not isinstance(old, StaffRow) or old.id != expected_holder:
-                raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
-            if new.id == old.id:
-                raise StaffRefused(f"{to}: choose another staff member to take the duty")
+        new = _duty_recipient(record, duty, to, holder=expected_holder)
+        if expected_holder is not None and (not isinstance(old, StaffRow) or old.id != expected_holder):
+            raise StaffRefused(f"{duty}: the holder changed. Run the retirement again.")
         if old != new:
             if isinstance(old, StaffRow):
                 rows[rows.index(old)] = replace(old, duties=tuple(value for value in old.duties if value != duty))
@@ -7178,31 +7565,72 @@ def move_duty(duty: Duty, to: str, *, expected_holder: StaffId | None = None) ->
     return _record_transaction(edit, report_unchanged=False)
 
 
+def without_duties(row: StaffRow) -> StaffRow:
+    """The row as the staff record has it after its duties move to other staff."""
+    return replace(row, duties=(), delivery_generation=NoDeliveryGeneration())
+
+
 def _require_known_retirement_duties(row: StaffRow) -> None:
     if row.unknown_duties:
         names = ", ".join(repr(name) for name in row.unknown_duties)
         raise StaffRefused(f"{row.name} holds duties unknown to this copy: {names}. Run retirement from a current copy.")
 
 
-def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | None, *,
+def _named_duty_recipients(duties: Sequence[Duty], to: Sequence[str]) -> dict[Duty, str]:
+    """Read STAFF for all duties and DUTY=STAFF for one duty. A named duty wins over STAFF."""
+    shared: dict[Duty, str] = {}
+    named: dict[Duty, str] = {}
+    for value in to:
+        name, separator, target = value.partition("=")
+        chosen = named if separator else shared
+        covered = [duty for duty in duties if not separator or duty == name]
+        if not covered:
+            raise StaffRefused(f"{value}: choose one of these duties: {', '.join(duties)}")
+        if any(duty in chosen for duty in covered):
+            raise StaffRefused(f"{value}: give one staff member for each duty")
+        chosen.update(dict.fromkeys(covered, target if separator else value))
+    return shared | named
+
+
+def _missing_duty_recipients(record: StaffSnapshot, row: StaffRow, duties: Sequence[Duty], to: Sequence[str],
+                             list_to: str | None) -> StaffRefused:
+    """Name the eligible staff, and give the complete command."""
+    def eligible(wanted: Sequence[Duty]) -> list[StaffRow]:
+        return sorted((member for member in record.rows if member.id != row.id and can_take_duty(member, wanted)),
+                      key=lambda member: (member.kind, record.qualified_name(member), member.id))
+
+    command = ["agents", "retire", row.id]
+    if list_to is not None:
+        command.extend(("--to", list_to))
+    for value in to:
+        command.extend(("--duty-to", value))
+    recipients: list[str] = []
+    split = len(duties) > 1 and not eligible(duties)
+    for wanted in [(duty,) for duty in duties] if split else [tuple(duties)]:
+        candidates = eligible(wanted)
+        names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
+        subject = f" for {wanted[0]}" if split else ""
+        recipients.append(f"Eligible staff{subject} are {names}." if names else
+                          f"No active staff can receive {wanted[0] if split else 'duties'}.")
+        choice = candidates[0].id if candidates else "<staff>"
+        command.extend(("--duty-to", f"{wanted[0]}={choice}" if split else choice))
+    return StaffRefused(f"{row.name} holds {', '.join(row.duties)}. {' '.join(recipients)} Run {shlex.join(command)}.")
+
+
+def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: Sequence[str] = (), *,
                                list_to: str | None = None) -> bool:
-    """Require a recipient for the duties before retirement continues."""
+    """Move each duty before retirement continues. Check each recipient before the first move."""
     _require_known_retirement_duties(row)
     if not row.duties or not _current_staff_row(row):
         return False
     duties = tuple(dict.fromkeys(row.duties))
-    if to is None:
-        candidates = sorted((member for member in record.rows if member.id != row.id and can_take_duty(member, duties)),
-                            key=lambda member: (member.kind, record.qualified_name(member), member.id))
-        names = ", ".join(f"{member.kind} {record.qualified_name(member)} ({member.id})" for member in candidates)
-        command = ["agents", "retire", row.id]
-        if list_to is not None:
-            command.extend(("--to", list_to))
-        command.extend(("--duty-to", candidates[0].id if candidates else "<staff>"))
-        recipients = f"Eligible staff are {names}." if names else "No active staff can receive duties."
-        raise StaffRefused(f"{row.name} holds {', '.join(duties)}. {recipients} Run {shlex.join(command)}.")
-    for duty in duties:
-        _ = move_duty(duty, to, expected_holder=row.id)
+    recipients = _named_duty_recipients(duties, to)
+    if missing := [duty for duty in duties if duty not in recipients]:
+        raise _missing_duty_recipients(record, row, missing, to, list_to)
+    for duty, target in recipients.items():
+        _ = _duty_recipient(record, duty, target, holder=row.id)
+    for duty, target in recipients.items():
+        _ = move_duty(duty, target, expected_holder=row.id)
     return True
 
 
@@ -8520,7 +8948,7 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
         return bind_document_job(owner, job_id, role).owner.row
     expected = StaffRow.from_json(fields.get("expected"))
     if action == "fence-switch":
-        return fence_switch_owner(expected)
+        return fence_switch_owner(expected, new_family=str(fields.get("new_family", "")))
     if action == "end-switch":
         return end_live_switch(expected)
     if action == "publish-switch":

@@ -253,15 +253,19 @@ from pathlib import Path
 import shlex
 import sys
 
-from scripts.production.fake_ssh import STAFF_COMMAND, publication_reply
+from scripts.production.fake_ssh import STAFF_COMMAND, printed_marker, publication_reply
 
-command = shlex.split(sys.argv[-1])
+work, marker = printed_marker(sys.argv[-1])
+command = shlex.split(work)
 if command[:2] != STAFF_COMMAND:
     raise SystemExit("unexpected staff publication command")
 reply = publication_reply(command[2:], sys.argv[-2], Path(__file__).parent.parent)
 sys.stdout.write(reply.stdout)
 sys.stderr.write(reply.stderr)
-raise SystemExit(reply.status)
+if marker:
+    # SSH to the Mac ends with 0 for each command, so the caller reads the printed exit code.
+    sys.stdout.write(f"\\n{marker}{reply.status}\\n")
+raise SystemExit(0 if marker else reply.status)
 '''
 
 
@@ -849,7 +853,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             provider: Literal["mac", "ssh"] = "mac" if target == "mac" else "ssh"
             scope = (claim_state.target_claim_scope(claim_state.StatePaths(self.state_directory), str(repository))
                      if provider == "mac" else claim_state.RepositoryScope(repository.name))
-            destination = placement.PlacementDestination(provider, target, host, scope, 1 if provider == "ssh" else 0)
+            destination = placement.PlacementDestination(provider, target, host, scope)
             local = admission.request(owner=owner, episode=uuid.uuid4().hex, step=verb)
             source_path = source.root if isinstance(source, offload.StagedDocSnapshot) else repository
             source_key = treekey.tree_key(str(source_path))
@@ -1165,19 +1169,22 @@ raise SystemExit(offload.main())
     def clear_events(self) -> None:
         (self.stub_directory / "events.jsonl").unlink(missing_ok=True)
 
-    def wire_result(self) -> WireResult:
+    def wire_result(self, *, fix: bool = False) -> WireResult:
+        """Read the result file. A run of the `mend-fix` verb also writes its fix."""
         lines = self.result_path.read_text(encoding="utf-8").splitlines()
         values = dict(line.split("=", 1) for line in lines)
         expected = {"mac", "reason", "seconds"}
         if values["mac"] == "declined" and values["reason"] == "busy":
             expected.add("holder")
+        if fix:
+            expected.add("fix")
         self.assertEqual(set(values), expected)
         self.assertEqual(len(lines), len(expected))
         _ = float(values["seconds"])
         return cast(WireResult, cast(object, values))
 
-    def assert_wire(self, mac: str, reason: str) -> None:
-        values = self.wire_result()
+    def assert_wire(self, mac: str, reason: str, *, fix: bool = False) -> None:
+        values = self.wire_result(fix=fix)
         self.assertEqual(values["mac"], mac)
         self.assertEqual(values["reason"], reason)
         self.assertGreaterEqual(float(values["seconds"]), 0.0)

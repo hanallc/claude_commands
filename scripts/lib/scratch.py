@@ -4,7 +4,7 @@
 Each folder belongs to a task. The end command keeps the folder for a manual removal list.
 
     scratch.py new [--task <task> | --until <when>] [--name <word>]   make one; prints its path
-    scratch.py new --worker [--name <word>]   make a worker folder under TMPDIR; prints its path
+    scratch.py new --worker [--name <word>]   make a worker folder in the session's temporary folder; prints its path
     scratch.py adopt <path> [--task <task> | --until <when>] [--name <word>]   move a loose folder in
     scratch.py hold <path> [--task <task> | --until <when>] --reason <why>   keep a folder where it is
     scratch.py release <path>    drop a hold
@@ -35,7 +35,8 @@ folder is not held and goes with its session's other content. Any other folder l
 (build_folders.conf roots.scratch) as `<kind>-<name>-<word>-<suffix>`. An until:
 task's folder is `<word>-<suffix>`, or `scratch-<suffix>` with no word; its record keeps the time.
 scratch.conf suffix_length sets the suffix length.
-Worker folders live under TMPDIR as `<showrunner>-<unit>-<worker>-<suffix>[-<word>]`.
+A worker folder is `<showrunner>-<unit>-<worker>-<suffix>[-<word>]` in the temporary folder of the caller's session
+(`unit/tmp`). It is in TMPDIR when TMPDIR is in that session folder or when the caller has no session folder.
 The holds record lists their paths, so task end can find them.
 Each folder holds copy_record.RECORD with its task, maker and
 times. The hourly sweep (scripts/lint/tmp_sweep.py) checks each folder in ROOT.
@@ -74,7 +75,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -1160,6 +1160,15 @@ def worker_task(staff_id: str) -> str:
     return f"gate:worker-{staff_id}"
 
 
+def worker_folder_parent() -> Path:
+    """The temporary folder for a worker folder: a loose TMPDIR gives way to the caller's session folder."""
+    inherited = inherited_temporary_parent().resolve()
+    folder = session_folder.caller_folder()
+    if folder is None or inherited.is_relative_to(folder.resolve()):
+        return inherited
+    return session_folder.make_temp_folder(folder).resolve()
+
+
 def new_worker(word: str = "", *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Path:
@@ -1181,7 +1190,7 @@ def new_worker(word: str = "", *,
     parts = (showrunner.name, unit.name, worker.name)
     if any(not WORD.fullmatch(part) for part in (*parts, *([word] if word else []))):
         raise ScratchError("--worker names must contain letters, digits, - and _")
-    parent = inherited_temporary_parent().resolve()
+    parent = worker_folder_parent()
     path = parent / "-".join((*parts, random_suffix(scratch_settings), *([word] if word else [])))
     stage = build_folders.removal_stage_path(path)
     with build_folders.hold_path_changes((path, stage)), build_folders.build_folder_creation(path):
@@ -1371,9 +1380,7 @@ def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseCon
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)
                     or location.is_relative_to(build / "session") or copy_record.is_build_clone(location)):
-                if not recover_removal or location.parent != build:
-                    return True
-                if not pending_build_clone(location):
+                if not recover_removal or not pending_build_clone(location):
                     return True
         if location.is_relative_to(workspace):
             parts = location.relative_to(workspace).parts
@@ -2133,10 +2140,6 @@ class SavedCargoOutput:
         return any(self.roots.build_directory.is_relative_to(root) for root in self.shared_output_roots)
 
 
-# folder_audit.py --clean-cargo-output exits with this status when its guard keeps the output.
-CARGO_OUTPUT_KEPT_STATUS = 3
-
-
 class CargoOutputKept(OSError):
     """The guard kept a checkout's Cargo output, so the checkout stays for a later sweep."""
 
@@ -2357,7 +2360,6 @@ class ExpiredFolderRemoval:
 class SourceDeletion(Enum):
     """Select the source deletion method and its scope."""
     STANDARD = "standard"
-    SWEEP = "sweep"
     RUN = "run"
     CRATE_WORKSPACE_ONLY = "crate_workspace_only"
 
@@ -3078,19 +3080,6 @@ def remove_numbered_folder(path: Path, *, dry_run: bool) -> RemovedCopy | KeptFo
     return KeptFolder(path, reason)
 
 
-def delete_sweep_tree(path: str) -> None:
-    """Remove a source owned by the legacy folder audit."""
-    if os.path.islink(path) or not os.path.isdir(path):
-        os.unlink(path)
-        return
-    try:
-        shutil.rmtree(path)
-    except PermissionError:
-        for _, _, _, descriptor in os.fwalk(path, follow_symlinks=False):
-            os.fchmod(descriptor, 0o700)
-        shutil.rmtree(path)
-
-
 @dataclass(frozen=True)
 class FinishAbsentRemoval:
     """Complete a saved removal only while its source is absent."""
@@ -3390,7 +3379,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                     missing_alternates, original_source, staged.authority.canonical(staged.path))
                 if alternate_change:
                     return
-                if source_deletion in (SourceDeletion.SWEEP, SourceDeletion.RUN):
+                if source_deletion is SourceDeletion.RUN:
                     staged.remove(repair_access=True)
                 else:
                     held.staged = staged

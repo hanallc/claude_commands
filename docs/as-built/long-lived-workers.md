@@ -17,11 +17,34 @@ Completed run folders keep their roster files.
 
 ## What it is
 
-Unit workers retain their native conversations across assignments.
+Unit workers keep their staff rows and names across assignments.
 Staff records identify each worker independently of its current session, run or account.
-A later assignment resumes the same conversation when the worker remains available.
+`worker_panes.last_pass` compares the last pass of a worker with the run and the phase of the assignment.
+An assignment with the same run and the same phase resumes the native conversation, for each role.
+A worker with the role `astra-reviewer` keeps its conversation for each assignment while its holder keeps the worker.
+An assignment with another run or another phase is new work. It starts an empty native conversation.
+New work uses the family switch path without an extract, so it sends no `/compact` and no text of the old conversation.
+The old conversation file stays on disk. The old pane closes and a new pane opens in the director's tab.
+A retry of the same pass, a restore, an account move, an answer and a run result always keep the conversation.
+A worker with no earlier pass keeps its conversation.
+A start can stop before the first prompt and leave a closed Claude worker whose session has no transcript.
+The next assignment starts a new session for that worker, because Claude cannot resume such a session.
+If that assignment has the same run and phase after a change of model family, its prompt names the extract that the stopped start saved.
+If that assignment is new work, or no extract was saved, its prompt names no extract.
+The switch record keeps `replaced_session`, the session of the last pass, from a session change until the next pass begins.
+If new work replaced that session and stopped before its pass began, a repair starts a new session, and its prompt names an extract of `replaced_session`.
+If the transcript of `replaced_session` is missing, the launcher refuses the repair with one line.
+If a Claude home is unreadable, that assignment stops and starts no session.
+A stopped pass of an earlier session does not hold a worker that has a new session.
+If the last pass or its phase is unreadable, the launcher refuses with one line and starts no session.
+A busy or unknown worker keeps its conversation, because `can_close` and the worker lock apply before the new start.
+Without `--to`, `select_worker` reads the workers of the assigned role with no hold.
+It first takes an idle worker whose last pass has this run and this phase.
+Then it takes an idle worker whose last phase is not open in this run, then the others. Each group is in role-number order.
+Thus a worker that can still get a repair keeps its conversation if another worker is free.
+If a new start fails before publication, the staff row keeps the old session. The next assignment starts again.
 Codex code review uses read-only review workers.
-Codex workers compact before an assignment if their recorded token count exceeds `unit_compact_above_tokens`.
+Codex workers compact before an assignment that continues their conversation if their recorded token count exceeds `unit_compact_above_tokens`.
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
 `worker_compact_seconds` sets the deadline for `/compact --wait --timeout` and the following turn-end wait.
@@ -539,7 +562,7 @@ A move to Claude keeps the selected Codex account.
 
 The launcher records the fixed worker id before it reports successful dispatch.
 Role and lens records describe the current assignment.
-A later assignment retains the worker identity and selects its current native session.
+A later assignment retains the worker identity. New work gives it a new native session.
 A prompt names its expected HEAD and asks the worker to read the current tree.
 Review prompts retain the Three Gods sentence and the Type Design Contract.
 
@@ -769,15 +792,49 @@ The worker and the director have separate delivery states.
 The sender saves the need for a director copy before a read or a release can remove an expired result.
 An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
 The sender keeps the full result until the director accepts it.
+There are four exceptions:
+
+- After the worker and the director both left the staff, a delivered notice can end the result.
+- A proved delivery to a unit director that runs the command itself ends the result.
+- The result of a stopped or replaced run needs no director.
+- If the arrival of a written director copy stays unknown, the message-owner duty takes over the result.
+
 The director accepts a result on delivery or when the pause file or batch saves it.
 The pause file or batch then owns delivery.
-A queue entry, a worker read or a duty notice cannot confirm director delivery.
+A queue entry or a worker read cannot confirm director delivery.
+A duty notice also proves no delivery, but at the end of the unknown state it ends the director tries.
 After worker delivery, the worker queue keeps the consumed source until the director accepts it.
 A consumed result cannot open a pane or extend an interrupted reply.
 Before a retry, the sender checks the director transcript for the previous delivery ID and message body.
 If the relay stops before it saves the receipt, Send rebuilds the receipt from the claim and the saved result.
 It checks even when the key records queue acceptance or the old repeat guard held the result.
-Only the director queue retries a copy that it holds. A crash can cause a duplicate.
+A submitted copy blocks a new copy while its arrival is unknown.
+These conditions leave the arrival unknown:
+
+- The transcript check is unfinished.
+- The director has no conversation file, or the check skips a compressed file.
+- The copy waits in the input of the director session.
+
+A copy that the director session takes during a turn is an arrival. A copy that leaves the input in another way is not.
+The result stays pending, and the next try starts the check again from the end of the file.
+The unknown state ends when it is `session_batch_minutes` old. The start of the copy in its claim or its initial receipt gives the age.
+Send then does these steps:
+
+1. Give the full result to the message-owner duty, if the duty does not have it. For a stopped pass, the duty gets only the short notice.
+2. Write a log row that names the unknown arrival.
+3. End the director tries. The source row parks or leaves the queue by the usual rules, and a row in the director queue leaves.
+   The key record of the queue copy then gets a mark for the unknown arrival, not a proof.
+
+If the notice fails, the tries continue. Send makes no second director copy.
+A peer reports the end to the sender, and the sender does the same steps.
+Send makes a new copy only if a complete check finds no copy, or if the director queue lost the copy without a proof.
+The first proof of arrival or transport acceptance goes to the key record of the handoff as `director_proof`.
+For each transport, Send saves this proof in the same write as the acceptance. A later try reads the proof and sends no copy.
+Only the director queue retries a copy that it holds.
+If a unit director runs the command itself, a proved delivery to that unit closes the result.
+This also applies to a queue read, and to a delivery that is proved after the deadline but before the director copy goes out.
+Before the result leaves the unit queue, Send saves a closed proof on the key of the handoff.
+Send then removes a copy that waits in the director queue on the same machine, and does not send it.
 The sender matches the source ID and the director staff ID, even for an older Codex queue.
 The sender removes final newlines before it sends the handoff or checks the body hash.
 Each process uses `Sender native id: unavailable` for the handoff from `send.py`.
@@ -803,9 +860,23 @@ The peer uses the result context to skip the repeat guard for a director handoff
 An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
 The startup scan checks the worker copy count before it converts a result from the old queue format.
 The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
+It requests no delivery for a result with stopped tries.
 For an active pass, the duty reader receives the full message if the director cannot receive it.
 Director acceptance cancels a pending duty request. A duty error cannot stop a director retry.
-A result after a stop goes only to the director.
+A result after a stop of the pass goes only to the director, if the run itself was not stopped.
+The queue row of a run that was itself stopped or replaced has `run_stopped`.
+A signal to the waiter, for example from a reboot, is no stop of the run. The run record then has `waiter_signaled`.
+The director gets nothing for a row with `run_stopped`, also no resume failure.
+The reader still gets the result with the usual tries, unless the row also has `after_stop`. That row goes to no reader.
+If the last try fails, the message-owner duty gets the result. This rule is the same for a unit and a worker.
+Send tells the duty before the row parks or leaves the queue. If the notice fails, the row stays active and the next release tries again.
+A parked worker result leaves the queue when its pass ends or changes, or when the worker leaves the staff. The duty then gets no second notice.
+There are three known limits:
+
+- If the holder of the duty changes between two tries, each holder can get the notice.
+- If no staff member holds the message notices or the unrouted alerts, no reader gets the notice at once.
+  Send archives the result in `undelivered-messages` and queues it for the pending reader. The release tries that queue until a holder exists.
+- A row that an old program saved has no `run_stopped`. It follows the rules of a run that was not stopped.
 
 You can install the new code while hooks, finishers, timers and release workers run.
 An old program preserves each `run_result_v1` row byte for byte.
@@ -815,10 +886,39 @@ The result stays available until delivery.
 After an interruption, repeat the scan with the new code.
 The scan preserves converted rows, claims and unknown records.
 
-Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
-After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
-It keeps the result if the staff record is incomplete or the retirement of the worker is open.
-`log.jsonl` gets one `removed` row for each removed result.
+Completion, cancellation or replacement of a pass removes a parked result only in these cases:
+
+- The director accepted a copy.
+- The run was stopped or replaced. The message-owner duty got the notice before the row parked.
+- The arrival of the director copy stayed unknown, and the message-owner duty got the notice.
+
+After a worker leaves the staff, the result timer also removes each parked result that the director accepted or does not need.
+It also removes a parked result whose arrival at the director stayed unknown.
+If the worker and the director both left the staff, the timer also removes a result that no director accepted.
+First, the next try requests a notice for the holder of the message notices.
+The notice has the full text. If that text omits the exit status or the log path, the notice also has them.
+The result ends only after a recorded delivery of the notice to the holder or the alternate reader.
+A recorded delivery means that the transport accepted the notice, not that the session showed it. The same rule applies to the director.
+Each confirmed delivery sets `notice_delivered` on the key of the notice in `keys.json`.
+A queue read by the reader also sets it. If the keys are unreadable, no notice counts.
+These notices have no recorded delivery, so the result stays:
+- The notice is still in the queue.
+- A manual command retired the notice. No program sends that notice again.
+- The notice went to the pause file of a paused holder. The result stays also after the resume.
+- The delivery of the notice is uncertain, or Codex accepted it but its arrival is not sure.
+- The notice moved to the queue of the other machine.
+- The sender stopped before it recorded the delivery.
+
+After the notice request, the tries of the result stop.
+To find a result with stopped tries, look for `"tries_stopped": true` in the queue file of the worker, `queue/staff_<worker ID>.jsonl`.
+That row has the full text of the result.
+The tries start again when the worker or the director returns to the staff, or when the worker resumes.
+If the delivery of the notice is still uncertain at the copy limit, no later alert comes.
+A result without a saved director, a result after a stop and a result with a waiting director copy keep the usual tries.
+The timer removes no result if the staff record is incomplete, or if the retirement of the worker is open.
+A result that no director accepted also stays while the retirement of the director is open.
+`log.jsonl` gets one `removed` row for each removed result. That row has the text of the result.
+The row of the delivered notice in `log.jsonl` also has the exit status and the log path.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
 Restore opens a parked pane when the queue contains a matching result for a finished run.
@@ -922,8 +1022,8 @@ The sender restores a parked worker through the usual result route.
 The waiter records the exit status of the leader.
 `finish` checks that the stopped group ended before it delivers the result.
 The folder reader finds pending stops by index and verifies their status in the run record.
-Readers accept `stop_pass_requested` and `run_stop_committed` as names for a committed run stop.
-Writers still use `stop_pass_requested` so older supervisors can read the stop.
+Writers save a committed run stop as `run_stop_committed`.
+Readers also accept `stop_pass_requested`, the name in saved records of older runs.
 
 ### Separate pass cancellation
 
@@ -936,14 +1036,15 @@ If the worker starts a run before it accepts another assignment, the run record 
 At finish, the recorder checks the saved stop for the worker ID and the original pass ID.
 If the recorder canceled that pass, the recorder also sets `after_stop`.
 An active pass keeps the usual worker delivery route.
-The queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
+If the run was not stopped, the queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
+An `after_stop` result with `run_stopped` goes to no reader. Its row stays in the queue until the worker leaves the staff.
 The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
-The sender sends the result to the director immediately, even if another pass has started.
+If the run was not stopped, the sender sends the result to the director immediately, even if another pass has started.
 If the director cannot accept the result, the sender retries on the usual schedule.
 If the director has not accepted the result by `kept_notice_at`, the message-owner duty receives one short notice.
 The notice identifies the run, worker, director, reason and log path. It omits the result body.
 The worker and director queues use the same notice key. A failed save leaves the notice due.
-The sender continues director retries after the notice.
+The sender continues director retries after the notice, until the director accepts the result or the unknown state of a written copy ends.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
 After cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
@@ -1073,7 +1174,6 @@ Daemon sessions retain their `codex:<thread>` route.
 
 Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
-`select_worker` gives the next task to the first idle worker with no hold, in role-number order.
 `worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 A worker name is a role and the lowest free number, for example `impl2`.
 `worker_for_name` applies this to `worker.py add --name` and to `assign.sh --new-worker` and `--to`.
@@ -1164,7 +1264,7 @@ A canceled pass requires no future DONE.
 A delivered STOPPED notice permits retirement if no verified late reply exists.
 The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
-The next assign resumes that thread in a new pane.
+The next assign in the same run and phase resumes that thread in a new pane. New work starts an empty thread.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
 The helper starts in `/` so the retirement check sees no helper in the unit worktree.
@@ -1283,7 +1383,8 @@ Edit detection excludes quoted text.
 
 ## Design rules
 
-Persistent conversations retain context between assignments.
+A conversation retains context between the assignments of one phase in one run.
+Each new item or phase starts an empty conversation.
 Read-only reviewers and writers have separate access policies.
 Checkpointed phases provide the comparison unit for usage reports.
 Staff owns worker identity and parent relationships.

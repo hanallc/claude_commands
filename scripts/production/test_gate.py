@@ -53,7 +53,7 @@ from scripts.production.gate_handoff_test_support import GATE_EVENTS, record_gat
 from scripts.production.gate_modules import FAST_TRACK_IMPORTS, GateRefused, discover_test_modules
 from scripts.production.gate_test_support import prepared_gate_main
 from scripts.production.staff_test_support import isolated_staff_file
-from scripts.production.test_gate_default_placement import placed
+from scripts.production.test_gate_default_placement import CHECKOUT_SETTINGS, placed
 
 
 def literal_config_key(node: ast.expr) -> str:
@@ -1230,7 +1230,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                         record_gate_event(source, "close")
                         return admission_wire.Ok()
 
-                    with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+                    with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
                           mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                           mock.patch.object(admission_client, "request_settlement", side_effect=settle),
                           mock.patch.object(queue_place, "wait_for_placement") as again,
@@ -1268,7 +1268,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             assignment = admission_wire.read_assignment(admitted.assignment_file).assignment
             armed = mac_linux.ArmedGuestAttempt("fixture-arm", "f" * 32, "boot-id", 10, "user", "/fixture")
             failure = mac_linux.GuestEndUnproven("fixture guest end remains unproven", armed)
-            with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+            with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                   mock.patch.object(conf, "read", return_value=mock.Mock(value=mock.Mock(return_value=True))),
                   mock.patch.object(gate, "read_gate_checkout", return_value=("fixture-tree", set())),
@@ -1292,7 +1292,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             admitted = self.admission(source, ("gate.py", *arguments), target="mac-linux")
             assignment = admission_wire.read_assignment(admitted.assignment_file).assignment
             failure = admission_wire.ClaimFailure("fixture", assignment, "fixture prelaunch refusal")
-            with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+            with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                   mock.patch.object(first_step, "read_gate_claim_failure", return_value=failure),
                   mock.patch.object(admission_client, "claim_failure",
@@ -1332,7 +1332,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             def current(_episode: str, _attempt: str) -> admission_wire.PlacementStatusReply:
                 return self.placement_status(admitted)
 
-            with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+            with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(backup)) as place,
                   mock.patch.object(admission_client, "placement_status", side_effect=current),
                   mock.patch.object(admission_client, "claim_failure", return_value=settled) as decline,
@@ -1373,7 +1373,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             def status(_episode: str, _attempt: str) -> admission_wire.PlacementStatusReply:
                 return self.placement_status(admitted)
 
-            environment = {"PATH": os.environ["PATH"], "BUILDLOG_PREPARED_COPY": str(source)}
+            environment = {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"], "BUILDLOG_PREPARED_COPY": str(source)}
             with (mock.patch.dict(os.environ, environment, clear=True),
                   mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
                   mock.patch.object(first_step, "gate_targets", return_value=gate_names(("claude-aws", "natedev"))),
@@ -1428,7 +1428,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             tree = gate.checked_git(source, "rev-parse", "HEAD^{tree}")
             candidates = gate_names(("claude-aws",))
 
-            with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+            with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(gate, "checked_gate_target", return_value=gate.AwsGateAssignment(first)) as first_target,
                   mock.patch.object(gate, "nightly_owner", return_value="fixture"),
                   mock.patch.object(gate, "gate_state_dir", return_value=source / ".git"),
@@ -1493,7 +1493,7 @@ class DirectGatePlacementTests(unittest.TestCase):
                                      if failed_cleanup == "admission" else None)
                     detail = ("fixture guest took no run" if status == GATE_PRELAUNCH_REFUSED_STATUS
                               else "fixture guest end remains unproven")
-                    with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+                    with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
                           mock.patch.object(first_step, "gate_targets",
                               return_value=gate_names(("mac-linux",))),
                           mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(source / ".git")),
@@ -1534,7 +1534,8 @@ class DirectGatePlacementTests(unittest.TestCase):
             for flag in ("--tests-only", "--affected"):
                 with self.subTest(flag=flag):
                     arguments = (flag, "--module", "lib/test_fixture.py", "--repo", str(source / ".." / source.name))
-                    with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "BUILDLOG_PLACEMENT_FILE": str(path),
+                    with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"],
+                                                       "BUILDLOG_PLACEMENT_FILE": str(path),
                                                        "BUILDLOG_PLACEMENT_EPISODE": assignment.episode}, clear=True),
                           mock.patch.object(build_hold, "caller_processes", return_value=frozenset({identity})),
                           mock.patch.object(admission_client, "placement_status", return_value=response),
@@ -1553,7 +1554,7 @@ class DirectGatePlacementTests(unittest.TestCase):
 
     def test_direct_gate_refuses_a_missing_module_before_admission(self) -> None:
         with (tempfile.TemporaryDirectory() as folder,
-              mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+              mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
               mock.patch.object(first_step, "admitted_run") as admit,
               mock.patch.object(gate, "run_tests_only") as run,
               redirect_stderr(io.StringIO()) as errors):
@@ -1589,7 +1590,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             arguments = ("--tests-only", "--repo", str(source / ".." / source.name))
             admitted = self.admission(source, ("gate.py", *arguments))
             _ = (source / "edit.txt").write_text("Changed since placement.\n")
-            with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
+            with (mock.patch.dict(os.environ, {**CHECKOUT_SETTINGS, "PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                   mock.patch.object(treekey, "read_tree_key", wraps=treekey.read_tree_key) as key,
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,

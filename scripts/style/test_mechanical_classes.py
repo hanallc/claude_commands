@@ -14,7 +14,7 @@ from unittest import mock
 
 
 from scripts.style import mechanical_classes
-from scripts.style import style_footprint
+from scripts.style import style_footprint, style_plan, style_reader
 from scripts.style.approved_renames import BindingRename
 from scripts.style.style_plan_test_support import private_class_catalog
 
@@ -169,43 +169,40 @@ class MechanicalProofTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def judged(self) -> tuple[frozenset[str], style_footprint.Mechanical | style_footprint.Review]:
-        changes = style_footprint.changes_between(self.repo, self.base, self.commit())
-        before = style_footprint.RevisionTree(self.repo, self.base)
-        finding = style_footprint.Finding(style_footprint.WholeDiff(), changes)
-        return style_footprint.lint_removal_files(changes, before), style_footprint.judge(finding, before)
+        """The files whose lint removal the gate evidence proves, and the verdict for the whole change."""
+        snapshot = self.commit()
+        _ = self.git("reset", "-q", "--soft", self.base)
+        rules = frozenset(rule for item in mechanical_classes.classes() if item.proof == "lint_removal" for rule in item.rules)
+        evidence = style_plan._mechanical_evidence(  # pyright: ignore[reportPrivateUsage]
+            self.repo, snapshot, rules, {})
+        proven = frozenset(style_reader.json_text(row["path"]) for row in cast(list[dict[str, object]], evidence["changes"])
+                           if row["kind"] == "lint_removal" and row["stale_only"])
+        finding = style_footprint.Finding(style_footprint.WholeDiff(),
+                                          style_footprint.changes_between(self.repo, self.base, snapshot))
+        return proven, style_footprint.judge(finding, style_footprint.RevisionTree(self.repo, self.base))
 
-    def test_binding_class_requires_approved_pairs_and_accounts_for_every_edit_in_each_file(self) -> None:
-        source = "fn f() {\n    let old = 1;\n    consume(old);\n}\n"
-        self.write("src/lib.rs", source)
-        base = self.commit()
-        tree = style_footprint.RevisionTree(self.repo, base)
-        rename = BindingRename(2, source.splitlines()[1], "old", "fresh")
-        renames = {"src/lib.rs": (rename,)}
-        names = frozenset({"prefer-type-named-fields-and-bindings"})
-        cases: tuple[tuple[str, frozenset[str]], ...] = (
-            (source, frozenset()), (source.replace("old", "fresh"), frozenset({"src/lib.rs"})),
-            (source.replace("let old", "let fresh"), frozenset()),
-            (source.replace("old", "fresh").replace("1", "2"), frozenset()))
-        for edited, expected in cases:
-            self.write("src/lib.rs", edited)
-            changes = style_footprint.changes_between(self.repo, base, self.commit())
-            with self.subTest(edited=edited):
-                self.assertEqual(mechanical_classes.explained_files(changes, tree, names, renames), expected)
-                self.assertEqual(mechanical_classes.explained_files(changes, tree, names), frozenset())
-                self.assertEqual(mechanical_classes.explained_files(changes, tree, frozenset({"module-structure"}), renames),
-                                 frozenset())
-
-    def test_binding_class_explains_only_paths_with_proven_pairs(self) -> None:
+    def test_a_binding_row_needs_an_approved_pair_and_the_binding_rule(self) -> None:
         source = "fn f() {\n    let old = 1;\n    consume(old);\n}\n"
         for path in ("src/lib.rs", "src/other.rs"):
             self.write(path, source)
-        base = self.commit()
+        self.base = self.commit()
         for path in ("src/lib.rs", "src/other.rs"):
             self.write(path, source.replace("old", "fresh"))
-        changes = style_footprint.changes_between(self.repo, base, self.commit())
-        rename = BindingRename(2, source.splitlines()[1], "old", "fresh")
-        self.assertEqual(mechanical_classes.PROOFS["binding_rename"](
-            changes, style_footprint.RevisionTree(self.repo, base), {"src/lib.rs": (rename,)}), frozenset({"src/lib.rs"}))
+        snapshot = self.commit()
+        _ = self.git("reset", "-q", "--soft", self.base)
+        approved = {"src/lib.rs": (BindingRename(2, "    let old = 1;", "old", "fresh"),)}
+        row = {"kind": "binding_rename", "path": "src/lib.rs", "explained": True, "applied": 1}
+        for rule, bindings, expected in (
+            ("prefer-type-named-fields-and-bindings", approved, [row]),
+            ("prefer-type-named-fields-and-bindings", {}, []),
+            ("module-structure", approved, []),
+            ("a-rule-of-no-class", approved, []),
+        ):
+            with self.subTest(rule=rule, approved=sorted(bindings)):
+                evidence = style_plan._mechanical_evidence(  # pyright: ignore[reportPrivateUsage]
+                    self.repo, snapshot, frozenset({rule}), bindings)
+                changes = cast(list[dict[str, object]], evidence["changes"])
+                self.assertEqual([change for change in changes if change["kind"] == "binding_rename"], expected)
 
     def test_a_stale_lint_name_removal_is_applied(self) -> None:
         removed = TESTS.replace("clippy::panic, ", "")

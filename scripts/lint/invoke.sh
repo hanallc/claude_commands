@@ -23,6 +23,27 @@ fi
 [[ "${1:-}" == --prepare-temp ]] && return 0
 LINT_INVOKE_SOURCED=1
 
+# The Mac runner names a file for the answer of the Mac cargo gate. The name leaves the environment here,
+# so only a Cargo command of the step gets it, and the build log does not. The file starts with `ready`:
+# a missing or unknown word never lets the runner repeat the step.
+LINT_GATE_REPORT=${MAC_GATE_REPORT:-}
+unset MAC_GATE_REPORT
+[[ -z "$LINT_GATE_REPORT" ]] || { printf 'ready\n' > "$LINT_GATE_REPORT"; } 2>/dev/null || true
+
+# Run a Cargo command of the step. The gate file then says if a command that the gate started ended with success.
+with_gate_report() {
+    if [[ -z "${LINT_GATE_REPORT:-}" ]]; then
+        "$@"
+        return
+    fi
+    local status=0 answer="" end=passed
+    MAC_GATE_REPORT=$LINT_GATE_REPORT "$@" || status=$?
+    (( status == 0 )) || end=failed
+    IFS= read -r answer 2>/dev/null < "$LINT_GATE_REPORT" || true
+    [[ "$answer" != started ]] || { printf '%s\n' "$end" > "$LINT_GATE_REPORT"; } 2>/dev/null || true
+    return "$status"
+}
+
 source "${BASH_SOURCE[0]%/*}/../build_hold/override_guard.sh" || return 2
 BUILD_HELPER_ROOT="$(build_helper_root "${BASH_SOURCE[0]}")" || return 2
 
@@ -621,7 +642,7 @@ buildlog_execute_step_attempt() {
     if [[ -t 1 ]]; then
         attempt_tty=1
         set +e
-        buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
+        with_gate_report buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
             ${holder[@]+"${holder[@]}"} "$@"
         attempt_status=$?
     else
@@ -632,7 +653,7 @@ buildlog_execute_step_attempt() {
         fi
         # Keep output streaming for heartbeat_watch.sh and the watching worker.
         set +e
-        buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
+        with_gate_report buildlog_exec_with_progress ${LINT_PREBUILD_PREFIX[@]+"${LINT_PREBUILD_PREFIX[@]}"} \
             ${holder[@]+"${holder[@]}"} "$@" 2>&1 | tee -a "$attempt_log" | without_progress_frames
         attempt_status=${PIPESTATUS[0]}
     fi
@@ -857,7 +878,7 @@ require_nextest() {
     local error
     if ! error=$(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        cargo nextest --version 2>&1 >/dev/null
+        with_gate_report cargo nextest --version 2>&1 >/dev/null
     ); then
         echo "cargo nextest is required${error:+: ${error%%$'\n'*}}" >&2
         exit 2

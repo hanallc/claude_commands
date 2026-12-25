@@ -60,6 +60,8 @@ from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, commit_co
 WAIT = wait_reply(records.NeedsMemory(), 1, "head", "free memory")
 EXPIRED = wait_reply(records.EstimateExpired(1), 1, "head", "estimate expired")
 GRANTED = admitted_reply("stem", GIB, "new-source", "stem.max", "stem.wave")
+# The Mac cargo gate reads this exact record as a lost link.
+UNREACHABLE_STATUS = "unreachable\t-\t-\t-\t-\t-\n"
 
 
 class PrivateSocketSelector(DefaultSelector):
@@ -510,7 +512,7 @@ print("placement image", flush=True)
                 {"ADMISSION_SOCKET": str(fixture.socket_dir / "missing.sock")}), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(client.main(["placement-status", "--episode", "episode-a", "--attempt", "attempt-a"]), 2)
-            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(output.getvalue(), UNREACHABLE_STATUS)
             self.assertIn("admission service unavailable: no socket", errors.getvalue())
 
     def test_cancel_placement_cli_removes_the_queued_episode(self) -> None:
@@ -1001,6 +1003,7 @@ print("placement image", flush=True)
             self.assertEqual(len(transport.requests), 1)
 
         from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import write_mac_block
 
         hold_seconds = 30
         for execution_target, elapsed_seconds in (
@@ -1231,7 +1234,8 @@ print("placement image", flush=True)
         for selection, exclusion, expected in cases:
             with self.subTest(selection=selection, reason=exclusion.reason), \
                  mock.patch("scripts.build_queue.admission_client.socket.socket", real_socket), \
-                 AdmissionFixture() as fixture, mock.patch.object(client, "CLOCK", fixture.clock):
+                 AdmissionFixture() as fixture, mock.patch.object(client, "CLOCK", fixture.clock), \
+                 mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": str(fixture.root / "mac-test")}):
                 _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True)
                 _ = (fixture.root / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
                 _ = write_config_fixture(fixture.root / "mac_test.conf",
@@ -1263,6 +1267,8 @@ print("placement image", flush=True)
                          request.profile, step_estimator.ReusableEstimate())), \
                      redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(client.main(arguments), 78, errors.getvalue())
+                    if exclusion.reason == "blocked":
+                        write_mac_block("holder-session")
                     with fixture.loop_turn():
                         submitted = fixture.server.placement_requests[request.episode]
                         destination = next(candidate.destination for candidate in submitted.constraints.candidates
@@ -1363,13 +1369,8 @@ print("placement image", flush=True)
                     self.assertEqual((runner_status, decoded.word, decoded.reason), (75, "declined", "busy"))
                     self.assertEqual(decoded.holder, "leftovers")
                     runner_reason = decoded.reason
-                    offload.report_placement_result(controller, runner, result)
-                    self.assertEqual([type(reply) for reply in replies], [wire.PlacementWait, wire.Assignment])
-                    self.assertEqual(client.main(arguments), 0)
-                    self.assertEqual(replies[-1], wire.Assignment(assignment, item=records.MISSING_ITEM))
-
-                    # The next report can finish after the start operation ends. The kept claim remains.
-                    controller.pending = offload.SettledDispatchOperations()
+                    # The start of the kept claim is still open. The refused attempt closes, and the claim stays.
+                    self.assertIsInstance(controller.pending, offload.PendingStartOperation)
                     offload.report_placement_result(controller, runner, result)
                     closed = replies[-1]
                     with fixture.loop_turn():
@@ -1390,8 +1391,7 @@ print("placement image", flush=True)
                 with redirect_stdout(io.StringIO()) as output:
                     status = client.main(arguments)
                 self.assertEqual([type(reply) for reply in replies],
-                    [wire.PlacementWait, wire.Assignment, *([wire.Assignment] if from_runner else []),
-                     wire.DispatchStatus, wire.PlacementWait])
+                    [wire.PlacementWait, wire.Assignment, wire.DispatchStatus, wire.PlacementWait])
                 waiting = replies[-1]
                 assert isinstance(waiting, wire.PlacementWait)
                 self.assertEqual((waiting.episode, waiting.since), (request.episode, request.since))
@@ -1488,6 +1488,31 @@ print("placement image", flush=True)
             waiter = records.WaitingStep(request.owner.pid, "", "", "check", str(fixture.root),
                 request.since, GIB, records.NeedsMemory(), route=submitted.route)
             self.assertEqual(routes.line(waiter), "Mac: no, full gate runs on natedev")
+
+    def test_a_start_spacing_reply_tells_the_shell_to_ask_again_soon(self) -> None:
+        from scripts.build_queue import placement
+
+        with AdmissionFixture() as fixture:
+            fixture.server.host_probe = lambda key: placement.FreshHostEvidence(
+                key, fixture.clock.now(), "", placement.AllowedHost())
+            request = fixture.request(step="check")
+            arguments = ["place-step", "--once", "--wait-events", "--needs", "linux-only",
+                "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
+                "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
+                "--", "cargo", "check"]
+            for spaced in (True, False):
+                with self.subTest(spaced=spaced), fixture.serving(), \
+                     mock.patch.object(step_estimator, "step_estimate",
+                        return_value=step_estimator.StepEstimate(request.profile, step_estimator.ReusableEstimate())), \
+                     redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+                    with fixture.loop_turn():
+                        fixture.free(64 * GIB if spaced else 0)
+                        fixture.server.spacing = (records.NextStartAt(fixture.clock.now() + 1000) if spaced
+                                                  else records.ReadyToStart())
+                    _ = fixture.run_pass()
+                    self.assertEqual(client.main(arguments), 78, errors.getvalue())
+                    self.assertEqual("passing" in output.getvalue().splitlines(), spaced,
+                                     output.getvalue() + errors.getvalue())
 
     def test_mac_only_build_offers_the_mac(self) -> None:
         from scripts.build_queue import placement
@@ -1608,7 +1633,7 @@ print("placement image", flush=True)
             with mock.patch.object(mac_queue_run, "admission_command", return_value=["true"]), \
                  mock.patch.object(mac_queue_run, "capture_command", side_effect=queue), \
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
-                result = mac_queue_run.run_attempt(args, time.time(), NoOwningSession(), NoOwningSession())
+                result = mac_queue_run.run_attempt(args, "what-text", time.time(), NoOwningSession(), NoOwningSession())
                 self.assertEqual(result, 78, errors.getvalue())
 
         real_socket = socket.socket
@@ -2625,15 +2650,26 @@ print("placement image", flush=True)
                     "build queue unreachable for 5 s; step stopped; cargo token given back"), 1)
                 self.doCleanups()
 
-    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str) -> tuple[int, str, str]:
+    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str, read_history: bool = False,
+                            queued: bool = False) -> tuple[int, str, str]:
         request = fixture.request()
+        if queued:
+            _ = (fixture.root / "assignment.json.queued").write_text(
+                wire.encode_record(client.QueuedPlacementEpisode(request.episode)))
+
+        def estimate(*_args: object, **_options: object) -> step_estimator.StepEstimate:
+            if read_history:
+                _ = client.build_history_generation()
+            return step_estimator.StepEstimate(request.profile, step_estimator.ReusableEstimate())
+
         arguments = ["place-step", "--once", "--wait-events", "--no-retry", *outage,
             "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
             "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
             "--", "cargo", "check"]
         transport = self.use_transport(fixture, *(Exchange(connect_error=FileNotFoundError()) for _ in range(3)))
-        with mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
-                 request.profile, step_estimator.ReusableEstimate())), \
+        # The program sets _no_retry for its whole life. The patch puts it back for the next test.
+        with mock.patch.object(step_estimator, "step_estimate", side_effect=estimate), \
+             mock.patch.object(client, "_no_retry", None), \
              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
             code = client.main(arguments)
         self.assertEqual(transport.attempts, [0])
@@ -2664,6 +2700,23 @@ print("placement image", flush=True)
             self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
             self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
             self.assertGreater(float(output.strip().split("\t")[3]), float(late))
+
+    def test_a_no_retry_placement_gives_an_outage_of_the_build_history_call_to_the_shell(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            code, output, errors = self.no_retry_place_step(fixture, read_history=True)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.split("\t")[0], "outage")
+            self.assertEqual(fixture.clock.monotonic(), 0)
+
+    def test_a_no_retry_placement_gives_an_outage_of_the_token_report_to_the_shell(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            # A queued step reports its token before it asks for a placement.
+            code, output, errors = self.no_retry_place_step(fixture, queued=True)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.split("\t")[0], "outage")
+            self.assertEqual(fixture.clock.monotonic(), 0)
 
     def test_a_no_retry_placement_past_the_unreachable_limit_stops(self) -> None:
         with AdmissionFixture() as fixture:
@@ -3464,12 +3517,41 @@ print("placement image", flush=True)
                 else:
                     self.assertEqual(result, 2)
                     self.assertEqual(errors.getvalue(), f"admission service unavailable: {reason}\n")
-                    self.assertEqual(output.getvalue(), "")
+                    self.assertEqual(output.getvalue(), UNREACHABLE_STATUS)
                     self.assertEqual(fixture.clock.monotonic(), 0)
                     self.assertFalse(transport.requests)
                 self.assertEqual(len(transport.attempts), 1)
                 self.assertFalse(fixture.clock.sleeps)
                 self.doCleanups()
+
+    def placement_status_output(self, fixture: AdmissionFixture, *exchanges: Exchange) -> tuple[str, str]:
+        """Run placement-status to its failure. Return its record and its last error line."""
+        _ = self.use_transport(fixture, *exchanges)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(client.main(["placement-status", "--episode", "episode-a", "--attempt", "attempt-a"]), 2)
+        return output.getvalue(), errors.getvalue().splitlines()[-1]
+
+    def test_placement_status_marks_a_service_without_an_answer(self) -> None:
+        cases = (("time limit", (Exchange(TimeoutError()),)),
+                 ("closed connection", (Exchange(b""), Exchange(TimeoutError()))))
+        for name, exchanges in cases:
+            with self.subTest(case=name), AdmissionFixture() as fixture:
+                fixture.configure(unreachable_limit_seconds=0.3, silence_seconds=5)
+                self.assertEqual(self.placement_status_output(fixture, *exchanges), (
+                    UNREACHABLE_STATUS, "admission service unavailable: build queue unreachable for 0.3 s"))
+                self.doCleanups()
+
+    def test_placement_status_does_not_mark_a_refusal(self) -> None:
+        for reply, reason in ((wire.Ok(), "invalid placement status answer"),
+                              (wire.Refused("fixture refusal"), "fixture refusal")):
+            with self.subTest(reason=reason), AdmissionFixture() as fixture:
+                self.assertEqual(self.placement_status_output(fixture, Exchange(reply_bytes(reply))),
+                                 ("", f"admission service unavailable: {reason}"))
+                self.doCleanups()
+        with AdmissionFixture() as fixture, mock.patch.object(
+                records, "read_memory_config", side_effect=conf.Unusable("fixture configuration")):
+            self.assertEqual(self.placement_status_output(fixture),
+                             ("", "admission service unavailable: fixture configuration"))
 
     def test_a_hung_service_refuses_a_placement_status_query_once_without_token_words(self) -> None:
         # The gate prints its own refusal line; a query holds no step and no cargo token.

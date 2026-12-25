@@ -36,6 +36,18 @@ def parse(key: str, value: str) -> staff.Duty:
         raise conf.Unusable(f"{key}={value!r}: unknown staff duty") from error
 
 
+def default_owner(duty: staff.Duty, record: staff.StaffSnapshot) -> staff.StaffId:
+    """Return the default console owner when no holder of the duty can receive the alert."""
+    try:
+        owner = conf.read("console").text("owner.default")
+    except conf.Unusable as error:
+        raise FallbackUnavailable(str(error)) from error
+    member = record.resolve_member_reference(owner)
+    if not isinstance(member, staff.StaffRow) or member not in staff.active(record, member.kind):
+        raise FallbackUnavailable(f"owner.default={owner!r}: no unique staff row for the {duty} alert")
+    return member.id
+
+
 def recipient(duty: staff.Duty, record: staff.StaffSnapshot | None = None) -> Recipient:
     """Use the duty holder or the default console owner from the same snapshot."""
     record = staff.snapshot() if record is None else record
@@ -45,14 +57,7 @@ def recipient(duty: staff.Duty, record: staff.StaffSnapshot | None = None) -> Re
         raise conf.Unusable(str(error)) from error
     if isinstance(holder, staff.StaffRow):
         return Recipient(holder.id)
-    try:
-        owner = conf.read("console").text("owner.default")
-    except conf.Unusable as error:
-        raise FallbackUnavailable(str(error)) from error
-    member = record.resolve_member_reference(owner)
-    if not isinstance(member, staff.StaffRow) or member not in staff.active(record, member.kind):
-        raise FallbackUnavailable(f"owner.default={owner!r}: no unique staff row for the {duty} alert")
-    return Recipient(member.id, duty)
+    return Recipient(default_owner(duty, record), duty)
 
 
 def configured(settings: conf.ConfigRead, key: str, record: staff.StaffSnapshot | None = None) -> Recipient:

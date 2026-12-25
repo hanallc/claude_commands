@@ -211,7 +211,8 @@ verify_helper() {
 }
 record_verify_step_plan() { :; }
 placement_once || exit $?
-printf '%s\\n' "$PLACEMENT_PROVIDER" "$PLACEMENT_GRANT_FILE" "$BUILDLOG_PEAK" "$PLACEMENT_ASSIGNMENT_FILE" \\
+printf '%s\\n' "$PLACEMENT_PROVIDER" "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT" \\
+    "$PLACEMENT_GRANT_FILE" "$BUILDLOG_PEAK" "$PLACEMENT_ASSIGNMENT_FILE" \\
     "${BUILDLOG_FIRST_STEP_GRANT-unset}" "${BUILDLOG_FIRST_STEP_PEAK-unset}"
 """)
         bash = shutil.which("bash")
@@ -220,15 +221,20 @@ printf '%s\\n' "$PLACEMENT_PROVIDER" "$PLACEMENT_GRANT_FILE" "$BUILDLOG_PEAK" "$
                        "HOLD_WAIT_DIR": str(folder), "BUILDLOG_CALL_ID": "call", "BUILDLOG_RUN": "41:900",
                        "BUILDLOG_PEAK": str(folder / "own.peak"), "PLACEMENT_EPISODE": "",
                        "BUILDLOG_FIRST_STEP_ASSIGNMENT": str(folder / "assignment.json"),
-                       "BUILDLOG_FIRST_STEP_ROUTE": "local\tnatedev\thost\t0\theld-episode\tattempt",
+                       "BUILDLOG_FIRST_STEP_ROUTE": "local\tnatedev\thost\theld-episode\tattempt",
                        "BUILDLOG_FIRST_STEP_SINCE": "123",
                        "BUILDLOG_FIRST_STEP_GRANT": str(folder / "grant.sh"),
                        "BUILDLOG_FIRST_STEP_PEAK": str(folder / "held.peak")}
-        result = subprocess.run([bash, str(harness)], cwd=folder, env=environment, capture_output=True, text=True,
-                                timeout=TEST_HANG_GUARD_SECS, check=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["local", str(folder / "grant.sh"), str(folder / "held.peak"),
-                                                      str(folder / "assignment.json"), "unset", "unset"])
+        # The second route has the extra field that a copies.py on older code sends.
+        for route in (environment["BUILDLOG_FIRST_STEP_ROUTE"], "local\tnatedev\thost\t0\theld-episode\tattempt"):
+            with self.subTest(route=route):
+                result = subprocess.run([bash, str(harness)], cwd=folder,
+                                        env={**environment, "BUILDLOG_FIRST_STEP_ROUTE": route}, capture_output=True,
+                                        text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    "local", "held-episode", "attempt", str(folder / "grant.sh"), str(folder / "held.peak"),
+                    str(folder / "assignment.json"), "unset", "unset"])
         self.assertNotIn("place-step", (folder / "calls").read_text())
 
         missing = {name: value for name, value in environment.items() if name != "BUILDLOG_FIRST_STEP_GRANT"}

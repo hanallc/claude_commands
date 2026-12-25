@@ -106,6 +106,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and schema.__name__ == "MachinePermission" and record.get("pinned") == {"kind": "NoRun"}):
         # A permission that pinned no waiting run keeps the state format from before the pinned field.
         del record["pinned"]
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire"
+            and schema.__name__ == "MachinePermission" and record.get("without_place") == []):
+        # A permission that applies to each run keeps the state format from before List 6427.
+        del record["without_place"]
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if writing and record.get("aws_only") == NO_PIN_RECORD:
@@ -146,6 +150,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
     if not writing and schema.__name__ == "ServiceState":
         # No run asks a producer for a machine; an older state's asks and refusals have no reader (L2602 part a).
         record = {key: value for key, value in record.items() if key not in ("machine_asks", "machine_refusals")}
+        # An older state holds one off-switch reading, of the M2 (List 2782).
+        older = record.pop("mac_off_reading", None)
+        if isinstance(older, dict) and cast(dict[str, object], older).get("kind") == "MacOffReading":
+            _ = record.setdefault("mac_off_readings", {"mac": cast(dict[str, object], older)})
     if not writing and schema.__name__ == "PlacementRequest":
         # The queue reads the configuration itself at each pass; an older record's mark has no reader (List 2760).
         record = {key: value for key, value in record.items() if key != "local_from_configuration"}

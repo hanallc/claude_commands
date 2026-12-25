@@ -401,7 +401,7 @@ class MacReportTests(unittest.TestCase):
         self.assertLessEqual(len(statements), 4)
         self.assertEqual(sum("JOIN steps" in sql or "FROM steps" in sql for sql in statements), 1)
 
-    def test_step_read_uses_both_time_bounds_and_the_steps_started_index(self) -> None:
+    def test_step_read_searches_with_both_time_bounds(self) -> None:
         _ = index.update()
         with closing(index.read_only()) as connection:
             statements: list[str] = []
@@ -412,7 +412,7 @@ class MacReportTests(unittest.TestCase):
             self.assertIn("2026-10-09T07:00:00.000Z", query)
             self.assertIn("s.started_at <", query)
             self.assertIn(END, query)
-            self.assertIn("steps_started", str(connection.execute("EXPLAIN QUERY PLAN " + query).fetchall()))
+            self.assertIn("(started_at>? AND started_at<?)", str(connection.execute("EXPLAIN QUERY PLAN " + query).fetchall()))
 
     def test_matched_no_tests_is_finished_and_never_a_decline_or_cause(self) -> None:
         self.write(self.mac_call("none", "declined", "no_tests"))

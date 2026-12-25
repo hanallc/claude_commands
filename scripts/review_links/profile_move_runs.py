@@ -52,6 +52,7 @@ class MoveRun:
     scope: object
     target: object
     request_id: str
+    press: str = ""
     reply: Future[MoveReply] = field(default_factory=Future)
 
     def entry(self) -> dict[str, object]:
@@ -100,14 +101,17 @@ class ProfileMoveRuns:
         self._failed_rows: dict[str, dict[str, str]] = {}
 
     def start(self, scope: object, target: object, request_id: str, move: Callable[[], MoveReply],
-              start_worker: Callable[[str, Callable[[], None]], bool]) -> MoveRun | None:
-        """Start the move, or give the move that runs for this row. None means that the server stops."""
+              start_worker: Callable[[str, Callable[[], None]], bool], press: str = "") -> MoveRun | None:
+        """Start the move, or give the move that runs for this row. None means that the server stops.
+
+        A browser that lost the reply repeats its press ID. The repeat gets the first move, also after its end.
+        """
         key = json.dumps(scope, sort_keys=True)
         with self._lock:
             current = self._runs.get(key)
-            if current is not None and not current.reply.done():
+            if current is not None and (not current.reply.done() or press and current.press == press):
                 return current
-            run = MoveRun(scope, target, request_id)
+            run = MoveRun(scope, target, request_id, press)
 
             def work() -> None:
                 try:

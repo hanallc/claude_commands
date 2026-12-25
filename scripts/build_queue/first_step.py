@@ -126,7 +126,7 @@ class FirstStepAdmission:
             os.environ['BUILDLOG_FIRST_STEP_ASSIGNMENT'] = str(self.assignment_file)
             os.environ['BUILDLOG_FIRST_STEP_SINCE'] = str(self.queue_position.since)
             os.environ['BUILDLOG_FIRST_STEP_ROUTE'] = '\t'.join((destination.provider, destination.target,
-                destination.host, str(destination.slot), grant.assignment.episode, grant.assignment.attempt))
+                destination.host, grant.assignment.episode, grant.assignment.attempt))
             return
         self.grant = HandedOff()
 
@@ -277,8 +277,8 @@ class HeldVerifyStep:
                        'BUILDLOG_FIRST_STEP_ASSIGNMENT': str(self.assignment_file),
                        'BUILDLOG_FIRST_STEP_SINCE': str(self.position.since),
                        'BUILDLOG_FIRST_STEP_ROUTE': '\t'.join((destination.provider, destination.target,
-                                                               destination.host, str(destination.slot),
-                                                               grant.assignment.episode, grant.assignment.attempt))}
+                                                               destination.host, grant.assignment.episode,
+                                                               grant.assignment.attempt))}
         if isinstance(grant, wire.LocalPlacementGranted):
             shell_grant = self.assignment_file.with_name('grant.sh')
             client.write_local_shell_grant(shell_grant, grant, self.request.constraints.command, 0)
@@ -785,6 +785,24 @@ def admitted_run(command: Sequence[str], source: Path, *,
         selection = gate_targets(command, source)
         if not selection.names and local_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
             selection = replace(selection, names=(local_gate_name(),))
+    if (gate and not no_handoff and selection and selection.names and local_only_flag(tuple(command)) is None
+            and is_claude_gate_source(source)):
+        from scripts.build_targets.gate_targets import gate_scalers, scaler_gate_exclusion
+
+        registry = conf.read("build_targets")
+        for target in gate_scalers(registry):
+            if target.name not in selection.names:
+                continue
+            from scripts.aws_target import style_tools
+
+            try:
+                style_tools.prepare_gate(source)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                reason = "Cannot prepare cargo-style: " + " ".join(str(error).splitlines())
+                if not scaler_gate_exclusion(registry, target):
+                    raise FirstStepRefused(reason, 1) from error
+                print(reason, file=sys.stderr, flush=True)
+            break
     start = records.process_start_time(os.getpid())
     if start is None:
         raise FirstStepRefused('the command has no live process identity')

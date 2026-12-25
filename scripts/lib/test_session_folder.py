@@ -342,22 +342,102 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
                 self.assertEqual(session_folder.folder_for(self.root, "conversation"), self.root / "checkout-2")
                 self.assertEqual(session_folder.read_record(cwd), {"owner": "conversation", "session_id": "conversation"})
 
+    def test_many_used_names_do_not_use_the_open_file_limit(self) -> None:
+        start = """import os, resource, sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.lib import session_folder
+from scripts.message import session_records
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+member = session_folder.Member("caller", "tmp")
+unknown = session_records.SessionLivenessUnknown("the session can run")
+with (patch.object(session_records, "read_registry", return_value=session_records.RegistryRead((), ())),
+      patch.object(session_records, "session_liveness", return_value=unknown)):
+    if sys.argv[1] == "launch":
+        with session_folder.prepare_launch(session_folder.claude_launch(["--session-id", "next"]), dict(os.environ),
+                                           Path("/tmp"), member=member) as folder:
+            print(folder.get(session_folder.FOLDER_ENV, "no folder"))
+    else:
+        print(getattr(session_folder.launch_folder(member, "next"), "name", "no folder"))
+"""
+        for route in ("launch", "folder"):
+            root = self.root / route
+            root.mkdir(parents=True)
+            with self.subTest(route=route), ExitStack() as running:
+                for number in range(1, 201):
+                    folder = root / ("tmp" if number == 1 else f"tmp-{number}")
+                    folder.mkdir()
+                    # The names of other staff need no hold. The other 150 names need more than 256 files if all holds stay.
+                    other_staff = number % 4 == 0
+                    owner = f"m{number}" if other_staff else f"s{number}"
+                    session_folder.write_record(folder, {"owner": owner, "session_id": f"s{number}"})
+                    lock = ExitStack()
+                    self.assertTrue(lock.enter_context(session_folder.ended_folder_hold(folder, create=True)))
+                    # A background session runs with a free lock. Only a Claude start checks for one.
+                    if other_staff or (route == "launch" and number % 2 == 0):
+                        lock.close()
+                    else:
+                        _ = running.enter_context(lock)
+                result = subprocess.run([sys.executable, "-c", start, route], capture_output=True, text=True, check=False,
+                                        env={**os.environ, session_folder.ROOT_ENV: str(root)}, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual((result.stdout.strip(), result.stderr), ("tmp-201", ""))
+
+    def test_a_name_that_another_start_takes_after_the_first_read_is_skipped(self) -> None:
+        publish = session_folder.hold_folder_publication
+        member = Member("m1", "verify")
+        for case in ("the start holds the folder", "the start ran a background session"):
+            root = self.root / case
+            root.mkdir(parents=True)
+            folder = root / "verify"
+            prior = session_folder.claude_launch(["--session-id", "prior"])
+            self.liveness = {}
+            with (self.subTest(case=case), patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)}),
+                  ExitStack() as other):
+                with session_folder.prepare_launch(prior, {}, root, member=member) as ended:
+                    self.assertEqual(ended[session_folder.FOLDER_ENV], "verify")
+                pending = [folder]
+
+                @contextmanager
+                def take_first(root: Path, folders: Iterable[Path], *, migrate: bool = False) -> Generator[None]:
+                    names = tuple(folders)
+                    if folder in names and pending:
+                        pending.clear()
+                        taken = other.enter_context(session_folder.prepare_launch(prior, {}, root, member=member))
+                        self.assertEqual(taken[session_folder.FOLDER_ENV], "verify")
+                        if case == "the start ran a background session":
+                            other.close()
+                            self.liveness = {"prior": session_records.LiveSessionProcess(1)}
+                    with publish(root, names, migrate=migrate):
+                        yield
+
+                launch = session_folder.claude_launch(["--session-id", "next"])
+                with (patch.object(session_folder, "hold_folder_publication", new=take_first),
+                      session_folder.prepare_launch(launch, {}, root, member=member) as prepared):
+                    self.assertEqual(prepared.get(session_folder.FOLDER_ENV), "verify-2")
+                self.assertEqual(pending, [])
+                self.assertEqual(session_folder.read_record(folder), {"owner": "m1", "session_id": "prior"})
+
     def session_liveness(self, session_id: str, registry: session_records.RegistryRead | None = None, *,
                          deadline: float = math.inf
                          ) -> session_records.LiveSessionProcess | session_records.SessionNotLive | session_records.SessionLivenessUnknown:
         del registry, deadline
         return self.liveness.get(session_id, session_records.SessionNotLive())
 
-    def walk(self, reading: session_records.RegistryRead) -> list[session_records.RegistryRead | None]:
-        """Launch past five folders of running sessions; return the registry that each liveness check got."""
+    def walk(self, reading: session_records.RegistryRead,
+             state: session_records.LiveSessionProcess | session_records.SessionLivenessUnknown, *, held: bool
+             ) -> tuple[int, list[session_records.RegistryRead | None]]:
+        """Launch past five folders. Return the count of full registry reads and the registry that each liveness check got."""
         self.root.mkdir()
         cwd = Path("/proof/verify")
         unstaffed = session_folder.FolderOwner.UNSTAFFED
+        running = self.enterContext(ExitStack())
         for index in range(5):
-            with session_folder.prepare_launch(session_folder.claude_launch(["--session-id", f"s{index}"]), {}, cwd,
-                                               member=unstaffed):
-                pass
-            self.liveness[f"s{index}"] = session_records.SessionLivenessUnknown("the session runs")
+            _ = running.enter_context(session_folder.prepare_launch(
+                session_folder.claude_launch(["--session-id", f"s{index}"]), {}, cwd, member=unstaffed))
+            if not held:
+                running.close()
+            self.liveness[f"s{index}"] = state
         seen: list[session_records.RegistryRead | None] = []
 
         def liveness(session_id: str, registry: session_records.RegistryRead | None = None, *, deadline: float = math.inf
@@ -375,15 +455,21 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
             launch = session_folder.claude_launch(["--session-id", "new"])
             with session_folder.prepare_launch(launch, {}, cwd, member=unstaffed) as folder:
                 self.assertEqual(Path(folder["TMPDIR"]), session_folder.temp_folder(self.root / "verify-6"))
-        self.assertEqual(read.call_count, 1)
-        return seen
+        return read.call_count, seen
 
     def test_a_launch_walk_reads_the_registry_once(self) -> None:
         reading = session_records.RegistryRead((), ())
-        self.assertEqual(self.walk(reading), [reading] * 5)
+        self.assertEqual(self.walk(reading, session_records.LiveSessionProcess(1), held=False), (1, [reading] * 5))
 
-    def test_an_unreadable_registry_record_is_read_again_for_each_session(self) -> None:
-        self.assertEqual(self.walk(session_records.RegistryRead((), (Path("/proof/1.json"),))), [None] * 5)
+    def test_an_unreadable_registry_record_adds_no_read_for_a_held_folder(self) -> None:
+        reading = session_records.RegistryRead((), (Path("/proof/1.json"),))
+        unknown = session_records.SessionLivenessUnknown("session registry unreadable")
+        self.assertEqual(self.walk(reading, unknown, held=True), (1, [reading] * 5))
+
+    def test_an_unknown_session_with_a_free_folder_lock_is_read_again_under_the_hold(self) -> None:
+        reading = session_records.RegistryRead((), (Path("/proof/1.json"),))
+        unknown = session_records.SessionLivenessUnknown("session registry unreadable")
+        self.assertEqual(self.walk(reading, unknown, held=False), (6, [reading, None] * 5))
 
     def test_a_launch_never_takes_the_folder_of_a_running_background_session(self) -> None:
         unknown = session_records.SessionLivenessUnknown("session registry unreadable")
@@ -664,6 +750,10 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
                 self.assertEqual(session_folder.in_session_folder(path), expected)
         self.assertTrue(session_folder.is_unit_folder(folder / "unit"))
         self.assertFalse(session_folder.is_unit_folder(temporary / "unit"))
+        # The session root is read only in a closed copy.
+        with patch.object(os, "access", return_value=False):
+            self.assertIsNone(session_folder.session_root())
+            self.assertTrue(session_folder.is_unit_folder(folder / "unit"))
 
     def test_a_link_at_the_temporary_folder_is_refused(self) -> None:
         folder = self.root / "verify"

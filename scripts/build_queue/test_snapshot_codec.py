@@ -641,6 +641,15 @@ class SnapshotCodecTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = codec.parse_snapshot_value({"state": "ready", "value": {"kind": "Other"}}, Reading)
 
+    def test_a_saved_destination_with_a_slot_reads_as_the_destination_without_one(self) -> None:
+        # Older rows and older clients hold slot 0 or 1. The queue compares whole assignments.
+        destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
+        saved = cast(dict[str, object], codec.snapshot_value(destination))
+        self.assertNotIn("slot", saved)
+        for row in (saved, {**saved, "slot": 0}, {**saved, "slot": 1}):
+            with self.subTest(row=row):
+                self.assertEqual(codec.parse_snapshot_value(row, placement.PlacementDestination), destination)
+
     def test_scalar_unions_keep_strict_types_and_finite_numbers(self) -> None:
         schema = list[int | str | float]
         self.assertEqual(codec.parse_snapshot_value([1, "sample", 2.5], schema), [1, "sample", 2.5])

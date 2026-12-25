@@ -3226,6 +3226,35 @@ unit.director=flex
                 self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
                 self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
 
+    def test_a_delivery_holder_refuses_a_model_of_the_other_family(self) -> None:
+        parent = self.member("parent", "showrunner")
+        holder = replace(self.member("hermes", "unit"), parent=staff.ReportsTo(parent.id), duties=(staff.Duty.CLAUDE_DELIVERY,))
+        row = self.row("hermes", FakePane("claude", "Fixture history"), member=holder)
+        before = self.registry.read_text()
+        for options in ((), ("--dry-run",)):
+            with self.subTest(options=options):
+                code, _output, error = self.invoke("units", "sol", "high", "--member", holder.id, *options,
+                                                   panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("hermes delivers mail for Claude. Choose a Claude model, or move the duty first: "
+                              + "agents duty move claude-delivery --to STAFF.", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+
+    def test_a_role_change_leaves_out_a_delivery_holder_of_the_other_family(self) -> None:
+        text = ("mercury stays on Codex, because it delivers mail for Codex. To change it, move the duty first: "
+                + "agents duty move codex-delivery --to STAFF.")
+        desk = self.live_producer("desk")
+        holder = replace(self.member("mercury"), home=staff.SessionHome(self.root / ".codex2"),
+                         duties=(staff.Duty.CODEX_DELIVERY,))
+        mercury = self.row("mercury", FakePane("codex", "Fixture history", status="gpt-6.2-sol high"), member=holder)
+        with self.live_role(desk, mercury):
+            preview = accounts.preview_move(moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude2"),
+                                            uuid4().hex, pilot=True)
+        self.assertEqual([item["member"] for item in preview.get("members", [])], ["desk"])
+        self.assertEqual(preview.get("left_out"), [text])
+        self.assert_panes(self.invoke("producers", "opus", "high", panes=(desk, mercury)), 0, f"{text}\n100 percent\n")
+        self.assertNotIn("mercury", str(FakeHerdr.calls))
+
     def test_a_role_move_cannot_put_live_units_or_showrunners_on_codex(self) -> None:
         for kind in ("unit", "showrunner"):
             home = self.root / ".claude1"

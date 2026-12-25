@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 from typing import ClassVar, cast, final, override
 
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
@@ -29,20 +30,15 @@ from scripts.style import mechanical_classes
 from scripts.style import style_plan
 from scripts.style import style_ledger
 from scripts.style import style_footprint
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style.style_plan_test_support import (configure_selector_fixture, private_class_catalog,
-                                                  require_installed_selector, run_style_command, unit_staff_id)
+                                                  run_style_command, unit_staff_id)
 from scripts.style import style_rules
 from scripts.production import unit_config
 from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -72,6 +68,7 @@ class StandingCheckpointTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.fixture_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="standing-checkpoint-"))) / "case"
         cls.fixture_snapshot = cls.fixture_root.with_name("snapshot")
         builder = cls(methodName="runTest")
@@ -111,11 +108,12 @@ class StandingCheckpointTests(unittest.TestCase):
             **os.environ, **private, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root / "home"),
             "STYLE_LEDGER_STATE_DIR": str(self.root / "state"),
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.catalog.parent),
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"),
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             fake_fmt.STATE: str(self.root / "fmt"),
         }
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env)))
+        _ = self.enterContext(private_ticket_reader())
         self.assertTrue(copies.gates_root().is_relative_to(self.root))
         self.doc = self.style / "docs/sample-style-production.md"
         self.plan = self.unit / "docs/style-production/units/names-unit.md"
@@ -123,6 +121,8 @@ class StandingCheckpointTests(unittest.TestCase):
         self.rule = "global:rust/names.md"
 
     def build_fixture(self) -> None:
+        # The fixture needs no disk sync: a busy disk can hold each one for seconds.
+        self.write(self.root / "gitconfig", "[core]\n\tfsync = none\n")
         self.catalog.mkdir(parents=True)
         # Tier E catalog rules have no cells.
         with private_class_catalog(self.root):
@@ -217,7 +217,6 @@ class StandingCheckpointTests(unittest.TestCase):
         ])
 
     def refill(self) -> subprocess.CompletedProcess[str]:
-        require_installed_selector()
         return self.cli("style_plan.py", "next-phase", "--unit", "names", "--plan", str(self.plan), "--repo", str(self.unit))
 
     def open_ticket(self) -> style_ledger.TicketRecord:

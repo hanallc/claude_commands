@@ -23,7 +23,7 @@ from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.accounts import accounts
 from scripts.lib import build_folders, copy_record, scratch, session_folder
-from scripts.lint import folder_audit, tmp_sweep
+from scripts.lint import tmp_sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from textwrap import dedent
 from scripts.mac_test import floor_claims, offload
@@ -200,7 +200,7 @@ with patch.object(subprocess, 'run', pause_clone):
                     _, error = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.fail(f"The clone maker exited before Git started: {error.decode(errors='replace')}")
                 checkout = Path(line)
-                self.assertEqual(checkout.parent, self.base / "build")
+                self.assertEqual(checkout.parent, self.base / "build/checkout/.clone")
                 process.kill()
                 _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -472,14 +472,6 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(result.kept.get("manual review"), [str(checkout)])
         self.assertEqual(tuple(path.read_bytes() for path in paths), before)
 
-    def test_folder_audit_clears_clone_trust(self) -> None:
-        paths = self.clone_trust_files()
-        checkout = copies.clone(self.source, "gate:audit-trust")
-        self.add_clone_project_settings(checkout, paths)
-        self.assertEqual(folder_audit.remove(checkout, time.time(), time.time()), folder_audit.REMOVED)
-        self.assertFalse(checkout.exists())
-        self.assert_clone_project_removed(checkout, paths)
-
     def test_task_end_clears_clone_trust(self) -> None:
         paths = self.clone_trust_files()
         checkout = copies.clone(self.source, "gate:end-trust")
@@ -737,7 +729,7 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(result.returncode, 0, result.stderr)
         checkout = Path(result.stdout.strip())
         self.assertFalse(checkout.is_relative_to(alias))
-        self.assertEqual(checkout.parent, self.base / "build")
+        self.assertEqual(checkout.parent, self.base / "build/checkout/copy-owner")
         self.assertEqual(checkout, checkout.resolve())
         self.assertEqual(self.git(checkout, "rev-parse", "--absolute-git-dir"),
                          str((checkout / ".git").resolve()))
@@ -1081,6 +1073,16 @@ with patch.object(subprocess, 'run', pause_clone):
         resolved = self.git(self.source, "remote", "get-url", "origin")
         self.assertEqual(resolved, "ssh://preferred.invalid/team/project.git")
         self.assertEqual(copies.origin_url(self.source), resolved)
+
+    def test_clone_folder_uses_the_upstream_name_of_a_local_origin(self) -> None:
+        reload = self.base / "reload"
+        _ = self.git(self.base, "clone", "-q", str(self.source), str(reload))
+        _ = self.git(self.source, "remote", "set-url", "origin", "git@example.invalid:team/project.git")
+        clone = copies.clone(reload, "gate:upstream", owner="copy-owner")
+        self.assertEqual(clone.parent, copy_record.build_root() / "project/copy-owner")
+        record = scratch.task_of(clone)
+        assert isinstance(record, copy_record.Registered)
+        self.assertEqual(record.fields["clone_repository"], "project")
 
     def test_repository_without_origin_uses_main_checkout_name(self) -> None:
         _ = self.git(self.source, "remote", "remove", "origin")

@@ -17,6 +17,7 @@ from typing import cast, override
 
 from scripts.lint.memory_test_support import config_environment
 
+from scripts.aws_target import config as aws_config
 from scripts.direct.test_verify_untested_examples import FIXED_RUSTC, rust_tool_path
 from scripts.buildlog import cli as buildlog_cli, machine_facts, sample as sample_reader
 from scripts.buildlog import ci
@@ -50,6 +51,9 @@ class MemoryRecordTests(unittest.TestCase):
         self.root = self.base / "buildlog"
         point_root_at(self, self.root)
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
+        # The account settings come from the home folder and not from CONF_DIR.
+        account_settings = Path(os.environ["CONF_DIR"]) / "aws_target.conf"
+        _ = self.enterContext(mock.patch.object(aws_config, "account_settings_path", return_value=account_settings))
 
     def env(self, **extra: str) -> dict[str, str]:
         return {**os.environ, "BUILDLOG_DIR": str(self.root), "TZ": "America/New_York", **extra}
