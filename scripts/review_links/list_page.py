@@ -653,7 +653,7 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
         if isinstance(row.news_time, datetime):
             updates.add(f"{row.key}/{row.news_time.isoformat()}")
         if changes and row.state is not list_records.ItemState.CLOSED:
-            for change, _ in _linked_changes(row.keeper, row, changes).items:
+            for change, _ in _linked_changes(row.keeper, row, changes).linked:
                 for answer in review_page.unread_linked_change_answers(change):
                     updates.add(f"{row.key}/{change.key}/{answer.time.isoformat()}")
     return frozenset(updates)
@@ -3102,11 +3102,18 @@ NO_ETA = '<span class="link-eta">—</span>'
 
 @dataclass(frozen=True)
 class ItemChangesSection:
-    items: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()
+    """All linked changes of the item. A withdrawn change has no row, but its unread answer shows until nate reads it."""
+    linked: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()
+
+    @property
+    def items(self) -> tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...]:
+        """Give the changes that have a row in the section."""
+        return tuple((change, target) for change, target in self.linked if not review_page.withdrawn_change(change))
 
     @property
     def keys(self) -> frozenset[str]:
-        return frozenset(change.key for change, _ in self.items)
+        """Include the withdrawn changes, so that no other part of the item shows one as a plain review link."""
+        return frozenset(change.key for change, _ in self.linked)
 
 
 @dataclass(frozen=True)
@@ -3162,7 +3169,7 @@ def reply_fingerprint(kind: str, identity: tuple[str, ...], time: datetime) -> s
 
 def unread_item_replies(item: list_records.ListItem, changes: ItemChangesSection) -> UnreadItemReplies:
     """Find the replies that the List shows and can mark read."""
-    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.items
+    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.linked
                    for answer in review_page.unread_linked_change_answers(change))
     times = list_records.unread_reply_times(item)
     if not linked or not times:
@@ -3340,7 +3347,10 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
                         unread: frozenset[str], members: staff.StaffSnapshot, *, definition: workflow.Definition) -> str:
     if not changes.items:
         # List 2963: every item shows the section; one line says why it has no change yet, or none at all.
-        line = f'<p class="change-empty">{html.escape(change_reasons.empty_line(item))}</p>'
+        # A change that the page cannot read or that names another item is not known as withdrawn.
+        all_withdrawn = changes.linked and changes.keys.issuperset(filter(review_items.change_key, item.reviews))
+        words = change_reasons.ALL_WITHDRAWN if all_withdrawn else change_reasons.empty_line(item)
+        line = f'<p class="change-empty">{html.escape(words)}</p>'
         revision = hashlib.sha256(line.encode()).hexdigest()[:16]
         return (f'<section class="list-changes" data-changes-revision="{revision}"><h3>Changes</h3>' + line
                 + '</section>')
@@ -7432,7 +7442,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
 
 
 def projected_replies(facts: the_list.StudioRowFacts, changes: ItemChangesSection) -> UnreadItemReplies:
-    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.items
+    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.linked
                    for answer in review_page.unread_linked_change_answers(change))
     visible = {(reply.change.key, reply.answer.time,
                 hashlib.sha256(reply.answer.words.removeprefix("Answer: ").encode()).hexdigest()) for reply in linked}
@@ -7620,7 +7630,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     changes, verdicts = closed_reviews(root, closed, members, zone)
     linked = ((row, _linked_changes(row.summary.keeper, row.summary, changes)) for row in closed)
     selected = ((row, row.closed, section.keys) for row, section in linked if row.closed is not the_list.NoClosedRow.OPEN
-                and not any(True for change, _ in section.items for _ in review_page.unread_linked_change_answers(change)))
+                and not any(True for change, _ in section.linked for _ in review_page.unread_linked_change_answers(change)))
     model = studio_model(members)
     body = ''.join(closed_row(row, display, index, model=model, verdicts=verdicts, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)],
@@ -7872,7 +7882,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         document_version=plan_panel.document_version(
                             entry.keeper, entry.item, published=rows_from is StudioRows.PUBLISHED, sources=source_stamps
                         ) if entry.key in plans else (),
-                        change_keys=change_keys, change_versions=linked_changes.items,
+                        change_keys=change_keys, change_versions=linked_changes.linked,
                         inline_targets=inline_question_targets(entry, review_records),
                         reply=reply, unparked_reply=unparked_reply, facts=row_facts, late_reason=late_reason, definition=definition)
         if linked:
