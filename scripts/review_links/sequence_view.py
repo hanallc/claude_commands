@@ -179,7 +179,7 @@ padding:4px 0;list-style:none;border:1px solid var(--line);border-radius:8px;bac
 box-shadow:0 8px 24px rgb(0 0 0 / .35);font-size:13px}
 .link-add-matches li{padding:7px 12px;cursor:pointer;overflow-wrap:anywhere}
 .link-add-matches li:hover,.link-add-matches li[aria-selected="true"]{background:var(--hover)}
-.link-add-matches b{margin-right:6px;color:var(--accent-text)}
+.link-add-matches b{margin-right:6px;color:var(--accent)}
 .link-order{min-height:26px;margin:0;padding:0 6px;border:1px solid var(--line);border-radius:5px;
 background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
 @media(pointer:coarse){.link-order{min-height:44px}}
@@ -245,7 +245,7 @@ stroke-linejoin:round}
 .sequence-top .list-type{display:inline-flex;margin:0;flex:none}
 .sequence-top .list-type svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;
  stroke-linecap:round;stroke-linejoin:round}
-.sequence-top>.list-number-reference{font-size:12px;font-weight:600;color:var(--accent-text);flex:none}
+.sequence-top>.list-number-reference{font-size:12px;font-weight:600;color:var(--accent);flex:none}
 .sequence-owner{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .sequence-here{margin-left:auto;white-space:nowrap;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--accent-text)}
 .sequence-title{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;
