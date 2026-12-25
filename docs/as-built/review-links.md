@@ -5555,7 +5555,9 @@ The **Answered** filter and **New answer** mark use the same unread replies as t
 Replies with a later time stay unread.
 If the detail did not show an unread reply at or before that time, **Mark read** reloads the detail and clears no replies.
 Giving a Go reads the answers of the item that the page showed.
-**Mark read** saves the receipt of each linked Change in the item with the same List write. If the write fails, the replies stay unread.
+**Mark read** saves a receipt for each linked Change. The receipt has the time of the newest reply that the block showed.
+The item holds the receipt of a moved Change and saves it with the same List write. If the write fails, the replies stay unread.
+The review list holds the receipt of a Change that is not moved. That receipt saves before the List write and stays if the List write fails.
 
 **Ask showrunner to check** sends the showrunner the row ID and **the user asks you to validate this**.
 The message includes any feedback from the form.

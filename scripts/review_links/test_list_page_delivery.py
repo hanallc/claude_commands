@@ -3088,6 +3088,43 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertNotEqual(published_chip(), "answering")
         self.assertIs(moved_chip(), the_list.OrdinaryStateChip.FROM_ITEM_STATE, "A read answer leaves Answered.")
 
+    def test_a_delivered_tell_keeps_a_read_answer_out_of_answered(self) -> None:
+        """The published row has no log, so it must also show the read and the Tell (List 6338)."""
+        root = self.root / "reviews"
+
+        def shown(number: int, rows: list_page.StudioRows) -> tuple[str, bool, str]:
+            page = without_scripts(list_page.render(root, rows_from=rows).decode())
+            row, = (part for part in page.split("data-list-item")[1:] if f' data-number="{number}"' in part.split(">", 1)[0])
+            count = page.split('data-filter-value="answered"', 1)[1].split('data-filter-count="', 1)[1].split('"', 1)[0]
+            return row.split('data-reply-chip="', 1)[1].split('"', 1)[0], "<small data-new-answer>" in row, count
+
+        for answer in ("item", "linked change"):
+            with self.subTest(answer), patch.object(change_review, "_commit"):
+                if answer == "item":
+                    item = self.answered_item("Check the page layout")
+                    self.assertIsNotNone(item.conversation)
+                else:
+                    item = self.add("Check the window")
+                    _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+                    _, page, status = self.linked_change_records(item)
+                    self.seed_old_change_ask(page, status, "C1", "Does the window stay open?")
+                    self.answer_linked_change(page, status, "C1", "The window stays open.")
+                for rows in list_page.StudioRows:
+                    self.assertEqual(shown(item.number, rows), ("answered", True, "1"), rows)
+                signed = list_page.signed_tag_request(root, MORTY.id, item.id)
+                delivery, _ = list_page.save_action(root, urlencode({**signed, "keeper": MORTY.id, "id": item.id, "action": "tell",
+                                                                     "words": "Make the line shorter.", "until": ""}))
+                for rows in list_page.StudioRows:
+                    self.assertEqual(shown(item.number, rows), ("answering", False, "0"), ("saved", rows))
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                    list_page.deliver(delivery)
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual([notice.state for notice in the_list.feedback_requests(saved).values()
+                                  if notice.action == "tell"], ["sent"])
+                self.assertFalse(list_records.unread_answer_ids(saved))
+                for rows in (*list_page.StudioRows, *list_page.StudioRows):
+                    self.assertEqual(shown(item.number, rows), ("answering", False, "0"), ("delivered", rows))
+
     def test_each_saved_action_reads_the_answer_that_the_page_showed(self) -> None:
         root = self.root / "reviews"
         # A tag or title change reads only when the page sends the replies that it showed.

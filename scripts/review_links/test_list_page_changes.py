@@ -1984,6 +1984,74 @@ class ListPageTests(ListPageFixture):
         self.assertEqual([(entry.time, entry.source, dict(entry.extra_keys)['change'])
                           for entry in saved.log if entry.what == 'Marked read'], [(answered, 'nate', 'sdlc/C1')])
 
+    def test_an_action_reads_a_later_answer_after_the_receipt_of_an_earlier_one(self) -> None:
+        for route in (None, list_settings.Route.MOVED):
+            with (self.subTest(route=route), patch.object(change_review, '_commit'),
+                  patch.object(change_review, '_caller_name', return_value='sdlc'), file_lock.wait_limit(5)):
+                item, page, status = self.linked_change_records()
+                _ = the_list.mark_read(MORTY.id, item.id, source='nate')
+                if route is not None:
+                    for number in range(1, 6):
+                        history = change_move.read(f'sdlc/C{number}', page.review_list, item, staff.snapshot())
+                        change_move.save(MORTY.id, item.id, history, NOW)
+                    list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: route})
+                first, second = NOW + timedelta(minutes=1), NOW + timedelta(minutes=2)
+                for time, words in ((first, 'The window stays open.'), (second, 'The menu stays open.')):
+                    change_review.record_review_log(page.review_list, 'C1', 'Answer: ' + words, page.production, OWNER.id,
+                                                    event_time=time)
+                # Both answers came before the receipt of the first one, so that receipt is the last event.
+                change_review.record_review_log(page.review_list, 'C1', 'Marked read', page.production, event_time=first)
+
+                def receipts() -> list[datetime]:
+                    row, = (row for row in change_review.review_rows(page.review_list) if row['#'] == 'C1')
+                    return [event.time for event in review_events.decode(row['Review log']) if event.words == 'Marked read']
+
+                before = list_page.saved_action_state(MORTY.id, item.id, status=status)
+                self.assertEqual(before['change_answer_time'], second.timestamp())
+                self.assertEqual(before['reply_chip'], 'answered')
+                self.assertEqual(receipts(), [first])
+                signed = list_page.signed_tag_request(status.root, MORTY.id, item.id)
+                _, _ = list_page.save_action(status.root, urlencode({**signed, 'keeper': MORTY.id, 'id': item.id, 'action': 'add-tag',
+                                                                     'words': 'menu', 'until': ''}), status)
+                after = list_page.saved_action_state(MORTY.id, item.id, status=status)
+                self.assertEqual(after['change_answer_time'], 0)
+                self.assertNotEqual(after['reply_chip'], 'answered')
+                self.assertEqual(receipts(), [first, second])
+                change_review.record_review_log(page.review_list, 'C1', 'Marked read', page.production, event_time=second)
+                self.assertEqual(receipts(), [first, second], 'A retry of the same receipt saves one event.')
+        with self.subTest('an older receipt has no zone'):
+            older = review_events.ReviewLog(NOW.astimezone(user_zone()).replace(tzinfo=None), 'nate', 'Marked read')
+            for time, count in ((NOW, 1), (NOW + timedelta(minutes=1), 2)):
+                self.assertEqual(len(review_events.append((older,), replace(older, time=time))), count)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_read_reply_keeps_the_row_of_an_open_agent_question(self) -> None:
+        item = self.item_with_open_agent_question()
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'), self.studio_review_server() as origin:
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.open_studio_review_fixture(origin, '?show=question')
+            self.studio_review_check(r"""
+ const count=name=>document.querySelector('#filter-show-'+name).dataset.filterCount;
+ const facts=()=>[row(1).hidden,count('question'),count('answered')].join(',');
+ check(facts()==='false,1,0','The item starts in Questions: '+facts());
+ await openRow(row(1));
+ const input=row(1).querySelector('[data-open-tag-editor] input');
+ input.focus();input.value='menu';
+ input.dispatchEvent(new Event('input',{bubbles:true}));
+ const seen=new Set(),watch=new MutationObserver(()=>seen.add(facts()));
+ watch.observe(document.body,{subtree:true,childList:true,attributes:true});
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ seen.add(facts());
+ // Only the new list changes the reply of the row.
+ await until(()=>row(1).dataset.replyChip!=='answered');
+ await new Promise(resolve=>setTimeout(resolve,500));
+ watch.disconnect();
+ seen.add(facts());
+ check([...seen].join('|')==='false,1,0','The row and the count stay: '+[...seen].join('|')+' '+row(1).dataset.replyChip);
+""")
+
     def test_mark_read_retry_shows_the_list_copy_after_the_change_receipt_saves(self) -> None:
         item = self.answered_list_question()
         _, page, status = self.linked_change_records(item)

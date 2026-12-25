@@ -9389,13 +9389,15 @@ const studioQuestionKeepsRow=(item,answered)=>selectedShowIs('all','question','n
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
+ // The read of the reply does not answer an open question.
+ const answered=chip==='answered' || data.replyChip==='answered' && answerIsRead(data.key);
  const chips=data.lateReason && data.state==='Working' ? [chip,'late'] : [chip];
  if(data.state==='Closed') return chips;
  if(!data.conversationChip){
   const parked=isParked(data) && data.askedAfterPark!=='true';
   if(data.agentQuestion==='true'){
    if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
-   else if(chip==='answered' && (data.openAsk==='true' || !parked)
+   else if(answered && (data.openAsk==='true' || !parked)
    || chip==='parked' && data.replyChip==='needs-me' && data.openAsk==='true') chips[0]='question';
   }
   if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
