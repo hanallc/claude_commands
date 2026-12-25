@@ -14,7 +14,7 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 import errno
 import fcntl
 import hashlib
@@ -604,8 +604,24 @@ def report_retained_folder(path: Path, reason: str) -> None:
 
 def _review_rename_copies(folder: Path) -> None:
     if folder.is_dir():
-        for number in sorted(build_folders.copy_numbers(folder)):
-            report_retained_folder(folder / str(number), "the unit name changed")
+        for name in (*map(str, sorted(build_folders.copy_numbers(folder))), *sorted(_unit_clones(folder))):
+            report_retained_folder(folder / name, "the unit name changed")
+
+
+def _unit_clones(folder: Path) -> frozenset[str]:
+    """Name the clones in a unit folder. Other records hold a clone's path, so a unit rename leaves it in place.
+
+    A folder with .git at its top is a clone too: its task record can be missing or unreadable.
+    """
+    return frozenset(path.name for path in folder.iterdir()
+                     if not (path.name.isascii() and path.name.isdecimal())
+                     and (copy_record.is_build_clone(path) or os.path.lexists(path / ".git")))
+
+
+def _belongs_to_clone(name: str, clones: Collection[str]) -> bool:
+    """Match a clone, its lock and lease files, and its hidden record files, which have the clone's name in their names."""
+    return (build_folders.metadata_folder_name(name) in clones
+            or name.startswith(".") and any(clone in name for clone in clones))
 
 
 def retire(unit: str) -> None:
@@ -1476,6 +1492,8 @@ def create_checkout(path: Path, source: Path,
         if checked_root is not None:
             descriptor = allocation.enter_context(checked_root.open())
             _ = allocation.enter_context(build_folders.hold_checked_build_root(checked_root.path, descriptor))
+        if isinstance(layout, RecordedWorktreeOutput) and copy_record.is_build_clone(layout.output):
+            raise FileExistsError(f"{layout.output}: a task clone has this name")
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:
@@ -1830,9 +1848,10 @@ class UnitFolderRename:
                 raise ValueError(f"{folder}: expected a real unit folder")
             if not folder.is_dir():
                 continue
+            clones = _unit_clones(folder)
             for entry in folder.iterdir():
                 name = build_folders.metadata_folder_name(entry.name)
-                if name.isascii() and name.isdecimal():
+                if name.isascii() and name.isdecimal() or _belongs_to_clone(name, clones):
                     continue
                 form = build_folders.parse_form(folder / name)
                 if isinstance(form, build_folders.UnverifiedFolderPath):
@@ -2038,9 +2057,10 @@ class UnitFolderRename:
         root = old.parent.parent
         with (build_folder_lock.folder_parent(old / "output", root, create=False) as old_fd,
               build_folder_lock.folder_parent(new / "output", root, create=False) as new_fd):
+            clones = _unit_clones(old)
             for path in sorted(old.iterdir()):
                 if (build_folders.metadata_folder_name(path.name) != path.name
-                        or path.name.isascii() and path.name.isdecimal()):
+                        or path.name.isascii() and path.name.isdecimal() or _belongs_to_clone(path.name, clones)):
                     continue
                 form = build_folders.parse_form(path)
                 if isinstance(form, build_folders.UnverifiedFolderPath):

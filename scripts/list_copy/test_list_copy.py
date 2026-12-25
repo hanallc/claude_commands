@@ -17,7 +17,7 @@ from scripts.agents import remote
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import inside, list_copy, manifest, proof
-from scripts.list_copy.box import HOME, INSTALLED, OUTBOX, REAL_CODE, SealedCopy, copy_store
+from scripts.list_copy.box import HOME, INSTALLED, OUTBOX, REAL_CODE, SealedCopy, copy_store, same_start
 from scripts.list_copy.manifest import Store
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_list_producer, fixture_member, recorded_showrunner
@@ -166,6 +166,22 @@ class CopyTests(unittest.TestCase):
     def test_a_missing_store_is_an_error(self) -> None:
         with self.assertRaisesRegex(FileNotFoundError, "store list is missing"):
             copy_store(Store("list", Path("/no/such/store")), Path("/no/such/copy"))
+
+
+class SameStartTests(unittest.TestCase):
+    def test_the_second_copy_keeps_the_start(self) -> None:
+        first = SealedCopy(Path(self.enterContext(tempfile.TemporaryDirectory())) / "first")
+        record = first.path(HOME / "list/L1.md")
+        for folder in (record.parent, first.work, first.folder / "tmp"):
+            folder.mkdir(parents=True)
+        _ = (first.folder / "outside-home").write_text("", encoding="utf-8")
+        _ = record.write_text("start", encoding="utf-8")
+        with same_start(first) as second:
+            _ = record.write_text("changed by the first run", encoding="utf-8")
+            self.assertEqual(second.path(HOME / "list/L1.md").read_text(encoding="utf-8"), "start")
+            _ = second.path(HOME / "list/L1.md").write_text("changed by the second run", encoding="utf-8")
+            self.assertEqual(record.read_text(encoding="utf-8"), "changed by the first run")
+        self.assertFalse(second.folder.exists())
 
 
 class SealTests(unittest.TestCase):

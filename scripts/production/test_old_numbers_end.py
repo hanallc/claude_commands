@@ -348,7 +348,7 @@ class OldNumbersEndTests(unittest.TestCase):
                                      (list_records.ItemType.PROPOSAL, list_records.RequestedBy.NATE))
                 else:
                     self.assertEqual((list_records.item_type(item), item.requested_by),
-                                     (list_records.ItemType.ENHANCEMENT, owner))
+                                     (list_records.ItemType.PROPOSAL if maker == "draft" else list_records.ItemType.ENHANCEMENT, owner))
                 self.assertEqual(list(folder.glob("*.md")), [])
                 self.assertEqual(list((list_records.folder(keeper).parents[1] / "record-ids").glob("proposal.*")), [])
 
@@ -636,14 +636,15 @@ class OldNumbersEndTests(unittest.TestCase):
                    "--item", work.id, "--change", "The panel shows a date", "--check", "Open the panel",
                    "--see", "The date", "--image", image, "--request-id", request)
         code, output, error = test_change_review.run(*command)
-        self.assertEqual((code, output.strip()), (0, work.id), error)
+        added_key = f"change/{work.owner}/{work.id}/{request[:8]}"
+        self.assertEqual((code, output.strip()), (0, added_key), error)
         code, _, error = test_change_review.run(*command)
         self.assertEqual(code, 1)
         self.assertIn("the add request is already saved", error)
         added = list_records.load(keeper, work.id)
         self.assertEqual([report.evidence_key for report in added.later_reports],
                          [report.evidence_key for report in withdrawn.later_reports]
-                         + [f"change/{work.owner}/{work.id}/{request[:8]}"])
+                         + [added_key])
         code, shown, error = test_change_review.run("show", "--row", work.id)
         self.assertEqual(code, 0, error)
         self.assertIn("The panel shows a date", shown)

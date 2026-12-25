@@ -461,7 +461,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         active = "phase reservation: Active, reservation r1\n"
 
         def notice(holders: str) -> str:
-            return (f"phase reservation: Another unit also holds these files. first.txt: held by {holders}. The claim recorded that "
+            return (f"phase reservation: Other work also holds these files. first.txt: held by {holders}. The claim recorded that "
                     + "this work merges after these holders. Continue your work. Decide the order if this is wrong. "
                     + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.\n")
 
@@ -505,7 +505,7 @@ class WorktreeAttributionTests(unittest.TestCase):
                                                      "--repo", str(self.first)]), 0)
         notice = output.getvalue().splitlines()[0]
         self.assertEqual(notice, (
-            "phase reservation: Another unit also holds these files: crates/hana/src/tool/geometry.rs (20 holders), "
+            "phase reservation: Other work also holds these files: crates/hana/src/tool/geometry.rs (20 holders), "
             + "docs/hana/hana-organon-design.md (9 holders), crates/hana/src/tool/mod.rs (3 holders), docs/hana/one.md (1 holder). "
             + "The claim recorded that this work merges after these holders. Continue your work. Decide the order if this is "
             + "wrong. Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder. "

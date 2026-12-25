@@ -1,10 +1,16 @@
 """Keep the details of the opened List items, so that the page can show an item without a wait for its next read."""
 from __future__ import annotations
 
+import os
 import sys
-from dataclasses import dataclass
+import time
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha256
+from itertools import pairwise
 
 from scripts.production import list_records, record_store, staff
 from scripts.review_links import form_nonce
@@ -22,6 +28,67 @@ class DetailSource(StrEnum):
 
 
 @dataclass(frozen=True)
+class StepEnd:
+    name: str
+    time: float
+    cpu: float
+    process_cpu: float
+
+    @classmethod
+    def now(cls, name: str) -> StepEnd:
+        return cls(name, time.monotonic(), time.thread_time(), time.process_time())
+
+
+@dataclass
+class DetailSteps:
+    """Each step of a read ends where the next one starts. A step with little CPU time waited."""
+    _ends: list[StepEnd] = field(default_factory=lambda: [StepEnd.now("start")], init=False)
+
+    @property
+    def started(self) -> float:
+        return self._ends[0].time
+
+    @property
+    def ended(self) -> float:
+        return self._ends[-1].time
+
+    def end(self, name: str) -> None:
+        """End the current step and give it this name."""
+        self._ends.append(StepEnd.now(name))
+
+    def parts(self) -> str:
+        """Give the seconds and the CPU seconds of each step, and the CPU seconds of the other threads."""
+        steps = ", ".join(f"{end.name} {end.time - start.time:.2f} (CPU {end.cpu - start.cpu:.2f})"
+                          for start, end in pairwise(self._ends))
+        first, last = self._ends[0], self._ends[-1]
+        # The clocks are read one after the other. The value can be a little below zero when the other threads are idle.
+        others = max(0.0, last.process_cpu - first.process_cpu - (last.cpu - first.cpu))
+        return f"{steps}; CPU of the other threads {others:.2f}"
+
+
+# The steps of the item read on this thread. Other renders of a detail have no steps.
+_steps: ContextVar[DetailSteps | None] = ContextVar("detail_steps", default=None)
+
+
+@contextmanager
+def measured_read() -> Generator[DetailSteps]:
+    """Measure the steps of one item read."""
+    steps = DetailSteps()
+    token = _steps.set(steps)
+    try:
+        yield steps
+        steps.end("release")
+    finally:
+        _steps.reset(token)
+
+
+def end_step(name: str) -> None:
+    """End a step of a measured item read. Do nothing in other renders."""
+    if (steps := _steps.get()) is not None:
+        steps.end(name)
+
+
+@dataclass(frozen=True)
 class MissingItem:
     """The List has no item with this key."""
 
@@ -35,6 +102,7 @@ class ItemDetail:
     item_stamp: record_store.FileStamp
     linked: bool
     held_unlinks: HeldSequenceUnlinks
+    steps: DetailSteps
 
     def body(self) -> bytes:
         """Give new form values to each reader, so that two saves from two devices never count as one save."""
@@ -56,6 +124,14 @@ def item_stamp(key: str) -> record_store.FileStamp:
     return record_store.file_stamp(list_records.item_store(staff.StaffId(keeper)).path(identity))
 
 
-def report_slow(key: str, seconds: float, source: DetailSource) -> None:
-    if seconds > SLOW_DETAIL_SECONDS:
-        print(f"review-links Studio detail {key}: {seconds:.1f} s, {source}", file=sys.stderr)
+def report_slow(key: str, request_started: float, source: DetailSource, steps: DetailSteps | None) -> None:
+    """Write one line for a slow request. A request that continues a slow read can be short itself."""
+    now = time.monotonic()
+    slowest = now - request_started if steps is None else max(now - request_started, steps.ended - steps.started)
+    if slowest <= SLOW_DETAIL_SECONDS:
+        return
+    line = f"review-links Studio detail {key}: {now - request_started:.1f} s, {source}, load {os.getloadavg()[0]:.0f}"
+    if steps is not None:
+        line += (f": before the read {max(0, steps.started - request_started):.2f}, {steps.parts()};"
+                 + f" after the read {now - steps.ended:.2f}")
+    print(line, file=sys.stderr)

@@ -610,7 +610,7 @@ class RemoteEntryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "11111111-1111-4111-8111-111111111111"}):
             tree = copies.clone(self.source, "gate:local-removal", "clone", owner="alpha",
                                 repository="repository", session="clone-session", register_mirror=True)
-        self.assertEqual(tree.parent, copy_record.build_root())
+        self.assertEqual(tree.parent, copy_record.build_root() / "origin/alpha")
         mirror, = copies.owned_remote_mirrors("alpha")
         self.assertEqual(mirror.host, "localhost")
         root_link = self.root / "linked-build"
@@ -618,14 +618,14 @@ class RemoteEntryTests(unittest.TestCase):
         parent_link = self.root / "linked-parent"
         parent_link.symlink_to(build.parent, target_is_directory=True)
         outer = floor_claims.mirror_parent_lock_path(tree)
-        self.assertEqual(outer.parent, build)
+        self.assertEqual(outer.parent, build / "origin")
         # Hold only the outer lock so the sibling lock cannot cause the refusal.
         with outer.open("r+") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             for root in (build, root_link, parent_link / build.name):
                 with self.subTest(root=root):
                     write_private_build_roots(settings, root)
-                    alias = root / tree.name
+                    alias = root / "origin/alpha" / tree.name
                     self.assertEqual(floor_claims.mirror_parent_lock_path(alias), outer)
                     args = mirror_arguments(replace(mirror, path=str(alias)), "mirror-remove")
                     with self.assertRaises(copies.MirrorClaimRefused):

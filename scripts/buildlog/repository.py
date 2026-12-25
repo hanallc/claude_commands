@@ -119,10 +119,20 @@ def repository_key(directory: str) -> str:
                 manifest = parent / "Cargo.toml"
                 if manifest.is_file():
                     return MANIFEST_IDENTITY_PREFIX + str(manifest.resolve())
-    remote = output(["git", "-C", directory, "remote", "get-url", "origin"], directory, GIT_TIMEOUT_S)
-    if remote and remote.strip():
-        return remote_identity(remote.strip(), directory)
-    return git_root_key(directory)
+    origin = _origin(directory)
+    if not origin:
+        return git_root_key(directory)
+    # A local clone is the same repository as its source.
+    seen: set[Path] = set()
+    while ((source := _local_origin_checkout(origin, directory)) is not None and source.common_dir not in seen
+           and (upstream := _origin(str(source.toplevel)))):
+        seen.add(source.common_dir)
+        origin, directory = upstream, str(source.toplevel)
+    return remote_identity(origin, directory)
+
+
+def _origin(directory: str) -> str:
+    return (output(["git", "-C", directory, "remote", "get-url", "origin"], directory, GIT_TIMEOUT_S) or "").strip()
 
 
 def git_root_key(directory: str) -> str:
@@ -442,7 +452,11 @@ def _local_origin_checkout(origin: str, directory: str) -> git_files.Checkout | 
     url = origin.removeprefix("file://")
     if directory and _relative_local_origin(origin):
         url = os.path.join(directory, url)
-    return _git_checkout(url) if os.path.isabs(url) and os.path.isdir(url) else None
+    checkout = _git_checkout(url) if os.path.isabs(url) and os.path.isdir(url) else None
+    # The search also finds a checkout that only contains the origin, for example around a bare repository.
+    if checkout is None or Path(url).resolve() not in (checkout.toplevel, checkout.git_dir, checkout.common_dir):
+        return None
+    return checkout
 
 
 def _stored_local_origin_git_dir(common: str) -> str | None:

@@ -609,19 +609,24 @@ The command uses `--group` when the legacy report names a group.
 The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
-The batch keeps the showrunner notices and sends a phone alert for members that still need help.
+The batch keeps the showrunner notices and sends alert 82 for members that still need help.
+Alert 82 is one urgent message to the holder of the `move-faults` duty. The phone gets no alert.
+The message shows the group, the account to leave, the next account, the qualified names, the cause and the command to retry pending moves.
 A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
 An alert error does not stop the move.
-The push shows qualified names and gives a short command to retry pending moves.
-If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
-The group and target identify the phone push for repeat suppression.
-For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
+The group, the target, the pending sessions and their causes identify the message for repeat suppression.
+The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
-A standalone resume failure uses a keyed `accounts.restart_failed` push.
-If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+A start that fails after an account move sends alert 82 to the `move-faults` duty holder and no phone push.
+The stay check that a move starts names its batch. Without that name, an unfinished move request of the session is the proof.
+The target of the request must be the account of the failure. With no such record, the failure has no known move.
+The next account and the resume command name the target of the move. The session can come up on another account.
+A failure that was already delivered causes no staff read and no request read.
+A resume failure without a known move uses a keyed `accounts.restart_failed` push.
+If the account has 0% left, that push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
 A session of a test kind or with a test name sends no phone push, for a failed start or for a pending move.
 One message from `accounts` goes to the holder of the `account-faults` duty.
 For a failed start, it names the session, the account and the reset time if the account has 0% left.

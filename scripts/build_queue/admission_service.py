@@ -1604,7 +1604,7 @@ class OperatingSystemReader:
         if worker is None:
             return
         shape: memory_trace.HanaTraceShape | memory_trace.GeneralTraceShape
-        if record.repo == "hana" and record.step == "nextest" and record.repo_identity and argv:
+        if records.is_hana(record.repo) and record.step == "nextest" and record.repo_identity and argv:
             if record.need == 0:
                 return
             width = records.UnspecifiedTestWidth() if isinstance(record.test_width, records.NoTestWidth) else record.test_width
@@ -1626,7 +1626,7 @@ class OperatingSystemReader:
             running = (entry for entry in explanation.running if gate.running_has_reservation(entry.step))
             reserves = {row["reservation_id"]: entry.promise for row, entry in
                         zip(explanation.decided_from.reservations, running, strict=True)
-                        if row["repo"] == "hana" and row["step"] == "nextest" and row.get("scoped", False)
+                        if records.is_hana(row["repo"]) and row["step"] == "nextest" and row.get("scoped", False)
                         and "reservation_id" in row and isinstance(entry.step.measured, records.MeasuredMemory)
                         and isinstance(entry.step.measured.peak_history, records.TestPhaseStarted)}
             if reserves:
@@ -2494,12 +2494,19 @@ def same_remote_resource(first: placement.PlacementDestination, second: placemen
             and scopes_overlap(first.scope, second.scope, mac=first.provider == "mac"))
 
 
+def _waits_for_lost_mac(request: wire.PlacementRequest, destination: placement.PlacementDestination,
+                        eligibility: placement.HostEligibility) -> bool:
+    """Check if a macOS-only step waits until the Mac answers after a lost run."""
+    return (destination.target == "mac" and isinstance(request.constraints.selection, placement.MacOnlyHost)
+            and eligibility == placement.TemporaryExclusion(placement.MAC_OUTAGE_WAIT))
+
+
 def _hold_exclusion(request: wire.PlacementRequest, destination: placement.PlacementDestination,
                     eligibility: placement.HostEligibility) -> bool:
     """Check if an exclusion permits one more remote probe while the request keeps its place."""
     if not isinstance(eligibility, placement.TemporaryExclusion):
         return False
-    if eligibility.reason == "busy":
+    if eligibility.reason == "busy" or _waits_for_lost_mac(request, destination, eligibility):
         return True
     if destination.provider != "mac" or destination.target != "mac" or eligibility.reason not in (
             "blocked", "backoff", "unreachable"):
@@ -8760,7 +8767,7 @@ done
             elif isinstance(retry, placement.TemporaryExclusion):
                 permitted = retry
             elif isinstance(retry, placement.RetryAt) and retry.deadline > self.clock.now():
-                permitted = placement.TemporaryExclusion("retry deadline has not passed")
+                permitted = placement.TemporaryExclusion(placement.RETRY_DEADLINE_WAIT)
             if (isinstance(permitted, placement.AllowedHost) and is_mac_linux_guest(destination)
                     and isinstance(state := self.mac_linux_state, MacLinuxStateUnavailable)):
                 permitted = placement.FixedExclusion(state.reason)
@@ -8793,6 +8800,10 @@ done
                 if (isinstance(retry, RetryAfterAvailability) and isinstance(evidence, placement.FreshHostEvidence)
                         and isinstance(permitted, placement.AllowedHost) and evidence.observed_at <= retry.declined_at):
                     permitted = self._wait_for_new_host_evidence(evidence.key, "provider availability predates the decline")
+                if (destination.provider == "mac" and isinstance(evidence, placement.FreshHostEvidence)
+                        and permitted == placement.TemporaryExclusion("blocked")):
+                    # The live check above reads the same block record and found no block, so the block ended after this reading.
+                    permitted = self._wait_for_new_host_evidence(evidence.key, "the Mac reading predates the end of the block")
                 if (destination.provider == "mac"
                         and (refused_at := mac_busy_refusals.get(destination.host)) is not None
                         and not isinstance(evidence, placement.EvidenceNeeded) and evidence.observed_at <= refused_at):
@@ -9485,6 +9496,11 @@ done
             and (candidate.eligibility.reason in ("blocked", "busy", "starting", placement.MAC_OUTAGE_WAIT, placement.TARGET_HELD,
                                                   placement.HANA_GPU_RUN_LIMIT_WAIT)
                  or waits_for_hana_gpu_region(candidate))]
+        usable = [candidate for candidate in candidates if not isinstance(candidate.eligibility, placement.FixedExclusion)]
+        if (len(usable) == 1 and isinstance(only := usable[0].eligibility, placement.TemporaryExclusion)
+                and placement.machine_wait_text(usable[0].destination.target, only.reason)):
+            # The step has no second machine, so the reply names the Mac also while it is absent.
+            blocked = usable
         if owner in self.placement_run_limited and any(item.destination.provider == "mac" for item in blocked):
             available_candidates = tuple(candidate for candidate in available_candidates
                 if candidate.destination.provider != "local"
@@ -10148,6 +10164,7 @@ done
 
         The request can use it when its last reading allowed it or said busy, or when it has no reading.
         A waiting Mac route or Mac pin can also use it after a blocked, backoff or unreachable reading.
+        A macOS-only step can also use it while the Mac must answer after a lost run.
         A reading that answered an earlier hold starts no new hold: the request cannot use the destination now.
         On the Mac, that answer stays in the queue order, so a younger waiter cannot start a new hold.
         """
@@ -10170,7 +10187,9 @@ done
                     or _hold_exclusion(request, destination, eligibility)):
                 return None
             latest = reader.latest
+            # After a lost run, each older reading of the Mac is out of date.
             if (isinstance(latest, placement.FreshHostEvidence)
+                    and not _waits_for_lost_mac(request, destination, eligibility)
                     and not isinstance(latest.eligibility, placement.AllowedHost)
                     and not _hold_exclusion(request, destination, latest.eligibility)):
                 return None

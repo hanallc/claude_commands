@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.whoami import usage_store
-from scripts.whoami import agent_accounts
+from scripts.whoami import agent_accounts, agent_notes, run_out
 from scripts.whoami.agent_accounts import NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome
 
 READ = datetime(2026, 10, 12, 14, 30, tzinfo=timezone.utc)
@@ -38,6 +38,8 @@ class UsageStoreTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         environment: object = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)})))
         del environment
+        for module in (agent_notes, run_out):
+            _ = self.enterContext(patch.object(module, "READINGS_LOG", self.home / "readings.jsonl"))
 
     def test_timer_reuse_keeps_original_time_windows_and_failed_read(self) -> None:
         reports = [Report("Codex", email="timer@example.invalid",

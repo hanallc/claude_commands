@@ -117,7 +117,8 @@ shows each unit's phase" --check "In a showrunner session on natedev, type
 check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
 user's zone, then the commit: `2026-11-13 16:20 · 31770c75`.
-The `add` receipt gives the agent a row ID for commands such as `edit --row C12`.
+The `add` receipt gives the agent the row ID for commands such as `edit --row <row ID>`.
+The row ID of a new change is its full key, `change/<staff id>/L<n>/<merge>`. An old change keeps its `C<n>` number.
 Show the user the List number and title, or only the title if the change has no List item.
 Keep row IDs out of user messages (List 2304).
 
@@ -496,7 +497,8 @@ Use the reply argument from `/next`, such as `--row <list>/C434`.
 
 ## A folder for the user to try
 
-When the user needs a folder to try a change in (a repro or a copy), make a worktree after `add` prints the row's number.
+When the user needs a folder to try a change in (a repro or a copy), make a worktree.
+These steps are for an old change with a `C<n>` number. A new change has no try folder name yet.
 The try folder needs a repository checkout. Never make the folder by hand.
 The team that made the row runs this from its own worktree:
 

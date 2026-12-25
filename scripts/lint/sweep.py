@@ -17,6 +17,7 @@ Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
 Use rebuilds --days N to report cold rebuild costs from the recorded history.
+Use first-run <kind> to show nate one kind, approve --words after nate's typed yes, and stop <kind> to switch it off.
 Use hand-check <path> before a removal by hand: exit 0 lets the path go, exit 1 prints why it stays.
 A kept target folder also lists its parts that no later build reads; hand-check each part before its removal.
 """
@@ -4034,6 +4035,8 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
             outputs.append(MacBuildOutput(unit / "target", repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
             continue
         for folder in mac_child_directories(unit):
+            if copy_record.is_build_clone(folder):
+                continue
             form = build_folders.parse_resolved_form(folder, build)
             if isinstance(form, build_folders.WorktreeOutput):
                 outputs.append(MacBuildOutput(folder, repo.name, MacOutputLocation.BUILD, build))
@@ -6024,6 +6027,13 @@ IDLE_WORKTREE_OUTPUT_RULE = removal_proof.RemovalProof(
     f"{removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value}-removal-proof.json",
     frozenset({finished_output.IDLE_WORKTREE_OUTPUT_REASON}))
 BERTH_STAGE_REASON = "a removal of an output with test repositories of cargo-berth started and did not end"
+FINISHED_WORKTREE_REASON = "finished worktree"
+FINISHED_WORKTREE_EQUAL_REASON = "finished worktree, its changes are on main in other commits"
+# The sweep lists a row of these reasons with size 0 when it does not measure the row. For each other reason, 0 is a measured size.
+UNMEASURED_ZERO_REASONS = frozenset({
+    *COPY_REASONS, finished_output.RETIRED_BUILD_REASON, FINISHED_WORKTREE_REASON, FINISHED_WORKTREE_EQUAL_REASON,
+    BERTH_STAGE_REASON,
+})
 CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value,
     f"{removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value}-removal-proof.json",
@@ -6113,43 +6123,149 @@ def newest_report() -> Path | None:
     return None
 
 
+SWEEP_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py"
+
+
+class UnknownSize(Enum):
+    NOT_MEASURED = "not measured"
+
+
+type DiskSize = int | UnknownSize
+
+
+def row_size(row: removal_guard.ListedEntry) -> DiskSize:
+    if row.size == 0 and row.reason in UNMEASURED_ZERO_REASONS:
+        return UnknownSize.NOT_MEASURED
+    return row.size
+
+
+def size_text(size: DiskSize) -> str:
+    return size.value if isinstance(size, UnknownSize) else f"{size / 2**30:.2f} GiB"
+
+
+def total_size_text(sizes: Sequence[DiskSize], contents: str = "") -> str:
+    """Add the measured sizes and count the rows without one."""
+    measured = [size for size in sizes if not isinstance(size, UnknownSize)]
+    if sizes and not measured:
+        return "size not measured"
+    unmeasured = len(sizes) - len(measured)
+    return f"{size_text(sum(measured))}{contents}" + (f", {unmeasured} rows not measured" if unmeasured else "")
+
+
+@dataclass(frozen=True)
+class BuildFolder:
+    path: Path
+    size: DiskSize
+
+
+class NoBuildFolder(Enum):
+    ABSENT = "none"
+
+
+@dataclass(frozen=True)
+class GoingWorktree:
+    """The build folder and the branch that go with the checkout of a finished worktree."""
+
+    build_folder: BuildFolder | NoBuildFolder
+    branch: str
+
+    @property
+    def line(self) -> str:
+        folder = self.build_folder
+        text = folder.value if isinstance(folder, NoBuildFolder) else f"{folder.path}\t{size_text(folder.size)}"
+        return f"\tbuild folder: {text}\n\tbranch here and on origin: {self.branch}"
+
+
+@dataclass(frozen=True)
+class StayingWorktree:
+    """A finished worktree with a reason to keep it at the time of the read."""
+
+    reason: str
+
+    @property
+    def line(self) -> str:
+        return f"\tstays: {self.reason}"
+
+
 @dataclass(frozen=True)
 class FirstRun:
-    """The rows of one kind in the full sweep list and their digest."""
+    """The rows of one kind in one removal list, with their list lines."""
 
+    kind: removal_approval.RemovalKind
     report: Path
     rows: tuple[removal_guard.ListedEntry, ...]
-    digest: str
+    lines: tuple[str, ...]
 
-    def show(self, kind: removal_approval.RemovalKind) -> None:
-        print(f"{kind.value} ({kind.words}), first-run list from {self.report}")
-        for row in self.rows:
-            size = f"{row.size / 2**30:.2f} GiB" if row.size else "not measured"
-            print(f"{row.path}\t{size}\t{row.reason}")
-            if kind in FINISHED_WORKTREE_RULES:
-                print(worktree_parts_line(row.path))
-        total = sum(row.size for row in self.rows)
-        print(f"total: {len(self.rows)} rows, {total / 2**30:.2f} GiB measured")
+    @property
+    def digest(self) -> str:
+        return removal_approval.list_digest(self.lines)
+
+    @cached_property
+    def finished_worktrees(self) -> tuple[GoingWorktree | StayingWorktree, ...]:
+        """The parts or the keep reason of each row at the time of the first read. That read measures the build folders."""
+        if self.kind not in FINISHED_WORKTREE_RULES:
+            return ()
+        return tuple(judge_finished_worktree(row.path) for row in self.rows)
+
+    @property
+    def total(self) -> str:
+        rows = f"{len(self.rows)} rows"
+        if self.kind not in FINISHED_WORKTREE_RULES:
+            return f"{rows}, {total_size_text([row_size(row) for row in self.rows])}"
+        going = [worktree for worktree in self.finished_worktrees if isinstance(worktree, GoingWorktree)]
+        sizes = [worktree.build_folder.size for worktree in going if isinstance(worktree.build_folder, BuildFolder)]
+        folders = total_size_text(sizes, " of build folders") if sizes else "no build folders to remove"
+        return f"{rows}, {len(going)} go now and {len(self.rows) - len(going)} stay, {folders}"
+
+    def show(self) -> None:
+        print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
+        for index, row in enumerate(self.rows):
+            print(f"{row.path}\t{size_text(row_size(row))}\t{row.reason}")
+            if self.finished_worktrees:
+                print(self.finished_worktrees[index].line)
+        print(f"total: {self.total}")
         print(f"first_run_sha256: {self.digest}")
 
+    def show_request(self) -> None:
+        """Print the lines for nate and the command that records the yes."""
+        kind = self.kind
+        if kind is removal_approval.RemovalKind.MAC:
+            print(MAC_NEEDS_SUDO)
+            return
+        print(f"after nate's yes: {SWEEP_COMMAND} approve --words \"<nate's exact words>\" "
+              + shlex.quote(f"{kind.value}={self.report}"))
+        print("Ask nate for a yes in one text, your last. It holds the next two lines, and those of each other kind:")
+        print("A yes also covers later rows of this kind.")
+        print(f"{kind.words}: {self.total} {removal_approval.list_mark(kind, self.digest)}")
 
-def worktree_parts_line(path: Path) -> str:
-    """Name the build folder and the branch that go with the checkout of a finished worktree."""
+
+MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMAND} approve mac"
+
+
+def judge_finished_worktree(path: Path) -> GoingWorktree | StayingWorktree:
+    """Find the parts that go with the checkout, or the reason that the worktree stays."""
     try:
         record = worktree_records.checkout_record(path)
         if record is None:
-            return "\tstays: the worktree has no record from worktrees.py make"
+            return StayingWorktree("the worktree has no record from worktrees.py make")
         if os.path.lexists(path) and (reason := worktrees.head_branch_change(path, record.branch)):
-            return f"\tstays: {removal_guard.single_line(reason)}"
+            return StayingWorktree(removal_guard.single_line(reason))
         output = worktrees.output_folder(record)
-        folder = f"{output}\t{directory_blocks(str(output)) / 2**30:.2f} GiB" if output is not None else "none"
     except (OSError, ValueError, KeyError, TypeError, worktree_records.Refused) as error:
-        return f"\tstays: {removal_guard.single_line(error)}"
-    return f"\tbuild folder: {folder}\n\tbranch here and on origin: {record.branch}"
+        return StayingWorktree(removal_guard.single_line(error))
+    folder = BuildFolder(output, build_folder_size(output)) if output is not None else NoBuildFolder.ABSENT
+    return GoingWorktree(folder, record.branch)
+
+
+def build_folder_size(path: Path) -> DiskSize:
+    """Measure the folder. A part that is gone has no size. A part that cannot be read makes the size unknown."""
+    errors: list[OSError] = []
+    size = directory_blocks(str(path), on_error=errors.append)
+    return size if all(isinstance(error, FileNotFoundError) for error in errors) else UnknownSize.NOT_MEASURED
 
 
 def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | None:
-    kinds = {kind.value: kind for kind in removal_approval.RemovalKind}
+    kinds = removal_approval.KINDS_BY_NAME
     if len(argv) != 1 or argv[0] not in kinds:
         print(f"usage: sweep.py {command} {{{','.join(kinds)}}}", file=sys.stderr)
         return None
@@ -6158,21 +6274,32 @@ def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | 
 
 def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
     """Read one kind from the newest full sweep list."""
+    if fault := unlisted_kind(kind):
+        return fault
+    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
+    if report is None:
+        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
+    return read_first_run(kind, report)
+
+
+def unlisted_kind(kind: removal_approval.RemovalKind) -> str:
+    """Why this machine has no removal list of the kind."""
     if kind is removal_approval.RemovalKind.OUTSIDE:
         return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
-    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
-    if report is None:
-        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
+    return ""
+
+
+def read_first_run(kind: removal_approval.RemovalKind, report: Path) -> FirstRun | str:
+    """Read the rows of one kind from one removal list."""
     try:
         with open_sweep_report(report) as source:
             lines = source.read().decode("utf-8").splitlines()
         rows = [(line, row) for line in lines if line and row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
     except (OSError, ValueError) as error:
         return f"cannot read the removal list: {removal_guard.single_line(error)}"
-    digest = hashlib.sha256("".join(f"{line}\n" for line, _ in rows).encode()).hexdigest()
-    return FirstRun(report, tuple(row for _, row in rows), digest)
+    return FirstRun(kind, report, tuple(row for _, row in rows), tuple(line for line, _ in rows))
 
 
 def first_run_main(argv: list[str]) -> int:
@@ -6183,7 +6310,8 @@ def first_run_main(argv: list[str]) -> int:
         print(f"first-run: {listed}", file=sys.stderr)
         return 1
     _ = show_proof_state(kind)
-    listed.show(kind)
+    listed.show()
+    listed.show_request()
     return 0
 
 
@@ -6205,7 +6333,9 @@ def show_proof_state(kind: removal_approval.RemovalKind) -> bool:
 
 
 def approve_main(argv: list[str]) -> int:
-    """nate's approval of one kind at a natedev terminal: sudo sweep.py approve <kind>. Writes the root record."""
+    """Record nate's approval: from the typed words, or as root at a terminal (sudo sweep.py approve <kind>)."""
+    if any(argument.partition("=")[0] == "--words" for argument in argv):
+        return approve_words_main(argv)
     if (kind := parse_kind("approve", argv)) is None:
         return 2
     if os.geteuid() != 0 or not (user := os.environ.get("SUDO_USER")):
@@ -6223,7 +6353,7 @@ def approve_main(argv: list[str]) -> int:
     if not show_proof_state(kind):
         print(f"approve: {kind.value} has no valid proof record", file=sys.stderr)
         return 1
-    listed.show(kind)
+    listed.show()
     if input(f"Type yes to approve {kind.value}: ").strip() != "yes":
         print(f"{kind.value} not approved")
         return 1
@@ -6232,6 +6362,85 @@ def approve_main(argv: list[str]) -> int:
         return 1
     path = removal_approval.write_record(kind, words, listed.digest, listed.report)
     print(f"{kind.value} approved: {path}")
+    return 0
+
+
+class WordsArguments(argparse.Namespace):
+    words: str = ""
+    session: str = ""
+    lists: list[str] = []
+
+
+def approve_words_main(argv: list[str]) -> int:
+    """Record the yes that nate typed in a producer's tab for each named list. It runs as the user."""
+    from scripts.production import removal_yes
+    from scripts.review_links.public_yes import YesRefused
+
+    parser = argparse.ArgumentParser(prog="sweep.py approve", allow_abbrev=False)
+    _ = parser.add_argument("--words", required=True, help="nate's exact words")
+    _ = parser.add_argument("--session", default="", help="the session where nate typed them; the caller by default")
+    _ = parser.add_argument("lists", nargs="+", metavar="KIND=LIST", help="a kind and the list path that first-run printed")
+    arguments = parser.parse_args(argv, namespace=WordsArguments())
+    if os.geteuid() == 0:
+        print("approve: run --words without sudo", file=sys.stderr)
+        return 1
+    kinds = removal_approval.KINDS_BY_NAME
+    wanted: dict[removal_approval.RemovalKind, str] = {}
+    for item in arguments.lists:
+        name, _, listing = item.partition("=")
+        if name not in kinds or not listing or kinds[name] in wanted:
+            parser.error(f"{item!r}: give each kind one time as KIND=LIST, with KIND one of {', '.join(kinds)}")
+        wanted[kinds[name]] = listing
+    shown: list[removal_yes.ShownList] = []
+    faults: list[str] = []
+    for kind, listing in wanted.items():
+        listed = named_first_run(kind, Path(listing).expanduser())
+        if isinstance(listed, str):
+            faults.append(f"{kind.value}: {listed}")
+        elif not show_proof_state(kind):
+            faults.append(f"{kind.value} has no valid proof record")
+        else:
+            shown.append(removal_yes.ShownList(kind, str(listed.report), listed.lines))
+    if not faults:
+        try:
+            for item, path in zip(shown, removal_yes.approve(arguments.session or staff.caller_identity(),
+                                                             arguments.words, shown), strict=True):
+                print(f"{item.kind.value} approved: {path}")
+            return 0
+        except (YesRefused, staff.StaffRefused, OSError, RuntimeError, ValueError,
+                subprocess.SubprocessError) as error:
+            faults.append(removal_guard.single_line(error))
+    for fault in faults:
+        print(f"approve: {fault}", file=sys.stderr)
+    print("approve: no kind is approved", file=sys.stderr)
+    return 1
+
+
+def named_first_run(kind: removal_approval.RemovalKind, report: Path) -> FirstRun | str:
+    """Read one kind from the list that nate saw. A newer list does not replace it."""
+    if kind is removal_approval.RemovalKind.MAC:
+        return MAC_NEEDS_SUDO
+    if fault := unlisted_kind(kind):
+        return fault
+    if fault := removal_proof.list_path_fault(report):
+        return fault
+    listed = read_first_run(kind, report)
+    return listed if isinstance(listed, str) or listed.rows else f"{report} has no row of this kind"
+
+
+def stop_main(argv: list[str]) -> int:
+    """Switch off each named kind of this machine until a newer approval."""
+    kinds = removal_approval.KINDS_BY_NAME
+    if not argv or any(name not in kinds for name in argv):
+        print(f"usage: sweep.py stop {{{','.join(kinds)}}} ...", file=sys.stderr)
+        return 2
+    for name in argv:
+        # The outside kind has no list yet, but each machine can stop it.
+        if name != removal_approval.RemovalKind.OUTSIDE.value and (fault := unlisted_kind(kinds[name])):
+            print(f"stop: {fault}\nstop: no kind is stopped", file=sys.stderr)
+            return 1
+    for name in argv:
+        print(f"{name} stopped: {removal_approval.write_stop(kinds[name])}; {removal_approval.starts_again(kinds[name])}")
     return 0
 
 
@@ -6327,10 +6536,8 @@ RETIRED_BUILD_RULE = removal_proof.RemovalProof(
     RETIRED_BUILD_KIND.value, f"{RETIRED_BUILD_KIND.value}-removal-proof.json", frozenset({finished_output.RETIRED_BUILD_REASON}))
 
 
-FINISHED_WORKTREE_REASON = "finished worktree"
 FINISHED_WORKTREE_RULE = removal_proof.RemovalProof(
     "finished-worktree", "finished-worktree-removal-proof.json", frozenset({FINISHED_WORKTREE_REASON}))
-FINISHED_WORKTREE_EQUAL_REASON = "finished worktree, its changes are on main in other commits"
 FINISHED_WORKTREE_EQUAL_RULE = removal_proof.RemovalProof(
     "finished-worktree-equal", "finished-worktree-equal-removal-proof.json", frozenset({FINISHED_WORKTREE_EQUAL_REASON}))
 FINISHED_WORKTREE_RULES = {
@@ -6751,7 +6958,7 @@ class WorktreeEndCheck:
         still = next((found for found in assessed if isinstance(found, finished_worktrees.FinishedWorktree)
                       and found.path == row.path), None)
         if still is None:
-            reason = finished_worktrees.open_work_keep_reason(row.path, work)
+            reason = finished_worktrees.open_work_keep_reason(row.path, row.unit_folder.name, work)
             detail = f" ({reason.value})" if reason is not None else ""
             return f"it is no longer a finished worktree{detail}"
         if (kind := finished_worktree_kind(still)) is not row.kind:
@@ -6761,7 +6968,8 @@ class WorktreeEndCheck:
     def under_lock(self) -> staff.StaffSnapshot | str:
         """Check the open work and HEAD again, then save the start of the end."""
         current = staff.authority_snapshot()
-        reason = finished_worktrees.open_work_keep_reason(self.row.path, finished_worktrees.open_work(current))
+        reason = finished_worktrees.open_work_keep_reason(
+            self.row.path, self.row.unit_folder.name, finished_worktrees.open_work(current))
         if reason is not None:
             return reason.value
         record = worktree_records.read_record(worktree_records.record_file(self.row.path))
@@ -6858,9 +7066,17 @@ def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListM
             return status
         _ = plan.publish()
         hung: set[Path] = set()
+        stopped: set[removal_approval.RemovalKind] = set()
         for row in approved:
             if stop_requested():
                 break
+            if row.kind in stopped:
+                continue
+            # A stop can end the approval of one kind while the sweep runs. The rows of the other kind continue.
+            if fault := removal_approval.approval_fault(row.kind):
+                print(f"finished worktree sweep: report only. {fault}.")
+                stopped.add(row.kind)
+                continue
             if row.source in hung:
                 # Each more read could wait for the full limit while this sweep holds its lock.
                 print(f"kept {str(row.path)!r}: a read of the origin of {row.source} reached the time limit in this sweep")
@@ -6875,12 +7091,23 @@ def remove_session_rows(rows: session_sweep.SessionRows, cutoff: float) -> int:
 
     status = 0
     for folder in rows.folders:
+        if session_removal_stops():
+            return status
         status |= _record_session_removal(folder, "ended session folder",
                                           lambda: session_sweep.remove_ended_folder(folder, cutoff))
     for row in rows.targets:
+        if session_removal_stops():
+            return status
         status |= _record_session_removal(row.path, "session clone target",
                                           lambda: session_sweep.remove_old_target(row, cutoff))
     return status
+
+
+def session_removal_stops() -> bool:
+    """Read the approval before each row, because a person can stop the kind during the sweep."""
+    if fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
+        print(f"session sweep: report only. {fault}.")
+    return bool(fault)
 
 
 def _record_session_removal(path: Path, cause: Literal["ended session folder", "session clone target"],
@@ -6986,6 +7213,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     A sweep does not start in a build hold. A hold that starts after the first folder read does not stop it.
     """
     from scripts.lint import tmp_sweep
+    from scripts.production import removal_yes
 
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
@@ -7020,6 +7248,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
                 status = assess_unused_folders(dry_run, now, scope, notices, judge_all=judge_all)
                 if not dry_run:
                     notices.publish()
+                    removal_yes.report_broken()
             return status
         finally:
             SWEEP_NOTICES.reset(token)
@@ -7331,6 +7560,9 @@ class RetiredBuildSweep:
         status = 0
         for path, step in self.rows.items():
             if stop_requested():
+                return status
+            if fault := removal_approval.approval_fault(RETIRED_BUILD_KIND):
+                print(f"{RETIRED_BUILD_KIND.words}: report only. {fault}.")
                 return status
             try:
                 status |= self.remove_one(path, step, self.guard())
@@ -7650,8 +7882,6 @@ def remove_finished_kinds(finished: finished_output.FinishedBuildFolders,
         if (session_rows.folders or session_rows.targets) and not stop_requested():
             if not session_sweep.SESSION_RULE.proved():
                 print("session sweep: report only. The session proof record is missing or invalid.")
-            elif fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
-                print(f"session sweep: report only. {fault}.")
             else:
                 status |= remove_session_rows(session_rows, cutoff)
     if not remove_copies:
@@ -7659,6 +7889,9 @@ def remove_finished_kinds(finished: finished_output.FinishedBuildFolders,
     with steps.step("copies"):
         for copy in finished.numbered_copies:
             if stop_requested():
+                return status
+            if fault := removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY):
+                print(f"idle copy sweep: report only. {fault}.")
                 return status
             status |= finished_output.remove_finished_numbered_copy(
                 copy, cutoff=cutoff, on_failure=notices.record_failure, on_kept=notices.kept_checkouts.__setitem__)
@@ -7772,8 +8005,10 @@ SWEEP_USAGE = f"""usage: sweep.py [options] or sweep.py <command>
   rebuilds --days N                 Report cold rebuild costs.
   hand-check PATH                   Check one absolute path for manual removal.
   prove RULE LIST LIST LIST         Record proof for a sweep rule.
-  approve KIND                      Record approval for a removal kind.
+  approve --words WORDS KIND=LIST [KIND=LIST ...]  Record the yes that nate typed for the lists of first-run.
+  approve KIND                      Record approval for a removal kind at a terminal, with sudo.
   first-run KIND                    Show one removal kind from the newest full sweep list.
+  stop KIND [KIND ...]              Switch off removal kinds until a newer approval.
   --unused-folders [--all-machines | [--dry-run] [--judge-all] [--repo PATH [--branch NAME]...]]
                                     Sweep unused folders.
   --switch-removal-list             List legacy build folders for the switch."""
@@ -7838,6 +8073,8 @@ def main(argv: list[str]) -> int:
         return approve_main(argv[1:])
     if argv[:1] == ["first-run"]:
         return first_run_main(argv[1:])
+    if argv[:1] == ["stop"]:
+        return stop_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:
         return unused_folders_main(argv[1:])
     worker = argv[:1] == [MAC_FLOOR_WORKER_FLAG]

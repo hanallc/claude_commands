@@ -43,6 +43,7 @@ from scripts.message import repeat_guard
 from scripts.lib import process_start, models_registry
 from scripts.production import list_records, staff, the_list, unit_lookup
 from scripts.message import send_result
+from scripts.message.courier_result_test_support import RESULT_TABLE
 from scripts.notify import review
 from scripts.notify import push_reference
 from scripts.message import postmaster
@@ -253,7 +254,7 @@ class SendTests(SendFixture):
             "kept", "saved", "body", None, "", "", send_result.NoSendState(), ""))
 
     def test_each_header_permits_only_its_courier_states(self) -> None:
-        permitted = {("SENT", 0, "confirmed"), ("KEPT", 0, "saved"), ("KEPT", 0, "submitted"),
+        permitted = {("SENT", 0, "submitted"), ("SENT", 0, "confirmed"), ("KEPT", 0, "saved"), ("KEPT", 0, "submitted"),
                      ("PENDING", 5, "uncertain"), ("PENDING", 5, "unknown"), ("PENDING", 5, "a-later-word"),
                      ("FAILED", 3, "failed")}
         for header, code in (("SENT", 0), ("KEPT", 0), ("PENDING", 5), ("FAILED", 3), ("REFUSED", 2), ("HELD", 4), ("SKIPPED", 0)):
@@ -266,13 +267,23 @@ class SendTests(SendFixture):
                     self.assertEqual(send_result.received(code, output), confirmed and state == "confirmed")
 
     def test_a_kept_result_waits_unless_the_recipient_program_has_it(self) -> None:
-        for lines, wait in (("", send_result.HandoffWait.HELD), ("SEND_STATE: saved\n", send_result.HandoffWait.HELD),
+        for lines, wait in (("", send_result.HandoffWait.HELD), ("SEND_STATE: saved\n", None),
                             ("SEND_HANDOFF: resume\nSEND_STATE: saved\n", send_result.HandoffWait.RESUME),
                             ("SEND_ID: 0199\nSEND_STATE: submitted\n", None)):
             with self.subTest(lines=lines):
                 parsed = send_result.parse_outcome(f"KEPT: fixture\n{lines}")
                 assert isinstance(parsed, send_result.OutcomeHeader)
                 self.assertIs(send_result.handoff_wait(parsed), wait)
+
+    def test_each_courier_result_gives_its_meaning(self) -> None:
+        for row in RESULT_TABLE:
+            with self.subTest(text=row.text):
+                outcome = send_result.send_outcome(row.exit_code, row.text)
+                assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+                self.assertEqual(send_result.handoff_wait(outcome.header) or "", row.wait)
+                self.assertEqual(send_result.handed_over(row.exit_code, row.text), row.accepted)
+                self.assertEqual(send_result.received(row.exit_code, row.text), row.proved)
+                self.assertEqual(send_result.accepted_without_proof(outcome.header), row.accepted and not row.proved)
 
     def test_send_outcome_does_not_confirm_an_interrupted_process(self) -> None:
         for code in (None, -9, -15):
@@ -5443,6 +5454,37 @@ class SendTests(SendFixture):
         # The first attempt and the worker after the last attempt report.
         self.assertEqual(report.call_args_list, [mock.call(key), mock.call(key)])
 
+    def test_a_repeat_that_ends_at_its_deadline_reports_late_messages_and_renews_the_timer(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        # A connection error before the deadline ends the release with a kept result.
+        for end, renewed in (("deadline", True), ("connection", False)):
+            elapsed = 0.0
+            with (self.subTest(end=end),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=[key]),
+                  mock.patch.object(review_hold, "renew_release_timer") as renew,
+                  mock.patch.object(send, "report_overdue_messages") as report,
+                  mock.patch.object(review_hold, "record_resumed_producer_batches") as attempts):
+                def attempt(*_args: object, **_options: object) -> None:
+                    nonlocal elapsed
+                    if attempts.call_count == 1:
+                        raise review_hold.MessageStateBusy("the lock .lock is busy")
+                    if end == "connection":
+                        raise ConnectionError("fixture connection error")
+                    elapsed += operation_deadline.remaining()
+
+                attempts.side_effect = attempt
+                _ = send.release_waiting_batches()
+                self.assertEqual(attempts.call_count, 2)
+                self.assertEqual(report.call_args_list, [mock.call(key)] * (2 if renewed else 1))
+                self.assertEqual(renew.call_args_list, [mock.call(key)] if renewed else [])
+                self.assertEqual(self.relayed, [])
+
     def test_each_caller_reports_late_messages_after_the_repeats_use_their_time(self) -> None:
         at = self.director_batch()
         self.assertEqual(self.send_director("Late report.").outcome, "kept")
@@ -5476,6 +5518,56 @@ class SendTests(SendFixture):
                     _ = release()
                 self.assertGreater(attempts.call_count, 2)
                 self.assertEqual(reported, [(key, 1), (key, attempts.call_count)])
+
+    def test_each_caller_reports_each_conversation_once_after_the_repeats(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        older, recipient = keys = [review_hold.BatchRecipientKey.director(session) for session in ("older", "recipient")]
+        for key in keys:
+            _ = review_hold.keep_producer_message(
+                key, review_hold.ReviewMessage("fixture", at.timestamp(), "Late report."),
+                urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=identity)
+
+        def request() -> None:
+            with send.recipient_release_budget():
+                send.release_inbox_batch(recipient, ["release-producer-batch", recipient.value], "")
+
+        def recover() -> None:
+            with send.recipient_release_budget():
+                _ = send.release_director_conversations(("older", "recipient"), schedule=False)
+
+        # Each entry names the conversation and the number of release attempts before its report.
+        # In the first two cases, the first conversation uses all the time of the repeats.
+        callers: dict[str, tuple[Callable[[], object], list[tuple[review_hold.BatchRecipientKey, int]]]] = {
+            "worker scan": (send.release_waiting_batches, [
+                (older, 1), (recipient, 2), (older, 3), (older, 4), (recipient, 5), (recipient, 6)]),
+            "inbox request": (request, [(older, 1), (recipient, 2), (older, 3), (recipient, 3)]),
+            "recovery": (recover, [(older, 1), (older, 3), (recipient, 4), (recipient, 5)]),
+        }
+        for name, (release, expected) in callers.items():
+            elapsed = 0.0
+            reported: list[tuple[review_hold.BatchRecipientKey, int]] = []
+            with (self.subTest(caller=name),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=keys),
+                  mock.patch.object(review_hold, "record_resumed_producer_batches") as attempts):
+                def contend(*_args: object, **_options: object) -> None:
+                    nonlocal elapsed
+                    remaining = operation_deadline.remaining()
+                    elapsed += remaining if attempts.call_count % 3 == 0 else min(0.5, remaining)
+                    raise review_hold.MessageStateBusy("the lock .lock is busy")
+
+                def report(target: review_hold.BatchRecipientKey) -> None:
+                    operation_deadline.check()
+                    reported.append((target, attempts.call_count))
+
+                attempts.side_effect = contend
+                with mock.patch.object(send, "report_overdue_messages", side_effect=report):
+                    _ = release()
+                self.assertEqual(reported, expected)
 
     def test_urgent_send_does_not_wait_for_shared_state_during_a_marked_group_release(self) -> None:
         at = self.director_batch()

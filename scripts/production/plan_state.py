@@ -2,12 +2,16 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TypedDict, overload
+from typing import Protocol, TypedDict, overload
 
 from scripts.production.list_records import (
-    FieldChange, ItemState, ItemType, ListItem, ListSummary, NoTimestamp, PlanApproved, Timestamp, WorkStep,
+    FieldChange, ItemState, ItemType, ListItem, ListSummary, NoPlan, NoTimestamp, PlanApproved, Timestamp, WorkStep,
     is_question_type, item_type, shown_step, time_text,
 )
+
+
+def closed_text(closed: int, total: int) -> str:
+    return f"{closed} of {total} closed"
 
 
 @dataclass(frozen=True)
@@ -19,7 +23,7 @@ class PlanCount:
 
     @property
     def text(self) -> str:
-        return f"{self.closed} of {self.total} closed" if self.total else "0 of 0"
+        return closed_text(self.closed, self.total) if self.total else "0 of 0"
 
 
 def approved(plan: ListItem | ListSummary) -> bool:
@@ -88,3 +92,30 @@ def counted(plan: ListItem | ListSummary, items: Iterable[ListItem | ListSummary
     if any(was_delivered(item) for item in members):
         return PlanCount(ItemState.DELIVERED, False, closed, total)
     return PlanCount(ItemState.QUEUED, total > 0, closed, total)
+
+
+class PlanRow(Protocol):
+    """The fields of a List row that the closed count of its Plan needs."""
+
+    @property
+    def number(self) -> int: ...
+
+    @property
+    def part_of(self) -> int | NoPlan: ...
+
+    @property
+    def state(self) -> ItemState: ...
+
+
+def closed_counts(rows: Iterable[PlanRow]) -> dict[int, str]:
+    """Give the closed count of each Plan that has members in one List folder."""
+    numbers: set[int] = set()
+    closed: dict[int, int] = {}
+    totals: dict[int, int] = {}
+    for row in rows:
+        numbers.add(row.number)
+        plan = row.part_of
+        if isinstance(plan, int):
+            closed[plan] = closed.get(plan, 0) + (row.state is ItemState.CLOSED)
+            totals[plan] = totals.get(plan, 0) + 1
+    return {plan: closed_text(closed[plan], total) for plan, total in totals.items() if plan in numbers}

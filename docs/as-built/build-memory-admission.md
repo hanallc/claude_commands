@@ -1266,6 +1266,7 @@ The Builds page uses the configured step name, including `test affected` for `te
 `step_promise` gives every admitted step a `LifetimePromise` until it ends.
 The run calculation uses the accepted need before tests start.
 For nextest, an observed test phase can select the frozen test-phase need instead.
+With a current swap-backed reading, a Hana test step that is not proved fresh keeps its accepted need while its counter shows a compile.
 
 Other programs retain `HistoryPeakSizing` and `program_peak_estimate`.
 Cargo estimates separate compile history from no-compile history.
@@ -1291,6 +1292,8 @@ The gate uses its own cap, so Cargo estimates do not use those peaks.
 Five keyed rows exclude the older unkeyed rows for the same repository.
 `scripts/buildlog/repository.py` owns the repository identity rule for the recorder and estimator.
 A Git tree keeps its normalized origin key or its first root commit key.
+A local clone has the folder of its source as origin. It uses the origin key of the source, so both have one history.
+The clone keeps the folder path as its key when the source is bare, is gone, or has no origin.
 A directory without Git uses `manifest-path:<real Cargo.toml path>`.
 The step's `--manifest-path` selects its manifest folder when present.
 Otherwise, the reader selects the nearest `Cargo.toml` in the current folder or its parents.
@@ -1318,6 +1321,7 @@ It then tries indexed peaks and the package's check and build peaks.
 Without a package estimate, filtered nextest uses the highest ranked workspace peak from check, build, or nextest.
 For each step, it uses indexed peaks times `ANON_SHARE` when anonymous peaks are unavailable.
 A full-suite estimate does not cap a filtered compile estimate.
+For Hana, the full-run estimate is a lower limit: see "Full-run need of a Hana test step".
 The workspace estimate has a 1 GiB floor.
 Fresh nextest estimates retain `fresh_test_peak` and its 1 GiB floor.
 Freshness still requires both Cargo output roots to survive.
@@ -1569,6 +1573,9 @@ The service keeps this charge on the reservation, and the history row carries it
 A matching `test:1` progress window with a current swap-backed reading replaces that need with `window peak × stored margin`.
 The test peak so far does not raise it: the window peak covers the tests that remain, the same rule as a check step.
 Without a stored need or observed test window, need remains the full step estimate.
+For a Hana test step that is not proved fresh, no progress window lowers that need while the counter is in a `build:` phase.
+A `test:` counter also proves the test start. The window then lowers the need, also without a stored test-phase need.
+`cargo test` gives no `test:` counter, so such a step keeps the full need until it ends.
 The existing keep-aside formula remains `max(0, need − swap-backed use)`.
 With no matching window, a 12 GiB step with 3 GiB test use and 3 GiB stored need uses 3.6 GiB at margin 1.2.
 That run keeps 0.6 GiB aside instead of 9 GiB.
@@ -2281,6 +2288,8 @@ The head keeps its place for natedev.
 A local run limit lets the head check its other candidates while the local token check or reading is pending.
 The wait reply shows a known Mac resource wait before the natedev run limit.
 It also shows that Mac wait when the capped local candidate needs a reading.
+When the Mac is the only machine left for the step, the reply names the Mac also while it is absent or blocked. The episode line is then `waiting mac`.
+The run log names each cause of that wait one time, with the words of `placement.machine_wait_text`.
 If no other candidate can take the step or has a resource wait, the reply can show the natedev run limit.
 Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
@@ -3704,8 +3713,9 @@ A pane still too narrow for the chart and the table scrolls the Running and Queu
 The card never scrolls down, and its axis labels fit their 16 px row.
 The fit measures and places the table half the cap line plus a gap after the cap.
 The gap starts at 12 px and can decrease to 4 px before the card needs to scroll.
-The label column is as wide as the widest row title or small line, running or waiting, with the reorder handle space of its row.
-When the queue shows reorder handles, every waiting row keeps the handle space, so the title of a fixed row lines up with the others.
+The label column is as wide as the widest row title or showrunner line, running or waiting, so each memory bar starts right after the unit names.
+The `Free <amount>` label sets its smallest width. A waiting note never sets its width: the note uses the free space on its row.
+The reorder handle of a waiting row is beside its place number in the table. The Running and Waiting titles share one left edge.
 A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives the full text.
 A small line under a title shows the showrunner, the repository, or a waiting note. The line stays on one line and ends in an ellipsis when space is short.
 The layout starts with compact gaps and a label width of up to 9 rem.
@@ -3739,7 +3749,7 @@ At 1440 px and at 900 px, dark, it fails when one of these is false:
 3. A showrunner's own run starts with the showrunner in the showrunner color, and has no small line.
 4. Each row title has one line, and each small line under it has one line. At 1440 px no title ends in an ellipsis. No line of a Step ends in `-`.
 5. The table text and the machine icons are in line with the first line of the row title, within 2 px.
-6. Each movable waiting row has a reorder handle, and the handle does not cover the title. A fixed row has no handle. All waiting row titles start at the same left edge.
+6. Each movable waiting row has a reorder handle, and the handle does not cover the place number. A fixed row has no handle. All Running and Waiting row titles start at the same left edge.
 7. A running row shows one bright icon for its machine. A waiting row shows one dim icon for each machine that can take it. The hover names each machine.
 8. A Mac-only waiting step has no memory box, because the chart shows natedev memory.
 `test_memory_feed.PageTextTests.test_the_page_and_its_fixtures_use_only_configured_job_names` fails when `memory_live.html`, the page fixtures or the page tests show the retired job name "merge gate". Job names come from `config/build_steps.conf`.
@@ -3912,6 +3922,7 @@ The window crosses Cargo phase boundaries, including repeated build phases.
 The gate window stops at the end of `suites:1`, even when history contains rerun phases.
 Reruns without a measured window retain the full need. Each step has its own history key.
 Missing counters, profiles, or anonymous readings retain the full need.
+With a current swap-backed reading, a Hana test step that is not proved fresh retains the full need in each `build:` phase, also with a matching profile.
 Each saved record names its peak reading source with `ScopeReading` or `ProcessTreeReading`.
 `ScopeReading` stores the scope directory. `ProcessTreeReading` stores the process ids.
 At each new run peak, the service records the phase, bin, anonymous bytes, and source processes.
@@ -4080,6 +4091,22 @@ An index row without a key must match the legacy checkout name.
 The repository fallback ranks each step separately and uses indexed peaks when that step has no anonymous peaks.
 The workspace fallback uses `FILTERED_FLOOR` when its estimate is below 1 GiB or it has no estimate.
 A full-suite estimate does not cap this compile estimate.
+
+### Full-run need of a Hana test step
+
+A filtered Hana test run can compile the full test build. Its own history does not show this when earlier runs compiled little.
+`can_compile_hana_tests` in `admission_records.py` selects the `nextest`, `test` and `t` steps of the Hana repository that are not proved fresh.
+It reads the repository name of the step through `is_hana`. The memory traces of Hana tests use the same function. No key selects the repository.
+`expected_peak` then gives the larger of two needs: the own estimate and the estimate of a full nextest run.
+A full nextest run compiles all tests, so its estimate is also the limit for `cargo test`, with or without a filter.
+The full-run estimate uses the `nextest` rows with scope `full`, with or without a package. Without history, it is `program_first_peak_gib.cargo`.
+It is a lower limit, not a cap: a larger own estimate stays.
+A release run compares two release needs, and each need gets `release_headroom` at most one time.
+A step proved fresh keeps its own estimate, also when it has no fresh history.
+Other steps and other repositories do not change.
+
+### History of a test step
+
 The recorded package, filters, and scope take priority over values recovered from argv.
 
 A test row in `anon_peaks.jsonl` stores the Cargo build profile of its command in `cargo_profile`.
