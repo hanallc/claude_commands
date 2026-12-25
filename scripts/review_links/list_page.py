@@ -2666,6 +2666,27 @@ class PictureLinkStore:
     root: Path
     links: picture_links.ConsolePictureLinks = field(default_factory=picture_links.ConsolePictureLinks)
 
+    @cached_property
+    def _by_item(self) -> dict[str, list[image_store.ImageReference]]:
+        return image_store.linked_pictures(images.images_root(self.root))
+
+    def linked_to(self, keeper: staff.StaffId, identity: str) -> Iterable[image_store.ImageRecord]:
+        """Read the kept pictures whose records name this item, oldest first."""
+        links = self._by_item.get(identity)
+        if links is None:
+            return
+        folder = list_records.list_folder_identity(keeper)
+        for link in links:
+            try:
+                if (image_store.is_removed(images.images_root(self.root) / link["id"])
+                        or list_records.list_folder_identity(images.linked_image_keeper(link, identity)) != folder):
+                    continue
+                record = images.list_link_picture(self.root, link["id"])
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                continue
+            if not isinstance(record, image_store.PictureUnavailable):
+                yield record
+
 
 @dataclass(frozen=True)
 class PictureLinkAccess:
@@ -2689,9 +2710,10 @@ class ItemLinkRow:
     picture: image_store.ImageRecord | PlainItemLink
 
 
-def item_link_rows(item: list_records.ListItem, log: ItemLog, displayed_next_step: str,
+def item_link_rows(entry: ListRecord, log: ItemLog, displayed_next_step: str,
                    pictures: PictureLinkStore | ListPictureLinks) -> Iterable[ItemLinkRow]:
-    """Select the Links box rows in source order."""
+    """Select the addresses in source order, then the linked pictures that have no address in the item."""
+    item = entry.item
     seen_urls: set[str] = set()
     seen_pictures: set[str] = set()
     for source in sorted(item_link_sources(item, log.url_candidates, displayed_next_step), key=lambda source: source.time):
@@ -2715,22 +2737,12 @@ def item_link_rows(item: list_records.ListItem, log: ItemLog, displayed_next_ste
                     yield ItemLinkRow(match, source.field, record)
                     continue
             yield ItemLinkRow(match, source.field, PlainItemLink.ADDRESS)
-
-
-def linked_picture_version(pictures: PictureLinkStore, entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                           next_step: str) -> tuple[tuple[str, tuple[tuple[str, str], ...], str], ...]:
-    """Record the pictures that can change without an edit to the List item."""
-    item = entry.item
-    if not any(has_picture_link_text(source.text) for source in item_link_sources(item, item.log, next_step)):
-        return ()
-    log = item_log(entry, today, names, frozenset())
-    versions: list[tuple[str, tuple[tuple[str, str], ...], str]] = []
-    for row in item_link_rows(item, log, next_step, pictures):
-        if row.picture is PlainItemLink.PICTURE_UNAVAILABLE:
-            versions.append((row.match.text, (), ""))
-        elif not isinstance(row.picture, PlainItemLink):
-            versions.append((row.picture["id"], images.shown_files(row.picture), row.picture["title"]))
-    return tuple(versions)
+    if isinstance(pictures, PictureLinkStore):
+        for record in pictures.linked_to(entry.keeper, item.id):
+            if record["id"] not in seen_pictures:
+                seen_pictures.add(record["id"])
+                url = picture_links.console_link("", record["id"])
+                yield ItemLinkRow(item_links.ItemUrlMatch(0, url, urlsplit(url)), "", record)
 
 
 def picture_thumbnails(record: image_store.ImageRecord) -> str:
@@ -2755,7 +2767,7 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
     links: list[str] = []
     has_pictures = False
     store = pictures.store if isinstance(pictures, PictureLinkAccess) else pictures
-    for link in item_link_rows(item, log, displayed_next_step, store):
+    for link in item_link_rows(entry, log, displayed_next_step, store):
         match, field, record = link.match, link.field, link.picture
         if field == FIELD_LABELS["unit"]:
             field = log.unit_label
@@ -4091,13 +4103,13 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
             names: staff_names.StaffNames, visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
             replies: UnreadItemReplies, *, parking_label: str, schedule: DisplayedSchedule, mark: TopPriorityMark,
             progress: ListProgress, routing: the_list.ListQuestionRouting,
-            root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
+            pictures: PictureLinkStore | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
             change_keys: frozenset[str] = NO_CHANGE_KEYS, links: ListLinks | None = None,
             definition: workflow.Definition, plan: plan_panel.PlanDetail | plan_panel.NoPanel = plan_panel.NoPanel.ABSENT) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is list_records.ItemState.CLOSED:
-        return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
+        return closed_detail(entry, today, secret, names, progress, replies, pictures=pictures, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
                              changes_html=changes_html, change_keys=change_keys, definition=definition)
     approval_buttons = approval_status = ""
@@ -4146,7 +4158,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
         linked_items=linked_items, changes_html=changes_html,
         change_keys=change_keys, description=description_section(entry, secret, links, names) + panel, links=links,
-        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
+        pictures=PictureLinkAccess(pictures, secret) if isinstance(pictures, PictureLinkStore) else pictures,
         failed_questions=failed, report_evidence=report_evidence(item, reviews),
         plan_shown=isinstance(plan, plan_panel.PlanDetail), definition=definition)
 
@@ -4250,7 +4262,7 @@ def import_verdict(keys: Sequence[str]) -> str:
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   progress: ListProgress, replies: UnreadItemReplies, *,
-                  reviews: ReviewRecords, root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
+                  reviews: ReviewRecords, pictures: PictureLinkStore | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
                   changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "",
                   links: ListLinks | None = None, definition: workflow.Definition) -> str:
     item = entry.item
@@ -4282,7 +4294,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
                         changes_html=changes_html, change_keys=change_keys, links=links,
                         description="" if (history or reports and the_list.closed_import(item)) and not item.description
                         else description_section(entry, secret, links, names),
-                        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
+                        pictures=PictureLinkAccess(pictures, secret) if isinstance(pictures, PictureLinkStore) else pictures,
                         report_evidence=report_evidence(item, reviews), investigations=tuple(reports), definition=definition)
 
 
@@ -4323,11 +4335,12 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     plan = plan_panel.load(entry.keeper, item, model)
     if isinstance(plan, plan_panel.PlanDetail):
         entry = ListRecord(entry.keeper, plan.view.shown(item))
+    pictures = PictureLinkStore(root)
     with new_item_dialog.saved_submission_settings(settings):
         body = details(entry, today, secret, reviews, names, visibility, replies, plan=plan,
                        parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
                        schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
-                       progress=item_progress(item, names, schedule), routing=routing, root=root,
+                       progress=item_progress(item, names, schedule), routing=routing, pictures=pictures,
                        linked_items=sequence_html(entry, links.group(item, today, model=model), names.members, secret,
                                                   model=model, definition=definition), links=links,
                        # List 2929: a Closed item shows its changes too; most old finished items are Closed.
@@ -4341,7 +4354,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
         facts, _ = project_studio_row(entry.keeper, item, detail_revision(item, body, secret))
         markup = linked_closed_row(entry, 0, model=model, names=names, today=today, secret=secret,
                                    owner_display=owner_displays(names, {entry.key: facts}), links=links,
-                                   pictures=PictureLinkStore(root), facts=facts, definition=definition,
+                                   pictures=pictures, facts=facts, definition=definition,
                                    reviews=reviews, change_keys=changes.keys)
         row = f'<template data-linked-row><table>{markup}</table></template>'
         # A closed card needs live controls only when the browser still has a draft.
@@ -4592,7 +4605,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     # The Late mark turns on when the producer order is sent, so the card version carries it.
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
-                    closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
+                    picture_versions(pictures, entry.keeper, item.id, facts["picture_urls"]), prose_version)
     if isinstance(plan, plan_panel.PlanView):
         version_data += (plan.items, document_version, today.date())
     if model is list_settings.Model.NEW:
@@ -4973,7 +4986,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     if read_closed:
         secret = form_secret(reading.root)
         body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews,
-                             root=reading.root, changes_html=changes_html, change_keys=changes.keys, definition=definition)
+                             pictures=PictureLinkStore(reading.root), changes_html=changes_html, change_keys=changes.keys, definition=definition)
         saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
     if has_detail:
         secret = form_secret(reading.root)
@@ -4986,7 +4999,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, plan=plan, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
-                       routing=the_list.ListQuestionRouting(members), root=reading.root,
+                       routing=the_list.ListQuestionRouting(members), pictures=PictureLinkStore(reading.root),
                        changes_html=changes_html, change_keys=changes.keys, definition=definition)
         if waiting:
             saved["waiting_details_html"] = body
@@ -5575,7 +5588,7 @@ def delete_list_picture(root: Path, entry: ListRecord, picture: str) -> None:
     names = staff_names.read()
     progress = item_progress(item, names, schedule_display(item))
     log = item_log(entry, the_list.now().astimezone(user_zone()), names, frozenset())
-    for row in item_link_rows(item, log, progress.next_step, PictureLinkStore(root)):
+    for row in item_link_rows(entry, log, progress.next_step, PictureLinkStore(root)):
         if not isinstance(row.picture, PlainItemLink) and row.picture["id"] == picture:
             images.delete(root, picture)
             return
@@ -7363,7 +7376,7 @@ def closed_version(filter_rows: str, today: datetime, *, pictures: PictureLinkSt
                    facts: Mapping[str, the_list.StudioRowFacts]) -> str:
     """Change when a Closed row, its picture, or the day changes."""
     revisions = tuple((entry.key, facts[entry.key]["revision"],
-                       closed_picture_versions(pictures, facts[entry.key]["picture_urls"])) for entry in closed)
+                       picture_versions(pictures, entry.keeper, entry.item.id, facts[entry.key]["picture_urls"])) for entry in closed)
     return hashlib.sha256(f"{today.date()}\n{filter_rows}\n{revisions!r}".encode()).hexdigest()[:24]
 
 
@@ -7466,7 +7479,7 @@ def projected_replies(facts: the_list.StudioRowFacts, changes: ItemChangesSectio
     return UnreadItemReplies(times, linked)
 
 
-def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> (
+def picture_versions(pictures: PictureLinkStore, keeper: staff.StaffId, item_id: str, urls: Iterable[str]) -> (
         tuple[tuple[str, tuple[tuple[str, str], ...], str], ...]):
     versions: dict[str, tuple[str, tuple[tuple[str, str], ...], str]] = {}
     for url in urls:
@@ -7477,6 +7490,8 @@ def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> 
                 continue
             if not isinstance(record, image_store.PictureUnavailable):
                 versions[record["id"]] = (record["id"], images.shown_files(record), record["title"])
+    for record in pictures.linked_to(keeper, item_id):
+        versions[record["id"]] = (record["id"], images.shown_files(record), record["title"])
     return tuple(versions.values())
 
 
@@ -7545,7 +7560,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     targets = resolve_prose_targets(item.keeper, links, display["prose_numbers"], display["prose_tags"])
     prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""
     sequence = links.group(item, today, model=model).version if links.has_sequence(item.number) else ""
-    version_data = (display["revision"], sequence, closed_picture_versions(pictures, display["picture_urls"]), prose_version)
+    version_data = (display["revision"], sequence, picture_versions(pictures, item.keeper, item.id, display["picture_urls"]), prose_version)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     if model is list_settings.Model.NEW:
         cells = (*cells[:2], "", *cells[2:])

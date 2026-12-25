@@ -184,7 +184,7 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
     questions = _picture_questions(record, item)
     pending: dict[str, change_page.SavedQuestionDelivery] = {}
     if isinstance(item, ListItem):
-        keeper = _linked_image_keeper(record, item.id)
+        keeper = linked_image_keeper(record, item.id)
         for question in questions:
             if question.answer is None:
                 target = list_question_delivery.list_question_target(keeper, item, question.recipient_id(keeper))
@@ -677,7 +677,7 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
             + details + actions + removed_attempts + '</article>')
 
 
-def _linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
+def linked_image_keeper(record: image_store.ImageReference, identity: str) -> staff.StaffId:
     return staff.StaffId(record["list_keeper"]) if "list_keeper" in record else the_list.image_list_folder_keeper(identity)
 
 
@@ -1166,7 +1166,7 @@ def ask_question(root: Path, identity: str, words: str, status: change_page.Deli
         item = record["list_item"]
         # TEMPORARY: removed in List 2973 phase 4
         reserved = tuple(question["question_id"] for question in record.get("questions", []))
-        return list_question_delivery.ask_work(_linked_image_keeper(record, item), item, f"image/{identity}",
+        return list_question_delivery.ask_work(linked_image_keeper(record, item), item, f"image/{identity}",
                                                staff.StaffId(record["owner"]), words, status,
                                                attempt=attempt, reserved_questions=reserved)
     target = change_page.image_question_target(folder / image_store.RECORD, record)
@@ -1385,7 +1385,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                             # Empty recipients keep the attempt available for a retry with the original draft.
                             return key, saved
                         attempt["words"] = _answer_words(identity, draft.action, draft.words)
-                    keeper = _linked_image_keeper(saved, list_item)
+                    keeper = linked_image_keeper(saved, list_item)
                     approved = attempt["message"].partition("\n")[0] == ANSWER_PREFIX + ANSWERS["approved"]
                     producer = the_list.save_image_answer(
                         keeper, list_item, key.partition("/")[0], attempt["words"],
@@ -1624,7 +1624,7 @@ def saved_question_id(root: Path, identity: str, words: str) -> str:
     """Recover the question when a restart supplies only the words receipt."""
     record = image_store.read_record(images_root(root) / identity)
     if "list_item" in record:
-        item = list_records.load(_linked_image_keeper(record, record["list_item"]), record["list_item"])
+        item = list_records.load(linked_image_keeper(record, record["list_item"]), record["list_item"])
         record = _with_questions(record, _picture_questions(record, item))
     for row in reversed(record.get("questions", [])):
         if row["words"] == words:
@@ -2849,7 +2849,7 @@ def main(arguments: list[str]) -> int:
                   + " ".join(f"{origin}{image_path(record, file)}" for _, file in shown_files(record)))
             print(f"Image link: {picture_links.console_link(origin, record['id'])}")
             if design_run is not None and item_id:
-                keeper = _linked_image_keeper(record, item_id)
+                keeper = linked_image_keeper(record, item_id)
                 try:
                     replace_copies = the_list.finish_design(keeper, item_id, design_run)
                 except (*review_link.SNAPSHOT_ERRORS, staff.StaffRefused) as error:
