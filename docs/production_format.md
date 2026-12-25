@@ -52,7 +52,8 @@ Launch, resume, account move, rename, and compaction select the command from thi
   It runs at most one subagent at a time, only for a review or a test; in the Hana repository, none (`docs/direct/no_worker_mode.md`).
 - **Worker** — a staff member under a unit or showrunner, with a native Claude or Codex conversation in a pane.
   Launchers use the run's existing transport pin.
-  Pane assignments reuse an idle or resumable worker in role-number order. They do not start a paused or exited worker.
+  Pane assignments reuse an idle or resumable worker: first a worker of this phase, then a worker whose last phase is not open, then the others.
+  Each group is in role-number order. Pane assignments do not start a paused or exited worker.
   Dispatch reads the transcript before submission and completes on the matching `DONE <dispatch id>` reply.
   Wrap and promote stop workers and keep their rows and conversations for restore.
 - **Reviewer** — a unit's read-only worker, role `review`.
