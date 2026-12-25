@@ -200,6 +200,7 @@ class CommandLine(argparse.Namespace):
     batch: str = ""
     account: str | None = None
     to: str | None = None
+    # argparse copies this list before it appends a value.
     duty_to: list[str] = []
     duty_action: str = ""
     duty: str = ""
