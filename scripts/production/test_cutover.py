@@ -1,4 +1,4 @@
-"""Check the cutover commands with a private List and two simulated machines."""
+"""Check the cutover commands with a private List and a simulated page server."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 
-from scripts.lib import ssh_command
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
 from scripts.list_stop.admission import StopRecord, StopState
@@ -45,8 +44,7 @@ class TestPrograms:
 
     def facts(self, deadline: float) -> tuple[cutover.MachineFacts, ...]:
         self.deadlines.append(deadline)
-        return (cutover.MachineFacts("natedev", REVISION, REVISION, STARTED, ("editor 123",)),
-                cutover.MachineFacts("mac", self.checkout, self.loaded, STARTED))
+        return (cutover.MachineFacts("natedev", self.checkout, self.loaded, STARTED, ("editor 123",)),)
 
     def check_pages(self, deadline: float) -> str:
         self.deadlines.append(deadline)
@@ -131,7 +129,7 @@ class CutoverTests(unittest.TestCase):
         report = (self.report / "report.md").read_text()
         self.assertIn(report.strip(), output)
         self.assertIn("## Items that lose Blocked\nNone.\n", report)
-        for fact in (REVISION, STARTED, "editor 123", "mac", "natedev"):
+        for fact in (REVISION, STARTED, "editor 123", "natedev"):
             self.assertIn(fact, report)
         self.assertIn("did not end", self.command(expected=1))
         self.assertEqual((self.report / "report.md").read_text(), report)
@@ -182,29 +180,18 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(self.programs.restarts, [Model.NEW, Model.OLD, Model.NEW, Model.OLD])
         self.assertEqual(self.model.read_bytes(), old)
 
-    def test_restart_reports_both_machine_failures(self) -> None:
-        with (patch.object(cutover, "_command", side_effect=OSError("Service missing")),
-              patch.object(cutover, "_mac", side_effect=RuntimeError("No connection")),
-              self.assertRaises(RuntimeError) as failed):
+    def test_restart_and_facts_use_only_natedev(self) -> None:
+        local = cutover.MachineFacts("natedev", REVISION, REVISION, STARTED)
+        done = subprocess.CompletedProcess(["systemctl"], 0, "", "")
+        with (patch.object(subprocess, "run", return_value=done) as run,
+              patch.object(cutover, "_open_files", return_value=("editor 123",)),
+              patch.object(cutover, "local_facts", return_value=local) as read):
             cutover.LivePrograms().restart()
-        self.assertIn("Local restart failed. Service missing", str(failed.exception))
-        self.assertIn("Mac restart failed. No connection", str(failed.exception))
-
-    def test_a_failed_mac_restart_behind_an_ssh_exit_of_zero_is_a_failure(self) -> None:
-        for output, reason in (("\nrc=113\n", "Mac command failed with exit code 113. No such service"),
-                               ("", "The Mac gave no exit code. No such service"),
-                               ("\nrc=x\n", "The Mac gave no exit code. No such service")):
-            reply = subprocess.CompletedProcess(["ssh"], 0, output, "No such service\n")
-            with (self.subTest(output=output), patch.object(cutover, "_command", return_value=""),
-                  patch.object(ssh_command, "run_command", return_value=reply) as run,
-                  self.assertRaises(RuntimeError) as failed):
-                cutover.LivePrograms().restart()
-            self.assertEqual(str(failed.exception), "Mac restart failed. " + reason)
-            run.assert_called_once()
-        reply = subprocess.CompletedProcess(["ssh"], 0, "\nrc=0\n", "")
-        with (patch.object(cutover, "_command", return_value=""),
-              patch.object(ssh_command, "run_command", return_value=reply)):
-            cutover.LivePrograms().restart()
+            facts = cutover.LivePrograms().facts(350)
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [("systemctl", "--user", "restart", "review-links")])
+        self.assertEqual([call.args[1:] for call in read.call_args_list], [(350,)])
+        self.assertEqual(facts, (cutover.MachineFacts("natedev", REVISION, REVISION, STARTED, ("editor 123",)),))
 
     def test_each_restart_starts_one_limit(self) -> None:
         with patch.object(cutover, "_start_deadline", lambda: 100.0 * len(self.programs.restarts)):
@@ -212,24 +199,6 @@ class CutoverTests(unittest.TestCase):
             _ = self.command("restore")
         # The facts and the pages share the first limit. The facts after the restore get the second one.
         self.assertEqual(self.programs.deadlines, [100, 100, 200])
-
-    def test_mac_facts_get_the_remaining_time(self) -> None:
-        local = cutover.MachineFacts("natedev", REVISION, REVISION, STARTED)
-        mac = {"checkout": REVISION, "loaded": REVISION, "started": STARTED}
-        reply = subprocess.CompletedProcess(["ssh"], 0, json.dumps(mac) + "\nrc=0\n", "")
-        usual = ssh_command.DEFAULT_TIMEOUT_SECONDS
-        for deadline, remaining in ((350.0, 250.0), (50.0, 0)):
-            with (self.subTest(remaining=remaining), patch.object(cutover, "_command", return_value=""),
-                  patch.object(cutover, "_open_files", return_value=()),
-                  patch.object(cutover, "local_facts", return_value=local) as read,
-                  patch.object(cutover, "time", Mock(monotonic=lambda: 100.0)),
-                  patch.object(ssh_command, "run_command", return_value=reply) as run):
-                cutover.LivePrograms().restart()
-                facts = cutover.LivePrograms().facts(deadline)
-                self.assertEqual(facts, (local, cutover.MachineFacts("Mac", REVISION, REVISION, STARTED)))
-                self.assertEqual([call.args[1:] for call in read.call_args_list], [(deadline,)])
-                self.assertEqual([call.args[1:] for call in run.call_args_list], [(usual,), (remaining + 15 + usual,)])
-                self.assertIn(f"time.monotonic() + {remaining})", str(run.call_args_list[-1].args))
 
     def test_list_page_notice(self) -> None:
         notice = list_page.list_read_notice(["List rows", "A & B"]).encode()
@@ -354,7 +323,7 @@ class CutoverTests(unittest.TestCase):
               patch.object(review_link, "tailscale_ip", return_value="192.0.2.7"),
               patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
               patch.object(cutover, "time", clock)):
-            facts = cutover.local_facts("Mac", 300)
+            facts = cutover.local_facts("natedev", 300)
         self.assertEqual((facts.loaded, facts.started), (REVISION, STARTED))
         self.assertEqual([call.args for call in connect.call_args_list], [("192.0.2.7", 8765)] * 2)
 
@@ -367,7 +336,7 @@ class CutoverTests(unittest.TestCase):
               patch.object(review_link, "tailscale_ip", side_effect=[failure, "192.0.2.7"]),
               patch.object(cutover, "HTTPConnection", return_value=connection) as connect,
               patch.object(cutover, "time", Mock(monotonic=Mock(return_value=16)))):
-            facts = cutover.local_facts("Mac", 300)
+            facts = cutover.local_facts("natedev", 300)
             self.assertEqual((facts.loaded, facts.started), (REVISION, STARTED))
             self.assertEqual([call.args for call in connect.call_args_list], [("192.0.2.7", 8765)])
         refused = Mock(request=Mock(side_effect=ConnectionRefusedError("Connection refused")))
@@ -381,7 +350,7 @@ class CutoverTests(unittest.TestCase):
                   patch.object(cutover, "HTTPConnection", return_value=refused) as connect,
                   patch.object(cutover, "time", Mock(monotonic=Mock(side_effect=[16, 300])))):
                 with self.assertRaises(error):
-                    _ = cutover.local_facts("Mac", 300)
+                    _ = cutover.local_facts("natedev", 300)
                 self.assertEqual(address.call_count, 2)
                 self.assertEqual(connect.call_count, connections)
 

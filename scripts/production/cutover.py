@@ -7,7 +7,6 @@ import html
 import json
 import os
 import re
-import shlex
 import subprocess
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -19,12 +18,11 @@ from http.client import HTTPConnection
 from pathlib import Path
 from typing import Protocol, cast
 
-from scripts.lib import conf, machines, ssh_command
+from scripts.lib import conf, machines
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.list_copy import manifest
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.list_stop import ListStop, list_stop, saved_stop
-from scripts.mac_test import mac_transport
 from scripts.production import cutover_plan, list_records, list_settings, owner_work, record_store, staff, the_list
 from scripts.production.cutover_plan import ChangeReason, PlannedChange
 from scripts.production.list_records import ItemState, ListItem, UnassignedOwner
@@ -134,7 +132,7 @@ def _open_files() -> tuple[str, ...]:
 
 
 def local_facts(machine: str, deadline: float) -> MachineFacts:
-    """Read the server of this machine. The console address names the natedev server, also on the Mac."""
+    """Read the checkout and the page server of this machine."""
     port = conf.read("review_links").whole("server_port")
     checkout = _command("git", "-C", str(Path.home() / ".claude"), "rev-parse", "HEAD")
     while True:
@@ -149,46 +147,14 @@ def local_facts(machine: str, deadline: float) -> MachineFacts:
     return MachineFacts(machine, checkout, str(data["revision"] or data["reason"]), str(data["started"]))
 
 
-def _mac(command: str, timeout: float = ssh_command.DEFAULT_TIMEOUT_SECONDS) -> str:
-    """Run the command on the Mac. SSH to the Mac ends with 0 also after a failure, so the Mac prints the exit code."""
-    result = mac_transport.run_mac_command(
-        (), command, lambda argv: ssh_command.run(argv[-1], host="mac", ssh_program="ssh", timeout=timeout),
-        final_marker=True)
-    if isinstance(result, str):
-        raise RuntimeError(result)
-    if isinstance(result, mac_transport.MacCommandUnconfirmed):
-        raise RuntimeError(f"The Mac gave no exit code. {result.stderr.strip()}".strip())
-    if result.status:
-        raise RuntimeError(f"Mac command failed with exit code {result.status}. {result.stderr.strip()}".strip())
-    return result.output
-
-
 class LivePrograms:
+    """The programs on natedev. The Mac can be off, so no step contacts it."""
+
     def restart(self) -> None:
-        failures: list[str] = []
-        try:
-            _ = _command("systemctl", "--user", "restart", "review-links")
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            failures.append(f"Local restart failed. {error}")
-        try:
-            _ = _mac("launchctl kickstart -k gui/$(id -u)/org.nixos.review-links")
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            failures.append(f"Mac restart failed. {error}")
-        if failures:
-            raise RuntimeError(" ".join(failures))
+        _ = _command("systemctl", "--user", "restart", "review-links")
 
     def facts(self, deadline: float) -> Sequence[MachineFacts]:
-        local = replace(local_facts(machines.this_machine(), deadline), open_files=_open_files())
-        # The Mac has a different clock, so it gets the seconds that remain.
-        remaining = max(deadline - time.monotonic(), 0)
-        code = ("import json, dataclasses, time; from scripts.production.cutover import local_facts; "
-                f"print(json.dumps(dataclasses.asdict(local_facts('Mac', time.monotonic() + {remaining}))))")
-        # The Mac can make one more request after the limit. The usual SSH limit is for the rest of the command.
-        timeout = (remaining + conf.read("review_links").whole("page_request_timeout_seconds")
-                   + ssh_command.DEFAULT_TIMEOUT_SECONDS)
-        remote = _mac("cd ~/.claude && scripts/lib/py -c " + shlex.quote(code), timeout)
-        data = cast(dict[str, str], json.loads(remote))
-        return local, MachineFacts("Mac", data["checkout"], data["loaded"], data["started"])
+        return (replace(local_facts(machines.this_machine(), deadline), open_files=_open_files()),)
 
     def check_pages(self, deadline: float) -> str:
         return check_pages(_page, deadline)
