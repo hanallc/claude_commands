@@ -3793,7 +3793,7 @@ def _end_hold(row: staff.StaffRow, worker_hold: WorkerHold) -> staff.StaffRow:
     return staff.resume(str(row.id))
 
 
-def _kept_by_hold(row: staff.StaffRow, *, live: bool = False) -> str:
+def _kept_worker_reason(row: staff.StaffRow, *, live: bool = False) -> str:
     """Name the pause or the exit that a normal restore keeps, and the command that ends it."""
     state = "is paused" if isinstance(row.paused, staff.Paused) else "exited"
     return (f"The worker {state}{', but its session runs' if live else ' and stays stopped'}. "
@@ -3801,7 +3801,7 @@ def _kept_by_hold(row: staff.StaffRow, *, live: bool = False) -> str:
 
 
 class ParkedStartRefused(str):
-    """No-worker mode or a hold keeps a parked worker stopped."""
+    """No-worker mode, a hold on worker starts, a pause or an exit keeps a parked worker stopped."""
 
 
 @dataclass(frozen=True)
@@ -3853,8 +3853,8 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         request = current_parked_restore_request()
     restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
     if staff.is_paused_or_exited(row) and (restore_request is None or restore_request.worker_hold is WorkerHold.KEEP):
-        return ParkedStartRefused(_kept_by_hold(row))
-    start = _program_switch().prepare_worker_change(row, hold, close_finished=not staff.is_paused_or_exited(row))
+        return ParkedStartRefused(_kept_worker_reason(row))
+    start = _program_switch().prepare_worker_change(row, hold, close_finished=True)
     if isinstance(start, stop_results.ResumeFailed):
         return start.reason
     if not isinstance(start, Enum):
@@ -3934,6 +3934,8 @@ class RestoreReport:
     failures: dict[StaffId, tuple[str, str]] = field(default_factory=dict)
     run_failures: dict[Path, str] = field(default_factory=dict)
     skipped: dict[StaffId, str] = field(default_factory=dict)
+    # The names of the skipped workers that a pause or an exit keeps.
+    held: dict[StaffId, str] = field(default_factory=dict)
     record_busy: set[StaffId] = field(default_factory=set)
     failure_actions: dict[StaffId, RestoreFailureAction] = field(default_factory=dict)
 
@@ -4033,15 +4035,41 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         if report is not None:
             report.restored.add(row.id)
 
-    def keep_stopped(row: staff.StaffRow) -> None:
-        """Report a worker that no-worker mode keeps stopped. A resume by name does not succeed then."""
+    def keep_stopped(row: staff.StaffRow, held: str = "") -> None:
+        """Report a worker that no-worker mode, a pause or an exit keeps. No-worker mode refuses a resume by name."""
         nonlocal outcome
         if worker_hold is WorkerHold.END:
             outcome = ExitCode.REFUSED
-        if report is not None:
-            report.skipped[row.id] = "No-worker mode keeps this worker stopped"
-        else:
-            print(f"{row.name}: not resumed: no-worker mode")
+        if report is None:
+            print(f"{row.name}: {held or 'not resumed: no-worker mode'}")
+            return
+        report.skipped[row.id] = held or "No-worker mode keeps this worker stopped"
+        if held:
+            report.held[row.id] = row.name
+
+    def keep_held(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
+                  director: staff.StaffRow, run: Path, passed: dict[str, object], hold: worker_panes.WorkerLockHold,
+                  record: staff.StaffSnapshot) -> bool:
+        """Keep a paused or exited worker as it is. Return false when the restore must continue.
+
+        If the worker finished its reply and then stopped, deliver the reply. This starts no session."""
+        row = state.row
+        if worker_hold is WorkerHold.END or not staff.is_paused_or_exited(row):
+            return False
+        live = isinstance(state, worker_panes.OpenWorker)
+        keep_stopped(row, _kept_worker_reason(row, live=live))
+        if live or moves.has_open_family_switch(row.id):
+            return True
+        if not progress_history.parked_worker_pass(passed) and passed.get("status") != "canceled":
+            plan = _resume_needed(state, (run, *held_runs), record)
+            if isinstance(plan, DispatchEvidenceUnknown):
+                failed(row, plan.reason, notice=f"anomaly: {row.name}: {plan.reason}")
+            if plan is not None:
+                return True
+        recovery = completion_notices.recover_completion(row, director, run, hold, record=record)
+        if recovery is CompletionRecovery.PENDING_CLOSE:
+            failed(row, recovery.value, notice=f"{row.name}: {recovery.value}")
+        return True
 
     def restore_idle(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
                      hold: worker_panes.WorkerLockHold, selection: worker_panes.SelectedWorkerRows) -> bool:
@@ -4159,12 +4187,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed_scan(state)
                         continue
-                    if worker_hold is WorkerHold.KEEP and staff.is_paused_or_exited(state.row):
-                        reason = _kept_by_hold(state.row, live=isinstance(state, worker_panes.OpenWorker))
-                        if isinstance(report, RestoreReport):
-                            report.skipped[state.row.id] = reason
-                        else:
-                            print(f"{name}: {reason}")
+                    if keep_held(state, current_holder, run, passed, hold, current_record):
                         continue
                     if moves.has_open_family_switch(current.id) and finish_change(state, hold):
                         continue

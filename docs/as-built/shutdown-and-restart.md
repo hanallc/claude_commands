@@ -876,15 +876,6 @@ A live worker uses the steps of [Program change](#program-change) with these dif
 
 A retry of the assignment ignores a saved model of the other program.
 A paused worker does not start. If it has an open task, `agents resume <worker>` ends the pause and does this change.
-Only `agents resume <worker>` starts a paused or exited worker. Each other restore and the result of a detached run keep it stopped.
-The restore prints `<worker>: The worker is paused and stays stopped.` and the resume command with the staff ID. It exits 0 if there is no other fault.
-The pause or the exit, the open task and a program change stay as they are. The restore report counts the worker as skipped, not as restored or failed.
-If the session of a paused or exited worker still runs, the restore sends no prompt to it, does not stop it and says that it runs.
-The result of a detached run stays in the queue until the worker resumes.
-`agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
-This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
-If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
-A change that starts and then fails can leave the pause ended.
 
 If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript. The cases below are exceptions.
 It does this for an open pane also, because the new session can wait there for its task.
@@ -915,6 +906,22 @@ These cases keep the change open:
 
 A group move keeps the claim of each finished worker until the group ends. In that time, a restore handles this worker as a worker with no open change, also if its pane stopped.
 A restore also handles a test worker as a worker with no open change when no saved request matches its switch.
+
+#### Paused or exited worker
+
+Of the restores, only `agents resume <worker>` starts a paused or exited worker.
+Each other restore exits 0 if there is no other fault, and it reports the worker as skipped.
+It prints `<worker>: The worker is paused and stays stopped.` and the resume command with the staff ID. The report of a restart names the worker also.
+The pause or the exit, the open task and a program change stay as they are.
+If the session stopped after its `DONE` and before its end-of-turn hook, the restore delivers the finished reply to the director.
+It does not do this for a worker with an open program change.
+If the session still runs, the restore says so. It sends no prompt and does not stop the session.
+The result of a detached run stays in the queue until the worker resumes.
+
+`agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
+This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
+If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
+A change that starts and then fails can leave the pause ended.
 
 ## Producer launch and admission
 

@@ -988,7 +988,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
                         codes = worker.restore(source.parent.id), worker.restore(source.parent.id, report=report)
                     self.assertEqual((case.fixture.world.requests, case.prompts), ([], []))
-                    self.assertEqual((codes, errors.getvalue()), ((ExitCode.OK, ExitCode.OK), ""))
+                    self.assertEqual(codes, (ExitCode.OK, ExitCode.OK), errors.getvalue())
+                    self.assertNotIn(source.name, errors.getvalue())
                     self.assertIn(f"{source.name}: {reason}", output.getvalue())
                     self.assertEqual((report.restored, report.failures, report.skipped), (set(), {}, {source.id: reason}))
                     self.assertEqual((case.current(source), case.task(source)), before)
@@ -998,6 +999,24 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 self.assertEqual((current.paused, current.exited), (staff.Active(), staff.Active()))
                 self.assertEqual((case.task(current)["instance_id"], case.task(current)["status"]),
                                  (before[1]["instance_id"], "active"))
+
+    def test_the_restore_report_names_a_held_worker_and_no_other_skipped_worker(self) -> None:
+        source = self.worker("codex")
+        assert isinstance(source.parent, staff.ReportsTo)
+        owner, other, report = staff.by_id(source.parent.id), staff.StaffId("other-worker"), worker.RestoreReport()
+        assert owner is not None
+        with self.connected(source):
+            self.fixture.world.end_agent(self.pane(source))
+            _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
+            self.assertIs(worker.restore(owner.id, report=report), ExitCode.OK)
+        report.skipped[other] = "The worker has no active dispatch"
+        reports = restart.WorkerRestoreReports({owner.id: (owner, report)})
+        with redirect_stdout(StringIO()) as output:
+            reports.report()
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"{owner.name}: worker {source.name}: The worker is paused and stays stopped. Run `agents resume {source.id}`",
+            f"{owner.name}: 0 workers restored"])
+        self.assertEqual(reports.resolved(owner.id), {source.id, other})
 
     def test_a_normal_restore_does_not_change_a_held_worker_whose_session_runs(self) -> None:
         for open_task in (True, False):

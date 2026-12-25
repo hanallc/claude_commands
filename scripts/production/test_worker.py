@@ -1374,6 +1374,25 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual(self.reply.read_text().strip(), self.agent.replies[-1])
         self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch)
 
+    def test_a_normal_restore_delivers_the_finished_reply_of_an_exited_worker(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        # The exit stops the session after its DONE and before its Stop hook.
+        _ = self.fixture.world.stop(row, self.fixture.world)
+        _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
+        self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.ActiveDispatch)
+        launches, prompts = len(self.fixture.world.launches), len(self.fixture.prompts())
+        code, output, errors = self.command("restore")
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIn(f"{row.name}: The worker exited and stays stopped.", output)
+        self.assertEqual((len(self.fixture.world.launches), len(self.fixture.prompts())), (launches, prompts))
+        self.assertEqual(self.reply.read_text().strip(), self.agent.replies[-1])
+        self.assertIsInstance(progress_history.active_dispatch(row.id, self.run_dir), progress_history.NoActiveDispatch)
+        current = staff.by_id(row.id)
+        assert current is not None
+        self.assertIsInstance(current.exited, staff.Exited)
+
     def select_restore_account(self) -> Path:
         target = Path.home() / ".codex2"
         write_codex_account(target, Path(os.environ["AGENT_NOTES_DIR"]), "codex2")
@@ -4709,7 +4728,8 @@ class WorkerCommandTests(unittest.TestCase):
                 refused = worker.restore_parked_worker(row, parent, hold)
             self.assertEqual((refused, pauses), (reason, []))
             report = worker.RestoreReport()
-            self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=report), worker.ExitCode.OK)
+            with pane_fixtures.live_detached_run(self.run_dir, row):
+                self.assertIs(worker.restore(parent, only=frozenset({row.id}), report=report), worker.ExitCode.OK)
         self.assertEqual((pauses, report.failures, report.skipped), ([], {}, {row.id: reason}))
         self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
 
