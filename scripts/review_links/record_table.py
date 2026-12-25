@@ -470,7 +470,7 @@ function openRecordOverlay(item,close){
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
 function actionNoticeStatus(item,questionKey){
  const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
-  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status],[data-agent-reply="'+CSS.escape(questionKey)+'"] [role=alert]';
  return recordDetails(item)?.querySelector(selector);
 }
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}

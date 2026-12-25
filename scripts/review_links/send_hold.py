@@ -158,10 +158,19 @@ class UnknownDestination(TypedDict):
 type PictureDestination = FiledSubmission | ListPicture | ReviewPicture | AnswerPicture | QuestionPicture | KillPicture | UnknownDestination
 
 
+class PictureAlert(TypedDict):
+    """Keep the alert for pictures that do not arrive. `sent` holds the key of the confirmed alert."""
+
+    since: float
+    route: NotRequired[AlertRoute]
+    sent: NotRequired[str]
+
+
 class PictureBatch(TypedDict):
     count: int
     target: PictureDestination
     results: dict[str, dict[str, str]]
+    alert: NotRequired[PictureAlert]
 
 
 class ReleasedFile(TypedDict):
@@ -413,6 +422,8 @@ class Holds:
         # The alert check copies these times to the hold files, so a restart keeps them.
         self._failed_since: dict[str, float] = {}
         self.list_stopped: bool = False
+        # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
+        self._picture_waits: dict[str, float] = {}
         self._unwritten: dict[str, ReleasedFile] = {}
         self._confirmed_during_release: set[str] = set()
         self._record_outcome: RecordHoldReplay = record_replay
@@ -434,6 +445,11 @@ class Holds:
         self._failed: dict[str, HeldResponse] = {}
         self._answering: int = 0
         self._stopping: bool = False
+
+    @property
+    def root(self) -> Path:
+        """The store that the saves of these holds change."""
+        return self._folder.parent
 
     def _file(self, hold_id: str) -> Path:
         return self._folder / f"{hold_id}.json"
@@ -1196,6 +1212,8 @@ class Holds:
             if not digest or digest == _digest(saved["path"], original):
                 digest = _digest(saved["path"], draft_identity(original))
         released["digest"] = digest or _digest(saved["path"], base64.b64decode(saved["body"]))
+        with self._lock:
+            self._track_pictures(hold_id, released)
         try:
             self._write(hold_id, released)
         except OSError as error:
@@ -1223,8 +1241,51 @@ class Holds:
                 if "pictures" in saved:
                     saved["pictures"]["results"][identity] = result
                     self._write(hold_id, saved)
+                    self._track_pictures(hold_id, saved)
                     return
             raise StoreError("The picture receipt is unavailable.")
+
+    def _track_pictures(self, hold_id: str, saved: HoldFile | BadFile) -> None:
+        """Remember the start of the alert time while a picture is due. The caller holds the lock."""
+        if saved is not BadFile.UNREADABLE and saved["state"] in ("pending", "applying"):
+            # The result of this save is not in its file yet.
+            return
+        _ = self._picture_waits.pop(hold_id, None)
+        if saved is BadFile.UNREADABLE or saved["state"] not in ("released", "confirmed") or "pictures" not in saved:
+            return
+        batch = saved["pictures"]
+        try:
+            if len(batch["results"]) < batch["count"] and ("alert" not in batch or "sent" not in batch["alert"]):
+                applied = saved["released_at"] if saved["state"] == "released" else saved["confirmed_at"]
+                self._picture_waits[hold_id] = batch["alert"]["since"] if "alert" in batch else applied
+        except (KeyError, TypeError, AttributeError) as error:
+            print(f"review-links pictures of send hold {hold_id}: {error}", file=sys.stderr)
+
+    def picture_waits(self) -> dict[str, float]:
+        """Return the start of the alert time of each applied save that waits for a picture."""
+        with self._lock:
+            return self._picture_waits.copy()
+
+    def waiting_pictures(self, hold_id: str) -> PictureBatch | None:
+        """Read the hold again. Return None when no picture is due or the hold file is gone."""
+        with self._lock:
+            saved = self._unwritten.get(hold_id) or self._existing(hold_id)
+            self._track_pictures(hold_id, saved)
+            if (hold_id in self._picture_waits and saved is not BadFile.UNREADABLE
+                    and saved["state"] in ("released", "confirmed") and "pictures" in saved):
+                return saved["pictures"]
+            return None
+
+    def update_picture_alert(self, hold_id: str, alert: PictureAlert) -> bool:
+        """Change only the alert, so that no picture result is lost. Return whether a picture is still due."""
+        with self._lock:
+            saved = self._unwritten.get(hold_id) or self._existing(hold_id)
+            if (saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed") and "pictures" in saved):
+                saved["pictures"]["alert"] = alert
+                if hold_id not in self._unwritten:
+                    self._write(hold_id, saved)
+            self._track_pictures(hold_id, saved)
+            return hold_id in self._picture_waits
 
     def confirm(self, hold_id: str, browser: save_log.BrowserDelay | save_log.NoBrowserDelay = save_log.NoBrowserDelay.ABSENT) -> None:
         """Keep the digest and picture receipts after the page receives the result.
@@ -1239,6 +1300,8 @@ class Holds:
             if not _refused(saved):
                 confirmed = {"state": "confirmed", "digest": saved.get("digest", ""), "confirmed_at": time.time()}
                 if "pictures" in saved:
+                    # The alert time starts when the server applies the save, not at the confirmation.
+                    _ = saved["pictures"].setdefault("alert", {"since": saved["released_at"]})
                     confirmed["pictures"] = saved["pictures"]
             if isinstance(browser, save_log.BrowserDelay):
                 target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
@@ -1318,6 +1381,8 @@ class Holds:
                 return
             if saved is not BadFile.UNREADABLE and (saved["state"] == "pending" or saved["state"] == "applying"):
                 self._schedule(hold_id, saved)
+            else:
+                self._track_pictures(hold_id, saved)
 
     def _retry_read(self, hold_id: str) -> None:
         with self._lock:
