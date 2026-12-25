@@ -221,7 +221,13 @@ Do not dispatch until this contract reaches one of its four persisted states.
    `berth.foreign_held_files` names the changed files that another unit protects now.
    The hook also checks such a file when an earlier command checked it, so a file that another unit takes later gives a notice.
    An older cargo-berth does not state this list. Then a file that the hook checked before gives no notice.
-   This is the same in each repository. The `default_answer` key in its `berth.toml` does not change it.
+   This is the same in each repository.
+   With a `default_answer` in its `berth.toml`, a `cargo-berth check` that meets another holder is clear.
+   The check then records that the first ready checkpoint merges first.
+   One notice names the paths, the holders and the order, and the worker continues.
+   The edit hooks, `record-active` and `claim` give this notice too.
+   With this key, the first claim of a phase records that this work merges after each holder without a requested order.
+   The edit hooks and `claim` give one notice of that order too.
    A path that this worktree and another one hold goes to `cargo-berth check`, which is clear after an order.
    A path that this worktree released and then wrote again also goes there, and the check claims it.
    This applies to a plain, a kept (`--keep-work`) and an abandoned release.

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -3660,10 +3661,109 @@ def _question_proof_owners(path: Path, roots: Mapping[staff.StaffId, tuple[Path,
                  any(path.is_relative_to(archive) for archive in record_store.archive_folders(folders)))
 
 
+# Increase this number when the move can find a proof that the version before it left in a note.
+_PROOF_MOVE_VERSION = 1
+# The kernel sets the change time of a file from a clock that advances only at each tick, at most 10 ms late.
+# One second is above that, and it adds only the notes of one second.
+_CHANGE_TIME_MARGIN_NS = 1_000_000_000
+
+
+def _clock_ns() -> int:
+    return time.time_ns()
+
+
+def proof_move_fact_path() -> Path:
+    """This file says that a complete move or check left no legacy proof to move in the stores of this state folder."""
+    return record_store.state_root() / "review-reply-proofs-moved.json"
+
+
+def _proof_move_coverage() -> dict[str, object]:
+    """Name what a complete move covers. The state folder needs no name, because it holds the file."""
+    return {"version": _PROOF_MOVE_VERSION, "vaults": [str(vault) for vault in record_store.configured_review_vaults()]}
+
+
+def _new_proof_move_fact() -> dict[str, object]:
+    """Make the fact before the scan. A note or a vault that changes during the scan is then newer than the fact."""
+    return {**_proof_move_coverage(), "checked_ns": _clock_ns() - _CHANGE_TIME_MARGIN_NS}
+
+
+def _save_proof_move_fact(fact: dict[str, object]) -> None:
+    try:
+        atomic_file.write_text_atomic(proof_move_fact_path(), json.dumps(fact) + "\n")
+    except OSError as error:
+        # The scan is complete. Without this fact, the next start does the move again or reads more notes.
+        print(f"review-links reply proof fact: {error}", file=sys.stderr)
+
+
+def _proofs_moved_before() -> int | None:
+    """Return the start time of the last complete move or check of these vaults, or None without a usable fact."""
+    try:
+        saved = cast(object, json.loads(proof_move_fact_path().read_bytes()))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    coverage = cast(dict[str, object], saved)
+    checked = coverage.pop("checked_ns", None)
+    # A time in the future shows that the clock went back, so it cannot tell which notes are newer.
+    if not isinstance(checked, int) or isinstance(checked, bool) or checked > _clock_ns():
+        return None
+    return checked if coverage == _proof_move_coverage() else None
+
+
+def reply_proofs_moved() -> bool:
+    """Tell if a complete move or check covered these vaults."""
+    return _proofs_moved_before() is not None
+
+
+def _has_legacy_reply_proof(since: int, stopping: Callable[[], bool]) -> bool:
+    """Open only the notes that changed at this time or later. A restored note gets a new change time."""
+    with record_store.collect_skipped_production_backups() as skipped:
+        for path in record_store.local_review_paths():
+            if stopping():
+                return False
+            with record_store.review_scan_input(path):
+                try:
+                    if path.stat().st_ctime_ns >= since and _proof_move_header(path).fields:
+                        return True
+                except FileNotFoundError:
+                    # A note that a writer removes now and makes again is newer than the time of this look.
+                    continue
+    if skipped:
+        # A skipped backup can hide a note, so the look is not complete.
+        raise record_store.ReviewScanRefusal(min(skipped))
+    return False
+
+
+def legacy_reply_proof_returned(*, stopping: Callable[[], bool]) -> bool:
+    """Look at the changed notes without the transfer lock. A legacy proof or a failure removes the saved fact."""
+    try:
+        fact = _new_proof_move_fact()
+        returned = _has_legacy_reply_proof(_proofs_moved_before() or 0, stopping)
+    except Exception:
+        proof_move_fact_path().unlink(missing_ok=True)
+        raise
+    if returned:
+        proof_move_fact_path().unlink(missing_ok=True)
+    elif not stopping():
+        # A stopped look is not complete, so it keeps the earlier time.
+        _save_proof_move_fact(fact)
+    return returned
+
+
+def proof_failure_detail(error: Exception) -> str:
+    """Name the failed path. Another error can contain field values, so it gives no detail."""
+    return f" {error}" if isinstance(error, (ProofMoveNoteFailure, record_store.ReviewScanRefusal)) else ""
+
+
 def move_reply_proofs(discovery: staff.StaffSnapshot | LocalProofMove, *, dry_run: bool) -> tuple[int, int]:
+    """Move the proofs. A complete move of the local stores saves the fact that no legacy proof is left to move."""
+    fact = _new_proof_move_fact()
     report = _run_reply_proof_move(discovery, dry_run=dry_run)
     if report.refusals:
         raise OSError("\n".join(map(str, report.refusals)))
+    if isinstance(discovery, LocalProofMove) and not dry_run and not report.skipped_backups:
+        _save_proof_move_fact(fact)
     return report.summary.notes, report.summary.fields
 
 

@@ -3370,6 +3370,60 @@ addEventListener('load',async()=>{
             self.studio_wait("reason()===''")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_action_removes_only_its_words_from_the_box(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_refresh_seconds=300\n")
+        actions = ("read", "park-until-delivered", "unpark", "top")
+        items: dict[str, list[int]] = {}
+        for action in actions:
+            rows = [(self.answered_item if action == "read" else self.add)(f"{action} {reply}")
+                    for reply in ("saved", "typed", "lost")]
+            for item in rows if action == "unpark" else ():
+                _ = the_list.park(MORTY.id, item.id, datetime.now(UTC) + timedelta(days=7), source="nate")
+            items[action] = [item.number for item in rows]
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(ASK_FROM_A_ROW + r"""
+ const request=window.fetch;
+ // Each call opens the closed row. The words are undefined until the current detail shows.
+ window.box=number=>{
+  if(!row(number)) return;
+  if(!recordIsOpen(row(number))) row(number).querySelector('.list-toggle').click();
+  const detail=recordDetails(row(number));
+  return detail?.querySelector('[data-old-detail]') ? undefined : detail?.querySelector(itemForm)?.elements.words;
+ };
+ window.fetch=async(url,options)=>{
+  const response=await request(url,options);
+  if(options?.method!=='POST' || new URLSearchParams(options.body).get('words')!=='Which totals?') return response;
+  if(typed){
+   while(!box(typed)) await new Promise(resolve=>setTimeout(resolve,25));
+   box(typed).value='Newer words.';box(typed).dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  // The page gets this reply when the reply of the server is lost.
+  return lost ? Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true}) : response;
+ };
+""")
+
+            def press(number: int, action: str, reply: str, words: str) -> None:
+                self.studio_review_check(f"window.typed=window.lost=0;{reply};await ask({number},itemForm,'Which totals?','{action}');")
+                self.studio_wait(f"!document.sendActive() && box({number})?.value==={json.dumps(words)}")
+
+            for action, (saved, typed, lost) in items.items():
+                with self.subTest(action=action):
+                    press(saved, action, "reply=Promise.resolve(Response.json({reason:'Disk full.'},{status:400}))", "Which totals?")
+                    press(saved, action, "", "")
+                    press(typed, action, f"typed={typed}", "Newer words.")
+                    press(lost, action, "lost=1", "")
+            self.reload_studio()
+            self.studio_review_check("""
+ const words=async number=>(await openRow(row(number))).querySelector('[data-feedback-form]').elements.words.value;
+ for(const [saved,typed] of ROWS){
+  check(await words(saved)==='','A reload does not return the sent words of item '+saved+'.');
+  check(await words(typed)==='Newer words.','A reload keeps the unsent words of item '+typed+'.');
+ }
+""".replace("ROWS", json.dumps(list(items.values()))))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_an_action_in_the_linked_card_ends_the_reason_of_a_failed_question(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         target = self.add("Check the chart", number=1)
@@ -6882,6 +6936,18 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(serve.sweep_change_images(root, NOW.timestamp()), 1)
         self.assertTrue(image_store.change_image(root, kept))
         self.assertFalse(image_store.change_image(root, unused))
+
+    def test_change_picture_sweep_stops_during_the_list_read(self) -> None:
+        root = self.root / "reviews"
+        unused = registered_fixture_image(root)
+        os.utime(root / image_store.CHANGE_FOLDER / unused, (1, 1))
+        _ = self.add("Read the first item")
+        with self.assertRaises(list_records.IncompleteListScan):
+            _ = list_records.scan_list_records(stopping=lambda: True)
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(serve.sweep_change_images(root, NOW.timestamp(), stopping=lambda: True), 0)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertTrue(image_store.change_image(root, unused))
 
     def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
         item, page, _ = self.linked_change_records(self.studio_team_question())
