@@ -147,9 +147,10 @@ def _select_sender(arguments: Sequence[str], python: list[str]) -> list[str]:
             except courier_index.CourierAbsent as error:
                 return _refusal_command(python, Refusal.MISSING_PROGRAM, member, str(error))
             return [program, "send", "--to", f"staff:{member.id}", *form.others]
-        case staff.UnknownMailboxOwner(value):
-            return _refusal_command(python, Refusal.UNKNOWN_MAILBOX, member,
-                                    f"the staff row names an unknown mailbox owner: {value!r}")
+        case staff.UnknownMailboxOwner() as owner:
+            from scripts.message import mailbox_guard
+
+            return _refusal_command(python, Refusal.UNKNOWN_MAILBOX, member, mailbox_guard.owner_fault(owner))
 
 
 def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
