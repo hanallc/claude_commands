@@ -511,7 +511,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/tune.py` | read | caller_identity, by_current_session, StaffUnreadable; the Changed-By trailer names the agent that ran the change |
 | `scripts/lib/unit_runs.py` | read | local_snapshot, local_by_current_session, record_path, OpenRun |
 | `scripts/lint/memory_admit.py` | read | `snapshot` supplies the units of waiting sessions. |
-| `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree of each staff row must stay |
+| `scripts/lint/outside_sweep.py` | read | `snapshot`, `PresentWorktree`, `StaffRefused`; the worktree and the session folder of each staff row must stay |
 | `scripts/lint/scratch_references.py` | read | StaffId names the List keeper of an item file |
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run; snapshot, `producer_map.producer_for` and `Duty.KEPT_BRANCHES` find the receiver of a saved commit |

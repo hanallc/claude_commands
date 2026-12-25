@@ -6,20 +6,22 @@ The program never adds a path of its own, and `list` removes nothing.
 
 The review file is JSON:
 
-    {"reviewed_at": "2026-12-26T01:27:00+07:00",
+    {"unchanged_since": "2026-12-24T01:27:00+07:00",
      "groups": [{"name": "...", "what": "...", "not_in_it": "...", "paths": ["/tmp/...", ...]}]}
 
 A path stays when one of these checks fails:
 
 1. The path is absolute, exists, has no link in it, and is a folder or a regular file.
-2. It is not the home folder, a root of temporary data, a unit worktree, the folder of a running session, a mount point,
-   or a folder above one of them.
+2. It is not the home folder, a root of temporary data, a unit worktree, the session folder of a staff row or of a running
+   session, a mount point, or a folder above one of them. It is not directly in the home folder.
+   No part of its name is the id of a running session.
 3. It is not in another path of the review.
 4. It holds no Git repository and no Git objects, and it is not in one. The saved results of cloud tests are the one exception.
-5. Each entry in it belongs to this user, and none changed after the review. The check reads the change time, which a
-   program cannot set back.
+5. Each entry in it belongs to this user, and none changed after the time `unchanged_since` of the review. The check reads
+   the change time, which a program cannot set back.
+   No entry is a link into the Nix store. Such a link can keep a built system in the store.
    No program accepts connections on a socket in it. A connection to each socket shows this.
-6. No process of this user that the scan can read uses it.
+6. No process of this user that the scan can read uses it, and no process names it in its command line.
 
 Checks 2, 3 and 6 compare files, not names, because one folder can have two names (/session).
 
@@ -50,6 +52,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import stat
@@ -77,7 +80,13 @@ OPEN_SOCKET = "a program can have a socket in it open"
 # A repository in another folder can read its objects here.
 OBJECT_FOLDERS = frozenset({"info", "pack"})
 MUST_STAY = "it is, or it holds, a folder that must stay"
-CHANGED = "it changed after the review"
+RUNNING_SESSION = "its name has the id of a running session"
+IN_HOME = "it is directly in the home folder"
+NIX_STORE = "/nix/store/"
+NIX_LINK = "it holds a link into the Nix store"
+# A command line can hold a path in a longer text, as in sh -c 'T="/build/x"; run "$T"'.
+NAMED_PATH = re.compile(r"""/[^\s'"`=:;,()<>|&$]+""")
+CHANGED = "it changed after the time that the list permits"
 ABSENT = "it does not exist"
 LOCKED = "a program holds a lock on it"
 EXAMPLES = 3
@@ -101,7 +110,7 @@ class Group:
 
 @dataclass(frozen=True)
 class Review:
-    reviewed_at: datetime
+    unchanged_since: datetime
     groups: tuple[Group, ...]
 
 
@@ -121,6 +130,18 @@ class Staying:
 
     path: Path
     reason: str
+
+
+@dataclass(frozen=True)
+class Protected:
+    """These folders must stay, and each path with the id of a running session in its name."""
+
+    folders: Mapping[FileId, str] = field(default_factory=dict[FileId, str])
+    sessions: frozenset[str] = frozenset()
+
+    def reason(self, path: Path, file: FileId) -> str:
+        """Why the path must stay, or an empty text."""
+        return RUNNING_SESSION if self.sessions.intersection(path.parts) else self.folders.get(file, "")
 
 
 @dataclass
@@ -154,15 +175,15 @@ def _group(value: object) -> Group:
 def read_review(path: Path) -> Review:
     data = cast(object, json.loads(path.read_text(encoding="utf-8")))
     match cast(dict[str, object], data) if isinstance(data, dict) else {}:
-        case {"reviewed_at": str(reviewed_at), "groups": groups}:
-            moment = datetime.fromisoformat(reviewed_at)
+        case {"unchanged_since": str(unchanged_since), "groups": groups}:
+            moment = datetime.fromisoformat(unchanged_since)
             if moment.utcoffset() is None:
-                raise ReviewRefused("reviewed_at needs a zone")
+                raise ReviewRefused("unchanged_since needs a zone")
             if moment > datetime.now(UTC):
-                raise ReviewRefused("reviewed_at is in the future")
+                raise ReviewRefused("unchanged_since is in the future")
             review = Review(moment, tuple(_group(group) for group in _items(groups)))
         case _:
-            raise ReviewRefused("the review needs reviewed_at and groups")
+            raise ReviewRefused("the review needs unchanged_since and groups")
     paths = [path for group in review.groups for path in group.paths]
     if len(set(paths)) != len(paths):
         raise ReviewRefused("a path is in the review two times")
@@ -190,25 +211,21 @@ def reasons_by_file(places: Iterable[tuple[Path, str]]) -> dict[FileId, str]:
     return reasons
 
 
-def running_session_folders() -> Iterator[Path]:
-    root = session_folder.configured_root()
+def protected_places() -> Protected:
+    """The folders that never go, with each folder above them, and the ids of the running sessions."""
+    home = Path.home()
+    machine = remote.local_machine()
+    rows = staff.snapshot().rows
+    worktrees = [row.worktree.path for row in rows
+                 if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine]
     running = tmp_sweep.running_session_ids()
     if running is None:
         raise OSError("the running sessions cannot be read")
-    for session in running:
-        if folder := session_folder.folder_for(root, session):
-            yield folder
-
-
-def protected_folders() -> dict[FileId, str]:
-    """The folders that never go, with each folder above them."""
-    home = Path.home()
-    machine = remote.local_machine()
-    worktrees = [row.worktree.path for row in staff.snapshot().rows
-                 if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine]
-    kept = (home, home / ".claude", home / removal_guard.LIST_DIRECTORY, *TEMPORARY_ROOTS, *worktrees,
-            *running_session_folders(), *folder_publication.linux_mount_points())
-    return reasons_by_file((place, MUST_STAY) for path in kept for place in (path, path.resolve()))
+    root = session_folder.configured_root()
+    sessions = [folder for session in running if (folder := session_folder.folder_for(root, session))]
+    kept = (home, home / ".claude", home / removal_guard.LIST_DIRECTORY, *TEMPORARY_ROOTS, *worktrees, *sessions,
+            *(root / str(row.name) for row in rows), *folder_publication.linux_mount_points())
+    return Protected(reasons_by_file((place, MUST_STAY) for path in kept for place in (path, path.resolve())), frozenset(running))
 
 
 def in_repository(path: Path) -> bool:
@@ -239,7 +256,7 @@ def socket_is_open(path: Path) -> bool:
     return True
 
 
-def entry_fault(path: Path, reviewed_ns: int) -> str:
+def entry_fault(path: Path, newest_ns: int) -> str:
     """Why one entry of the path keeps it, or an empty text."""
     pending = [path]
     while pending:
@@ -247,8 +264,10 @@ def entry_fault(path: Path, reviewed_ns: int) -> str:
         info = entry.lstat()
         if info.st_uid != os.getuid():
             return "another user owns an entry in it"
-        if info.st_ctime_ns > reviewed_ns:
+        if info.st_ctime_ns > newest_ns:
             return CHANGED
+        if stat.S_ISLNK(info.st_mode) and os.readlink(entry).startswith(NIX_STORE):
+            return NIX_LINK
         if stat.S_ISSOCK(info.st_mode) and socket_is_open(entry):
             return OPEN_SOCKET
         if not stat.S_ISDIR(info.st_mode):
@@ -264,9 +283,12 @@ def entry_fault(path: Path, reviewed_ns: int) -> str:
     return ""
 
 
-def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewed: Mapping[FileId, Path],
+def judge(path: Path, newest_ns: int, protected: Protected, reviewed: Mapping[FileId, Path],
           entries: dict[Path, removal_guard.SurveyedEntry] | None = None) -> Going | Staying:
-    """Run each check of one path, except the check of its use. entries gets each entry of the path."""
+    """Run each check of one path, except the check of its use. entries gets each entry of the path.
+
+    A change after newest_ns keeps the path.
+    """
     if not path.is_absolute() or os.path.normpath(path) != str(path):
         return Staying(path, "the path is not absolute and plain")
     try:
@@ -279,8 +301,10 @@ def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewe
         if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
             return Staying(path, "it is not a folder or a regular file")
         file = info.st_dev, info.st_ino
-        if must_stay := protected.get(file):
+        if must_stay := protected.reason(path, file):
             return Staying(path, must_stay)
+        if path.parent == Path.home():
+            return Staying(path, IN_HOME)
         if (first := reviewed.get(file, path)) != path:
             return Staying(path, f"it is the same file as {first}, which is in the review")
         if above := next((found for parent in path.parents if (found := reviewed.get(file_id(parent)))), None):
@@ -288,8 +312,8 @@ def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewe
         if in_repository(path):
             return Staying(path, "it is in a Git repository")
         found = removal_guard.survey(path, entries=entries)
-        # This check comes after the survey, so the fingerprint is of a state that the review saw.
-        if fault := entry_fault(path, reviewed_ns):
+        # This check comes after the survey, so the fingerprint is of a state before newest_ns.
+        if fault := entry_fault(path, newest_ns):
             return Staying(path, fault)
     except (OSError, removal_guard.Refused, RecursionError) as error:
         return Staying(path, f"{tmp_sweep.UNREADABLE}: {removal_guard.single_line(error)}")
@@ -297,24 +321,39 @@ def judge(path: Path, reviewed_ns: int, protected: Mapping[FileId, str], reviewe
     return Going(path, found.size + info.st_blocks * 512, found.fingerprint, file)
 
 
+def command_line_paths() -> Iterator[tuple[Path, str]]:
+    """The paths in the command line of each process. A program can use such a path later, with no file open in it now."""
+    for process in Path(tmp_sweep.PROC_DIR).iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            arguments = os.fsdecode((process / "cmdline").read_bytes()).split("\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for argument in arguments:
+            whole = [argument] if argument.startswith("/") else []
+            for name in (*whole, *cast(list[str], NAMED_PATH.findall(argument))):
+                yield Path(name), f"pid {process.name} names it in its command line"
+
+
 def used_files() -> dict[FileId, str]:
-    """The files and folders that a process of this user uses, with each folder above them."""
+    """The files and folders that a process uses or names, with each folder above them."""
     scan = tmp_sweep.process_uses_with_lsof(tmp_sweep.PROC_DIR, "/")
     if not isinstance(scan, tmp_sweep.ProcessUsesKnown) or tmp_sweep.process_scan_failure(scan):
         raise OSError(tmp_sweep.process_scan_failure(scan))
-    return reasons_by_file((Path(name), f"pid {pid} {how}") for name, pid, how in scan.paths)
+    return reasons_by_file((*((Path(name), f"pid {pid} {how}") for name, pid, how in scan.paths), *command_line_paths()))
 
 
 def judge_review(review: Review) -> list[JudgedGroup]:
     """Check each path. The check of its use comes last, so it is the newest check."""
-    protected = protected_folders()
+    protected = protected_places()
     reviewed: dict[FileId, Path] = {}
     for path in (path for group in review.groups for path in group.paths):
         if os.path.lexists(path):
             info = path.lstat()
             _ = reviewed.setdefault((info.st_dev, info.st_ino), path)
-    reviewed_ns = int(review.reviewed_at.timestamp() * 1_000_000_000)
-    checked = [(group, [judge(path, reviewed_ns, protected, reviewed) for path in group.paths])
+    newest_ns = int(review.unchanged_since.timestamp() * 1_000_000_000)
+    checked = [(group, [judge(path, newest_ns, protected, reviewed) for path in group.paths])
                for group in review.groups]
     uses = used_files()
     judged: list[JudgedGroup] = []
@@ -357,12 +396,14 @@ def show(judged: Sequence[JudgedGroup]) -> None:
 
 
 def list_main(review: Path) -> int:
-    judged = judge_review(read_review(review))
+    reviewed = read_review(review)
+    judged = judge_review(reviewed)
     listed = removal_guard.RemovalList(removal_guard.Tool.OUTSIDE)
     for part in judged:
         for going in part.going:
             _ = listed.add_reviewed(going.path, going.size, REASON, going.fingerprint)
     show(judged)
+    print(f"no entry of a path in the list changed after {reviewed.unchanged_since.isoformat()}")
     if not listed.rows:
         print("no path passed the checks, so there is no removal list")
         return 0
@@ -415,26 +456,31 @@ class NewestReads:
     """
 
     record: removal_yes.YesRecord
-    protected: dict[FileId, str] = field(default_factory=dict)
+    protected: Protected = Protected()
     uses: dict[FileId, str] = field(default_factory=dict)
     good_until: float = 0.0
     signalled: bool = False
 
-    def refresh(self) -> None:
+    def _check_stop(self) -> None:
         if self.signalled:
             raise RunStopped("a stop signal")
         if permission() != self.record:
             raise RunStopped("the yes record changed")
+
+    def refresh(self) -> None:
+        self._check_stop()
         started = time.monotonic()
         if started < self.good_until:
             return
         try:
-            self.protected = protected_folders()
+            self.protected = protected_places()
             self.uses = used_files()
         except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
             raise RunStopped(removal_guard.single_line(error)) from error
         ended = time.monotonic()
         self.good_until = ended + (ended - started)
+        # The reads take time, and a stop can come while they run.
+        self._check_stop()
 
     def signal(self, _number: int, _frame: object) -> None:
         self.signalled = True
@@ -466,7 +512,7 @@ def remove_path(row: removal_guard.ListedEntry, reads: NewestReads) -> str:
     def check_use() -> None:
         # The checks of a large folder take time, so this check comes last.
         reads.refresh()
-        if reason := reads.protected.get(found.file) or reads.uses.get(found.file):
+        if reason := reads.protected.reason(row.path, found.file) or reads.uses.get(found.file):
             raise removal_guard.ChangedEntry(reason)
 
     try:

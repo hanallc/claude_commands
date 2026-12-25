@@ -1086,11 +1086,11 @@ It is for one cleanup of the reviewed folders outside the folder model. A review
 The program checks each path again. A path stays when one of these checks fails:
 
 1. The path is absolute and plain, exists, has no link in it, and is a folder or a regular file.
-2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the folder of a running session, or a mount point.
+2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the session folder of a staff row or of a running session, or a mount point. It is not directly in the home folder, and no part of its name is the id of a running session.
 3. It is not in another path of the review.
 4. It holds no Git repository and no Git objects (a folder with `info` and `pack`), and it is not in one. The one exception is `~/.claude/.git/worktrees/*/cloud-gates/*`, the saved results of cloud tests.
-5. Each entry in it belongs to this user, and none changed after the review. The check reads the change time (ctime), which a copy or a move with an old time also sets. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
-6. No process of this user that the scan can read uses it.
+5. Each entry in it belongs to this user, and none changed after the time `unchanged_since` of the review file. The summary names this time. The check reads the change time (ctime), which a copy or a move with an old time also sets. No entry is a link into `/nix/store`, because such a link can keep a built system. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
+6. No process of this user that the scan can read uses it, and no process names it, or a path in it, in its command line.
 
 Checks 2, 3 and 6 compare files, not names, because one folder can have two names (`/session`).
 If the process scan is not complete, the program writes no list.

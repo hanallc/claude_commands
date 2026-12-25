@@ -34,7 +34,7 @@ child = subprocess.Popen([sys.executable, "-c", wait, listens], cwd=used, stdin=
 assert child.stdout.readline() == "ready\\n"
 try:
     fields = json.loads(Path(review).read_text())
-    _ = Path(review).write_text(json.dumps(fields | {"reviewed_at": datetime.now(UTC).isoformat()}))
+    _ = Path(review).write_text(json.dumps(fields | {"unchanged_since": datetime.now(UTC).isoformat()}))
     # The kernel clock for file times can be some milliseconds behind.
     time.sleep(0.05)
     _ = Path(changed).write_text("a later change")
@@ -90,7 +90,7 @@ class OutsideSweepProofTests(unittest.TestCase):
 
     def review(self, *paths: str) -> Path:
         review = self.sandbox.home / "review.json"
-        _ = self.sandbox.host_path(review).write_text(json.dumps({"reviewed_at": datetime.now(UTC).isoformat(), "groups": [
+        _ = self.sandbox.host_path(review).write_text(json.dumps({"unchanged_since": datetime.now(UTC).isoformat(), "groups": [
             {"name": "test folders", "what": "folders that tests made", "not_in_it": "work of a person", "paths": paths}]}))
         return review
 
@@ -132,7 +132,7 @@ class OutsideSweepProofTests(unittest.TestCase):
         stays = {
             "/tmp/used": "works in it", "/tmp/listens": outside_sweep.OPEN_SOCKET,
             "/tmp/around/listed": "it is in /tmp/around, which is in the review",
-            "/tmp/changed": "it changed after the review", "/tmp/git-work": "it holds a Git repository",
+            "/tmp/changed": outside_sweep.CHANGED, "/tmp/git-work": "it holds a Git repository",
             "/tmp/bare": "it holds a bare Git repository", "/tmp/link": "the path has a link",
             "/tmp/link/file": "the path has a link", "/tmp/missing": "it does not exist",
             str(source): "it is, or it holds, a folder that must stay",
@@ -229,6 +229,26 @@ class OutsideSweepProofTests(unittest.TestCase):
             [line] = [line for line in printed.splitlines() if line.startswith(f"stays {path!r}: ")]
             self.assertIn(reason, line)
         self.assertEqual(printed.splitlines()[-1], f"{len(goes)} removed, 0.00 GiB; 1 were gone; {len(stays)} stay")
+
+    def test_a_removal_does_not_follow_a_link(self) -> None:
+        """The places that the links of a removed folder name stay complete."""
+        outside, gone = self.folder("/session/outside"), self.folder("/tmp/gone")
+        (outside / "inner").mkdir()
+        _ = (outside / "inner/work").write_text("work")
+        (gone / "part").mkdir()
+        for name, target in {"part/to-file": "/session/outside/file", "part/to-folder": "/session/outside",
+                             "part/relative": "../../../session/outside/inner", "part/above": "../..", "to-link": "part/to-folder",
+                             "loop": "loop", "broken": "/session/missing"}.items():
+            (gone / name).symlink_to(target)
+        self.sandbox.write_proof(outside_sweep.RULE.record)
+        _ = self.listed("/tmp/gone")
+        _ = self.say_yes()
+        before = self.contents()
+        printed = self.remove()
+        self.assertEqual(printed.splitlines(), ["removed '/tmp/gone'", "1 removed, 0.00 GiB; 0 were gone; 0 stay"])
+        self.assertFalse(gone.exists())
+        self.check_unchanged({root: {path: entry for path, entry in entries.items() if not (root / path).is_relative_to("/tmp/gone")}
+                              for root, entries in before.items()}, printed)
 
     def test_nothing_goes_without_each_permission(self) -> None:
         """nate's yes for this list, the proof record and the removal setting start it. A stop ends it."""
