@@ -49,6 +49,10 @@ import uuid
 
 if __name__ == "__main__":
     sys.modules["scripts.lint.sweep"] = sys.modules[__name__]
+    if sys.argv[1:2] == ["--unused-folders"]:
+        from scripts.lib import code_pin
+
+        code_pin.record_run_start("lint sweep")
 
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence

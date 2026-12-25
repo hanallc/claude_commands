@@ -1014,6 +1014,8 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
         row["repo_identity"] = record.repo_identity
     if record.shape:
         row["shape"] = record.shape
+    if record.cargo_profile:
+        row["cargo_profile"] = record.cargo_profile
     if not isinstance(record.test_phase_need, gate.NoTestPhaseNeed) or record.test_phase_need.reason != "not_recorded":
         row["test_phase_need"] = gate.test_phase_need_record(record.test_phase_need)
     if not isinstance(record.finalization, NoFinalizationIntent):
@@ -6815,7 +6817,8 @@ class AdmissionServer:
             profile.scope, step_estimator.test_package(list(request.argv)), tuple(step_estimator.test_filters(list(request.argv))),
             shape, run=request.run, place=request.place, cargo_folder=cargo_folder,
             gate_job=waiting.row.get("job", GATE_JOB_NOT_RECORDED), trace_sampling=request.trace_sampling,
-            plan=request.plan, plan_ended=plan_ended, landing_merge=isinstance(waiting.landing, LandingTest))
+            plan=request.plan, plan_ended=plan_ended, landing_merge=isinstance(waiting.landing, LandingTest),
+            cargo_profile=step_estimator.test_cargo_profile(request.argv))
         self.writes.register(record)
         if cloud:
             return record
