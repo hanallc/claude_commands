@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 from typing import Literal
-from urllib.parse import quote
 
 from scripts.accounts import accounts
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
@@ -177,10 +176,6 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
     return [*arguments, "--", prompt]
 
 
-def _clone_record(name: str) -> Path:
-    return pane_record.record_directory() / f".clone-{quote(name.casefold(), safe='')}"
-
-
 def _publish_clone(name: str, native: str, folder: Path, home: Path,
                    provenance: staff.ProducerClone | staff.NotAClone) -> staff.StaffRow:
     machine = remote.local_machine()
@@ -191,7 +186,7 @@ def _publish_clone(name: str, native: str, folder: Path, home: Path,
 
 
 def _finish_clone(name: str, client: herdr.Herdr, pane: str, row: staff.StaffRow) -> None:
-    _clone_record(name).unlink()
+    producer_creation.clone_path(name).unlink()
     try:
         client.remember_row_tab(row.id, pane)
     except (herdr_types.HerdrFailure, OSError, ValueError) as error:
@@ -208,7 +203,7 @@ def _recover_clone(reference: str, name: str, saved: dict[str, object]) -> int:
             raise ValueError(f"{name}: the saved clone record does not match this request")
     native = staff.native_id(native)
     folder, home = Path(directory), Path(account)
-    path = _clone_record(name)
+    path = producer_creation.clone_path(name)
     with build_folders.hold_checkout_publication(folder), producer_creation.operation(name):
         if producer_creation.read_record(path) != saved or _source_id(reference, staff.initial_snapshot()) != source:
             raise ValueError(f"{name}: the saved fork changed or has a different source")
@@ -277,7 +272,7 @@ def _admit_clone(name: str, source: CloneSource, client: herdr.Herdr, launched: 
         entry = pane_record.launch(pane, native, clone.cwd, clone.process.environment, clone.arguments, kind=source.kind)
         entry.update(name=name, pid=clone.pid, proc_start=clone.process.started, config_dir=str(home))
         pane_launch.retain_implicit_claude_home(entry, clone.process.environment)
-        path = _clone_record(name)
+        path = producer_creation.clone_path(name)
         try:
             pane_record.write(client.session, entry)
             provenance = source.producer_clone
@@ -321,14 +316,14 @@ class _AdmissionUnconfirmed(RuntimeError):
 def run(reference: str, name: str) -> int:
     staff.validate_name("session", name)
     producer_creation.check_name(name)
-    if saved := producer_creation.read_record(_clone_record(name)):
+    if saved := producer_creation.read_record(producer_creation.clone_path(name)):
         return _recover_clone(reference, name, saved)
     record = staff.initial_snapshot()
     producer_lifecycle.require_free_name(name, record)
     source, client = _source(reference, record)
     checkout = Path(source.launch.cwd).resolve()
     with build_folders.hold_checkout_publication(checkout), producer_creation.operation(name):
-        if _clone_record(name).exists():
+        if producer_creation.clone_path(name).exists():
             raise ValueError(f"{name}: a fork is saved. Run the clone command again.")
         record = staff.initial_snapshot()
         producer_lifecycle.require_free_name(name, record)

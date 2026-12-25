@@ -52,7 +52,7 @@ A `candidates` block:
 candidates:
   surface: whole          # or partial: the generator misses some violations
   uncovered: '<what the generator misses>'   # required when partial
-  kind: regex             # or a generator in GENERATORS, candidate_generators.py
+  kind: regex             # or a different kind of `Generator` in cargo-liner, crates/cargo-style/src/sites/catalog.rs
   pattern: '<regex>'      # the fields that kind reads
 ```
 

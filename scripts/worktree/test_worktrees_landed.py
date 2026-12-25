@@ -341,7 +341,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assert_ended(tree, reason)
 
     def test_finish_removes_a_worktree_on_main_and_its_branches(self) -> None:
-        for name in ("landed", "no-own-commit"):
+        for name in ("landed", "no-own-commit", "picked"):
             with self.subTest(name=name):
                 if name != "landed":
                     self.setUp()
@@ -351,6 +351,8 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.make(tree, name)
                 if name == "landed":
                     _ = self.on_main(tree, name)
+                if name == "picked":
+                    _ = self.picked_on_main(tree, name)
 
                 result = self.finish_worktree(tree)
 
@@ -598,6 +600,28 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse(output.exists())
         self.assert_ended(tree, branch)
 
+    def test_finish_removes_nothing_when_a_lint_copy_is_in_the_worktree_or_its_output(self) -> None:
+        tree, branch, output = self.landed_with_output()
+        saved = self.record_path(tree).read_bytes()
+        before = self.repository_state()
+        # A checkout can hold its output in a real target folder. Without discard, that ignored folder keeps it.
+        (tree / "target").unlink()
+        for folder, discard in ((tree, False), (tree, True), (output, False), (output, True),
+                                (tree / "target/alt/target", True)):
+            with self.subTest(folder=folder, discard=discard):
+                # Git status shows no empty folder.
+                copy = folder / "package/verify-lint-copy"
+                copy.mkdir(parents=True)
+                result = self.finish_worktree(tree, discard=discard)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"{tree} kept: {finished_output.LINT_COPY_REASON}\n")
+                self.assertTrue(copy.is_dir())
+                self.assertEqual(self.record_path(tree).read_bytes(), saved)
+                self.assertEqual(self.repository_state(), before)
+                for repository in (self.repository, self.origin):
+                    _ = self.git(repository, "rev-parse", "--verify", f"refs/heads/{branch}")
+                copy.rmdir()
+
     def test_end_landed_keeps_the_record_and_branches_until_finish_removes_output(self) -> None:
         tree, branch, output = self.landed_with_output()
         _ = self.git(self.repository, "worktree", "remove", str(tree))
@@ -702,9 +726,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertTrue(tree.is_dir())
 
     def test_finish_ends_a_clean_checkout_on_main_whose_branch_changed_after_make(self) -> None:
-        for discard in (False, True):
-            with self.subTest(discard=discard):
-                if discard:
+        for case, land, discard in (("landed", self.on_main, False), ("discard", self.on_main, True),
+                                    ("picked", self.picked_on_main, False)):
+            with self.subTest(case=case):
+                if case != "landed":
                     self.setUp()
                 _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                          f"roots.workspace={self.trees}\n")
@@ -712,7 +737,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.make(tree, "renamed")
                 recorded = self.git(self.repository, "rev-parse", "refs/heads/renamed").strip()
                 _ = self.git(tree, "switch", "-c", "renamed-real")
-                _ = self.on_main(tree, "renamed-real")
+                _ = land(tree, "renamed-real")
                 tip = self.git(tree, "rev-parse", "HEAD").strip()
                 saved = (f"refs/rescue/discarded/renamed-real/{tip[:12]}: git push origin {tip}:refs/heads/renamed-real\n"
                          if discard else "")
@@ -726,6 +751,27 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                                                 + f"branch renamed-real here and on origin\n{saved}")
                 self.assert_ended(tree, "renamed-real")
                 self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/renamed").strip(), recorded)
+
+    def test_finish_keeps_equal_changes_with_more_work_at_the_push_url_and_names_only_that_tip(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "picked"
+        self.make(tree, "picked")
+        picked = self.picked_on_main(tree, "picked")
+        push_origin = self.root / "push.git"
+        _ = self.git(self.root, "init", "--bare", str(push_origin))
+        more = self.commit(tree, "more.txt", "more\n")
+        _ = self.git(tree, "push", str(push_origin), "picked")
+        _ = self.git(tree, "reset", "--hard", picked)
+        _ = self.git(self.repository, "remote", "set-url", "--push", "origin", str(push_origin))
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree)
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"picked: work has not reached main (push URL): {more}", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+        self.assertTrue(tree.is_dir())
 
     def test_finish_keeps_a_checkout_whose_changed_branch_is_not_on_main(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",

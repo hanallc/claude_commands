@@ -523,6 +523,7 @@ In this terminal:
 
 ```sh
 agents move <session-id-or-exact-name> <claudeN> [--dry-run] [--why "<text>"]
+agents move <worker> <codexN> [--dry-run] [--why "<text>"]
 agents move units|showrunners|producers <claudeN> [--dry-run] [--why "<text>"]
 agents move <Claude-role> <Claude-role> [--dry-run] [--why "<text>"]
 agents stop-move <units|showrunners|producers>
@@ -530,6 +531,8 @@ agents stop-move <units|showrunners|producers>
 
 A move stops the selected session and resumes its conversation in its herdr pane on the target account.
 The resume message explains the move and the retained workers.
+For a Codex worker, name the Codex account of the `workers` role.
+For a worker with an open change between Claude and Codex, name an account of the new program. The move finishes the change on that account.
 Worker account moves use the pane procedure below.
 Only local tabs are in scope; run the command on the other machine for its sessions.
 
@@ -765,7 +768,7 @@ Without a dispatch pass, the last transcript turn must end with the agent's fina
 Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Closing the idle pane writes no move journal row.
-The next assign resumes the conversation on the group account.
+The next assign starts the worker on the group account. It resumes the conversation only for the same run and phase.
 A busy worker or a kept worker stops at the shell before its conversation resumes on the target account in the same terminal.
 A stopped worker with a held dispatch keeps its terminal.
 A closed worker with an active dispatch resumes its conversation in a new pane.

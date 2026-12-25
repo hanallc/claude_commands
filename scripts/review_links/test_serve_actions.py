@@ -2413,6 +2413,19 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
 
+    def test_studio_picture_delete_during_the_undo_write_of_the_same_delete_still_applies(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        status, _, later = self.press_during_undo_write(
+            str(original["hold"]), lambda: self.post_picture_delete_hold(second))
+        self.assertEqual(status, 202, later)
+        held = f"{send_hold.HOLD_PATH}/{later['hold']}"
+        self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+        status, _, result = self.held_result(held)
+        self.assertEqual(status, 200, result)
+        self.assertTrue(image_store.is_removed(picture))
+
     def test_studio_held_picture_delete_skips_an_unreadable_source(self) -> None:
         picture, first, second = self.joined_picture_delete_forms()
         status, _, original = self.post_picture_delete_hold(first)

@@ -1673,6 +1673,26 @@ def execution_host(step: RunningStep, local_host: str) -> str:
     return step.assignment_host or local_host
 
 
+def running_has_reservation(step: RunningStep) -> bool:
+    """Identify running rows that consume one reservation in the same order."""
+    return not isinstance(step.measured, (CompilerServiceMemory, UnownedSliceMemory, RemoteMemoryUnavailable))
+
+
+def can_take(step: WaitingStep, machine: str) -> bool:
+    """Use the queue's candidates for the step, else its route. A machine that is only full or busy can take the step."""
+    if step.placement_candidates:
+        return machine in placement.candidate_runs_on(tuple(
+            candidate for candidate in step.placement_candidates if not placement.closed_by_settings(candidate.eligibility)))
+    if isinstance(step.route, target_config.PinnedTarget):
+        return step.route.target == machine
+    return not isinstance(step.route, target_config.MacOnly)
+
+
+def step_run(step: RunningStep | WaitingStep) -> str:
+    """Name the run of a step. A step without a recorded run is its own run."""
+    return run_owner(step.run.pid, step.run.start_time) if isinstance(step.run, LiveBuildRun) else f"pid {step.pid}"
+
+
 def execution_group(step: RunningStep, fallback: str) -> str:
     evidence = step.execution
     if isinstance(evidence, execution_identity.ObservedExecution):

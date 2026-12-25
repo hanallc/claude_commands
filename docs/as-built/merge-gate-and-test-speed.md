@@ -767,6 +767,9 @@ Productions served by the same merge unit reuse the gate when their checkouts sh
 The gate records the Git common directory and merge unit name as its owner.
 A production without a serving merge unit keeps its own gate under the production name.
 Each production keeps its own green records in a shared gate.
+When the gate opens its checkout and finds no [worktree record](worktrees.md), it writes one with the build folder of the gate. The branch field is empty.
+A readable record with other values stays, and the gate prints one line. The gate writes an unreadable record again. A problem with the record does not stop the open step.
+Each cleanup keeps the checkout, because its Git directory has the owner file.
 The gate starts from the showrunner's committed merge branch tip and fast-forwards if origin is ahead.
 The command fetches the merge branch, then resolves checkpoint revisions in the invocation checkout.
 The command saves a creation intent before the shared checkout service registers the detached gate with a Git worktree lock.
@@ -2084,7 +2087,7 @@ The unit-transfer tests use `transfer_unit_test_support.py` with private staff, 
 They check parent changes, retained worktrees, unchanged configuration bytes, tab reconciliation, and repeated transfers.
 The tests also retain staff-keyed stall files across the transfer.
 
-Lint cache checks run by subject in `test_verify_lint_cache.py` (fixed and formatted trees), `test_verify_lint_cache_fix_limit.py` (a passing judgment at the repair limit), and `test_verify_lint_cache_mend.py` (mend rewrites). `verify_lint_cache_test_support.py` reuses the committed lint-scope fixture, including its one seed per class and private copies at the same paths. It enables pass records through `UNIT_RUN_DIR` with no team role, so cache checks do not also open a director Cargo token or progress window. The real Bash verification, cache keys, invocation policy and existing fake tools still run as processes. Every original assertion remains; waits use the one 600-second hang guard in `scripts/lib/test_hang_guard.py`.
+Lint cache checks run by subject in `test_verify_lint_cache.py` (record scope, fixed and formatted trees), `test_verify_lint_cache_fix_limit.py` (a passing judgment at the repair limit), and `test_verify_lint_cache_mend.py` (mend rewrites). `verify_lint_cache_test_support.py` reuses the committed lint-scope fixture, including its one seed per class and private copies at the same paths. It enables pass records through `UNIT_RUN_DIR` with no team role, so cache checks do not also open a director Cargo token or progress window. The real Bash verification, cache keys, invocation policy and existing fake tools still run as processes. Every original assertion remains; waits use the one 600-second hang guard in `scripts/lib/test_hang_guard.py`.
 
 `collect_test_support.py` builds one source fixture per class and restores private copies for each test.
 `test_collect.py` checks local collection, the pass lock and the SSH guard.

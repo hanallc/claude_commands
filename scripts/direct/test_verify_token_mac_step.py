@@ -136,6 +136,26 @@ exec bash "$TEST_REAL_BOARD" "$@"
     def test_mac_stage_releases_its_claim_before_local_fmt_waits_for_the_token(self) -> None:
         self.assert_local_token_wait_has_no_mac_claim(after_mac=True)
 
+    def start_waiting_lint(self, *package: str) -> ManagedProcess[str]:
+        process = self.start_owned_verify("lint", *package, "--no-cache")
+        self.addCleanup(self.stop_verify, process)
+        waiters = self.board / "token_waiters"
+        waiters.mkdir(exist_ok=True)
+        self.wait_until(lambda: any(waiters.glob(f"*.{process.pid}")), "the token wait", (process,), directory=waiters)
+        return process
+
+    def test_a_workspace_lint_ends_a_waiting_package_lint_and_not_the_reverse(self) -> None:
+        self.prepare_claim_boundary()
+        self.addCleanup(self.release_peer_token)
+        self.take_peer_token()
+        package = self.start_waiting_lint("sample")
+        workspace = self.start_waiting_lint()
+        output, errors = package.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(package.returncode, 76, output + errors)
+        _ = self.start_waiting_lint("sample")
+        self.assertEqual(list((self.board / "token_waiters").glob("*.superseded")), [])
+        self.assertIsNone(workspace.poll(), "a package lint must not end the workspace lint")
+
     def prepare_memory_lint(self) -> Path:
         Path(self.environment["BUILD_HOLD_DIR"]).mkdir()
         targets = self.root / "targets.py"

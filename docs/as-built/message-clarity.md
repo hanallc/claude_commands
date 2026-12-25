@@ -53,6 +53,26 @@ With `--machine`, the named machine does the lookup.
 A kept message uses the staff ID, so a rename does not change its recipient.
 Send saves no queue row for a name without a staff row.
 
+### A transferred mailbox
+
+A staff row with `"mailbox": "cargo-courier"` is transferred. `mailbox_guard.py` decides if `send.py` can use the mailbox of a row.
+`send.py` stores and delivers no message for a transferred row, or for a row with an unknown value in this field.
+It reads the field from the record on this machine again before each write, under the lock of the mailbox. If it cannot read the record, it writes as usual.
+The check covers the staff ID, the queue key, and the session or socket address of the member.
+
+- A send is refused with exit 2. The text names the staff row and says `transferred`. Send saves nothing, and the message key stays free.
+- A send from another machine is refused before the receiver saves a record. If the message already waits on the sending machine, it stays there.
+- A release leaves the saved messages in their files and starts no timer. It writes one line to the log.
+- For a transferred row, the release also starts `cargo-courier wake --mailbox <name>` one time for each of its two mailboxes: `staff-<id>`, and `session-<conversation id>` or `codex-<conversation id>`.
+  If the program is absent, the release prints one line. A failure of one start does not stop the other. Errors of the program go to `staff.courier.log`.
+- A saved socket queue of the member stays in its file. A message that reached the copy limit goes to the archive, as for each member.
+- A saved relay reply to the member stays in its file for up to 15 minutes after the time of the reply. The first recovery after that time moves it to `undelivered-replies`.
+  The sender of the reply then gets a delivery notice. If the sender has no mailbox that `send.py` can use, the reader for failed messages gets it.
+- The run result of a transferred worker goes to its director, also after a stopped pass. The result of a stopped run goes to the reader for failed messages, not to the director. If the director is absent or transferred, it goes to the reader for failed messages.
+- Another result or a notice for the member goes to the reader for failed messages. A transferred member is not a reader.
+- The recovery of unread messages does not run for a transferred row.
+- `send.py pending` and the Codex queue hook still show the saved messages to the member.
+
 ### Shared ad hoc reviews
 
 `/adhoc_review join <staff name>` opens the owner's review on the same machine.
@@ -146,7 +166,7 @@ The worker includes the first ten words of the message and names the sender.
 For a saved delivery notice, the worker includes the full text of that notice.
 The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
-If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
+If no single member holds `MESSAGE_OWNER_NOTICES`, or `send.py` does not own the mailbox of that member, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
 If a staff row names an unknown mailbox owner, `refused_send.py` refuses the send and gives that holder one notice for each wrong value.
 If cargo-courier owns the mailbox and its program is absent, `refused_send.py` refuses the send and gives that holder one notice each day (UTC) for each machine and program name.
@@ -387,6 +407,7 @@ The scan reads each resolved file once and uses its suffix to select the decoder
 The scan of a plain file starts at the saved byte offset.
 Without a usable offset, the scan starts near the start time of the relay attempt.
 A binary search of the record times finds this place. A margin of five minutes allows for records that are out of order.
+A record with a much older time can cause the search to miss an arrival. Send can then send a second copy.
 The scan starts at the first byte if the attempt time or the record times are not available.
 The scan of a compressed file also starts at the first byte. The deadline of the scan also limits the search.
 The scan skips damaged transcript lines.
@@ -610,7 +631,8 @@ At each saved deadline, the worker attempts one notice to the sender if the row 
 The same rule for late group messages prevents repeated attempts.
 The command `send.py received NAME HH:MM` prints again a message that the calling Claude session read.
 It reads the transcript of that session and changes nothing. For a group, it prints only the entry of that sender.
-The Sent time has no date, so the first line of each result gives the date and time when the session read it.
+It also prints a message that cargo-courier delivered. The Sent time of that message has a date. The Sent time of send.py has no date.
+Each day matches. The first line of each result gives the date and time when the session read it.
 If the transcript has no usable time, the result has no such line.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
@@ -625,6 +647,7 @@ If a director group timer cannot start, the new message uses normal delivery.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
 Session start checks for saved groups, unreadable files and retirement journals.
 If any need attention, it arms the shared scan timer.
+It also arms the timer if `staff.needs_courier_scan` is true: always on the machine that writes the staff record, and on another machine for its own cargo-courier members.
 For a director with a saved group, it also starts immediate delivery with `shutdown.py _release-director-groups STAFF-ID`.
 A new retry request arms the scan even before the group file exists.
 Both legacy commands arm the retry timer before they stop their own timer.
@@ -641,6 +664,8 @@ For the Mac timer, run `systemctl --user stop 'director-group-retry-darwin*.time
 After rollback, the old timers return only when a session starts with a saved group.
 The timer stays active when no group waits.
 The launcher checks batch files, retirement journals and staff mailboxes before it loads the delivery code.
+It also checks for an owed notice about cargo-courier, a failed index build and an index older than the staff record. The scan does this work first, before the time limit of the groups starts (see `staff-accessors.md`).
+A fault in one part does not stop the other part.
 A missing folder counts as empty. The scan reports a folder that it cannot read.
 The scan retries the owners in parallel and reports each error immediately.
 The first scan starts after 30 seconds.

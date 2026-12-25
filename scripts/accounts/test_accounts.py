@@ -14,6 +14,7 @@ from pathlib import Path
 
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
+from scripts.lib.socket_test_support import checkout_socket_directory
 from scripts.herdr import herdr_types
 from scripts.whoami.account_test_support import store_usage
 from scripts.whoami.note_file import note_name
@@ -10946,7 +10947,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                              overrides="# whole: 1..300\nmove.stop_margin_seconds=10\n",
                              settings=conf.settings, decimal=conf.decimal, explicit=True)
         _ = account_file.write_text("\n".join(lines) + "\n")
-        system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
+        system_root = Path(self.enterContext(checkout_socket_directory()))
         _ = write_pane_move_staff_settings(config, system_root=system_root)
         _ = (config / "detached_runs.conf").write_text(
             "# whole: 1..\nprocess_check_seconds=5\n"
@@ -11482,7 +11483,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
             self.assertEqual(self.fixture.staff_state(), before)
         assert isinstance(result, accounts.GroupMoveDryRun)
         self.assertEqual(sorted(result.lines), sorted((
-            f"{opened.name} ({opened.id}): would close its idle pane; the next assign resumes it on codex2",
+            f"{opened.name} ({opened.id}): would close its idle pane; the next assign starts it on codex2",
             f"{kept.name} ({kept.id}): would stop and resume the same conversation on codex2 in its worker pane; "
             + f"Detached run {kept.name} remains live. "
             + f"Result: {self.run_dir}/detached_runs/{kept.name}.json; "
@@ -11490,8 +11491,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
             + f"`cat -- {self.run_dir}/detached_runs/{kept.name}.json {self.run_dir}/detached_runs/{kept.name}.log`. "
             + "Its result follows this worker after the move.",
             f"{locked.name} ({locked.id}): not moved: dispatch lock is held",
-            f"{stopped.name} ({stopped.id}): would close its idle pane; the next assign resumes it on codex2",
-            f"{unknown.name} ({unknown.id}): would close its idle pane; the next assign resumes it on codex2",
+            f"{stopped.name} ({stopped.id}): would close its idle pane; the next assign starts it on codex2",
+            f"{unknown.name} ({unknown.id}): would close its idle pane; the next assign starts it on codex2",
             "2 workers: nothing to move",
         )))
         for row in (closed, empty, other):
@@ -11807,6 +11808,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 if isinstance(state, worker_panes.StartRefused):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(state.reason.value + ": " + state.detail, result.stderr)
+                if isinstance(state, (worker_panes.StartRefused, worker_panes.AdmissionRefused)):
+                    outcome, = result.outcomes
+                    assert isinstance(outcome, accounts.SessionMoveRefused)
+                    self.assertTrue(outcome.stopped)
                 if isinstance(state, worker_panes.AdmissionRefused):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(state.reason, result.stderr)
@@ -11819,6 +11824,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.world.outcome = herdr.PromptNotSubmitted("not ready")
         result = self.move("claude2")
         self.assertIn("source not started", result.stderr)
+        outcome, = result.outcomes
+        assert isinstance(outcome, accounts.SessionMoveRefused)
+        self.assertFalse(outcome.stopped)
         self.assertEqual(len(self.world.launches), 1)
         self.assertEqual(self.world.requests[0][2]["CLAUDE_CONFIG_DIR"], str(self.root / ".claude2"))
         self.assertFalse(any(command[:2] == ("agent", "prompt") for command in self.world.commands))

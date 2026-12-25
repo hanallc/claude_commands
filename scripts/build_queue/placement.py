@@ -1,7 +1,7 @@
 """Placement decisions keep submitting owners separate from remote executions."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import json
@@ -251,6 +251,10 @@ class UnknownAssignedSettingsGeneration:
 
 SETTINGS_REFUSAL_REASONS = frozenset({"off", "repo"})
 LANE_CLOSED = "repository lane is closed"
+# List 2521 uses this reason for AWS-first waits.
+AWS_FIRST_REASON = "AWS is on; natedev and Mac Linux take Claude gates only while AWS is off"
+# The reason of the Mac for a run whose Mac permission cannot apply, in the run log, on the page and to the producer (List 6427).
+MAC_PERMISSION_WITHOUT_PLACE = "This repository has no place on the Mac, so the permission has no effect."
 # The live settings give the machine no place for new work.
 CLOSED_MACHINE_REASONS = frozenset({"off", "mac_linux_off", LANE_CLOSED})
 # The claim failure reason when the assigned Mac Linux guest took no run.
@@ -678,6 +682,19 @@ class CandidateEligibility:
     """The result pairs a placement destination with its eligibility."""
     destination: PlacementDestination
     eligibility: HostEligibility
+
+
+def candidate_runs_on(candidates: Sequence[CandidateEligibility]) -> tuple[str, ...]:
+    """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
+    names = (candidate.destination.target for candidate in candidates
+             if not isinstance(candidate.eligibility, FixedExclusion))
+    return tuple(dict.fromkeys(names))
+
+
+def closed_by_settings(eligibility: HostEligibility) -> bool:
+    """AWS comes first for this gate, or the machine has no lane for its repository. An error text can follow the lane reason."""
+    return isinstance(eligibility, TemporaryExclusion) and (
+        eligibility.reason == AWS_FIRST_REASON or eligibility.reason.startswith(LANE_CLOSED))
 
 
 @dataclass(frozen=True)

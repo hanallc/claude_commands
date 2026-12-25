@@ -22,17 +22,12 @@ from zoneinfo import ZoneInfo
 
 from scripts.style import coverage_report, style_config
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import private_ticket_reader, write_style_units
 from scripts.style import rules
 from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, recorded_showrunner, unit_membership
 
-from scripts.style.style_reader_test_support import python_reader
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(python_reader())
 
 
 @dataclass(frozen=True)
@@ -112,6 +107,7 @@ class CoverageReportTests(unittest.TestCase):
             "USER_ZONE": "America/New_York",
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        _ = self.enterContext(private_ticket_reader())
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="report")
 
@@ -539,7 +535,7 @@ class CoverageReportTests(unittest.TestCase):
             for crate, passes in (("", 1), ("crates/alpha", 2)):
                 with self.subTest(crate=crate):
                     with (
-                        mock.patch.object(ledger, "_coverage", wraps=cast(object, getattr(ledger, "_coverage"))) as coverage,
+                        mock.patch.object(ledger, "_coverage_report", wraps=cast(object, getattr(ledger, "_coverage_report"))) as coverage,
                         mock.patch.object(ledger, "status", side_effect=AssertionError("report parsed status text")),
                     ):
                         output = coverage_report.render_report(ledger, crate=crate)

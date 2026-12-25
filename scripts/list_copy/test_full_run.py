@@ -12,18 +12,20 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.lib import cancellation
 from scripts.lib.user_zone import shown_time
 from scripts.list_copy import box, full_run, list_copy, manifest, validation
 from scripts.list_copy.box import OUTBOX, REPORT, SealedCopy
 from scripts.list_copy.full_run import PlanEntry
+from scripts.list_copy.proof import Page
 from scripts.list_copy.validation_actions import PRODUCER
 from scripts.list_copy.validation_list import FIRST
 from scripts.list_copy.validation_report import EMPTY_FULL_RUN, EMPTY_LIST_REPORT, FullRun, ListReport
 from scripts.list_copy.validation_result import OperationResult, compare, write_report
-from scripts.production import staff
+from scripts.production import cutover, staff
+from scripts.production.cutover_proof import IndependentServer
 from scripts.production.followers import FOLLOW_SOURCE
 from scripts.production.list_records import FieldChange, ItemChange, ItemState
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
@@ -126,6 +128,21 @@ class FullRunTests(unittest.TestCase):
         full_run.copy_documents(copy, [document, folder / "absent.md"])
         self.assertEqual(copy.path(document).read_text(encoding="utf-8"), "- Read the page.")
         self.assertEqual((copy.folder / "outside-home").read_text(encoding="utf-8"), str(document))
+
+    def test_a_picture_gives_the_studio_page_the_wait_limit(self) -> None:
+        limits: list[float] = []
+
+        def read_page(_address: tuple[str, int], _path: str, remaining: float) -> bytes:
+            limits.append(remaining)
+            return b"page"
+
+        data = deepcopy(EMPTY_FULL_RUN)
+        camera = full_run.Camera(IndependentServer(), data)
+        camera.page = Mock(spec=Page)
+        with patch.object(cutover, "read_page", read_page), patch.object(manifest, "wait_seconds", return_value=77):
+            camera.take("full-studio", "The Studio page.", lambda _page: nullcontext())
+        self.assertEqual(limits, [77])
+        self.assertEqual(data["pictures"], [{"file": "full-studio.png", "caption": "The Studio page."}])
 
     def test_a_failed_second_copy_does_not_stop_the_other_parts(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -605,6 +605,33 @@ class StopTests(YesCase):
         self.assertEqual(removed, [paths[0]])
         self.assertIn("is stopped since", printed.getvalue())
 
+    def test_a_stop_of_one_kind_of_finished_worktree_keeps_the_rows_of_the_other_kind_going(self) -> None:
+        plain, equal = RemovalKind.FINISHED_WORKTREE, RemovalKind.FINISHED_WORKTREE_EQUAL
+        rows = [sweep.FinishedWorktree(path, path, path, kind)
+                for kind in (plain, equal) for path in (Path(f"/build/{kind.value}/{name}") for name in "ab")]
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        for stopped, left in ((plain, rows[1]), (equal, rows[3])):
+            with self.subTest(stopped=stopped.value):
+                for kind in (plain, equal):
+                    self.write_root_record(kind)
+                    removal_approval.stop_path(kind).unlink(missing_ok=True)
+                removed: list[sweep.FinishedWorktree] = []
+
+                def remove(row: sweep.FinishedWorktree, _hung: set[Path], stop: RemovalKind = stopped) -> int:
+                    removed.append(row)
+                    if row.kind is stop:
+                        _ = removal_approval.write_stop(stop)
+                    return 0
+
+                with (mock.patch.object(sweep, "unfinished_worktree_ends", return_value=[]),
+                      mock.patch.object(sweep, "finished_worktree_rows", return_value=rows),
+                      mock.patch.object(sweep, "remove_finished_worktree", remove), mock.patch.object(plan, "publish"),
+                      redirect_stdout(io.StringIO()) as printed):
+                    self.assertEqual(sweep.end_finished_worktrees(plan, finished_output.ALL_SWEEP_FOLDERS, sweep.StepTimes(),
+                                                                  removing=True), 0)
+                self.assertEqual(removed, [row for row in rows if row is not left])
+                self.assertEqual(printed.getvalue().count(f"{stopped.value} ({stopped.words}) is stopped since"), 1)
+
 
 class NoticeTests(YesCase):
     def report(self, *, status: int = 0) -> tuple[list[list[str]], str]:
@@ -759,6 +786,23 @@ class CommandTests(YesCase):
                 self.assertEqual(status, 0, printed)
                 self.assertTrue(removal_approval.yes_path(kind).is_file())
                 self.assertEqual(self.fault(kind), "")
+
+    def test_a_yes_for_finished_worktrees_counts_and_reads_no_worktree(self) -> None:
+        for kind, rule in sweep.FINISHED_WORKTREE_RULES.items():
+            with self.subTest(kind=kind.value):
+                listing = self.publish("4a", *rule.reasons)
+                tab, lists = self.show(kind.value)
+                mark = removal_approval.list_mark(kind, removal_approval.list_digest(listing.read_text().splitlines()))
+                self.assertIn(f"{kind.words}: 1 rows, 0 go now and 1 stay, no build folders to remove {mark}", json.dumps(tab.rows))
+                self.assertNotEqual(self.fault(kind), "")
+                _ = tab.typed("yes")
+                with mock.patch.object(sweep, "judge_finished_worktree",
+                                       side_effect=AssertionError("approve reads no worktree")):
+                    status, printed = self.run_sweep("approve", "--words", "yes", *lists)
+                self.assertEqual(status, 0, printed)
+                self.assertEqual(self.fault(kind), "")
+                self.assertEqual(self.run_sweep("stop", kind.value)[0], 0)
+                self.assertIn("is stopped since", self.fault(kind))
 
     def test_one_fault_records_no_kind(self) -> None:
         tab, lists = self.show("build-output", "old-unit")

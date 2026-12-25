@@ -24,6 +24,7 @@ from scripts.agents.detached_wait_test_support import private_run_roots, private
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf, module_budget, process_group, process_start, process_stop, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.lint.memory_test_support import copy_config_file_fixture
@@ -96,7 +97,7 @@ def wait_for_launchers(directory: str, before: dict[int, process_start.ProcessSt
 @contextmanager
 def waiter_directory(*, prefix: str) -> Generator[str]:
     """Keep the directory until the waiter and all detached finishers exit."""
-    with tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp") as directory, ExitStack() as cleanup:
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory, ExitStack() as cleanup:
         before: dict[int, process_start.ProcessStart] = {}
         if sys.platform == "linux":
             # Adopt the shell's orphan launcher even before it calls exec.
@@ -201,7 +202,7 @@ sleep() { exit 2; }
     def test_a_gate_module_and_its_waiter_use_private_run_roots(self) -> None:
         from scripts.production import gate
 
-        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+        with tempfile.TemporaryDirectory(prefix="finisher-") as directory:
             root = Path(directory)
             caller = root / "caller"
             caller_queue = caller / "state/detached-runs"
@@ -434,7 +435,7 @@ finally:
             source = root / "source"
             entry = Path("scripts/direct/verify.sh")
             ready, control, descendant = (root / name for name in ("ready", "control", "descendant"))
-            address = root / "escalate"
+            address = Path(self.enterContext(shared_socket_directory())) / "escalate"
             retry = root / "identity-miss"
             source_finished = root / "source-finished"
             os.mkfifo(ready)
@@ -612,8 +613,8 @@ wait
                 write_text_atomic(old_path, json.dumps(old))
                 old_path.with_suffix(".supervisor").touch()
                 done = root / "success-only"
-                with socket.socket(socket.AF_UNIX) as ready:
-                    address = root / "module-finish"
+                with shared_socket_directory() as sockets, socket.socket(socket.AF_UNIX) as ready:
+                    address = Path(sockets) / "module-finish"
                     ready.bind(str(address))
                     ready.listen()
                     ready.settimeout(20)
