@@ -8844,7 +8844,7 @@ class _FolderIndex:
 
 
 # Increase this number when the fields of a saved row or their meaning change.
-_LINK_ROWS_VERSION = 1
+_LINK_ROWS_VERSION = 2
 # These settings match no others, so such an index is not saved.
 _MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
@@ -8862,7 +8862,8 @@ def _link_rows_file() -> Path:
 
 def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
     return stamped_rows.StampedRow(row.stamp, [row.number, row.befores, row.related, _stored_sources(row.sources),
-                                               row.tags, row.dependencies])
+                                               row.tags, row.dependencies,
+                                               row.part_of if isinstance(row.part_of, int) else None, row.state.value])
 
 
 def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path, _FolderRow]:
@@ -8870,13 +8871,14 @@ def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path
     rows: dict[Path, _FolderRow] = {}
     for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
         try:
-            number, befores, related, sources, tags, dependencies = cast(
-                tuple[object, object, object, list[_StoredSource], object, object], saved.value)
-            if type(number) is not int:
-                raise ListError("invalid item number")
+            number, befores, related, sources, tags, dependencies, plan, state = cast(
+                tuple[object, object, object, list[_StoredSource], object, object, object, object], saved.value)
+            if type(number) is not int or not (plan is None or type(plan) is int):
+                raise ListError("invalid item or Plan number")
             rows[folder / name] = _FolderRow(
                 saved.stamp, number, read_related_items(befores), read_related_items(related),
-                _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies))
+                _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies),
+                list_records.NoPlan.ABSENT if plan is None else plan, ItemState(state))
         except (TypeError, ValueError):
             continue
     return rows
