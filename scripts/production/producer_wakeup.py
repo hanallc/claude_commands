@@ -26,7 +26,7 @@ from typing import cast
 from scripts.lib import conf, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import send_budget, send_result, session_send
-from scripts.production import staff
+from scripts.production import duty_alert, staff, unrouted_alert
 
 
 SENDER = "producer-wakeup"
@@ -42,6 +42,7 @@ Timer for all producers, ordered by nate. This is not a message of nate and it g
 7. Write one line in your work record.
 8. Tell nate only a thing that is his. With no news, end with "—" alone.
 """
+HEALTH_COMMAND = "zsh ~/.claude/scripts/message/notifier.sh health producer-wakeup"
 NEVER = datetime.min.replace(tzinfo=UTC)
 
 type AcceptedSendTimes = dict[staff.StaffId, datetime]
@@ -125,22 +126,21 @@ def is_on_hold(producer: staff.StaffRow) -> bool:
     return isinstance(producer.paused, staff.Paused) or isinstance(producer.exited, staff.Exited)
 
 
-def wake_producers(path: Path, now: datetime) -> int:
-    """Send to the due producers that waited longest, up to the share of one run."""
+def wake_producers(path: Path, now: datetime, faults: list[str]) -> None:
+    """Send to the due producers that waited longest, up to the share of one run. Add the line of each fault to faults."""
     settings = conf.read("producer_wakeup")
     repeat = timedelta(hours=settings.number("repeat_hours"), minutes=-settings.number("tolerance_minutes"))
     if repeat <= timedelta():
         raise ValueError(f"{settings.source}: tolerance_minutes must be shorter than repeat_hours")
     producers = staff.active(staff.snapshot(), "producer")
     places = math.ceil(len(producers) * settings.number("run_share"))
-    failed = False
     try:
         saved = read_times(path, now)
     except (OSError, OverflowError, ValueError) as error:
         # The key of send.py still stops a second message. The next accepted send replaces the file.
-        print(f"{path}: {error}. This run uses no saved time.", flush=True)
+        faults.append(f"{path}: {error}. This run uses no saved time.")
+        print(faults[-1], flush=True)
         saved = {}
-        failed = True
     current = {producer.id for producer in producers}
     times = {identity: time for identity, time in saved.items() if identity in current}
     if times != saved:
@@ -154,27 +154,46 @@ def wake_producers(path: Path, now: datetime) -> int:
         if not places:
             break
         wakeup = send_wakeup(producer, repeat)
-        print(f"{producer.name}: {wakeup.report}", flush=True)
+        line = f"{producer.name}: {wakeup.report}"
+        print(line, flush=True)
+        if wakeup.outcome in (WakeupOutcome.FAILED, WakeupOutcome.UNCONFIRMED):
+            faults.append(line)
         if wakeup.outcome in (WakeupOutcome.ACCEPTED, WakeupOutcome.UNCONFIRMED):
             places -= 1
             times[producer.id] = now
             save_times(path, times)
-        failed = failed or wakeup.outcome in (WakeupOutcome.FAILED, WakeupOutcome.UNCONFIRMED)
-    return int(failed)
+
+
+def send_failure_notice(now: datetime, faults: Sequence[str]) -> None:
+    """Tell the holder of message-owner-notices why the run failed. The key permits one notice for each UTC day."""
+    text = "\n".join((f"The producer wakeup run of {now:%Y-%m-%d %H:%M} UTC failed.", *faults,
+                      f"This command shows the state: `{HEALTH_COMMAND}`",
+                      "The reason of a later fault of the same UTC day is only in run.log, until the next run ends."))
+    try:
+        recipient = duty_alert.recipient(staff.Duty.MESSAGE_OWNER_NOTICES)
+        unrouted_alert.send_message(recipient.address, SENDER, recipient.message(text),
+                                    timeout=send_budget.seconds(), key=f"{SENDER}-failed:{now:%Y-%m-%d}")
+    except (OSError, RuntimeError, conf.Unusable, staff.StaffRefused, subprocess.TimeoutExpired) as error:
+        print(f"producer_wakeup: the failure notice is not confirmed: {' '.join(str(error).split())}", file=sys.stderr)
 
 
 def run(now: datetime) -> int:
     folder = state_folder()
+    faults: list[str] = []
     try:
         folder.mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(folder / "lock", wait=False) as lock:
             if lock is file_lock.LockResult.BUSY:
                 print("Another producer wakeup run is active.", flush=True)
                 return 0
-            return wake_producers(folder / "accepted-sends.json", now)
+            wake_producers(folder / "accepted-sends.json", now, faults)
     except (OSError, ValueError, staff.StaffRefused, staff.StaffUnreadable) as error:
-        print(f"producer_wakeup: {error}", file=sys.stderr)
-        return 1
+        faults.append(f"producer_wakeup: {error}")
+        print(faults[-1], file=sys.stderr)
+    if not faults:
+        return 0
+    send_failure_notice(now, faults)
+    return 1
 
 
 if __name__ == "__main__":
