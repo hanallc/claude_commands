@@ -7658,7 +7658,7 @@ class QuestionReminder(StrEnum):
     PRODUCER = "producer"
 
 
-# morty has the New reports from before this time, so they get no order and no Late mark (List 6378).
+# The agents already had each report from before this time, so it gets no order and no Late mark (List 6378).
 _REPORT_ROUTE_START = datetime(2026, 12, 25, 17, tzinfo=timezone(timedelta(hours=7)))
 _ROUTED_REPORTS = frozenset({ReportKind.BUG, ReportKind.INVESTIGATION, ReportKind.PROPOSAL})
 _QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "question_registration", "report", "later_reports"})
