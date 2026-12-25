@@ -10784,7 +10784,10 @@ function showChangeVerdict(card,action){
  if(!buttons.some(button=>changeVerdictAction(button)===action)) return;
  const title=card.querySelector('summary .list-chevron+span'),section=card.closest('.list-changes');
  const before=buttons.find(button=>button.getAttribute('aria-pressed')==='true'),wasClosed=title.classList.contains('change-closed');
+ const check=card.querySelector('.change-check-pending');
  const show=(pressed,closed)=>{
+  // A verdict ends the check. Undo shows the check again.
+  check?.classList.toggle('change-check-pending',pressed===check);
   for(const button of buttons) button.setAttribute('aria-pressed',String(button===pressed));
   title.classList.toggle('change-closed',closed);
   const total=section.querySelectorAll('[data-studio-change]').length;
