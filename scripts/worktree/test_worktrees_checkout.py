@@ -311,7 +311,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.layout_fixture()
         _ = self.migration_main()
         with (patch.dict(os.environ, self.environment, clear=True),
-              patch.object(staff, "snapshot", side_effect=AssertionError("make read the staff record again"))):
+              patch.object(staff, "authority_snapshot", side_effect=AssertionError("make read the staff record again"))):
             self.assertEqual(
                 finished_worktrees.make_refusal("origin", "fixture-unit", "probe", staff.local_snapshot()), "")
 

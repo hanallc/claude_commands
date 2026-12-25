@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, cast, final
+from typing import Protocol, cast, final
 
 from scripts.buildlog.repository import source_git_dir
 from scripts.lib import conf
@@ -36,9 +36,6 @@ from scripts.lib.atomic_file import (
 from scripts.lib.build_folder_lock import (
     ProtectedBuildNames, USER_REMOVAL_ROOTS, VERIFY_PREFIX, VERIFY_REPO, VERIFY_UNIT, names_verify_output,
 )
-
-if TYPE_CHECKING:
-    from scripts.production.staff import StaffSnapshot
 
 OWNER_MARKER = ".build-folder-owner.json"
 
@@ -190,13 +187,12 @@ class _MainCheckoutReader(Protocol):
     def verified_main_checkouts(self) -> dict[str, Path]: ...
 
 
-def known_names(snapshot: StaffSnapshot | None = None) -> KnownNames:
-    """Read the approved names. A caller that has a staff snapshot gives it, so no second read occurs."""
+def known_names() -> KnownNames:
     from importlib import import_module
     from scripts.production import staff
 
     try:
-        rows = (staff.snapshot() if snapshot is None else snapshot).all_rows
+        rows = staff.snapshot().all_rows
     except (OSError, staff.StaffRefused) as error:
         raise Refused(RefusalReason.UNAVAILABLE_STAFF, str(error)) from error
     build_folders = cast(_MainCheckoutReader, cast(object, import_module("scripts.lib.build_folders")))
