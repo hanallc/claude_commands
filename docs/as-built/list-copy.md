@@ -99,7 +99,7 @@ The proof stops before the first operation if either role is unavailable.
 Each role runs the agent tools with its own session and no model.
 
 `inside.PageServer` runs the real page server. It can stop and start again.
-The page server sends a pending message again only when it starts. A proof of a retry stops and starts the server.
+The page server sends a failed message again on its timer. It sends the notice of an assignment again only when it starts.
 `inside.box_browser` opens a headless browser that reaches only the box.
 The copy gets one library file, `library_address` in `config/list_copy.conf`, before the box starts. The browser answers that address from the file. The Workflows page loads no library.
 
@@ -172,6 +172,8 @@ The folder also gets `report.json`, the cutover `report.md` and `plan.json`, the
 The recording shows the item page of part (d) at each step. A failed picture or recording does not stop a part.
 An error that ends part (a) is a failure row in `report.json` with the operation name `list_operations`, so the page shows it.
 An absent or damaged `report.json` is also such an error. The run then writes a new empty report with the row.
+After all parts passed, the program in the box can still end with a bad exit code or pass the time limit.
+The run then adds a failure to the last part in `full.json`, so the page shows it.
 `validation.limit_seconds` limits part (a) and, separately, parts (b) to (e).
 After a failure or the time limit, the run exports its files and writes the page.
 Exit 0 means that each operation and each part passed.
@@ -186,6 +188,7 @@ Validation removes the previous `report.json` before it starts. It keeps other f
 It makes a fresh sealed copy. It then gives each part its own copy with the same start.
 The parts run at the same time. Each part has its own process, producer, two units, page server and browser.
 No part sees the items of another part.
+`PARTS` in `validation_list.py` holds the four parts. `validation_actions.py` holds the types of the actions.
 
 | Part | File | Operations |
 | --- | --- | --- |
@@ -215,8 +218,7 @@ It gives the Git revision, operation count, failures and each missing feature.
 A part that ends early, or fails without a failed operation, has a failure row with its name.
 There is no report if no operation has a result.
 The summary counts each missing row once under `row`.
-An expected refusal records the exact tool error in `refusal`.
-A different error, an unexpected success or a record change during a refusal fails the operation.
+`refusal` holds the words of an expected refusal, or the error words of a tool during a planned fault.
 Each action records four parts.
 
 1. The changed fields of each List record, including queues and the next number
@@ -243,7 +245,7 @@ If the run reaches the limit, the report keeps the completed operations of each 
 It starts a new browser after a page failure.
 It waits for the current card and the saved log entry before it reads the badges.
 The report uses the fixed names in `workflow.conf`. It keeps other visible action labels as `shown: <word>`.
-For a button press, it records the immediate and later results even if the press fails.
+For a button press, it records the immediate and later results even if the press fails. For a press during a planned fault, it records only the later result.
 The driver replaces each report in one step after it writes the complete file.
 
 The report uses the validation clock.
@@ -255,6 +257,30 @@ A missing feature has the value `not built` and the plan step that supplies it.
 Validation returns 0 if each part is complete and no operation failed. A missing feature alone does not fail the run.
 If not, it returns the first exit code of a part that is not 0, or 1 for an incomplete part.
 The comparison ignores the revision. It prints each changed operation and part and returns 1 for a difference.
+
+### Failures of an operation
+
+These rules decide if an operation fails. The types are in `validation_actions.py`.
+
+- **A tool must do its work.** An exit code that is not 0 fails the operation.
+  An output that starts with "not taken" or "unchanged" also fails it, because the tool changed nothing.
+- **A `Refusal` must give its exact words.** These are the error text, or the output of a tool that ends with 0.
+  Other words, an unexpected success or a changed record fail the operation. A changed projection does not.
+- **A `Together` holds a `Refusal` and starts its tool two times at one time.** Exactly one start must do the work.
+  The start that lost must give the exact words of the `Refusal`.
+- **A planned fault must have an effect.** During a `FailedSend`, at least one send must fail.
+  During a `BrokenWrite`, the tool must fail, or the page or the server log must show the fault.
+  A time-out during a fault fails the operation.
+- **An error line about a test item or a test Question fails the operation,** also when the tool ends with 0.
+  `FailedSend.error` can give the exact error lines that the operation expects. Lines about other items do not count.
+- **Nothing can change between two operations.** The driver looks for writes and messages before each operation.
+  Each one is a failure of the next operation: "Before this operation: ...".
+  After the last operation of the run of a part, it is a failure of that operation: "After this operation: ...".
+  A projection does not count. A Review alert for a fault that the copy already had does not count.
+- **The messages of a page action must arrive.** The page server answers first and sends its messages later.
+  The driver waits until each new notice of the test items is sent, and then reads the outbox.
+  `Press.sends` tells that the server sends a message that no saved notice shows. The driver then also waits for a send.
+  A time-out of this wait fails the operation.
 
 ### Validation clock
 

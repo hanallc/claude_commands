@@ -167,6 +167,8 @@ CHECK_PART = re.compile(r"(?:pages(?:\.[\w.-]+)?|records|items|outbox|action|wor
 # The first line after the last indented lines of a Python traceback.
 CRASH = re.compile(r'^  File ".*\n(?: .*\n)*(\S.*)', re.MULTILINE)
 TOOL_PART = re.compile(r"(?:[\w.-]+: )?(\S+)\.py \S+ ended with -?\d+: (?=stderr: |stdout: )")
+# A tool that ends with 0 gives its errors without the program and the exit code.
+TOOL_NAME = re.compile(r"^[a-z]+(?:_[a-z]+)+: ")
 MESSAGES = {"send": "Messages to agents", "pushover": "Phone alerts"}
 EMPTY_LIST_REPORT = ListReport(revision="", count=0, operations=[], failures=[], not_built=[], background=[])
 EMPTY_FULL_RUN = FullRun(
@@ -250,7 +252,7 @@ def _plain(words: str) -> str:
         words = words[check.end():]
     tool = TOOL_PART.match(words)
     if not tool:
-        return words
+        return TOOL_NAME.sub("", words)
     output = words[tool.end():].removeprefix("stderr: ")
     parts = re.split(r"(?m)^stdout: ", output, maxsplit=1)
     if crashes := cast(list[str], CRASH.findall(parts[0])):

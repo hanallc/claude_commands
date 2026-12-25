@@ -351,6 +351,7 @@ class ReportPageTests(unittest.TestCase):
                             (f"{move}{backup}\nowner_transfer: The queue changed.", "The queue changed."),
                             (f"{move}{backup}\nstdout: key-1 Old words", "key-1 Old words"),
                             (f"{move}stdout: key-1 Old words", "key-1 Old words"),
+                            ("the_list: work.wake: FAILED: No answer.", "work.wake: FAILED: No answer."),
                             ("pages.work.ready: The page is old.", "The page is old."),
                             ("pages.bug: The page is old.", "The page is old."),
                             ("Before this operation: task changed: step.", "Before this operation: task changed: step."),
