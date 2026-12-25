@@ -556,7 +556,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 if stored:
                     _ = mac.send_holds.hold(studio_page.PAGE_PATH, headers, press(item, "unpark"), 60, request_id=newer)
                     self.assertTrue(mac.send_holds.send_now(newer))
-                    status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{newer}")
+                    status, _, reply = self.held_result(f"{send_hold.HOLD_PATH}/{newer}")
                 else:
                     status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, press(item, "unpark"),
                                                       headers={**headers, send_hold.REQUEST_HEADER: newer})

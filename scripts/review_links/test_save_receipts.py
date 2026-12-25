@@ -883,6 +883,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             with self.subTest(action=action, pressed=pressed):
                 key = self.apply_press(self.press(item, action), *older)
                 older.append(key)
+                _ = self.held_result(f"{send_hold.HOLD_PATH}/{key}")
                 self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm", headers={
                     send_hold.REQUEST_HEADER: key, "X-Save-Pressed-Ms": pressed, "X-Save-Delay-Ms": "0"})[0], 200)
                 parked = list_records.load(item.producer, item.id).parked_until
@@ -944,6 +945,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         body, newer = self.press(item, "park"), self.press(item, "unpark")
         applied = self.send_press(late, body)
         self.assertEqual(applied[0], 200)
+        # The reply arrives before the server writes the hold file.
+        _ = self.held_result(f"{send_hold.HOLD_PATH}/{late}")
         with patch.object(list_page, "save_action", wraps=list_page.save_action) as save:
             for _ in range(2):
                 with patch.object(self.server.send_holds, "_write", side_effect=OSError("Full disk")):
@@ -964,6 +967,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 body = self.press(item, "park")
                 self.assertEqual(self.send_press(key, self.press(item, "unpark"), late)[0], 200)
                 if confirmed:
+                    _ = self.held_result(f"{send_hold.HOLD_PATH}/{key}")
                     self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{key}/confirm",
                                                     headers={send_hold.REQUEST_HEADER: key})[0], 200)
                 self.restart_holds()
@@ -981,6 +985,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 item, late = self.pressed_item(), send_hold.new_hold_id()
                 body = self.press(item, "park")
                 key = self.apply_press(self.press(item, "unpark"), late)
+                # The reply arrives before the server writes the hold file.
+                _ = self.held_result(f"{send_hold.HOLD_PATH}/{key}")
                 path = self.root / send_hold.HOLD_FOLDER / f"{key}.json"
                 saved = cast(dict[str, object], json.loads(path.read_text()))
                 self.assertIn("replaces", saved)
