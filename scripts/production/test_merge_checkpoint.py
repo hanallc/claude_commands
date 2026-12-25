@@ -9,6 +9,7 @@ from scripts.production.staff_test_support import (
     fixture_runtime_id, isolated_staff_file, unit_membership, recorded_showrunner,
 )
 from scripts.production import staff
+import io
 import json
 import os
 import shlex
@@ -19,6 +20,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
+from contextlib import redirect_stdout
 from dataclasses import replace
 from unittest import mock
 from pathlib import Path
@@ -30,7 +32,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, caller_
 from scripts.production import delivery_store, land_queue, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
-from scripts.worktree import finished_worktrees, worktrees
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 from scripts.lib import build_folders_test_support, finished_output, removal_guard
@@ -1369,6 +1371,67 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         self.assertEqual(reopened.checkout, gate.checkout)
         self.assertEqual((reopened.checkout / "gate-note.txt").read_text(), "Retained gate\n")
 
+    def test_the_gate_checkout_gets_a_worktree_record_that_a_later_open_keeps(self) -> None:
+        for root in ("", self.env["MERGE_CHECKPOINT_GATE_ROOT"]):
+            with self.subTest(root=root), mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": root}):
+                production = production_doc.read_production("example")
+                gate = merge_checkpoint.open_gate_checkout(production)
+                path = worktree_records.record_file(gate.checkout)
+                self.assertTrue(path.is_relative_to(self.root), path)
+                record = worktree_records.read_record(path)
+                self.assertEqual(record, worktree_records.WorktreeRecord(
+                    1, str(gate.checkout), "", str(self.checkout), gate.start_tip, "", "example", record.made_at,
+                    worktree_records.RecordedWorktreeOutput("example", "gate", gate.output)))
+                self.assertEqual(worktree_records.checked_assignment(gate.checkout), gate.output)
+
+                _ = self.git("commit", "--allow-empty", "-m", "later")
+                saved = path.read_bytes()
+                _ = merge_checkpoint.open_gate_checkout(production)
+                self.assertEqual(path.read_bytes(), saved)
+
+                path.unlink()
+                _ = merge_checkpoint.open_gate_checkout(production)
+                self.assertEqual(replace(worktree_records.read_record(path), base=record.base, made_at=record.made_at), record)
+
+    def test_the_cleanup_keeps_the_gate_checkout_with_its_record(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": ""}):
+            gate = merge_checkpoint.open_gate_checkout(production_doc.read_production("example"))
+            merge_checkpoint.start_gate_checkout(gate, gate.start_tip)
+            record = worktree_records.record_file(gate.checkout).read_bytes()
+
+            self.assertEqual(finished_worktrees.gate_or_lock_keep(gate.checkout),
+                             finished_worktrees.WorktreeKeepReason.MERGE_GATE)
+            self.assertEqual(finished_worktrees.finished_unit_worktrees(
+                self.checkout, gate.checkout.parent, "example", staff.snapshot(), paths=(gate.checkout,)), ())
+            self.assertEqual(worktrees.end_landed(self.checkout, "production"), [])
+            for discard in (False, True):
+                kept = finished_worktrees.finish(gate.checkout, accept_equal_changes=True, discard=discard)
+                self.assertIsInstance(kept, worktrees.Kept)
+            self.assertTrue(gate.checkout.is_dir())
+            self.assertTrue(gate.output.is_dir())
+            self.assertEqual(worktree_records.record_file(gate.checkout).read_bytes(), record)
+
+    def test_a_gate_record_with_other_values_stays_and_an_unreadable_one_is_written_again(self) -> None:
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": ""}):
+            production = production_doc.read_production("example")
+            gate = merge_checkpoint.open_gate_checkout(production)
+            path = worktree_records.record_file(gate.checkout)
+            record = worktree_records.read_record(path)
+
+            other = replace(record, branch="other", owner="other")
+            worktrees.write_record(other)
+            with redirect_stdout(io.StringIO()) as printed:
+                _ = merge_checkpoint.open_gate_checkout(production)
+            self.assertEqual(printed.getvalue().count("\n"), 1, printed.getvalue())
+            self.assertIn(f"{path} does not match {gate.checkout}; the gate does not change it", printed.getvalue())
+            self.assertEqual(worktree_records.read_record(path), other)
+
+            _ = path.write_text("{")
+            with redirect_stdout(io.StringIO()) as printed:
+                merge_checkpoint.start_gate_checkout(merge_checkpoint.open_gate_checkout(production), gate.start_tip)
+            self.assertIn("the gate writes it again", printed.getvalue())
+            self.assertEqual(replace(worktree_records.read_record(path), made_at=record.made_at), record)
+
     def test_checkpoint_refuses_an_unowned_registered_gate_and_keeps_its_edits(self) -> None:
         checkpoint = self.checkpoint()
         showrunner = self.showrunner_state()
@@ -1498,7 +1561,7 @@ done
                         guard = removal_guard.read(build_top=build, names=names, mount_reader=lambda: (Path("/"), build))
                         with (mock.patch.object(removal_guard, "read", return_value=guard),
                               mock.patch.object(finished_output, "form_folder_use", return_value="")):
-                            finished = finished_worktrees.finish(absent)
+                            finished = finished_worktrees.finish(absent, accept_equal_changes=False)
                     self.assertEqual(finished, worktrees.Ended(absent, "absent-work"), finished)
                     self.assertFalse(output.exists())
                 on_main = checkpoint in self.git("rev-list", "main", cwd=self.origin).splitlines()

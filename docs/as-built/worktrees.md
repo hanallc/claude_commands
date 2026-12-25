@@ -3,6 +3,7 @@
 `worktrees.py make <repo word> <unit> <short-name>` creates a checkout, a branch, and an assigned Cargo output folder.
 The checkout's `target` link points to that output folder.
 The worktree record stores the unit, short name, and output path.
+`merge_checkpoint.py` writes the record of its [gate checkout](merge-gate-and-test-speed.md). This record has no branch and no merge branch, because HEAD is detached and no merge ends the checkout.
 See [Build folders](build-folders.md) for the paths, name rules, and move commands.
 A make of a removed checkout with a saved record uses the recorded branch.
 If that local branch exists, the checkout starts at its current tip and keeps its work.

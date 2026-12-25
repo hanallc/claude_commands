@@ -1531,6 +1531,27 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertIn(f"{landed} (sweep, finished worktree, the checkout is removed)\n", printed)
         self.assertEqual(self.parts(), (False, False, False, False), printed)
 
+    def test_a_started_end_keeps_its_branches_when_the_origin_branch_has_only_equal_changes(self) -> None:
+        # A second failure sends a notice.
+        _ = self.enterContext(mock.patch.object(sweep, "send_sweep_keep", return_value=True))
+        landed = self.pick_landed()
+        picked = worktrees.git(landed, "rev-parse", "HEAD").stdout.strip()
+        self.git(landed, "reset", "-q", "--hard", "origin/main")
+        self.git(landed, "push", "-q", "--force", "origin", "landed")
+        hook = self.refuse_pushes()
+        printed = self.sweep("remove", status=1)
+        self.assertEqual(self.parts(), (False, False, True, True), printed)
+        hook.unlink()
+        self.git(self.source, "push", "-q", "--force", "origin", f"{picked}:refs/heads/landed")
+
+        printed = self.sweep("remove", status=1)
+        self.assertIn(f"kept {str(landed)!r}: landed: work has not reached main (origin): {picked}\n", printed)
+        self.assertEqual(self.parts(), (False, False, True, True), printed)
+        equal = removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL
+        _ = sweep.worktree_end_marker(landed).write_text(f"{landed}\n{equal.value}")
+        printed = self.sweep("remove")
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+
     def test_a_commit_made_during_the_proof_keeps_the_worktree(self) -> None:
         landed = self.pick_landed()
         prove = equal_changes.on_main
@@ -1875,7 +1896,7 @@ class FinishedWorktreeTests(unittest.TestCase):
                                 return_value=finished_worktrees.CheckedFinish(staff.snapshot())),
               mock.patch.object(finished_worktrees, "remove_checkout", stop),
               self.assertRaisesRegex(OSError, "the fixture stops the removal")):
-            _ = finished_worktrees.finish(landed)
+            _ = finished_worktrees.finish(landed, accept_equal_changes=False)
         self.assertEqual(worktree_records.checkout_record(landed), record)
 
     def test_a_worktree_that_becomes_a_unit_home_inside_finish_stays(self) -> None:

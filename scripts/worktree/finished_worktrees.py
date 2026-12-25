@@ -395,8 +395,8 @@ def ignored_work(path: Path) -> UncommittedWork | None:
     return UncommittedWork(path, ignored.reason) if isinstance(ignored, worktrees.Kept) else None
 
 
-def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
-                 timeout: float | None = None, accept_equal_changes: bool = False,
+def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, accept_equal_changes: bool,
+                 discard: bool = False, timeout: float | None = None,
                  ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal removes nothing.
 
@@ -529,8 +529,8 @@ class RemovedOutput:
     path: Path
 
 
-def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None = None,
-           accept_equal_changes: bool = False) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
+def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
+           recheck: RemovalRecheck | None = None) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
