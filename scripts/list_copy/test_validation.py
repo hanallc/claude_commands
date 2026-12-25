@@ -38,7 +38,7 @@ from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import list_records, list_settings, plan_press, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import image_store, item_links, list_page, review_link, staff_names
-from scripts.review_links.browser_test_support import shared_firefox
+from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 
 
 def expected_rows() -> set[str]:
@@ -933,6 +933,42 @@ class RunTests(unittest.TestCase):
                     with self.subTest(change=change):
                         _ = page.script(f"document.querySelector('[data-item-step]').{change};")
                         self.assertEqual(pages.read(Item(RUNNER.id, "L41"))["step"], "no step")
+
+    def test_a_silent_browser_keeps_its_first_error_and_the_next_page_has_a_new_browser(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        document = root / "item.html"
+        _ = document.write_text("<!doctype html><p>Item</p>", encoding="utf-8")
+
+        @contextmanager
+        def box_browser(_folder: Path) -> Generator[MarionetteFirefox]:
+            yield shared_firefox()
+
+        with (patch.object(validation, "box_browser", box_browser), patch.object(manifest, "wait_seconds", return_value=90)):
+            pages = validation.Pages(Mock(spec=inside.PageServer))
+            limit = shared_firefox().connection.gettimeout()
+            self.addCleanup(lambda: shared_firefox().connection.settimeout(limit))
+            self.addCleanup(pages.close)
+            for name, error in (("time-out", TimeoutError), ("operation limit", validation.OperationTimeout)):
+                with self.subTest(name=name):
+                    browser = pages.page.browser
+                    self.assertEqual(browser.connection.gettimeout(), 90)
+                    pages.tab.enter_context(pages.page.tab(document.as_uri(), 1440))
+
+                    def read_page(_item: Item, name: str = name, browser: MarionetteFirefox = browser) -> str:
+                        if name == "operation limit":
+                            with patch.object(browser, "read", side_effect=validation.OperationTimeout):
+                                return str(pages.page.script("return 'late';"))
+                        browser.connection.settimeout(0.5)
+                        return str(pages.page.script("const end = Date.now() + 5000; while (Date.now() < end);"))
+
+                    with patch.object(pages, "open_item", read_page), self.assertRaises(error) as caught:
+                        _ = pages.read(Item(RUNNER.id, "L41"))
+                    if name == "time-out":
+                        self.assertIn("Firefox did not answer (last command WebDriver:ExecuteScript", str(caught.exception))
+                    # The driver closes the pages after the operation limit.
+                    pages.close()
+                    self.assertTrue(browser.closed)
+                    self.assertIsNot(pages.page.browser, browser)
 
     def test_page_delivery_notices_and_failed_press_results(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

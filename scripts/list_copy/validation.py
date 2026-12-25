@@ -552,6 +552,8 @@ class Pages:
         if isinstance(self.tab_page, BrowserStopped) or self.tab_page.browser.closed:
             self.generation += 1
             browser = self.session.enter_context(box_browser(SEALED / f"work/browser-{self.generation}"))
+            # One command can be slow on a busy machine.
+            browser.connection.settimeout(manifest.wait_seconds())
             self.tab_page = Page(browser, self.server)
         return self.tab_page
 
@@ -574,11 +576,14 @@ class Pages:
         self.server.start()
 
     def close(self) -> None:
-        try:
-            self.finish()
-        finally:
-            self.session.close()
-            self.tab_page = BrowserStopped()
+        """Stop the browser. The tab sends no command, because the browser can be silent after a time-out."""
+        with cancellation.deferred_stops():
+            self.current = ""
+            try:
+                _ = self.tab.__exit__(GeneratorExit, GeneratorExit(), None)
+            finally:
+                self.session.close()
+                self.tab_page = BrowserStopped()
 
     @contextmanager
     def active(self) -> Generator[None]:
