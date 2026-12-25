@@ -1975,8 +1975,8 @@ A page refresh replaces the Moves history and the faults body apart from the vie
 The card and dialog use the member states from `MoveProgress` in `scripts/accounts/moves.py`.
 The progress files are in `~/.local/state/accounts/move-progress/`.
 The page uses the Accounts session read and later move results to resolve any known running session before it renders counts and rows.
-The running count includes members that started on the target and members that were already there.
-It does not include a worker that the move kept stopped on the target of the row. The card and the dialog show `<worker> moved.` for each one, and the line stays until its record goes away.
+The running count includes members that started on the target and members whose session already ran there.
+It does not include a worker that the move kept stopped on the target of the row. The worker is paused or exited, or it has no work. The card and the dialog show `<worker> moved.` for each one, and the line stays until its record goes away.
 The count line and bar show only states with members.
 Each member counts as **starting** after its stop is confirmed, even while other members stop.
 Each confirmed start on the target counts as **running**.

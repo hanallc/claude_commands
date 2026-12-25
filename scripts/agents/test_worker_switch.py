@@ -1373,6 +1373,67 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     read.assert_called()
                     case.check_shown_as_not_moved(shown)
 
+    def test_a_retry_counts_a_worker_as_running_only_if_its_session_runs(self) -> None:
+        # A Codex worker always uses the worker route.
+        routes: tuple[tuple[str, staff.NativeFamily], ...] = (("worker", "codex"), ("session", "claude"))
+        for route, family in routes:
+            for found in ("idle pane", "no pane", "stopped pane on the target", "live session on the target"):
+                with self.subTest(route=route, family=family, found=found), ExitStack() as scope:
+                    case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                    live = found == "live session on the target"
+                    source, account = case.worker(family, open_task=live), f"{family}2"
+                    if family == "codex":
+                        case.set_workers_role(account)
+                    with case.connected(source):
+                        case.check_retry_of_a_worker_that_resumed(source, account, route, found)
+
+    def check_retry_of_a_worker_that_resumed(self, source: staff.StaffRow, account: str, route: str, found: str) -> None:
+        """Retry a failed move of a worker that resumes before the retry locks its row. Prove its result and its line."""
+        world, pane = self.fixture.world, self.pane(source)
+        if found == "live session on the target":
+            self.assertEqual(self.fixture.move(account).returncode, 0)
+            for record in moves.read_move_progress():
+                moves.remove_move_progress(record.batch_id)
+        elif found != "idle pane":
+            world.end_agent(pane)
+            if found == "no pane":
+                _ = world.locations.pop(pane)
+        _ = staff.set_hold(source.id, HOLDS[0])
+        with patch.object(pane_moves, "move_worker", return_value=accounts.SessionMoveRefused(source.id, "Fixture refusal.")):
+            self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStartFailed)
+        starts, move_worker, outcomes = len(world.requests), cast(Callable[..., object], pane_moves.move_worker), list[object]()
+
+        def resume_and_move(*arguments: object, **options: object) -> object:
+            _ = staff.set_hold(source.id, NO_HOLD)
+            outcomes.append(move_worker(*arguments, **options))
+            return outcomes[-1]
+
+        saved = patch.object(pane_moves, "_source_account", return_value=account) if found.startswith("stopped") else nullcontext()
+        with saved:
+            if route == "session":
+                _ = staff.set_hold(source.id, NO_HOLD)
+                shown = self.run_session_retry(source, resume_and_move)
+            else:
+                with patch.object(pane_moves, "move_worker", side_effect=resume_and_move):
+                    shown = self.press_retry(source)
+        self.assertEqual(len(world.requests), starts)
+        outcome, = outcomes
+        state = shown.members[0].state
+        assert isinstance(state, moves.MemberAlreadyOnTarget), state
+        self.assertEqual(state.target, account)
+        if found == "live session on the target":
+            self.assertIsInstance(outcome, stop_results.ClaudeUp)
+            self.assertFalse(state.kept_stopped)
+            for page in (self.moves_window(), accounts_page.moves_dialog((shown,), timezone.utc)):
+                self.assertIn('data-move-stage="running">1</b> running', page)
+            return
+        self.assertEqual(outcome, {
+            "idle pane": accounts.SessionIdlePaneClosed(source.id),
+            "no pane": accounts.SessionMoveRefused(source.id, "nothing to move", 0),
+            "stopped pane on the target": accounts.SessionMoveRefused(source.id, f"already on {account}", 0)}[found])
+        self.check_shown_as_moved(shown)
+        self.assertTrue(state.kept_stopped)
+
     def test_a_detached_move_of_a_worker_that_resumed_without_work_gives_the_plain_reason(self) -> None:
         cases: tuple[tuple[Callable[[str], accounts.SessionMoveOutcome], str], ...] = (
             (lambda member: accounts.SessionMoveRefused(member, "nothing to move", 0), "nothing to move"),
@@ -1420,14 +1481,16 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.assertNotIn("</b> running", page)
             self.assertNotIn("writer moved.<", page)
 
-    def run_session_retry(self, source: staff.StaffRow) -> moves.MoveProgress:
-        """Retry the one failed move by the session route. The worker pauses before the move locks its row."""
+    def run_session_retry(self, source: staff.StaffRow, during: Callable[..., object] = pane_moves.move_worker) -> moves.MoveProgress:
+        """Retry the one failed move by the session route. The worker pauses before the move locks its row.
+
+        During replaces the move of its pane."""
         failed, = moves.read_move_progress()
         with patch.object(stop_resume, "_detach") as detach:
             self.assertIsInstance(stop_resume.start_console_retry(failed.batch_id, source.id), stop_resume.ConsoleRetryStarted)
         arguments = cast(list[str], detach.call_args.args[0])
         log = self.fixture.root / "retry.log"
-        with (self.paused_before_its_row_lock(source, pane_moves.move_worker),
+        with (self.paused_before_its_row_lock(source, during),
               patch.dict(os.environ, {"ACCOUNTS_RETRY_BATCH": failed.batch_id, "ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value})):
             code = stop_resume.main([arguments[0], "--log", str(log), *arguments[1:]])
         self.assertEqual(code, 0, log.read_text())

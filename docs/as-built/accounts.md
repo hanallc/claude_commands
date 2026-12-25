@@ -1088,7 +1088,7 @@ A session move, also a detached one, stops nothing for such a worker. It release
 The worker move then writes no progress record. The row of the worker in the record of the session move shows its progress and its failure.
 If the worker resumed before the worker move and has no work, the move starts nothing and exits 0. The line then gives only the reason, for example `not started: nothing to move`.
 After a move that started nothing, the progress record does not show the worker. A record without members is removed.
-A retry with its own record keeps the row and saves the worker as already on the target. A paused or exited worker with a saved account is also saved as kept stopped (`MemberAlreadyOnTarget.kept_stopped`). A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
+A retry with its own record keeps the row and saves the worker as already on the target. If the retry started nothing and no session of the worker runs, the worker is also saved as kept stopped (`MemberAlreadyOnTarget.kept_stopped`). This applies to a paused or exited worker with a saved account, and to a worker without work: the move closed its idle pane, found nothing to move, or found it stopped on the target. A worker whose session runs on the target is not kept stopped. A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
 Such a move can follow a failed move of the same worker. `moves.settle_failed_rows` then saves the older failed row as moved and kept stopped, with the account of the later move. It does this only when the move saved that account.
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
@@ -1849,7 +1849,7 @@ The page counts each member once. It uses the latest member timestamp across all
 A later observation on the same account preserves the resume message receipt.
 The card and dialog read the delivery result from the saved move record.
 They count each running session once, whether the receipt arrives on time or late.
-A worker that the move kept stopped on the target of the row is not in the running count or the bar. The card and the dialog show `<worker> moved.` for each one.
+A worker that the move kept stopped on the target of the row is not in the running count or the bar. The worker is paused or exited, or it has no work. The card and the dialog show `<worker> moved.` for each one.
 The number of members in the heading includes this worker.
 A saved result without `kept_stopped` counts as running.
 Only an unknown delivery result adds a message to the attention table.

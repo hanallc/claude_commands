@@ -5403,14 +5403,12 @@ def retry_without_start_state(outcome: SessionMoveOutcome, target: str,
     ended = datetime.now(timezone.utc)
     elapsed = max(timedelta(), ended - started)
     match outcome:
-        case stop_results.WorkerKeptStopped(saved_account=str()):
-            return moves.MemberAlreadyOnTarget(ended, elapsed, target, kept_stopped=True)
         case (stop_results.WorkerKeptStopped(saved_account=stop_results.NoAccountSaved(), reason=reason)
               | SessionMoveRefused(stopped=True, reason=reason)):
             return moves.MemberMoveFailed(ended, elapsed, moves.move_failure_reason(reason), moves.move_destination(target))
         case _:
-            # The worker is not paused or exited. Its next assign starts it, so the failed row needs no more attention.
-            return moves.MemberAlreadyOnTarget(ended, elapsed, target)
+            # No session of the worker runs. Its next resume or assign starts it, so the failed row needs no more attention.
+            return moves.MemberAlreadyOnTarget(ended, elapsed, target, kept_stopped=True)
 
 
 def _worker_move_state(row: staff.StaffRow, outcome: SessionMoveOutcome, target: str,
