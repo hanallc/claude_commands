@@ -6116,12 +6116,16 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
     result = _change_locked(keeper, identity, edit, what, source, unread=unread, page_action=page_action,
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, review_links=review_links, reply_cutoff=reply_cutoff,
-                            read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence)
+                            read_recipient=read_recipient, refusal=refusal, keep_unread=keep_unread, sets_sentence=sets_sentence,
+                            closer=closer)
     if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
             and result.item.state is ItemState.CLOSED and result.item.reviews):
-        from scripts.production import change_review
-        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews,
-                                            closer or list_records.shown_source(result.item.closed_by))
+        from scripts.production import change_review, item_changes
+        if item_changes.moved():
+            change_review.finish_close_verdicts(result.before, result.item)
+        else:
+            change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews,
+                                                closer or list_records.shown_source(result.item.closed_by))
     if isinstance(result, SavedEdit):
         _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
@@ -6184,7 +6188,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                    reply_cutoff: Callable[[], Timestamp] | None = None,
                    locked_store: _LockedListStore | None = None, keep_unread: bool = False,
                    read_recipient: staff.StaffId | ReadCurrentRecipient = ReadCurrentRecipient.CURRENT,
-                   refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False) -> ListEdit:
+                   refusal: update_registration.QuestionRecord | None = None, sets_sentence: bool = False,
+                   closer: str = "") -> ListEdit:
     store = item_store(keeper) if locked_store is None else locked_store.records()
     if store.owner != keeper:
         raise RuntimeError("The List write lock is for another keeper.")
@@ -6430,6 +6435,11 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = _record_cleared_question_updates(item, changed, moment)
             if _new_model(keeper):
                 changed = step_events.transition(item, changed, moment, source)
+            if item.state is not ItemState.CLOSED and changed.state is ItemState.CLOSED and changed.reviews:
+                from scripts.production import change_review, item_changes
+                if item_changes.moved():
+                    changed = change_review.with_close_verdicts(
+                        changed, closer or list_records.shown_source(changed.closed_by))
             validate_item(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())

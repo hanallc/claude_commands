@@ -7,7 +7,7 @@ import os
 import shutil
 import weakref
 import zlib
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from contextvars import Context
@@ -1066,6 +1066,55 @@ class ItemWrites(ListPageFixture):
         review.save_item_link(self.path, native, self.identity, self.root)
         self.assertEqual(item_changes.cells(self.saved(), native)["Item"], self.identity)
 
+    def close_item(self) -> None:
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            _ = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+
+    def open_check(self, key: str) -> Path:
+        """Start a check of this change that waits for its result. Give its delivery file."""
+        _ = review.mark_row(self.path, key, MOMENT, self.root)
+        validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
+        delivery = change_routing.delivery_path(self.root / "reviews", self.path, key)
+        _ = delivery.write_text(json.dumps({"validation": validation}))
+        item = self.saved()
+        details = item.record_details[key] | {"validation": validation}
+        store = records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(item, record_details=item.record_details | {key: details}))
+        item_changes.drop_index()
+        return delivery
+
+    def test_a_close_that_stops_after_its_write_has_each_verdict(self) -> None:
+        """A stop between the close and the verdicts left a Closed item with an open change (List 6486)."""
+        native = self.native()
+        _ = self.open_check(native)
+        with patch.object(review, "finish_close_verdicts", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.close_item()
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        for key in (KEY, native):
+            with self.subTest(key=key):
+                self.assertEqual(item_changes.cells(saved, key).get("Verdict"), "works")
+                self.assertEqual(review_events.decode(item_changes.cells(saved, key)["Review log"])[-1].who, "nate")
+        details = cast(new_records.ChangeDetails, saved.record_details[native])
+        self.assertIsNone(item_changes.pending_validation(details))
+
+    def test_a_change_that_cannot_get_a_verdict_does_not_stop_the_close(self) -> None:
+        native, write = self.native(), item_changes.changed_cells
+
+        def fail(item: records.ListItem, key: str, row: dict[str, str]) -> records.ListItem:
+            if key == KEY:
+                raise ValueError("The row is damaged.")
+            return write(item, key, row)
+
+        with patch.object(item_changes, "changed_cells", fail), redirect_stderr(StringIO()) as output:
+            self.close_item()
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        self.assertIn(f"Could not save Works for {KEY}: The row is damaged.", output.getvalue())
+        self.assertEqual([item_changes.cells(saved, key).get("Verdict") for key in (KEY, native)], [None, "works"])
+
     def test_close(self) -> None:
         native = self.native()
         with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
@@ -1077,39 +1126,31 @@ class ItemWrites(ListPageFixture):
         event, = review_events.decode(cells["Review log"])
         self.assertEqual((event.who, event.words), (MORTY.name, "works"))
 
-    def test_close_tells_the_missing_agent_holder(self) -> None:
+    def test_a_read_tells_the_missing_agent_holder(self) -> None:
         native = self.native(DWIGHT.id)
         _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
         _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, MORTY.id)
         _ = staff.set_hold(DWIGHT.id, staff.Exited(MOMENT.isoformat(), "nate", "The work ended."))
         _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
         with (production_staff_record(), patch.object(unrouted_alert, "send_message") as send,
-              patch.object(change_routing.StaffRouting, "production", return_value=self.root),
-              patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
-        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+              patch.object(change_routing.StaffRouting, "production", return_value=self.root)):
+            _ = review.review_routing((self.path,)).owner_and_production(self.path, item_changes.cells(self.saved(), native))
         send.assert_called_once()
         self.assertEqual(cast(str, send.call_args.args[0]), f"staff:{MORTY.id}",
-                         "Close sent the alert to the unrouted-alerts holder.")
+                         "The read sent the alert to the unrouted-alerts holder.")
 
     def test_close_completes_an_open_check(self) -> None:
         native = self.native()
-        _ = review.mark_row(self.path, native, MOMENT, self.root)
-        validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
-        delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
-        _ = delivery.write_text(json.dumps({"validation": validation}))
-        item = self.saved()
-        details = item.record_details[native] | {"validation": validation}
-        store = records.item_store(MORTY.id)
-        with store.locked():
-            the_list.save_item(store, replace(item, record_details=item.record_details | {native: details}))
-        item_changes.drop_index()
-        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
-              patch.object(review, "end_row_scratch", return_value=[])):
-            review.record_close_verdicts(MORTY.id, self.identity, [native], OWNER.name)
+        delivery = self.open_check(native)
+        validation = cast(dict[str, object], json.loads(delivery.read_text())["validation"])
+        review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        self.close_item()
         saved = self.saved()
         self.assertEqual(saved.record_details[native].get("validation"),
                          {**validation, "completed_validation": SLOT, "result": "works"})
+        self.assertEqual(json.loads(delivery.read_text()), {"validation": None, "completed_validation": SLOT})
+        self.assertNotIn(native, review_later.times())
+        self.assertFalse(list((self.root / "reviews").glob(review.VERDICT_CLEANUP_PREFIX + "*")))
         event, = review_events.decode(item_changes.cells(saved, native)["Review log"])
         day = event.time.date().isoformat()
         for stage in ("closed", "withdrawn", "reopened"):
@@ -1158,7 +1199,7 @@ class ItemWrites(ListPageFixture):
         image_lock = self.root.resolve() / "reviews/.change-image-references.lock"
         adding = Event()
         closer = current_thread()
-        image_references, record_verdicts = review.image_reference_lock, review.record_close_verdicts
+        image_references, finish_verdicts = review.image_reference_lock, review.finish_close_verdicts
         added: list[Future[list[str]]] = []
 
         @contextmanager
@@ -1177,16 +1218,16 @@ class ItemWrites(ListPageFixture):
             return review.append_rows(self.path, [change], MOMENT.date(), "", self.root, producers=[MORTY.id],
                                       record=staff.snapshot(), bind_items=True)
 
-        def record_after_the_add_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
+        def finish_after_the_add_waits(before: records.ListItem, item: records.ListItem) -> None:
             # The close holds the destination lock here.
             added.append(worker.submit(add))
             added[0].add_done_callback(lambda _: adding.set())
             self.assertTrue(adding.wait(TEST_HANG_GUARD_SECS))
-            record_verdicts(keeper, identity, reviews, closer)
+            finish_verdicts(before, item)
 
         # The limit ends the wait for the image lock when the new Change holds it and waits for the destination lock.
         with (patch.object(review, "image_reference_lock", images),
-              patch.object(review, "record_close_verdicts", record_after_the_add_waits),
+              patch.object(review, "finish_close_verdicts", finish_after_the_add_waits),
               ThreadPoolExecutor(1) as worker, file_lock.wait_limit(2)):
             closed = self.close_staff_question()
             line, = added[0].result(TEST_HANG_GUARD_SECS)

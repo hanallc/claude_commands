@@ -51,7 +51,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum, StrEnum
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from hashlib import sha256
 from importlib import import_module
 from itertools import accumulate, combinations
@@ -7122,28 +7122,83 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
-@item_changes.session
-def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
-    """Record Works from the closer for active changes without a verdict after the List saves a close."""
-    for key in reviews:
+def with_close_verdicts(item: list_records.ListItem, closer: str) -> list_records.ListItem:
+    """Give each open change of a closing item Works from the closer. The caller saves the item one time."""
+    verdict = ChangeVerdictKind.WORKS.value
+    for key in item.reviews:
         try:
-            if item_changes.moved():
-                found = item_changes.path_for(lists_directory(), key)
-                if found is None:
-                    continue
-                path = found
-                number = item_changes.index().entries[path.name][key]["#"]
-            else:
-                parts = split_row_key(key)
-                if parts is None:
-                    continue
-                owner, number = parts
-                path = list_file(owner)
-                if not path.parent.is_dir():
-                    continue
+            row = item_changes.cells(item, key)
+            if not row or _withdrawn(row) or current_verdict(row).kind is not ChangeVerdictKind.NONE:
+                continue
+            check = item_changes.pending_validation(cast(new_records.ChangeDetails, item.record_details[key]))
+            attempt = check.get("attempt", "") if check else ""
+            # The attempt of an open check also names its verdict event and its result.
+            write = partial(_write_linked_verdict, item_changes.listing(item, key), row=row["#"], verdict=verdict,
+                            day=today(), attempt=attempt or uuid4().hex, who=closer)
+            changed, _ = _item_write(item_changes.listing(item, key), key, item, write)
+            item = item_changes.finish_validation(changed, key, attempt, verdict)
+        except (ChangeReviewError, KeyError, ValueError) as error:
+            _print_warning(f"{item.id} closes. Could not save Works for {key}: {error}")
+    return item
+
+
+@item_changes.session
+def finish_close_verdicts(before: list_records.ListItem, item: list_records.ListItem) -> None:
+    """End the check and the scratch folders of each change that got its verdict from this close."""
+    # The caller can hold an index from before the close.
+    item_changes.drop_index()
+    for key in item.reviews:
+        try:
+            details = cast(new_records.ChangeDetails, item.record_details.get(key, {}))
+            earlier = cast(new_records.ChangeDetails, before.record_details.get(key, {}))
+            verdict = details.get("verdict")
+            if not verdict or verdict == earlier.get("verdict"):
+                continue
+            path, number = item_changes.listing(item, key), item_changes.cells(item, key)["#"]
+            check = item_changes.pending_validation(earlier)
             root = change_routing.review_root()
             root.mkdir(parents=True, exist_ok=True)
-            with review_delivery_lock(root), nullcontext() if item_changes.moved() else _list_lock(path):
+            cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict["words"],
+                              work=VerdictWork.SCRATCH)
+            with review_delivery_lock(root):
+                cleanup.save()
+                if check:
+                    _clear_closed_check(root, path, number, check.get("attempt", ""), verdict["words"])
+            for warning in cleanup.finish(lambda _: None):
+                _print_warning(warning)
+        except (ChangeReviewError, KeyError, OSError, ValueError) as error:
+            _print_warning(f"{item.id} closed. Works is saved for {key}. The cleanup failed: {error}")
+
+
+def _clear_closed_check(root: Path, path: Path, number: str, attempt: str, verdict: str) -> None:
+    """Clear the delivery and the Later time of a check that a close completed. Keep those of a newer check."""
+    delivery = change_routing.delivery_path(root, path, number)
+    slots = _verdict_slots(path, number, delivery)
+    saved = _saved_validation_retry(delivery, slots, attempt, path, number, verdict)
+    if slots.validation_requested or not isinstance(saved, SavedValidationResult):
+        return
+    with clear_change_later(path, number):
+        if saved.clear_delivery:
+            write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True, completed_attempt=attempt))
+
+
+def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str], closer: str) -> None:
+    """Record Works from the closer in the change tables after the List saves a close.
+
+    An item that holds its changes gets the verdicts from `with_close_verdicts` in the write of the close.
+    """
+    for key in reviews:
+        try:
+            parts = split_row_key(key)
+            if parts is None:
+                continue
+            owner, number = parts
+            path = list_file(owner)
+            if not path.parent.is_dir():
+                continue
+            root = change_routing.review_root()
+            root.mkdir(parents=True, exist_ok=True)
+            with review_delivery_lock(root), _list_lock(path):
                 target = resolve_row(number, review_list=path)
                 path, number = target.path, target.row
                 snapshot = review_snapshot(path, include_reviewed=False)
@@ -7156,15 +7211,12 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
                 if isinstance(production, change_routing.UnavailableProduction):
                     raise ChangeReviewError(production.reason)
                 delivery = change_routing.delivery_path(root, path, number)
-                slots = (_verdict_slots(path, number, delivery) if item_changes.moved()
-                         else change_routing.delivery_slots(delivery, strict=True))
+                slots = change_routing.delivery_slots(delivery, strict=True)
                 validation = slots.validation
                 attempt = "" if isinstance(validation, delivery_state.NoDelivery) else validation.attempt
                 verdict = ChangeVerdictKind.WORKS.value
-                # On an item, the attempt of an open check also names its verdict event and its result.
-                saved_attempt = attempt if attempt and item_changes.moved() else uuid4().hex
                 cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
-                                  list_target=LinkedVerdictTarget(keeper, identity, saved_attempt, attempt, who=closer))
+                                  list_target=LinkedVerdictTarget(keeper, identity, uuid4().hex, attempt, who=closer))
                 cleanup.save()
                 result = save_verdict(path, number, verdict, production, cleanup=cleanup)
                 if isinstance(result, VerdictRefused):
