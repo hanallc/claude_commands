@@ -3432,7 +3432,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.owner("solo")
         _ = self.family_transcript("solo", assistant_entry("claude-fable-5-2"), self.family_refusal_entry())
         # claude2 resets first, so only its Fable refusal keeps the Fable session off it.
-        self.reading("main@example.invalid", 80, reset=NOW + timedelta(days=1), fable_left=50)
+        self.reading("main@example.invalid", 80, reset=NOW + timedelta(days=1), fable_left=1)
         self.reading(TARGET_LOGIN, 50, reset=NOW + timedelta(days=5), fable_left=50)
         for login, family in (("main@example.invalid", "fable"), (TARGET_LOGIN, "opus")):
             refusals.write_refusal(refusals.AccountRefusal("claude", login, refusals.KnownWindow("weekly"),
@@ -3677,6 +3677,34 @@ class RefusalWatchTests(unittest.TestCase):
                 self.assertIn(expected, text)
                 _ = self.cli()
                 self.assertEqual(len(self.head_deliveries), count)
+
+    def queue_units_to_refused_claude2(self) -> tuple[Path, next_moves.ClaudeGroupMove]:
+        """Queue a move at 0 percent to claude2, which has a weekly refusal until WEEKLY_RESET."""
+        _ = write_config_fixture(conf.path("showrunners"), "threshold_percent=2\n")
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        rule = self.low_rule(threshold=0)
+        self.next_entries(rule)
+        refusals.write_refusal(refusals.AccountRefusal("claude", "main@example.invalid", refusals.KnownWindow("weekly"),
+            refusals.KnownReset(WEEKLY_RESET), NOW - timedelta(minutes=4)))
+        return path, rule
+
+    def test_queued_move_starts_after_the_refused_target_gets_new_quota_with_the_same_reset(self) -> None:
+        path, _ = self.queue_units_to_refused_claude2()
+        self.reading("main@example.invalid", 100)
+        _ = self.cli()
+        self.assertEqual([(move.session_id, move.target) for move in self.moves.calls], [("unit", "claude2")])
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+
+    def test_queued_move_waits_while_the_refused_target_is_at_the_low_quota_percent(self) -> None:
+        path, rule = self.queue_units_to_refused_claude2()
+        self.reading("main@example.invalid", 2)
+        _ = self.cli()
+        self.assertIn("unresolved refusal", self.head_deliveries[-1][0].text)
+        self.assertEqual(self.moves.calls, [])
+        self.assertEqual(stored_group_labels(path)["units"], "claude1")
+        self.assertEqual(next_moves.read_next_moves(), (rule,))
 
     def test_fable_next_move_uses_the_next_target_with_fable_room(self) -> None:
         self.write_models()
@@ -4618,7 +4646,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.owner("unit", host="unit")
         runner = self.owner("runner", host="herdr", label="claude3")
         self.reading("main@example.invalid", 0, reset=NOW + timedelta(days=2))
-        self.reading(TARGET_LOGIN, 3, reset=NOW + timedelta(days=4))
+        self.reading(TARGET_LOGIN, 1, reset=NOW + timedelta(days=4))
         self.reading(SOURCE_LOGIN, 53, reset=NOW + timedelta(days=6))
         _ = self.cli()
         self.assertEqual(self.moves.calls, [])
@@ -5963,7 +5991,7 @@ class RefusalWatchTests(unittest.TestCase):
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["no room", "no room"])
         self.assertEqual(self.moves.calls, [])
-        self.reading(TARGET_LOGIN, 1, at=NOW + timedelta(seconds=1), reset=NOW + timedelta(days=1))
+        self.reading(TARGET_LOGIN, 80, at=NOW + timedelta(seconds=1), reset=NOW + timedelta(days=1))
         WatchTime.at = NOW + timedelta(seconds=1)
         _ = self.cli()
         entries = moves.read_moves()
