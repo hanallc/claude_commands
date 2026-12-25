@@ -2250,6 +2250,9 @@ function storedRecipient(id) {
                     reply = review_submissions.list_reply(saved.key)
                     assert reply is not None
                     expected = reply.command
+                    # An Efficiency is an Investigation on the List.
+                    self.assertEqual(bool(reply.guide), item_type not in (new_item.ItemType.QUESTION, new_item.ItemType.ENHANCEMENT))
+                    guide = reply.guide + "\n" if reply.guide else ""
                     self.assertNotIn(token, expected)
                     output, errors = io.StringIO(), io.StringIO()
                     with redirect_stdout(output), redirect_stderr(errors):
@@ -2258,7 +2261,7 @@ function storedRecipient(id) {
                     self.assertEqual(output.getvalue(),
                                      f"Accepted the reply command for delivery to the owner of {saved.id}.\n")
                     send.assert_called_once_with(owner.id, change_page.SENDER,
-                                                 f"Reply command for {saved.id}.\n\n{expected}", action_key=mock.ANY)
+                                                 f"Reply command for {saved.id}.\n\n{guide}{expected}", action_key=mock.ANY)
                     send.reset_mock()
                     if item_type == new_item.ItemType.INVESTIGATION:
                         with (mock.patch.object(change_page, "send_to_staff", side_effect=RuntimeError("The agent is gone.")),

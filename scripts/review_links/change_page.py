@@ -3907,15 +3907,18 @@ def restore_review_ask_save(delivery: MessageDelivery, status: DeliveryStatus, i
 
 
 def scoped_reply_message(key: str, prefix: str = "") -> OutboundReviewMessage:
-    """Build the answer command of a New item. With no List item, the command names the full key (List 6378).
+    """Build the answer command of a New item, and the guide of a new report on the List.
 
+    With no List item, the command names the full key.
     That command names the wait after a follow-up, so an earlier command cannot answer the follow-up.
     A New item on the List with no open wait gets no command.
     """
     from scripts.review_links import review_submissions
 
     if (reply := review_submissions.list_reply(key)) is not None:
-        return OutboundReviewMessage(prefix + reply.command if reply.command else prefix.rstrip())
+        # The command stays last.
+        lines = [line for line in (reply.guide, reply.command) if line]
+        return OutboundReviewMessage(prefix + "\n".join(lines) if lines else prefix.rstrip())
     wait = review_submissions.sent_item(key).wait
     first = new_item_dialog.read_submission_key(key).item_id
     return OutboundReviewMessage(prefix + reply_command(key, question_record.wait_id(first, wait) if wait > 1 else ""))

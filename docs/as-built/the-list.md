@@ -301,7 +301,7 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - The route of a Bug, an Investigation and a Proposal starts at Dec 25 2026 17:00 +07. A report that nate sent before that time gets no order and does not show Late, because the agents already had it. A Proposal file has only its day. A day before the day of the List item counts as the start of that day. The route also reads the open time of the List item, so a report added to an item from before the start gets no order. An answer to an older report still saves. A question has no start time.
 - Only the four kinds get orders. An Enhancement, a Feature or a Task gets no order and no Late, but the same command answers it.
 - The orders for a Bug, an Investigation or a Proposal stop when an agent took the item. An agent took it when it has a first answer, or when its state is not New. A Proposal that has a decision gets no order. An item that nate did not request gets no order. A follow-up on a report gives no order. A report gets no order when nate asked a List question on its card, because that question replaces the report and gets its own orders.
-- The order names the kind. For a Bug, an Investigation or a Proposal it also says that an answer, or the state Working or Queued, stops the orders.
+- The order names the kind. For a Bug, an Investigation or a Proposal it also says how to answer: with the result or a decision, and with no receipt. It says that the first answer ends the wait, and that the state Working or Queued takes the item. The first message of these kinds has the same text before its command when the report is on the List (`_REPORT_ANSWER_GUIDE`). A question, a follow-up on a report and a report with no List item do not have this text. A report with no List item has no state to set.
 - A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
 - A fault in the change read does not stop the orders for List items. A damaged conversation stops only the orders of its own item.
@@ -1316,6 +1316,11 @@ Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
 For a question with fixed answers, name the answers with `ask --kind choice`.
 Blocked requires `--blocked-by`.
 An unread reply to nate marks the item New answer until Mark read.
+The first answer to a Bug, a Proposal, an Investigation or a Question from New item is such a reply. The Show filter Answered then has the item, and its row shows New answer.
+For a Bug and a Proposal this applies when nate sent the report from Dec 25 2026 17:00 +07. An earlier report and a report of an agent keep the state chip.
+A change of the latest status is not an answer and gives no mark.
+A read, or an action on the item, clears the mark. An Undo of Mark read before its save keeps the mark. A Closed item has no mark, but it keeps the chip Answered until nate reads an answer that came after the close.
+Before the store move, a Bug or an Investigation that nate sends while the List has no producer has no List item. `_ensure_list_filing` puts it on the List when a producer returns, but it does not file the answers. So an answer from before that time gives no chip and no mark.
 The record and its log save the `marks` field. Answered is a state of Question items.
 
 `the_list.py mark-move` prints the changes. Add `--write` to save them under the List lock.

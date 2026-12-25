@@ -63,6 +63,8 @@ class SentForm:
 
 QUESTION_FORM = SentForm(new_item_dialog.SubmissionKind.QUESTION, Family.QUESTIONS, Route.MOVED)
 # A route stays moved, so each family uses its source store first.
+ANSWER_GUIDE = ("\nAnswer with the result or a decision. Send no receipt: nate sees the item number, the owner and the producer. "
+                + "The first answer ends the wait. To take the item, set it to Working or Queued.")
 SENT_FORMS = (QUESTION_FORM, *(SentForm(kind, family, route) for route in (Route.SOURCE, Route.MOVED) for kind, family in (
     (new_item_dialog.SubmissionKind.BUG, Family.INVESTIGATIONS),
     (new_item_dialog.SubmissionKind.INVESTIGATION, Family.INVESTIGATIONS),
@@ -1820,7 +1822,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertTrue(text.startswith(f"URGENT: nate {sent_words} on List item "), text)
             self.assertIn(f"\nnate's {noun}: {saved.words}", text)
             self.assertRegex(text, f"the_list.py answer {identity} --keeper .* --question {question} --text '<your answer>'")
-            self.assertEqual("set the item to Working or Queued" in text, noun != "question")
+            self.assertEqual(text.count(ANSWER_GUIDE), noun != "question")
             self.assertNotIn(saved.reply_token, text)
             sent.append((recipient.id, text))
         return record
@@ -2490,10 +2492,17 @@ class MovedSaveTests(ReviewLinksServerFixture):
         _ = entry.write_bytes(zlib.compress(json.dumps({**row, "version": version}).encode()))
 
     def test_the_studio_row_of_a_report_shows_each_state(self) -> None:
+        self.check_report_rows(Route.MOVED)
+
+    def test_the_studio_row_of_a_report_in_its_source_store_shows_each_state(self) -> None:
+        self.check_report_rows(Route.SOURCE)
+
+    def check_report_rows(self, route: Route) -> None:
         """The chip follows the answer and its read. The Late mark follows the wait for the first answer."""
         state, late, new = list_page.ListChip, True, True
         own_state = the_list.OrdinaryStateChip.FROM_ITEM_STATE
-        for form in (form for form in SENT_FORMS if form.kind is not new_item_dialog.SubmissionKind.QUESTION):
+        for form in (form for form in SENT_FORMS
+                     if form.kind is not new_item_dialog.SubmissionKind.QUESTION and form.route is route):
             with self.subTest(form=form):
                 saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
                 first, second, *_ = self.route_agents(saved)
@@ -2517,19 +2526,127 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 asked, = list_records.load(keeper, identity).questions
                 self.assertEqual(self.answer_as(first, identity, asked.question_id, "The top label."), "")
                 rows["follow-up answered"] = self.studio_row(identity, keeper)
-                # The first answer of a Bug or a Proposal stays in its report. It is not a New answer of the item.
-                answers = form.kind is new_item_dialog.SubmissionKind.INVESTIGATION
                 expected = {"waiting": (own_state, not late, not new), "Late": (own_state, late, not new),
-                            "answered": (state.ANSWERED if answers else own_state, not late, answers),
+                            "answered": (state.ANSWERED, not late, new),
                             "read": (own_state, not late, not new), "follow-up": (state.ANSWERING, not late, not new),
                             "follow-up answered": (state.ANSWERED, not late, new)}
                 for name, row in rows.items():
                     self.assertEqual(row, expected[name], name)
 
+    def test_only_an_answer_to_a_report_of_nate_makes_a_new_answer(self) -> None:
+        """List 6378: a status line, a report from before the route and a report of an agent give no mark."""
+        unmarked = (the_list.OrdinaryStateChip.FROM_ITEM_STATE, False, False)
+        for form in SENT_FORMS:
+            if form.kind not in (new_item_dialog.SubmissionKind.BUG, new_item_dialog.SubmissionKind.PROPOSAL):
+                continue
+            with self.subTest(form=form, case="old"):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agent, *_ = self.route_agents(saved)
+                store = list_records.item_store(keeper)
+                with store.locked():
+                    the_list.save_item(store, replace(list_records.load(keeper, identity), latest_status="The page is open."))
+                self.assertEqual(self.studio_row(identity, keeper), unmarked)
+                report = new_item_dialog.read_submission_key(saved.key).item_id
+                with patch.object(the_list, "_REPORT_ROUTE_START", datetime.now(UTC) + timedelta(hours=1)):
+                    self.assertEqual(self.answer_as(agent, identity, report, "The label was wrong."), "")
+                    self.assertEqual(self.studio_row(identity, keeper), unmarked)
+                    self.assertFalse(any(entry.exchange_id == "initial"
+                                         for entry in list_records.load(keeper, identity).filed_exchanges))
+            with self.subTest(form=form, case="agent"):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agent, *_ = self.route_agents(saved)
+                store = list_records.item_store(keeper)
+                with store.locked():
+                    the_list.save_item(store, replace(list_records.load(keeper, identity), requested_by=agent.id))
+                report = new_item_dialog.read_submission_key(saved.key).item_id
+                self.assertEqual(self.answer_as(agent, identity, report, "The label was wrong."), "")
+                self.assertEqual(self.studio_row(identity, keeper), unmarked)
+
+    def test_an_action_reads_the_answer_of_each_report_and_an_undone_read_does_not(self) -> None:
+        """List 6378: a Bug and a Proposal act as an Investigation."""
+        root = review_link.review_root()
+        answered = (list_page.ListChip.ANSWERED, False, True)
+        unmarked = (the_list.OrdinaryStateChip.FROM_ITEM_STATE, False, False)
+        for form in SENT_FORMS:
+            if form.kind is new_item_dialog.SubmissionKind.QUESTION:
+                continue
+            with self.subTest(form=form):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agent, *_ = self.route_agents(saved)
+                report = new_item_dialog.read_submission_key(saved.key).item_id
+                self.assertEqual(self.answer_as(agent, identity, report, "The label was wrong."), "")
+                self.assertEqual(self.studio_row(identity, keeper), answered)
+
+                def press(action: str) -> str:
+                    return urlencode({**list_page.signed_tag_request(root, keeper, identity), "keeper": keeper, "id": identity,
+                                      "action": action, "words": "", "until": ""})
+
+                _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+                hold = send_hold.new_hold_id()
+                with patch.object(self.server, "root", root):
+                    status, body = self.post(list_page.PAGE_PATH, press("read"), origin=f"http://127.0.0.1:{self.port}",
+                                             headers={send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold})
+                    self.assertEqual(status, 202, body)
+                    self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{hold}/undo")[0], 200)
+                    self.assertFalse(self.server.send_holds.send_now(hold))
+                self.assertEqual(self.studio_row(identity, keeper), answered, "An undone read keeps the mark.")
+                _ = list_page.save_action(root, press("top"), top_priority=list_page.TopPriority.SHOWN)
+                self.assertEqual(self.studio_row(identity, keeper), unmarked, "An action reads the answer.")
+
+    def test_a_closed_report_shows_only_an_answer_from_after_the_close(self) -> None:
+        for form in SENT_FORMS:
+            if form.kind is new_item_dialog.SubmissionKind.QUESTION:
+                continue
+            for closed_first in (False, True):
+                with self.subTest(form=form, closed_first=closed_first):
+                    saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                    agent, *_ = self.route_agents(saved)
+                    report = new_item_dialog.read_submission_key(saved.key).item_id
+
+                    def shown() -> tuple[str, bool]:
+                        item = list_records.load(keeper, identity)
+                        self.assertIs(item.state, list_records.ItemState.CLOSED)
+                        self.assertNotIn(list_records.ItemMark.NEW_ANSWER, item.marks)
+                        return list_page.action_state(keeper, item)["reply_chip"], bool(list_records.unread_answer_ids(item))
+
+                    if closed_first:
+                        _ = the_list.close(keeper, identity, "Finished the work.", source="nate")
+                    if closed_first and form.kind is new_item_dialog.SubmissionKind.PROPOSAL:
+                        # Only a Proposal that the store move brought from its file still takes an answer.
+                        paths = (list_records.item_store(keeper).path(identity), saved.path)
+                        before = [path.read_bytes() for path in paths]
+                        refusal = self.answer_as(agent, identity, report, "The label\nwas wrong.")
+                        self.assertIn("This item no longer accepts this reply.", refusal)
+                        self.assertIn("The answer is not saved. Your words were:\nThe label\nwas wrong.\n", refusal)
+                        self.assertEqual([path.read_bytes() for path in paths], before)
+                        self.assertEqual(shown(), ("closed", False))
+                        continue
+                    self.assertEqual(self.answer_as(agent, identity, report, "The label was wrong."), "")
+                    if closed_first:
+                        self.assertEqual(shown(), ("answered", True))
+                        _ = the_list.mark_read(keeper, identity, source="nate")
+                    else:
+                        _ = the_list.close(keeper, identity, "Finished the work.", source="nate")
+                    self.assertEqual(shown(), ("closed", False))
+
+    def test_the_first_message_of_a_report_tells_how_to_answer(self) -> None:
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, _, _ = self.runner_item(form, "Find why the label moved.")
+                text = change_page.scoped_reply_message(saved.key, "New report.\n\n").text
+                self.assertTrue(text.startswith("New report.\n\n"))
+                self.assertIn("the_list.py answer ", text.splitlines()[-1])
+                self.assertEqual(text.count(ANSWER_GUIDE), form.kind is not new_item_dialog.SubmissionKind.QUESTION)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_the_page_puts_a_report_row_under_its_chip(self) -> None:
         """Check the chips that the script of the page gives to a Late, an answered and a read report."""
-        form = SentForm(new_item_dialog.SubmissionKind.INVESTIGATION, Family.INVESTIGATIONS, Route.MOVED)
+        for form in SENT_FORMS:
+            if form.route is Route.MOVED and form.kind is not new_item_dialog.SubmissionKind.QUESTION:
+                with self.subTest(form=form):
+                    self.check_page_chips(form)
+
+    def check_page_chips(self, form: SentForm) -> None:
         saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
         first, second, *_ = self.route_agents(saved)
         receivers = self.question_job(saved, identity, keeper, set(), [])
@@ -2676,6 +2793,10 @@ class MovedSaveTests(ReviewLinksServerFixture):
                         case.submission_request(form.kind, recipient.id), page="studio",
                         page_recipient=new_item_dialog.PageRecipient.SELECTED))
                     self.assertIsNone(review_submissions.list_place(saved.key))
+                    # The guide names a state of the List item, so a report with no List item has only the command.
+                    text = change_page.scoped_reply_message(saved.key).text
+                    self.assertIn("change_page.py answer-question ", text)
+                    self.assertNotIn(ANSWER_GUIDE.strip(), text)
                     _, producer, _ = self.question_agents(saved)
                     outsider = fixture_member("producer", name="page-outsider")
                     refusal = self.old_answer_command(outsider, saved.key, "It was lost.")
@@ -2730,7 +2851,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertIn(command, refusal)
                     self.assertEqual(refusal.count("--question "), 1)
                 self.assertEqual(path.read_bytes(), before)
-                self.assertIn(command, change_page.scoped_reply_message(saved.key).text)
+                text = change_page.scoped_reply_message(saved.key).text
+                self.assertIn(command, text)
+                self.assertNotIn(ANSWER_GUIDE.strip(), text, "The first answer to the report did not end this wait.")
                 if not question:
                     self.assertIn(f"Unknown question. Use --question {second}.",
                                   self.answer_as(other, identity, first + "-3", "The top label."))
@@ -2841,6 +2964,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(self.answer_as(agent, identity, first, "The label was wrong."), "")
                 self.assertEqual(review_submissions.sent_item(saved.key).answer,
                                  review_submissions.SavedAnswer(agent.id, "The label was wrong."))
+                # Its first answer gives no New answer mark.
+                self.assertEqual(list_records.load(keeper, identity).filed_exchanges, ())
 
     def test_a_report_with_a_question_on_its_card_gives_no_order(self) -> None:
         """The List question replaces the report. A refused answer names its ID."""

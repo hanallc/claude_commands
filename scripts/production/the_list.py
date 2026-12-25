@@ -7618,6 +7618,9 @@ class QuestionReminder(StrEnum):
 # morty has the New reports from before this time, so they get no order and no Late mark (List 6378).
 _REPORT_ROUTE_START = datetime(2026, 12, 25, 17, tzinfo=timezone(timedelta(hours=7)))
 _ROUTED_REPORTS = frozenset({ReportKind.BUG, ReportKind.INVESTIGATION, ReportKind.PROPOSAL})
+# The orders and the first message of a report on the List have this text.
+_REPORT_ANSWER_GUIDE = ("Answer with the result or a decision. Send no receipt: nate sees the item number, the owner and the producer. "
+                        + "The first answer ends the wait. To take the item, set it to Working or Queued.")
 _QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "question_registration", "report", "later_reports"})
 
 
@@ -7685,13 +7688,34 @@ def _report_id(key: str) -> str:
     return new_item_dialog.read_submission_key(key).item_id
 
 
-def _sent_time(item: ListItem, sent: review_submissions.SentItem) -> str:
+def _report_time(item: ListItem, filed: str, filed_day: str) -> str:
     """Return the time when nate sent a report. A Proposal can go on the List on a later day, and its record has only the day."""
-    if sent.filed or not sent.filed_day or not isinstance(item.opened, datetime):
-        return sent.filed or time_text(item.opened)
+    if filed or not filed_day or not isinstance(item.opened, datetime):
+        return filed or time_text(item.opened)
     zone = user_zone()
-    day = datetime.combine(date.fromisoformat(sent.filed_day), time(), zone)
+    day = datetime.combine(date.fromisoformat(filed_day), time(), zone)
     return day.isoformat() if day.date() < item.opened.astimezone(zone).date() else time_text(item.opened)
+
+
+def _sent_time(item: ListItem, sent: review_submissions.SentItem) -> str:
+    return _report_time(item, sent.filed, sent.filed_day)
+
+
+def on_report_route(sent: object) -> bool:
+    """Tell if this value is a time from the start of the route for the reports of nate."""
+    return isinstance(sent, datetime) and sent >= _REPORT_ROUTE_START
+
+
+def _nate_sent(item: ListItem) -> bool:
+    return item.requested_by is RequestedBy.NATE and on_report_route(item.opened)
+
+
+def routed_report_time(item: ListItem, report: ListReport, filed: str, filed_day: str) -> datetime | None:
+    """Return the time of a report of nate. Return None for another kind, a report of an agent, or one from before the route."""
+    if report.kind not in _ROUTED_REPORTS or not _nate_sent(item):
+        return None
+    sent = _stored_moment(_report_time(item, filed, filed_day))
+    return sent if on_report_route(sent) else None
 
 
 def _read_sent_report(item: ListItem, key: str) -> NativeQuestion:
@@ -7732,8 +7756,7 @@ def _routed_reports(item: ListItem) -> tuple[str, ...]:
 
     Each state other than New says that an agent took the item. An item from before the start of the route has none.
     """
-    if (item.state is not ItemState.NEW or item.requested_by is not RequestedBy.NATE
-            or not isinstance(item.opened, datetime) or item.opened < _REPORT_ROUTE_START):
+    if item.state is not ItemState.NEW or not _nate_sent(item):
         return ()
     return tuple(key for key, report in _sent_reports(item).items() if report.kind in _ROUTED_REPORTS)
 
@@ -7777,10 +7800,10 @@ def _sent_on_list(key: str) -> tuple[staff.StaffId, ListItem, NativeQuestion] | 
     return (keeper, item, questions[-1]) if questions else None
 
 
-def sent_item_reply(key: str) -> tuple[staff.StaffId, str] | None:
-    """Return the first agent on the route and the answer command of a New item on the List.
+def sent_item_reply(key: str) -> tuple[staff.StaffId, str, str] | None:
+    """Return the first agent on the route, the answer command and the answer guide of a New item on the List.
 
-    The command is empty when no wait is open. Return None when the New item has no List item.
+    The command is empty when no wait is open. Only the first wait of a report has a guide. Return None when the New item has no List item.
     """
     found = _sent_on_list(key)
     if found is None:
@@ -7789,12 +7812,13 @@ def sent_item_reply(key: str) -> tuple[staff.StaffId, str] | None:
     ended = native.kind is ReportKind.QUESTION and native not in waiting_native_questions(item)
     # A follow-up on a List item is a List question.
     if asked := [question for question in (item.questions if ended else native.replaced_by) if question.answer is None]:
-        return asked[-1].recipient_id(keeper), question_answer_command(keeper, item.id, asked[-1].question_id)
+        return asked[-1].recipient_id(keeper), question_answer_command(keeper, item.id, asked[-1].question_id), ""
     route = question_route(native.asked, staff.snapshot(), keeper)
     # A question on the card of a report replaces the report, also after its answer.
     waits = not ended and native.accepts_answer and not native.replaced_by
     return (route[0].id if route else native.asked,
-            question_answer_command(keeper, item.id, native.question.question_id) if waits else "")
+            question_answer_command(keeper, item.id, native.question.question_id) if waits else "",
+            _REPORT_ANSWER_GUIDE if waits and native.wait == 1 and native.kind in _ROUTED_REPORTS else "")
 
 
 def _session_stopped(member: staff.StaffRow) -> bool:
@@ -7959,12 +7983,12 @@ def _question_order_text(place: str, question: question_record.Question, waited:
                          kind: ReportKind = ReportKind.QUESTION) -> str:
     asked = _stored_moment(question.asked_at)
     asked_at = f" at {shown_time(asked, labeled=True)}" if asked is not None else ""
-    noun, sent, stop = kind.value.lower(), "asked a question", ""
+    noun, sent, guide = kind.value.lower(), "asked a question", ""
     if kind is not ReportKind.QUESTION:
         sent = f"sent {'an' if noun[0] in 'aeiou' else 'a'} {noun}"
-        stop = "The orders stop when you save an answer, or when you set the item to Working or Queued.\n"
+        guide = _REPORT_ANSWER_GUIDE + "\n"
     return (f"URGENT: nate {sent} on {place}{asked_at}, and {waited}. Answer it now. Run this command:\n"
-            f"{answer_command}\n{stop}"
+            f"{answer_command}\n{guide}"
             f"nate's {noun}: {question.words}")
 
 
@@ -8182,7 +8206,7 @@ def _waiting_reports(keeper: staff.StaffId, item: ListItem) -> Iterator[NativeQu
             continue
         if not native.accepts_answer or native.reply is not None or native.wait > 1 or native.replaced_by:
             _end_late(keeper, item, native)
-        elif (sent := _stored_moment(native.question.asked_at)) is not None and sent >= _REPORT_ROUTE_START:
+        elif on_report_route(_stored_moment(native.question.asked_at)):
             yield native
 
 
