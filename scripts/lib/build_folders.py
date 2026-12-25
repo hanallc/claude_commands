@@ -1122,7 +1122,10 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
                            borrow: bool = True, extend: bool = False,
                            shared: Collection[PublicationName] = (), check_only: bool = False
                            ) -> Generator[PublicationHold]:
-    """Hold changed names exclusively. Check mode creates no locks or records."""
+    """Hold changed names exclusively. Check mode creates no locks or records.
+
+    A shared request waits up to the probe limit also without wait.
+    """
     if not check_only:
         with folder_publication.hold_publication_names(names, wait=wait, borrow=borrow, extend=extend,
                                                        shared=shared) as hold:
@@ -1141,16 +1144,31 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
     exclusive = frozenset(verified[name].key for name in names)
     _probe_publication_roots(state, verified.values())
     prefixes = {prefix for key in keys for prefix in _publication_ancestors(key)}
-    timing = folder_publication.probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
     with ExitStack() as held:
         for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
-            mode = fcntl.LOCK_EX if key in exclusive else fcntl.LOCK_SH
-            lock = folder_publication.publication_lock_path(state, key)
-            _ = held.enter_context(build_folder_lock.hold_named_lock(
-                lock, state, mode=mode, create=False, timing=timing, busy=PublicationNameHeld(key),
-                changed=ValueError("a staff publication lock changed")))
-        folder_publication.recheck_publication_names(verified)
+            _hold_present_publication_lock(held, state, folder_publication.publication_lock_path(state, key),
+                                           exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key))
+        folder_publication.refuse_changed_names(verified)
         yield EmptyPublicationHold()
+
+
+class _PublicationLockChanged(Exception):
+    """A release removed the lock file between the open and the lock."""
+
+
+def _hold_present_publication_lock(held: ExitStack, state: Path, path: Path, *, exclusive: bool, wait: bool,
+                                   busy: BlockingIOError) -> None:
+    """Hold a lock file that exists. A name with no lock file has no holder."""
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    limit = folder_publication.PublicationLockWait(exclusive=exclusive, wait=wait)
+    while True:
+        # Try again with the current file under the same limit as publication_lock.
+        with suppress(_PublicationLockChanged):
+            _ = held.enter_context(build_folder_lock.hold_named_lock(
+                path, state, mode=mode, create=False, timing=limit.timing, busy=busy, changed=_PublicationLockChanged()))
+            return
+        if limit.ended():
+            raise busy
 
 
 type _PublicationRootRecord = list[int | str]
@@ -1172,10 +1190,10 @@ def _probe_publication_roots(state: Path, names: Collection[VerifiedPublicationN
     """Check root identities and overlaps without changing the root record."""
     roots = {name.key.root: [name.root_device, name.root_inode] for name in names}
     path = state / "roots.json"
-    with build_folder_lock.hold_named_lock(
-            state / "roots", state, mode=fcntl.LOCK_EX, create=False,
-            busy=BlockingIOError("the staff publication root record is held"),
-            changed=ValueError("a staff publication lock changed")):
+    with ExitStack() as held:
+        # Each normal hold takes this lock for a moment, so wait as check_publication_roots does.
+        _hold_present_publication_lock(held, state, state / "roots", exclusive=True, wait=True,
+                                       busy=BlockingIOError("the staff publication root record is held"))
         try:
             fields = cast(dict[str, _PublicationRootRecord], json.loads(path.read_text(encoding="utf-8")))
         except FileNotFoundError:
