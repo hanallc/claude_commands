@@ -59,7 +59,7 @@ except FileNotFoundError:
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, pending_replacement, placement, snapshot_codec
-from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
+from scripts.build_queue.machine_pin_client import NoAnswer, machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
@@ -3150,6 +3150,8 @@ def main(argv: list[str] | None = None) -> int:
             return _print_reload(args.words)
         if args.command == "machine-pin":
             pin = machine_pin()
+            if isinstance(pin, NoAnswer):
+                raise wire.AdmissionUnavailable(pin.reason)
             if pin.machine:
                 print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
             return 0
