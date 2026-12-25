@@ -6059,6 +6059,12 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
     return delivery, state
 
 
+def top_starts_work(keeper: staff.StaffId, item: list_records.ListItem) -> bool:
+    """Tell if Make top priority also starts the work of this item."""
+    return (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+            and not isinstance(item.owner, list_records.UnassignedOwner) and the_list.allows_work_buttons(keeper, item))
+
+
 def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: str,
                    prefix: ListFormRequestPrefix, action: str, words: str, until: str,
                    status: change_page.DeliveryStatus | None, submitted: SchedulePageAction) -> ListActionSubmission:
@@ -6124,8 +6130,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         changed = the_list.unpark(keeper, identity, source=list_records.PAGE_SOURCE, notice=notice, action_words=words).item
     elif action == "top":
         start_key = the_list.priority_start_key(request)
-        starts = (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
-                  and not isinstance(item.owner, list_records.UnassignedOwner) and the_list.allows_work_buttons(keeper, item))
+        starts = top_starts_work(keeper, item)
         retry = the_list.has_priority_start(item, request)
         notice = (start(ListActionRequest(keeper, identity, start_key), work_on_now=True)
                   if starts or retry else change_page.NoMessageDelivery())

@@ -6359,7 +6359,42 @@ This post ends the Undo time of the older save. A later press on that Undo shows
 A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
-If that older save fails after the newer save left, the server can apply it after the newer save.
+If that older save fails after the newer save left, it arrives after the newer save. The next paragraph gives the result.
+
+Each save names the older presses of its browser that have no final reply, in the header `X-Save-Older`. The Mac passes this header on.
+These are all such presses, not only the saves of the group. The browser sets the list at the press, so the server compares no clock times.
+When the server applies a press of the table below, it keeps the press and this list in the hold file of the press.
+The hold file names the action, the item, the scope, the producer of a top priority, the tag, and whether **Top** starts work.
+If an older press of the list arrives later, `press_order.py` compares the things that the two presses set. This stays true after a server restart.
+
+| Press | Sets |
+| --- | --- |
+| **Park**, **Unpark**, and the buttons that remove or start a schedule | Parking and schedule of the item |
+| Save a schedule | Parking, schedule, work state and queue place of the item |
+| **Work on now**, **Add to queue**, and the queue buttons | Work state and queue place of the item |
+| **Close** | All of these, and the end of the item |
+| **Top**, **Clear top** | Top priority of the producer. A **Top** that starts work also sets the work state of its item. |
+| Add or remove a tag | This tag of the item |
+
+| The newer press sets | Older press |
+| --- | --- |
+| Nothing that the older press sets | It applies. |
+| All that the older press sets | It does not apply. There is no notice and no note. |
+| Only a part of it | It does not apply. It gets the `not-applied` note and message. |
+
+For example, a late **Work on now** applies after **Unpark**, and a late **Close** gets a note after **Park**.
+A late **Close**, also of one run, gets a note after **Top** of the same item, and a late work or queue press gets one after the schedule is removed.
+**Clear top** replaces only presses of its own item. A late **Top** of another item applies.
+A press for this run only does not cover an older press for more runs. The older press gets the note.
+A replaced press with words, or with the instruction of a schedule, always gets the note and message.
+A press that is not in the table applies as if it were not late, for example words, links and text edits.
+This rule does not include each action that changes an item. For example, it does not include **Later** on a Review card (its park time), the choice of a mockup, and the order of the links.
+When the server refuses the newer press, or an Undo ends it, the older press applies.
+The server keeps this list as long as the hold file, `save.result_keep_days` after the confirmation.
+Two disk faults are outside this rule, and the older press can then apply last:
+- The server cannot read the hold file of the newer press at a restart, and the older press arrives before the next read.
+- The first write of the newer press fails, and its repeat runs at the same time as the older press.
+
 If the hold file of a save is incomplete or a read of it fails, the server answers 503. This is a failure.
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
 If the older save then fails again, the newer save leaves.

@@ -76,7 +76,7 @@ from scripts.review_links import accounts_page, alerts_page, branch_page, change
 from scripts.review_links import console_tune, form_nonce, full_cleanup, go_ledger, item_details, linked_review_reads, machines_page, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, profile_move_runs, question_record, receipt_alert, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, waiting_presses, workflow_page
 from scripts.review_links.repair_check import RepairCheck
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
+from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, press_order, record_table, refusal_answer_index, save_log, settings_zone
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
 from scripts.review_links.start_order import StartJob
 from scripts.whoami import agent_accounts, usage_store
@@ -264,6 +264,7 @@ CONSOLE_DOCUMENTS = {
 
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+PRIORITY_ACTIONS = frozenset(("top", "clear-top"))
 HOLD_ID_HEADER = "X-Send-Hold-Id"
 STORED_LIST_FIELDS = frozenset((b"failure_attempt", list_page.PICTURE_DELETE_SOURCE.encode()))
 FOLLOW_HOLD_PATHS = LIST_ACTION_PATHS | NEW_ITEM_PATHS | frozenset((
@@ -5190,7 +5191,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def keep_action(self, fields: dict[str, list[str]], reason: str, attempt: str = "",
                     review_hold: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE, *, status: int = 200) -> None:
         server = cast(ReviewLinksServer, self.server)
-        request = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
+        request = self.save_request_id()
         if not send_hold.valid_hold_id(request):
             self.json_response(409, {"reason": reason})
             return
@@ -5623,8 +5624,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def answer_request(self) -> str:
         """Name the send that a Changes page answer belongs to. A repeat of the send has the same name."""
-        hold = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
-        return self.review_save_attempt() or send_hold.action_id(hold)
+        return self.review_save_attempt() or send_hold.action_id(self.save_request_id())
 
     def name_older_form(self, body: bytes) -> str:
         """Name a form that has no request ID. An identical form is the same send until nate sends other words."""
@@ -6699,6 +6699,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.save_list_action(server, body, fields, attempt, stored=stored, accepted_hold=bool(repair_hold),
                                   repair_hold=repair_hold)
 
+    def end_replaced_press(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]]) -> bool:
+        """Answer an older press that a newer press replaced. Return False when the older press must apply."""
+        answer = server.send_holds.late_press(self.save_request_id(), self.path, body.encode())
+        if answer is press_order.Answer.APPLIES:
+            return False
+        # These two actions put the tag or the next item of the queue in the words field.
+        names_target = fields["action"][0] in (*list_page.ListTagAction, "queue-move")
+        words = [] if names_target else fields.get("words", [])
+        typed = any(text.strip() for text in (*words, *fields.get("schedule_words", [])))
+        if typed or answer is press_order.Answer.REPLACED_WITH_NOTE:
+            self.keep_action(fields, "A newer press already changed this.")
+            return True
+        self.json_response(200, {"state": "saved", "kept": True, "applied": False, "words_saved": False,
+                                 "delivery_pending": False, "detail_unavailable": True})
+        return True
+
     def release_repair_hold(self, server: ReviewLinksServer, body: str) -> None:
         """Record a Not fixed send that needs no Undo time."""
         route = urlsplit(self.path)
@@ -6732,7 +6748,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         token_checked = accepted_hold or self.stored_token_checked()
         hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE
         if action in org_chart.QUEUE_ACTIONS:
-            self.save_queue_action(server, body, token_checked=token_checked)
+            if not self.end_replaced_press(server, body, fields):
+                self.save_queue_action(server, body, token_checked=token_checked)
             return
         try:
             if not fixture and fields.get("action") == ["retry-words"]:
@@ -6744,6 +6761,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 hold_id = server.review_attempts.start_save(attempt)
             if accepted_hold and action != "delete-picture":
                 list_page.validate_held_action(body)
+            if self.end_replaced_press(server, body, fields):
+                return
             with server.list_store_access():
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
@@ -7502,6 +7521,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return send_hold.action_id(request)
         return ""
 
+    def save_request_id(self) -> str:
+        """Return the hold ID of this save, direct or replayed."""
+        return self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
+
     def hold_request_id(self) -> str:
         """Return the request ID. A repeated header names no hold."""
         request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
@@ -8221,7 +8244,7 @@ class StudioSendHolds(send_hold.Holds):
             page = fields.get("page", "")
             return frozenset((f"setting/{page if page == machines_page.PAGE else fields.get('key', '')}",))
         action = fields.get("action", "")
-        if action not in org_chart.QUEUE_ACTIONS and action not in ("top", "clear-top"):
+        if action not in org_chart.QUEUE_ACTIONS and action not in PRIORITY_ACTIONS:
             return frozenset()
         try:
             item = list_records.load(staff.StaffId(fields["keeper"]), fields["id"])
@@ -8230,6 +8253,30 @@ class StudioSendHolds(send_hold.Holds):
         if action in org_chart.QUEUE_ACTIONS:
             return frozenset((f"queue/{item.owner}",))
         return frozenset((f"priority/{item.producer}",))
+
+    @override
+    def list_press(self, path: str, body: bytes) -> press_order.ListPress | None:
+        """Describe the press for the rule of a late older press."""
+        if urlsplit(path).path not in LIST_ACTION_PATHS:
+            return None
+        fields = dict(parse_qsl(body.decode(errors="replace")))
+        try:
+            action, keeper, identity = fields["action"], staff.StaffId(fields["keeper"]), fields["id"]
+            if action not in press_order.SETS:
+                return None
+            press = press_order.ListPress(action=action, item=f"{keeper}/{identity}", scope=fields.get("scope", ""),
+                                          producer="", tag="", starts_work=False)
+            if action in list_page.ListTagAction:
+                press["tag"] = list_records.Tag(fields.get("words", "")).text
+            if action in PRIORITY_ACTIONS:
+                item = list_records.load(keeper, identity)
+                press["producer"] = item.producer
+                # The same press gives this answer before and after it starts the work.
+                press["starts_work"] = action == "top" and (
+                    list_page.top_starts_work(keeper, item) or the_list.has_priority_start(item, fields["request"]))
+        except (KeyError, OSError, ValueError):
+            return None
+        return press
 
     def plan_pending(self, hold_id: str) -> bool:
         with self._lock:
