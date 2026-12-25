@@ -416,8 +416,8 @@ class LiveConfigTripwireTests(unittest.TestCase):
         folders = self.enterContext(ExitStack())
         spec = build_folders.BuildFolderSpec(kind="tool", parent=root, purpose="job", suffix_length=0)
         job_root = folders.enter_context(build_folders.temporary_build_folder(spec))
-        marker = job_root / "live-config-writes"
-        _ = marker.write_text("/fixture/config/console.conf\n")
+        marker = job_root / "live-config-violations"
+        _ = marker.write_text("write live configuration at /fixture/config/console.conf\n")
         log = job_root / "output.log"
         process = cast(subprocess.Popen[str], mock.Mock(spec=subprocess.Popen))
         job = gate.RunningGateJob("hooks", Path("test_fixture.py"), process, time.monotonic(),

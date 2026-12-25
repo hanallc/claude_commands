@@ -4280,9 +4280,10 @@ phase_reservation.enroll(Path(sys.argv[1]), "34h", "board_ready")
                 self.assertEqual((directory / phase_reservation.STATE_FILE).exists(), not refused)
 
     def test_the_write_guard_keeps_the_configured_session_root(self) -> None:
-        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir}):
-            for name in (session_folder.ROOT_ENV, "CONF_DIR"):
-                _ = os.environ.pop(name, None)
+        # The child names its live root from the settings of the checkout, so this process reads the same folder.
+        settings = Path(__file__).resolve().parents[2] / "config"
+        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir, "CONF_DIR": str(settings)}):
+            _ = os.environ.pop(session_folder.ROOT_ENV, None)
             configured = session_folder.configured_root().resolve()
         with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.root / "private")}):
             child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['DEVTOOLS_TEST_LIVE_SESSIONS'])"],
