@@ -58,7 +58,7 @@ except FileNotFoundError:
     pass
 
 from scripts.build_queue import execution_identity
-from scripts.build_queue import admission_code, placement, snapshot_codec
+from scripts.build_queue import admission_code, pending_replacement, placement, snapshot_codec
 from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
@@ -594,8 +594,8 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
             raise RunReplaced(line)
         if reply.reason.startswith(NAMED_MACHINES_RULE):
             raise NamedMachinesRefused(reply.reason)
-        if reply.reason.startswith("--replace "):
-            raise PlacementRefused(reply.reason)
+        if replacement_refused(reply.reason):
+            raise ReplacementRefused(reply.reason)
         raise wire.AdmissionUnavailable(reply.reason)
     if isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted, wire.PlacementWait, wire.DispatchStatus)):
         return reply
@@ -624,8 +624,8 @@ def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", rep
     if isinstance(reply, wire.Refused):
         if (line := replaced_line(reply.reason, unit)) is not None:
             raise RunReplaced(line)
-        if reply.reason.startswith("--replace "):
-            raise PlacementRefused(reply.reason)
+        if replacement_refused(reply.reason):
+            raise ReplacementRefused(reply.reason)
         if not report_refusal:
             raise wire.AdmissionUnavailable(reply.reason)
     raise wire.AdmissionUnavailable("invalid prerequisite answer")
@@ -925,6 +925,10 @@ class NamedMachinesRefused(PlacementRefused):
     """The queue refused the named machines of a caller that is not a showrunner (List 845)."""
 
 
+class ReplacementRefused(PlacementRefused):
+    """The service refused the --replace run ids, so the run never entered the line (List 590)."""
+
+
 def replaced_line(reason: str, unit: str) -> str | None:
     """Give the line for a refusal that ends a replaced or withdrawn run, or None for another refusal."""
     if reason == WITHDRAWN_REASON:
@@ -932,6 +936,11 @@ def replaced_line(reason: str, unit: str) -> str | None:
     if reason == REPLACED_REASON:
         return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
     return None
+
+
+def replacement_refused(reason: str) -> bool:
+    """True for the service's refusal of the --replace run ids."""
+    return reason.startswith("--replace ")
 
 
 def _refused(reason: str, *, checker: bool = False) -> wire.Refused:
@@ -1123,6 +1132,9 @@ def _call(request: wire.Request, on_wait: Callable[[wire.Wait], None],
             reply = _run_admission(request, on_wait, refresh, attempt, retry, resolved, refuse)
         else:
             reply = _control_reply(request, retry, resolved, refuse)
+        if (isinstance(request, (wire.AdmitRequest, wire.PlacementRequest))
+                and isinstance(reply, (wire.Admitted, wire.Assignment, wire.LocalPlacementGranted))):
+            pending_replacement.end_pending(request.run)
         if (isinstance(request, wire.PlacementRequest) and isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted))
                 and reply.item is None and request.identity.item is not None):
             reply = replace(reply, item=request.identity.item)
@@ -2510,7 +2522,8 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     run_kind = (placement.merge_test_run(os.environ) if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
                 else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
-                       verify=verify, item=recorded_item, run_kind=run_kind)
+                       verify=verify, item=recorded_item, run_kind=run_kind,
+                       replaces=pending_replacement.runs_to_replace(run))
     if isinstance(estimate.profile, records.ProgramProfile):
         identity = replace(identity, folder=estimate.profile.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,
@@ -2806,7 +2819,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
         registry = conf.read("build_targets") if mac_only else None
         identity = replace(local.identity, what=assignment_what(args.assignment_file), facts=step_facts(args),
-                           replaces=tuple(args.replaces))
+                           replaces=(*local.identity.replaces, *args.replaces))
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(target_config.macos_target(registry)) if registry is not None
                      else step_selection.ROUTED)

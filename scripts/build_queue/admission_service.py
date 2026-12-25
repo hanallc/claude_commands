@@ -3330,7 +3330,7 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: Re
         return str(error)
     if gpu and not built.candidates:
         return "no configured candidate matches gpu_test_targets"
-    # Keep the candidate so a producer pin receives the reason for the refusal.
+    # Keep the candidate so a producer pin receives the reason for the refusal when no Mac is registered.
     return tuple(replace(candidate, eligibility=exclusion)
                  if (exclusion := _macos_exclusion(request, candidate.destination.target)) else candidate
                  for candidate in built.candidates)
@@ -4768,10 +4768,11 @@ class AdmissionServer:
         """Rules 13 and 20: a new run takes the oldest place of the runs it replaces and the held place of its key.
 
         A new run with no --replace waits beside the other runs of its unit (List 590).
+        A run with no job, such as a plain Cargo step, takes only the places that its --replace names.
         """
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
-        if not new.unit or not repository or not job or new.unit == exempt:
+        if not new.unit or not repository or not (job or replaces) or new.unit == exempt:
             return new
         waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in replaces]
         key = (new.unit, repository, records.place_kind(job))
@@ -5003,10 +5004,13 @@ class AdmissionServer:
             self.run_places[key] = replace(place, unit_place=replace(line, first_status=0))
 
     def _keep_place(self, ended: wire.RunPlace, now: float) -> None:
-        """Rule 20: keep the place of a run that failed before its tests, or failed or ended with no result in its only step."""
+        """Rule 20: keep the place of a run that failed before its tests, or failed or ended with no result in its only step.
+
+        A run with no job keeps no place: its place has no job kind that a newer run can match.
+        """
         line = ended.unit_place
         rules = self.last_usable_configuration
-        if (not isinstance(line, status_wire.UnitPlace) or not isinstance(rules, records.MemoryConfig)
+        if (not isinstance(line, status_wire.UnitPlace) or not line.job or not isinstance(rules, records.MemoryConfig)
                 or not isinstance(limits := rules.replace_after_fail, records.ReplaceAfterFail)
                 or isinstance(line.replaced_by, wire.RunIdentity) or line.replaces >= limits.max_times
                 or not (line.failed_step or (line.reservations == 1 and line.first_status != 0))):
@@ -11312,6 +11316,12 @@ done
         pinned = named_machines.pinned_request(self.permitted_candidates(placing, permission), permission)
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
+            return placing
+        if (isinstance(pinned, wire.PlacementRequest) and fact == target_config.StepFact.MACOS and not unreadable
+                and named_machines.offers_mac(placing) and not named_machines.offers_mac(pinned)
+                and (kept is None or kept.constraints.selection != placement.PinnedHost(permission.machine))):
+            # The permitted machine is no Mac, so the step keeps the Mac and the permission stays for the next run.
+            # A step that already waits with the pin keeps it, because its first constraints exclude the Mac.
             return placing
         if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned):
             # The machine takes no such run now, so the run goes where it goes with no permission (List 2754).

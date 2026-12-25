@@ -97,6 +97,15 @@ class QueuePlaceRefused(Exception):
     """The program cannot acquire or keep its queue place."""
 
 
+def refused_status(error: Exception) -> int:
+    """Print why the program did not start, and give the exit status."""
+    if admission_client.replacement_refused(str(error)):
+        # The client printed the service's refusal of the --replace run ids.
+        return 2
+    print(f"queue place: {error}", file=sys.stderr)
+    return 1
+
+
 class ProgramStillRuns(Exception):
     """The program did not end after SIGKILL.
 
@@ -692,8 +701,8 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
             output.placement_notices(answer, placement_events=False)
             output.finished(left=isinstance(answer, wire.Assignment))
             return answer
-    except admission_client.RunReplaced:
-        # The newer run holds this place now, so this run has no placement left to cancel.
+    except (admission_client.RunReplaced, admission_client.ReplacementRefused):
+        # The newer run holds this place now, or this run never entered the line: no placement is left to cancel.
         raise
     except BaseException:
         _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner,
@@ -863,9 +872,9 @@ def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = F
     except admission_client.OutageHandOff as handed:
         atomic_file.write_text_atomic(files.outage, f"{handed.since:.6f} {handed.noticed:.6f}\n", new_file_mode=0o600)
         return 0
-    except admission_client.RunReplaced as replaced:
-        # The newer run holds this place now, so this run has no placement left to cancel.
-        _ = files.refusal.write_text(f"{replaced}\n")
+    except (admission_client.RunReplaced, admission_client.ReplacementRefused) as ended:
+        # The newer run holds this place now, or this run never entered the line: no placement is left to cancel.
+        _ = files.refusal.write_text(f"{ended}\n")
         return PLACE_ONCE_REFUSED
     except (wire.AdmissionUnavailable, OSError, ValueError) as error:
         _cancel_once(request, cancel_reason)
@@ -1439,8 +1448,7 @@ def resume_after_grant(argv: Sequence[str]) -> int:
             raise QueuePlaceRefused("left the admission queue")
         return _run_local_grant(folder, program, end, pass_fds)
     except QueuePlaceRefused as error:
-        print(f"queue place: {error}", file=sys.stderr)
-        return 1
+        return refused_status(error)
     finally:
         # A program that runs in Bash never comes back here (exec), and its shell end removes the folder.
         _ = build_folders.remove_build_folder(folder)
@@ -1505,8 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
             place.wait_in_shell(argv, pass_fds)
             return place.popen(argv, pass_fds=pass_fds).wait()
     except (QueuePlaceRefused, OSError, ValueError) as error:
-        print(f"queue place: {error}", file=sys.stderr)
-        return 1
+        return refused_status(error)
 
 
 if __name__ == "__main__":

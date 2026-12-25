@@ -685,12 +685,35 @@ Without `--replace`, a new run replaces no waiting run.
 2. Repeat the option for each run to replace.
 
 Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
+For another command, such as `cargo nextest run`, `copies.py run` keeps the ids in a file in the private folder of the run.
+`pending_replacement.py` owns this file, and `step_request` reads it.
+Each request of the same run sends the ids until the first grant of the run. That grant removes the file.
+The service ignores the ids of a run that has its place, so a repeated request changes nothing.
+A refusal keeps the file, so a later step of the refused run gets the same refusal.
+Later steps of a run with a grant, and a program with its own run id, send no ids.
+A nested `copies.py run` with no `--replace` is part of the same run and can use the ids.
+If the command passes and no step of it got a grant, the run ends with `copies: --replace had no effect: this run took no place in the build queue`.
+On a host with no `/proc`, `copies.py run` refuses `--replace` for such a command before it makes the copy.
+
+With `--replace`, such a command also has a run id in `BUILDLOG_RUN`. This id has four more effects:
+
+- The service can keep the run's slot between its steps.
+- `memory_gate.sh` does not declare the plan 1/1 for the command.
+- The build log rows have the run id.
+- If the command runs `verify.sh` two times, the first call ends the step plan of the run, so the second call keeps no slot between its steps.
+
 The ids do not change the command match, the build key or the saved result.
 The option works in each line, the AWS line included.
 
 Each named run must wait in the same unit and repository.
 If any id fails this check, the service refuses the new run before it enters the line.
+A refused Cargo step or direct Mac run prints the reason of the service one time and ends with status 2.
+A direct Mac run with `--replace` sends its local part, because the service gives a place only to a request with one.
+The `macos` fact keeps the run off this machine.
+A direct Mac run that a newer run replaces prints that reason one time and ends with status 2.
 The new run takes the earliest place of the named runs, regardless of job.
+A run with no job, such as a plain Cargo command, has a unit place only when it uses `--replace`.
+Another run can replace it while it waits. It keeps no place when it fails.
 Each old run ends with `Replaced: a newer run of <unit> took the place of this run.`
 
 At the first wait, the copies client reads the queue view once.
