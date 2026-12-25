@@ -5095,7 +5095,9 @@ def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, sh
         item = list_records.load(keeper, identity)
         _read_list_before_lock(item)
         # Also read the answers of the linked Changes that the page showed.
-        with change_review.linked_answer_read_lock(root) if item.reviews else nullcontext():
+        # The read can start a follower. Its start notice goes out after the locks.
+        with (the_list.start_notices_after_locks(),
+              change_review.linked_answer_read_lock(root) if item.reviews else nullcontext()):
             return the_list.mark_read_after_action(
                 keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read))
     except LinkedAnswerChanged:
@@ -5988,7 +5990,7 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
     elif action == "read":
         shown_read = shown_reply_read(prefix, fields.get("change_read", [""])[0])
         _read_list_before_lock(list_records.load(keeper, identity))
-        with change_review.linked_answer_read_lock(root):
+        with the_list.start_notices_after_locks(), change_review.linked_answer_read_lock(root):
             read_edit = the_list.mark_read_edit(keeper, identity, source=list_records.PAGE_SOURCE, update=prefix.seen_update,
                 page_request=list_records.PageRequest(request, "read", words),
                 signed_recipient=prefix.recipient,
@@ -9522,8 +9524,8 @@ function readAnswer(key){
  const repeat=()=>{answerReads.add(read);redraw();};
  const undo=()=>{if(answerReads.delete(read)) redraw();};
  repeat();
- // The action removed the reason above the rows.
- queueMicrotask(showUnsavedReasons);
+ // The action removed the reasons above the rows.
+ queueMicrotask(()=>{showUnsavedReasons();keepAnswerReadReason(key);});
  /** The reply of the action tells if the server read the answers. */
  return {repeat,undo,end(saved,result){
   const failed=Boolean(result?.answer_unread);
@@ -9531,14 +9533,19 @@ function readAnswer(key){
   if(failed || saved && result?.answer_read!==false) showAnswerRead(key,failed);
  }};
 }
+const answerReadNotice={questionKey:'answer-read',message:'The answer is still unread.'};
 /** Show the reason of a failed read above the rows until a read succeeds. No text of an action replaces it. */
-function showAnswerRead(key,failed){
+function showAnswerRead(key,failed,kind='failure'){
  const row=rowIn(content,key);
  if(!row) return;
- const notice='answer-read',message='The answer is still unread.',label='Item '+row.dataset.number;
- if(failed) tableView.showActionResult(row,undefined,label,
-  {kind:'failure',message,questionKey:notice,hiddenMessage:label+': '+message});
- else tableView.clearQuestionNotice(row,notice,message);
+ const {questionKey,message}=answerReadNotice,label='Item '+row.dataset.number;
+ if(failed) tableView.showActionResult(row,undefined,label,{kind,message,questionKey,hiddenMessage:label+': '+message});
+ else tableView.clearQuestionNotice(row,questionKey,message);
+}
+/** A new action does not end the reason of an earlier failed read. The row does not come back for it. */
+function keepAnswerReadReason(key){
+ const row=rowIn(content,key);
+ if(row && tableView.actionNotice(row,answerReadNotice.questionKey)) showAnswerRead(key,true,'success');
 }
 function releaseSavedAnswerReads(){
  for(const read of answerReads) if(read.saved) answerReads.delete(read);

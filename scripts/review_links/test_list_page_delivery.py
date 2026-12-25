@@ -4461,6 +4461,64 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.studio_wait("document.querySelector('[data-hidden-action-status]').textContent===''")
                 _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_failed_save_keeps_the_reason_of_a_failed_read(self) -> None:
+        item = self.answered_item("Check the page layout")
+        read, unread = the_list.mark_read_after_action, f"Item {item.number}: The answer is still unread."
+        status = "document.querySelector('[data-hidden-action-status]').textContent"
+        with (self.failing_saves() as (origin, errors, _, _),
+              patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked.")) as reads,
+              redirect_stderr(io.StringIO())):
+            errors.clear()
+            self.open_studio_review_fixture(origin, "#show=all")
+            close = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()"
+            self.send_words(item.number, "tell", "Make the line shorter.")
+            self.studio_wait(f"{status}.includes({json.dumps(unread)})")
+            errors.append(OSError("The disk is full."))
+            self.send_words(item.number, "tell", "Use a wider column.")
+            _ = self.studio_evaluate(close)
+            for reason in (f"Item {item.number}: {SAVE_FAILED}", unread):
+                self.studio_wait(f"{status}.includes({json.dumps(reason)})")
+            # The words are saved now, but the read fails again.
+            errors.clear()
+            self.studio_wait(f"{status}==={json.dumps(unread)}")
+            reads.side_effect = read
+            self.send_words(item.number, "tell", "Keep the title.")
+            self.studio_wait(f"{status}===''")
+
+    def test_an_answer_read_sends_the_start_notice_without_locks(self) -> None:
+        """The server can stop after a close and before the start of the follower. The repeat of a read starts it."""
+        keeper = MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        for action in ("read", list_page.SHOWN_READ_ACTION):
+            with self.subTest(action=action):
+                item, page, status = self.linked_change_records(self.add("Check the window"))
+                change_review.record_review_log(page.review_list, "C1", "Answer: The window stays open.", page.production,
+                                                OWNER.id, event_time=NOW + timedelta(minutes=1))
+                fields = {**self.rendered_list_read(item, status), "action": action}
+                follower = the_list.add(keeper, "Run the check", owner=OWNER.id, source="nate", changes={
+                    "item_type": list_records.ItemType.TASK,
+                    "blocked_by": (list_records.ItemDependency(item.number, list_records.AFTER_CONDITION),)})
+                with patch.object(the_list, "_start_followers"), patch.object(change_review, "_commit"):
+                    _ = the_list.close(keeper, item.id, "Done.", source="nate")
+                locks = (status.root / ".review-link-delivery.lock", status.root / ".change-image-references.lock",
+                         list_records.item_store(keeper).lock_path())
+                held: list[file_lock.LockAvailability] = []
+
+                def send(owner: staff.StaffRow, words: str, *, once_key: str) -> the_list.AssignmentDelivery:
+                    self.assertEqual(owner.id, OWNER.id)
+                    self.assertIn(f"Item {follower.number} can start", words)
+                    self.assertTrue(once_key)
+                    self.assertEqual([lock for lock in locks if not lock.exists()], [])
+                    held.extend(map(file_lock.probe_existing_exclusive, locks))
+                    return the_list.AssignmentDelivery.ACCEPTED
+
+                with patch.object(the_list, "_send_assignment_notice", send), patch.object(change_review, "_commit"):
+                    for _ in range(2):
+                        _ = list_page.save_action(status.root, urlencode(fields), status)
+                self.assertEqual(held, [file_lock.LockAvailability.AVAILABLE] * len(locks))
+                self.assertIs(list_records.load(keeper, follower.id).state, list_records.ItemState.WORKING)
+
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"
         item = self.add("The feedback row", number=106)
