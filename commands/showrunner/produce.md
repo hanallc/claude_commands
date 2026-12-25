@@ -22,8 +22,9 @@ Send the producer no message for this update.
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.
-Send no worker work to a unit in this mode; treat the work of its subagents as normal phase work.
-Subagents write the code and do the reviews. The director runs the tests. In the Hana repository, the director does the work itself.
+Send no worker work to a unit in this mode; treat the work of its director as normal phase work.
+The director writes the code, the tests and the repairs. It runs at most one subagent at a time, only for a review or a test.
+In the Hana repository, it runs no subagents.
 Follow <NoWorkerMode/> in `commands/unit/direct.md` for the phase gates and the next-phase assign rule.
 Merge unit directors follow `commands/unit/merge.md`; they wait for workers when capacity is absent.
 
