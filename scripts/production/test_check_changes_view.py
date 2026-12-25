@@ -107,12 +107,13 @@ class CheckChangesViewTests(ListPageFixture):
 
         no_active_button = patch.object(review_page, "linked_change_actions",
                                         differs(review_page.linked_change_actions, OPEN, ()))
-        every_change, read_changes = review_items.change_items, review_page.read_linked_changes
 
         @contextmanager
         def edited(key: str, edit: Callable[[review_items.ReviewItem], review_items.ReviewItem | None], *,
                    moved: bool = True) -> Generator[None]:
             """Give a different change, or no change, to one of the two views."""
+            every_change, read_changes = review_items.change_items, review_page.read_linked_changes
+
             def changed(changes: Iterable[review_items.ReviewItem]) -> Iterator[review_items.ReviewItem]:
                 for change in changes:
                     result = edit(change) if change.key == key and item_changes.moved() is moved else change
@@ -161,7 +162,7 @@ class CheckChangesViewTests(ListPageFixture):
              {"shown now, not before: open | no verdict": self.place(OPEN), COUNT_LINE: f"count line on {self.items[OPEN]}"}),
             ("lost question", patch.object(review_page, "linked_change_state", differs(
                 review_page.linked_change_state, WAITING, review_items.ReviewState.OPEN)),
-             {"waiting to open | no verdict | different: state": self.place(WAITING)}),
+             {"waiting to open | no verdict | different: state, card": self.place(WAITING)}),
             ("lost feedback line", edited(WORKS, lambda change: replace(change, log=())),
              {"closed to closed | works or fine | different: log, feedback, card": self.place(WORKS)}),
             ("lost words of a question", edited(WAITING, lambda change: replace(change, log=tuple(
@@ -184,8 +185,10 @@ class CheckChangesViewTests(ListPageFixture):
               COUNT_LINE: f"count line on {self.items[WITHDRAWN]}"}),
             ("other state of a change with no number", patch.object(review_page, "linked_change_state", differs(
                 review_page.linked_change_state, BLANK, review_items.ReviewState.WAITING)),
-             {"shown now, not before: waiting | no verdict | different: active, state": self.place(BLANK),
+             {"shown now, not before: waiting | no verdict | different: active, state, card": self.place(BLANK),
               COUNT_LINE: f"count line on {self.items[BLANK]}"}),
+            ("waiting reason", edited(WAITING, lambda change: replace(change, waiting_why="Other words.")),
+             {"waiting to waiting | no verdict | different: card": self.place(WAITING)}),
             ("lost change of no item", edited(STORED, lambda _: None), {"not read now | no verdict": STORED}),
             ("verdict of a change of no item", cell(STORED, "Verdict", "works"),
              {"shown on no item | no verdict to works or fine | different: verdict": STORED}),
@@ -211,7 +214,13 @@ class CheckChangesViewTests(ListPageFixture):
             self.assertEqual(self.result(), self.expected(permitted=3, after_move=0, classes=[
                 {"class": ACTIVE, "count": 1, "permitted": True, "examples": [self.place(OPEN)]}, *always]))
 
-        with self.subTest(case="change filed after the move"), edited(OPEN, lambda _: None, moved=False):
+        with self.subTest(case="change filed before the move, not in the old view"), edited(OPEN, lambda _: None, moved=False):
+            code, output = self.check()
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"DIFFERENT 1 | filed before the move, not in the old view: open | no verdict | {self.place(OPEN)}\n", output)
+
+        with (self.subTest(case="change filed after the move"), edited(OPEN, lambda _: None, moved=False),
+              edited(OPEN, lambda change: replace(change, times=replace(change.times, filed=MOMENT)))):
             code, output = self.check()
             self.assertEqual(code, 0, output)
             self.assertEqual(self.result(), self.expected(permitted=2, after_move=2, classes=always, total_before=5))
@@ -265,6 +274,18 @@ class CheckChangesViewTests(ListPageFixture):
             self.assertIn(f"CHANGED AFTER THE MOVE 1 | {ACTIVE}\n", output)
             self.assertEqual(self.result(), self.expected(permitted=2, after_move=1, classes=always))
             self.assertIn(f"{ACTIVE}\tafter the move\t{self.place(OPEN)}\t", rows.read_text())
+            with self.subTest(case="lost change on an item changed after the move"), edited(OPEN, lambda _: None):
+                code, output = self.check()
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"DIFFERENT 1 | not read now | no verdict | {OPEN}\n", output)
+                self.assertNotIn("not shown now", output)
+                self.assertEqual(self.result()["different"], 1)
+            with (self.subTest(case="row not shown on an item changed after the move"),
+                  patch.object(review_actions, "linked_change_target", differs(review_actions.linked_change_target, OPEN, None))):
+                code, output = self.check()
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"DIFFERENT 1 | not shown now: was open | no verdict | {self.place(OPEN)}\n", output)
+                self.assertEqual(self.result()["different"], 1)
 
         with self.subTest(case="item closed with no later log time"):
             _ = the_list.close(MORTY.id, self.items[WORKS], "Finished.", source="nate")

@@ -8,14 +8,15 @@ The new view reads the live items. The program writes no List item and no change
 --json, and the "On main" read can write the cache of Git ranges in the state folder.
 Each item gives its count line and one row for each shown change. The named facts of a row are the closed mark, title,
 new-answer mark, verdict, check text, image, "On main", pressed button, active buttons, state, filed date, log and the
-feedback of nate. "row" is the full text of the row and "card" is the full text of the opened change, each with its links
-and images. An item that a person or a program changed after the move is not a fault of the move: the program lists its
-differences apart. A change that the old view does not have at all was filed after the move, so it and its count line are
-also listed apart. An old change that the new view lost is still a difference. --moved-at must not be earlier than the last log event that the move wrote. A later time is safe.
+feedback of nate. "row" is the full text of the row and "card" is the full text of the opened change without its age, each with its
+links and images. An item that a person or a program changed after the move is not a fault of the move: the program lists its
+different facts, newly shown rows, count line and open or closed state apart. A change that the old view does not have at all is also listed
+apart, with its count line, if its filed date is not before the day of --moved-at. An old change that the new view does not read or does not show is always a difference. --moved-at must not be earlier than the last log event that the move wrote. A later time is safe.
 Three classes of changes that the old view did not show are always permitted. Each change must be equal in all other facts.
 - "newly shown, blank number in the old table": the item named the change, but the change table had no item number.
 - "newly shown, withdrawn": the change is withdrawn, and the change table and the old view named no other item.
-- "newly shown, answer read on the item": a blank number, and the new-answer mark is gone because the item keeps the answer as read.
+- "newly shown, answer read on the item": a blank number, and the new-answer mark is gone because the item keeps the answer as read. Read
+  the answers of these changes one time by hand: the program cannot prove that the read mark is correct.
 A count line that differs only because of these changes belongs to their class. The class counts only the changes.
 Exit 0: no difference, or only permitted classes. Exit 1: a difference. Exit 2: the input is not usable.
 A record that the page cannot read or show stops the program with its error and exit 2.
@@ -31,7 +32,7 @@ import traceback
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import NamedTuple, TypedDict, cast
 from unittest.mock import patch
@@ -50,6 +51,7 @@ MOVE_SOURCE = "change move"
 ROW = re.compile(r'<li data-studio-change="([^"]+)">(.*?)<form hidden', re.DOTALL)
 BUTTON = re.compile(r'<button type="button"([^>]*)>')
 TARGET = re.compile(r'\b(?:src|href)="([^"]*)"')
+AGE = re.compile(r"<time\b.*?</time>", re.DOTALL)
 FORM = re.compile(r"<form\b.*?</form>", re.DOTALL)
 
 
@@ -197,7 +199,8 @@ def read(moved_at: datetime, new: View | None = None) -> View:
         review_page.retain_asset(change, assets)
         inputs = review_page.ReviewBodyInputs(browser, members, 1, assets, zone, names, linked_change=target)
         page = review_page.details(change, inputs, list_copy=review_page.list_review_copy(change))
-        return full_text(FORM.sub(" ", page.partition("<div data-review-body>")[2]))
+        first, mark, rest = page.partition("<div data-review-body>")
+        return full_text(AGE.sub(" ", first, count=1) + mark + FORM.sub(" ", rest))
 
     def still_unread(change: review_items.ReviewItem) -> Iterator[review_events.ReviewLog]:
         known = read_answers.get(change.key, frozenset())
@@ -263,14 +266,15 @@ def count_line(rows: Iterable[Shown]) -> str:
     return f"Changes · {sum(closed)} of {len(closed)} closed"
 
 
-def compare(old: View, new: View) -> list[Difference]:
+def compare(old: View, new: View, moved_on: date) -> list[Difference]:
     found: list[Difference] = []
     permitted: dict[str, dict[str, str]] = {}
     filed_later: dict[str, set[str]] = {}
-    old_changes = old.verdicts.keys() | {key for _, key in old.rows}
+    old_verdicts = {key: row.verdict for (_, key), row in old.rows.items()} | old.verdicts
+    lost = old_verdicts.keys() - new.verdicts.keys() - {key for _, key in new.rows}
 
-    def add(name: str, subject: str, label: str, detail: str, *, later: bool = False, counted: bool = True) -> None:
-        found.append(Difference(label, f"{subject} on {name.rpartition('/')[2]}", detail, later or name in new.touched, counted))
+    def add(name: str, subject: str, label: str, detail: str, *, after_move: bool, counted: bool = True) -> None:
+        found.append(Difference(label, f"{subject} on {name.rpartition('/')[2]}", detail, after_move, counted))
 
     def fields(before: Shown, after: Shown) -> str:
         return ", ".join(field for field in Shown._fields if getattr(before, field) != getattr(after, field))
@@ -279,10 +283,14 @@ def compare(old: View, new: View) -> list[Difference]:
         before, after = old.rows.get((name, change)), new.rows.get((name, change))
         verdict = new.verdicts.get(change, "")
         group = kind(verdict)
+        touched = name in new.touched
         if before is None and after is not None:
             label = f"shown now, not before: {look(after)} | {group}"
-            if later := change not in old_changes:
-                filed_later.setdefault(name, set()).add(change)
+            if change not in old_verdicts:
+                if touched := datetime.fromisoformat(after.filed).astimezone(user_zone()).date() >= moved_on:
+                    filed_later.setdefault(name, set()).add(change)
+                else:
+                    label = f"filed before the move, not in the old view: {look(after)} | {group}"
             elif (hidden := old.dropped.get((name, change))) is not None:
                 if hidden == after:
                     label = WITHDRAWN if group == "withdrawn" else BLANK_NUMBER
@@ -292,11 +300,14 @@ def compare(old: View, new: View) -> list[Difference]:
                     label += f" | different: {fields(hidden, after)}"
                 if label in ALWAYS_PERMITTED:
                     permitted.setdefault(name, {})[change] = label
-            add(name, change, label, str(after), later=later)
+            add(name, change, label, str(after), after_move=touched)
         elif after is None and before is not None:
-            add(name, change, f"not shown now: was {look(before)} | {group}", str(before))
+            # The last loop gives one line for a lost change, also when its item changed after the move.
+            if change not in lost:
+                add(name, change, f"not shown now: was {look(before)} | {group}", str(before), after_move=False)
         elif before is not None and after is not None and before != after:
-            add(name, change, f"{look(before)} to {look(after)} | {group} | different: {fields(before, after)}", f"{before} -> {after}")
+            add(name, change, f"{look(before)} to {look(after)} | {group} | different: {fields(before, after)}", f"{before} -> {after}",
+                after_move=touched)
     for name in sorted(old.counts.keys() | new.counts.keys()):
         before, after = old.counts.get(name, "Changes"), new.counts.get(name, "Changes")
         if before == after:
@@ -308,19 +319,19 @@ def compare(old: View, new: View) -> list[Difference]:
         explained = after == expected
         by_class = explained and not later
         add(name, "count line", min(labels.values()) if by_class else "count line of an item", f"{before} -> {after}",
-            later=explained and bool(later), counted=not by_class)
+            after_move=name in new.touched or explained and bool(later), counted=not by_class)
     for name in sorted(old.states.keys() & new.states.keys()):
         before, after = old.states[name], new.states[name]
         if before is not after and list_records.ItemState.CLOSED in (before, after):
-            add(name, "item", f"item {before.value} to {after.value}", "")
-    # No item shows these changes, so the rows above do not find their loss or a different verdict.
+            add(name, "item", f"item {before.value} to {after.value}", "", after_move=name in new.touched)
+    # No item shows these changes, so the rows above do not find a different verdict.
     for change in sorted((old.verdicts.keys() & new.verdicts.keys()) - {key for _, key in old.rows.keys() | new.rows.keys()}):
         before, after = old.verdicts[change], new.verdicts[change]
         if before != after:
             found.append(Difference(f"shown on no item | {kind(before)} to {kind(after)} | different: verdict", change,
                                     f"{before} -> {after}", False))
-    for change in sorted(old.verdicts.keys() - new.verdicts.keys() - {key for _, key in old.rows}):
-        verdict = old.verdicts[change]
+    for change in sorted(lost):
+        verdict = old_verdicts[change]
         found.append(Difference(f"not read now | {kind(verdict)}", change, verdict, False))
     return found
 
@@ -407,7 +418,7 @@ def check(options: argparse.Namespace) -> int:
         old = read(moved_at, new)
     finally:
         remove()
-    found = compare(old, new)
+    found = compare(old, new, moved_at.astimezone(user_zone()).date())
     result = summarize(time, old, new, found, cast(list[str], options.permit))
     print_views(old, new)
     for row in result["classes"]:
