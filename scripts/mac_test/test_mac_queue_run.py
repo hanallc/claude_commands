@@ -82,7 +82,7 @@ if [ "$1" = place-step ]; then
         : > "$receipt.queued"
     fi
     printf '{"episode":"%s","attempt":"attempt"}' "$episode" > "$receipt"
-    printf 'mac\tmac\tfake-mac\t0\t%s\tattempt\n' "$episode"
+    printf 'mac\tmac\tfake-mac\t%s\tattempt\n' "$episode"
 else
     if [ "$FAKE_RETURN_FAIL" = 1 ]; then
         exit 3

@@ -491,13 +491,13 @@ The tooltip keeps label words intact. Long values wrap or clip in the value colu
 In a running row with no recorded Folder and no program memory charts, the title stays on one line, and a long title ends in an ellipsis.
 In a waiting row with no recorded Folder, a long title wraps.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
+A step tooltip with a Folder or a program memory chart is as wide as its longest line, up to 36rem (List 1086).
 The longest line is the larger of the title with its status and the widest label plus the widest value.
 The title spans the label and value columns, so a long title does not widen the label column.
 The title and each label stay on one line in this tooltip.
-The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
+The chart draws again at the measured width, so its text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
-The tooltip has no `Program memory` line; `Past run` starts the chart group.
+The tooltip has no `Program memory` line. The color key starts the chart group. It shows `Past run · none recorded` when no run is recorded.
 The tooltip fits the visible viewport when it opens, its content changes, or the window changes size.
 The Running tooltip uses space above, below, or beside the rows when the viewport has room.
 Machine names in the tooltip use its foreground color.
@@ -2518,13 +2518,15 @@ No paused record or thaw exists.
 `release_overdue(release, now)` decides whether a known release time has passed.
 Status shows `release overdue since HH:MM <zone>` for that hold.
 The hold status and holder text add `, overdue` after the ETA.
-The enforcer sends one overdue message through `send_holder_message`, which also serves `tell_wait_holder`.
-The message names the purpose, release time, continued hold, and commands to release or set a later ETA.
-An accepted send writes an atomic marker under the enforcer's `overdue-notices/` folder.
-The marker identifies the holder, hold start, and release instant across restarts.
-Failed sends retry after at least 60 seconds and use `hold_sender_timeout_seconds` from `build_targets.conf`.
-When no hold remains, the enforcer removes the marker folder.
-The message never changes a hold file or releases a hold.
+The enforcer ends a hold at its release time (`end_holds_at_end_time`).
+It releases the hold and then sends the holder one message through `send_holder_message`, which also serves `tell_wait_holder`.
+The message names the machine, the purpose and the release time, and says that new work can start.
+If a release fails and the hold remains, the enforcer tries again after 60 seconds.
+If the hold has ended but its release notices have an error, the notices stay pending, and the enforcer sends the holder no message.
+A failed message is printed to stderr and is not sent again.
+At its start, the enforcer removes the `overdue-notices/` folder of the former overdue message.
+On natedev, a pass judges the builds once while the holds do not change.
+An old gate from before a `clear` adds one judgment to each pass until the enforcer stops it or it ends.
 `scan` reads state without changes and prints allowed, kept, or would stop, with the owner, reason, and pass time.
 Status and the hold-start audit print kept runs and `--keep <pid>` for runs that would stop.
 A read-only pass after release on 2026-10-28 took 0.585030 seconds over 1,736 processes.

@@ -421,7 +421,12 @@ This covers relative paths, `..` paths, symlinks, and real account folders that 
 At import, the helper redirects real `CLAUDE_CONFIG_DIR` and `CODEX_HOME` values into one private temporary folder.
 It keeps other folder values unchanged.
 Child processes inherit the selected folders.
-The temporary folder keeps each matched account folder's name and is removed at exit.
+The private folder keeps each matched account folder's name.
+The import makes no folder: the first fixture that writes makes it.
+A gate, `module_run.py` and `-m unittest` start the run before the import, so the private folder is below the run folder.
+The helper removes it at exit. After a stop, the cleanup of the run folder removes it.
+A test file that starts as a script imports the helper first, so its private folder is in the temporary folder of the caller.
+A stop after a write leaves that folder.
 
 `_fixture_session_path` applies the same rule at call time, including an explicit Codex home.
 It only computes a path.
@@ -1178,6 +1183,9 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
 
   The direct test limit covers loading and running tests. Unittest checks each direct selection before it runs.
   If a direct selection contains more than one case from gate discovery, it exits before the first case.
+  A direct test holds the one lock of its session, so a session runs one direct test at a time.
+  The lock is `direct-test/lock` in the session folder. The cleanup of ended sessions removes it with that folder.
+  An agent without a session folder has its own `direct-test-<agent address>` folder in its `TMPDIR`.
   A direct run gives its folder to children after the selection passes the case limit.
   A child skips the case-count check while the inherited folder lease is held.
   A Linux child that has no enforced deadline starts its own runtime limit.

@@ -11,7 +11,9 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
+import subprocess
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -39,7 +41,9 @@ from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_pressure_reading
 from scripts.mac_test import claim_state, eligibility
+from scripts.direct.verify_machine_pin_test_support import ENV_NEEDS_MAC_PIN
 from scripts.lib import build_folders, unit_runs
+from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 
@@ -1657,6 +1661,85 @@ class MachinePermissionTests(unittest.TestCase):
               mock.patch.dict(os.environ, {"BUILDLOG_RUN": f"{waiting.run.pid}:{waiting.run.start_time}"})):
             pin = machine_pin_client.machine_pin()
         self.assertEqual(pin, wire.MachinePin(""))
+
+    def held_run(self) -> tuple[wire.RunIdentity, wire.RunIdentity]:
+        """A run whose first step took the Mac permission, and another run of the same member."""
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step(assign=True)
+        assert isinstance(first.run, wire.RunIdentity)
+        permission = self.case.fixture.server.machine_permissions[service.permission_key(str(self.showrunner.id), "mac")]
+        self.assertEqual(permission.run, first.run, "the first step took the permission")
+        return first.run, wire.RunIdentity(first.run.pid + 1, first.run.start_time)
+
+    def test_a_later_step_reads_the_permission_that_the_first_step_took(self) -> None:
+        # The answer named only a permission that no run took, so the second step of a verify.sh list lost its pin.
+        holder, other = self.held_run()
+        permissions = dict(self.case.fixture.server.machine_permissions)
+        self.assertEqual(self.pin(holder), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(other), [wire.MachinePin("")], "the holder lives")
+        self.assertEqual(self.pin(wire.NO_RUN), [wire.MachinePin("")], "a call outside a run holds nothing")
+        self.assertEqual(self.case.fixture.server.machine_permissions, permissions, "the question takes nothing")
+
+    def test_a_later_verify_call_of_the_holder_can_use_env_and_fetch(self) -> None:
+        # A verify.sh list starts one call for each step, and each call asks the queue. The parser, the client and the service are real.
+        holder, other = self.held_run()
+        direct = Path(__file__).resolve().parents[1] / "direct"
+        repository = self.case.fixture.root / "fetch-repository"
+        _ = subprocess.run(["git", "init", "-q", str(repository)], check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = (repository / ".gitignore").write_text("target/\n")
+        script = "\n".join((
+            "set -u",
+            shell_functions(direct / "verify.sh", "verify_option_takes_value", "read_machine_pin", "apply_machine_pin",
+                            "parse_routing_arguments"),
+            f"VERIFY_START_DIR={shlex.quote(str(direct))} MACHINE_PIN= MACHINE_PIN_READ=0 CMD=test",
+            "VERIFY_CALL_ENVIRONMENT=(SHOTS=1)",
+            "parse_routing_arguments sample --env SHOTS --fetch target/shots",
+            'printf "%s\\n" "$MAC_ONLY" "$MAC_REASON" "$MAC_FETCH"'))
+
+        def second_step(run: wire.RunIdentity) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", "-c", script], cwd=repository, text=True, capture_output=True,
+                                  env={**os.environ, "BUILDLOG_RUN": f"{run.pid}:{run.start_time}"}, timeout=TEST_HANG_GUARD_SECS)
+
+        with self.case.fixture.serving(), redirect_stderr(io.StringIO()):
+            held, refused = second_step(holder), second_step(other)
+        self.assertEqual((held.returncode, held.stdout, held.stderr),
+                         (0, "1\nproducer bob: Mac proof for List 2602\ntarget/shots\n", ""))
+        self.assertEqual((refused.returncode, refused.stderr), (2, f"verify.sh: {ENV_NEEDS_MAC_PIN}\n"))
+
+    def test_no_other_run_reads_the_permission_of_a_run_that_ended(self) -> None:
+        _, other = self.held_run()
+        with mock.patch.object(self.case.fixture.server, "_run_alive", return_value=False):
+            self.assertEqual(self.pin(other), [wire.MachinePin("")])
+
+    def test_the_holder_reads_its_permission_after_the_end_time(self) -> None:
+        holder, other = self.held_run()
+        self.case.fixture.clock.advance(3600)
+        self.assertEqual(self.pin(holder), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(other), [wire.MachinePin("")])
+
+    def test_the_holder_reads_its_own_permission_before_an_older_unused_one(self) -> None:
+        holder, other = self.held_run()
+        server, member = self.case.fixture.server, str(self.showrunner.id)
+        unused = wire.MachinePermission(member, "builds", "bob", "natedev", "a Linux proof", self.case.fixture.clock.now() + 60)
+        server.machine_permissions = {service.permission_key(member, "natedev"): unused, **server.machine_permissions}
+        self.assertEqual(self.pin(holder), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        self.assertEqual(self.pin(other), [wire.MachinePin("natedev", "bob", "a Linux proof")])
+
+    def test_a_later_repair_step_of_the_holder_stays_on_natedev(self) -> None:
+        # verify.sh sends the macos fact for each step of a Mac pin; a step that writes the tree runs on natedev.
+        holder, _ = self.held_run()
+        request = self.case.request(names=None, facts=("macos", "tree-write"), command=("cargo", "mend", "--fix"))
+        # With the Mac as a candidate, a pin would show.
+        both = (*request.constraints.candidates, local_candidate(self.case.fixture))
+        self.assertEqual({candidate.destination.target for candidate in both}, {"mac", "natedev"})
+        request = replace(request, episode=uuid.uuid4().hex, run=holder,
+                          constraints=replace(request.constraints, candidates=both))
+        self.assertEqual(self.send(request), "")
+        saved = self.case.fixture.server.placement_requests[request.episode]
+        self.assertNotIsInstance(saved.constraints.selection, placement.PinnedHost)
+        self.assertEqual(saved.constraints.candidates, both)
+        self.assertEqual(saved.route, target_config.WRITES_TREE)
 
     def test_a_repeat_send_passes_as_the_first_send_and_takes_no_permission_again(self) -> None:
         # bob 00:54, point 2: the repeat send keeps the pinned route and candidates of the first send.

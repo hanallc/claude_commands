@@ -343,6 +343,11 @@ def configure_cleanup(test: unittest.TestCase, root: Path) -> Path:
     return config
 
 
+class OlderSshAttempt(recorder.SshAttempt):
+    """A saved attempt from the time when the record had a slot."""
+    slot: int
+
+
 class IndexTests(unittest.TestCase):
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     host_file: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -1299,7 +1304,7 @@ class IndexTests(unittest.TestCase):
     def test_local_success_preserves_earlier_ssh_loss_and_original_queue_time(self) -> None:
         recorder.ssh_attempt({
             "call_id": "fallback", "target": "aws", "repo_identity": "github.com/team/hana",
-            "queued_at": 100.0, "departed_at": 140.0, "slot": 3, "outcome": "lost",
+            "queued_at": 100.0, "departed_at": 140.0, "outcome": "lost",
             "completion": "missing", "cleanup": "unconfirmed", "unresolved_count": None,
             "evidence_at": 145.0,
         })
@@ -1309,9 +1314,9 @@ class IndexTests(unittest.TestCase):
         _ = index.update()
 
         self.assertEqual(self.rows("SELECT target, status FROM calls WHERE id = 'fallback'"), [("natedev", 0)])
-        query = ("SELECT call_id, target, repo_identity, queued_at, departed_at, slot, outcome, "
+        query = ("SELECT call_id, target, repo_identity, queued_at, departed_at, outcome, "
                  + "completion, cleanup, unresolved_count, evidence_at FROM ssh_attempts")
-        expected = [("fallback", "aws", "github.com/team/hana", 100.0, 140.0, 3, "lost",
+        expected = [("fallback", "aws", "github.com/team/hana", 100.0, 140.0, "lost",
                      "missing", "unconfirmed", None, 145.0)]
         self.assertEqual(self.rows(query), expected)
         self.assertEqual(index.update(), 0)
@@ -1322,7 +1327,7 @@ class IndexTests(unittest.TestCase):
         for outcome, count in (("passed", None), ("failed", 2)):
             recorder.ssh_attempt({
                 "call_id": outcome, "target": "aws", "repo_identity": "github.com/team/hana",
-                "queued_at": 100.0, "departed_at": 140.0, "slot": 2, "outcome": outcome,
+                "queued_at": 100.0, "departed_at": 140.0, "outcome": outcome,
                 "completion": "confirmed", "cleanup": "unconfirmed", "unresolved_count": count,
                 "evidence_at": 151.0,
             })
@@ -1335,14 +1340,15 @@ class IndexTests(unittest.TestCase):
             [("failed", "confirmed", "unconfirmed", 2, "integer", 151.0),
              ("passed", "confirmed", "unconfirmed", None, "null", 151.0)])
 
-    def test_each_ssh_attempt_keeps_its_target_slot_and_evidence(self) -> None:
+    def test_each_ssh_attempt_keeps_its_target_older_slot_and_evidence(self) -> None:
         for target, slot, outcome in (("mac", 1, "declined"), ("aws", 4, "passed")):
-            recorder.ssh_attempt({
+            older: OlderSshAttempt = {
                 "call_id": "one-call", "target": target, "repo_identity": "github.com/team/hana",
                 "queued_at": 100.0, "departed_at": 140.0 + slot, "slot": slot, "outcome": outcome,
                 "completion": "confirmed" if outcome == "passed" else "missing",
                 "cleanup": "confirmed", "unresolved_count": 0, "evidence_at": 150.0 + slot,
-            })
+            }
+            recorder.ssh_attempt(older)
 
         _ = index.update()
 
@@ -1374,7 +1380,7 @@ class IndexTests(unittest.TestCase):
                    step("local-evidence", call_id="local-call", repo_identity=identity))
         recorder.ssh_attempt({
             "call_id": "ssh-call", "target": "mac", "repo_identity": identity,
-            "queued_at": 100.0, "departed_at": 140.0, "slot": 1, "outcome": "passed",
+            "queued_at": 100.0, "departed_at": 140.0, "outcome": "passed",
             "completion": "confirmed", "cleanup": "confirmed", "unresolved_count": 0,
             "evidence_at": 150.0,
         })
