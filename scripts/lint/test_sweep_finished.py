@@ -4063,7 +4063,8 @@ class OldUnitProofTests(unittest.TestCase):
             self.assertFalse(live[key].exists(), f"{key}: {printed}")
         # The same held lease keeps the kind 2 session.
         line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 2 removed \([^)]+\), "
-                r"longest Cargo lock hold \d+\.\d\d s; kept 1: the folder or a child holds a lease$")
+                r"longest Cargo lock hold \d+\.\d\d s \((?:names|checks|rename) \d+\.\d\d s\); "
+                r"kept 1: the folder or a child holds a lease$")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"leftover part"'), 2, records)
@@ -4150,8 +4151,8 @@ class OldUnitProofTests(unittest.TestCase):
     def test_a_held_publication_name_ends_the_output_at_its_first_row(self) -> None:
         """List 2901: one held name made 800 tries and 800 lines; now the first try ends the output."""
         sandbox, live, _, printed = self.run_one_output(HELD_NAME_PROOF, str(PRIVATE / "live"))
-        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
-                r"stopped at row 1 of 3: .*the staff publication name is held; held by pid \d+ \(exclusive\)")
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\), "
+                r"longest Cargo lock hold \d+\.\d\d s \((?:names|checks) \d+\.\d\d s\); stopped at row 1 of 3: .*the staff publication name is held; held by pid \d+ \(exclusive\)")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         self.assertEqual(sorted(self.intact(live)), ["old_crate", "old_unit", "session"], printed)
         self.assertEqual(self.removed_parts(sandbox), [], printed)
@@ -4164,8 +4165,8 @@ class OldUnitProofTests(unittest.TestCase):
                 self.addCleanup(live[key].chmod, 0o755)
 
         _, live, _, printed = self.run_one_output(LEFTOVER_PROOF, prepare=read_only)
-        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
-                r"stopped at row 1 of 3: \[Errno 13\] Permission denied")
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\), "
+                r"longest Cargo lock hold \d+\.\d\d s \((?:names|checks|rename|delete) \d+\.\d\d s\); stopped at row 1 of 3: \[Errno 13\] Permission denied")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         # The first row can lose the files below its read-only folder; the other two rows are not tried.
         self.assertGreaterEqual(len(self.intact(live)), 2, printed)
@@ -4199,6 +4200,7 @@ class OldUnitProofTests(unittest.TestCase):
         sandbox, live, _, printed = self.run_one_output(CHANGED_AFTER_CHECK_PROOF)
         self.assertIn("; kept 2: a build changed the part, a sibling or a Cargo record after the check", printed)
         self.assertEqual([key for key in self.intact(live) if key != "session"], ["old_crate", "old_unit"], printed)
+        self.assertEqual(list(sandbox.host_path(PRIVATE).glob(".removing-*")), [], printed)
         self.assertFalse([path for path in self.removed_parts(sandbox) if not Path(path).name.startswith("s-")], printed)
 
     def test_each_kind_needs_its_own_approval(self) -> None:
@@ -4209,6 +4211,340 @@ class OldUnitProofTests(unittest.TestCase):
             self.assertFalse(live[key].exists(), f"{key}: {printed}")
         self.assertIn("; kept 1: build-output (old build output on the build disk) waits for nate's approval", printed)
         self.assertEqual((live["session"] / "output").read_text(), CANARY)
+
+
+# The sweep removes three parts of one output. The case names the event that this program adds.
+PART_STAGE_PROOF = """
+import errno
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.buildlog import record
+from scripts.lib import build_folders, target_leftovers
+from scripts.lint import sweep
+
+output, case = Path(sys.argv[2]), sys.argv[3]
+python = sys.argv[1] + "/scripts/lib/py"
+done, stages = [], set()
+trim, rename, publish = record.sweep_trim, build_folders.rename_exclusive, build_folders._publish_lease
+make_stage, member_times = build_folders.removal_stage, target_leftovers.member_times
+move_errors = [errno.EXDEV, errno.EACCES, errno.ENOSPC]
+NAME_USER = '''import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+try:
+    with build_folders.hold_path_changes([Path(sys.argv[2])]):
+        print("gets the name")
+except BlockingIOError:
+    print("waits")'''
+
+
+def other_build(lock=output / "debug/.cargo-lock"):
+    result = subprocess.run(["flock", "--exclusive", "--nonblock", str(lock), "true"])
+    return "gets the lock" if result.returncode == 0 else "waits"
+
+
+def first():
+    done.append(case)
+    return len(done) == 1
+
+
+def event(name, args):
+    if name == "os.remove" and args[0] == "output":
+        if case == "stop-in-delete":
+            os.kill(os.getpid(), signal.SIGKILL)
+        if case == "failed-start" and first():
+            raise OSError(errno.EIO, "the disk failed")
+        if case == "output-goes" and first():
+            output.rename(output.with_name("gone"))
+            shutil.rmtree(output.with_name("gone"))
+        if case == "delete":
+            print("during the delete a build", other_build(), "and the lease user", other_build(output.with_name("live.lock")))
+            if first():
+                view = subprocess.run([python, sys.argv[1] + "/scripts/lib/build_folders.py", "unfinished-removals"],
+                                      capture_output=True, text=True)
+                print("a second sweep:", view.stdout.splitlines()[0])
+    if name == "os.rmdir" and args[0] == "out" and case == "failed-delete" and first():
+        raise OSError(errno.EIO, "the disk failed")
+
+
+def record_row(*args):
+    if case == "log" and not done:
+        done.append(args)
+        print("a build during the log write:", other_build())
+    stages.update(path.name for path in output.parent.glob(".removing-*") if path.is_dir())
+    return trim(*args)
+
+
+def rename_part(*args):
+    if case == "stop-before-rename":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if case == "no-move" and move_errors:
+        raise OSError(move_errors.pop(0), "the part cannot move")
+    if case == "no-way-back" and args[1] == "0":
+        raise FileExistsError(errno.EEXIST, "the old name is used again")
+    if case in ("swapped", "no-way-back") and first():
+        os.rename(args[1], "aside", src_dir_fd=args[0], dst_dir_fd=args[0])
+        os.mkdir(args[1], dir_fd=args[0])
+    rename(*args)
+    if case == "stop-after-rename":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def publish_lease(path, *args):
+    if case == "delete" and path.name.startswith(".removing-"):
+        other = subprocess.run([python, "-c", NAME_USER, sys.argv[1], str(output)], capture_output=True, text=True)
+        print("between the rename and the delete a name user", other.stdout or other.stderr, end="")
+    if case == "no-lease" and path.name.startswith(".removing-"):
+        raise OSError(errno.ENOSPC, "the disk is full")
+    return publish(path, *args)
+
+
+def open_stage(*args):
+    if case == "full-disk":
+        raise OSError(errno.ENOSPC, "the disk is full", str(build_folders.removal_stage_path(output)))
+    if case == "name-held" and first():
+        raise BlockingIOError("another program holds the name")
+    return make_stage(*args)
+
+
+def slow_times(path):
+    if case == "slow-check" and not done and other_build() == "waits":
+        done.append(path)
+        time.sleep(1.5)
+        return "changed"
+    return member_times(path)
+
+
+sys.addaudithook(event)
+with (patch.object(record, "sweep_trim", record_row), patch.object(build_folders, "rename_exclusive", rename_part),
+      patch.object(build_folders, "_publish_lease", publish_lease), patch.object(build_folders, "removal_stage", open_stage),
+      patch.object(target_leftovers, "member_times", slow_times)):
+    status = sweep.main(["--unused-folders"])
+print("stages:", len(stages), "errors not used:", len(move_errors))
+raise SystemExit(status)
+"""
+PART_PLACE_PROOF = """
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+for unit in sys.argv[3:]:
+    with build_folders.removal_stage(Path(sys.argv[2]) / unit / "live") as stage:
+        print(unit, "in place" if stage is None else "stage")
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class PartStageProofTests(unittest.TestCase):
+    """List 6305: a part leaves its output with one rename under the Cargo lock. Its delete and its log row come after."""
+
+    def run_case(self, case: str) -> tuple[RemovalSandbox, dict[str, int], subprocess.CompletedProcess[str]]:
+        """Run one sweep with three parts to remove. Give the size of each part by its path."""
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-part-stage-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        sandbox.host_path(sandbox.home / "worktrees/proof/unit/live").mkdir(parents=True)
+        build = sandbox.host_path(sandbox.build)
+        live = unit_profile(build / "proof/unit/live/debug")
+        (build / "proof/unit/live.lock").touch()
+        sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
+        sizes = {str(sandbox.build / live[key].relative_to(build)):
+                 sum(path.lstat().st_blocks * 512 for path in live[key].rglob("*") if path.is_file())
+                 for key in ("old_crate", "old_unit", "session")}
+        result = sandbox.python("-c", PART_STAGE_PROOF, str(LINUX_CHECKOUT), str(PRIVATE / "live"), case)
+        return sandbox, sizes, result
+
+    def rows(self, sandbox: RemovalSandbox) -> list[tuple[str, int, str]]:
+        """Give the path, the bytes and the extent of each part removal in the build log."""
+        records = (cast(dict[str, object], json.loads(line))
+                   for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl")
+                   for line in path.read_text().splitlines())
+        return sorted((str(record["folder"]), cast(int, record["bytes_freed"]), str(record["extent"]))
+                      for record in records if record.get("cause") == "leftover part")
+
+    def stage_files(self, sandbox: RemovalSandbox) -> list[Path]:
+        return sorted(sandbox.host_path(sandbox.build).glob("proof/unit/.removing-*"))
+
+    def assert_next_sweep_ends_the_stage(self, sandbox: RemovalSandbox) -> None:
+        [stage] = [path for path in self.stage_files(sandbox) if path.is_dir()]
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"removed {str(PRIVATE / stage.name)!r}: a removal of this folder started and did not end",
+                      result.stdout)
+        self.assertEqual(self.stage_files(sandbox), [], result.stdout)
+
+    def assert_next_sweep_lists_the_stage(self, sandbox: RemovalSandbox) -> None:
+        """The next sweep keeps the stage with all its content and gives a person one row."""
+        [stage] = [path for path in self.stage_files(sandbox) if path.is_dir()]
+        before = inventory(stage)
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"kept {str(PRIVATE / stage.name)!r}: the stage has no lease\n", result.stdout)
+        self.assertEqual(inventory(stage), before)
+        [listing] = cast(list[str], re.findall(r"^removal list: (.+)$", result.stdout, re.M))
+        rows = map(removal_guard.ListedEntry.parse, sandbox.host_path(Path(listing)).read_text().splitlines())
+        self.assertEqual([row.reason for row in rows if row.path == PRIVATE / stage.name], [sweep.UNPROVED_STAGE_REASON])
+
+    def assert_all_removed(self, sandbox: RemovalSandbox, sizes: dict[str, int],
+                           result: subprocess.CompletedProcess[str]) -> None:
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertEqual(self.rows(sandbox), sorted((path, size, "whole") for path, size in sizes.items()), printed)
+        self.assertEqual([path for path in sizes if sandbox.host_path(Path(path)).exists()], [], printed)
+        self.assertEqual(self.stage_files(sandbox), [], printed)
+
+    def test_a_build_gets_the_cargo_lock_during_the_delete(self) -> None:
+        sandbox, sizes, result = self.run_case("delete")
+        self.assert_all_removed(sandbox, sizes, result)
+        # The third part is of kind 2, so its removal also held the lease of the output.
+        self.assertEqual(result.stdout.count("during the delete a build gets the lock and the lease user gets the lock\n"), 3,
+                         result.stdout)
+        # One hold of the names spans the rename and the delete, so no other program can stop the delete between them.
+        self.assertEqual(result.stdout.count("between the rename and the delete a name user waits\n"), 3, result.stdout)
+        self.assertRegex(result.stdout, r"(?m)^a second sweep: .* stays: a program holds the lock of the stage$")
+
+    def test_a_build_gets_the_cargo_lock_during_the_log_write(self) -> None:
+        sandbox, sizes, result = self.run_case("log")
+        self.assert_all_removed(sandbox, sizes, result)
+        self.assertIn("a build during the log write: gets the lock\n", result.stdout)
+
+    def test_the_parts_of_one_output_use_one_stage(self) -> None:
+        sandbox, sizes, result = self.run_case("all")
+        self.assert_all_removed(sandbox, sizes, result)
+        self.assertIn("stages: 1 ", result.stdout)
+        self.assertRegex(result.stdout, r", 3 removed \([^)]+\), longest Cargo lock hold \d+\.\d\d s "
+                                        + r"\((?:names|checks|rename) \d+\.\d\d s\)\n")
+
+    def test_the_next_sweep_ends_a_delete_that_stopped(self) -> None:
+        sandbox, sizes, result = self.run_case("stop-in-delete")
+        self.assertEqual(result.returncode, 128 + signal.SIGKILL, result.stdout + result.stderr)
+        self.assertEqual(sum(sandbox.host_path(Path(path)).exists() for path in sizes), 2)
+        [stage] = [path for path in self.stage_files(sandbox) if path.is_dir()]
+        self.assertEqual([path.name for path in stage.iterdir()], ["0"])
+        self.assertEqual(len(self.stage_files(sandbox)), 3)
+        self.assert_next_sweep_ends_the_stage(sandbox)
+
+    def test_the_next_sweep_ends_a_removal_that_stopped_before_the_rename(self) -> None:
+        sandbox, sizes, result = self.run_case("stop-before-rename")
+        self.assertEqual(result.returncode, 128 + signal.SIGKILL, result.stdout + result.stderr)
+        self.assertTrue(all(sandbox.host_path(Path(path)).exists() for path in sizes))
+        self.assertEqual(len(self.stage_files(sandbox)), 2)
+        self.assert_next_sweep_ends_the_stage(sandbox)
+
+    def test_an_entry_without_its_check_after_the_rename_goes_to_a_person(self) -> None:
+        sandbox, sizes, result = self.run_case("stop-after-rename")
+        self.assertEqual(result.returncode, 128 + signal.SIGKILL, result.stdout + result.stderr)
+        self.assertEqual(sum(sandbox.host_path(Path(path)).exists() for path in sizes), 2)
+        self.assert_next_sweep_lists_the_stage(sandbox)
+
+    def test_another_entry_that_cannot_go_back_goes_to_a_person(self) -> None:
+        sandbox, sizes, result = self.run_case("no-way-back")
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        # The other parts use a new stage.
+        self.assertEqual(len(self.rows(sandbox)), 2, printed)
+        [moved] = sizes.keys() - {path for path, _, _ in self.rows(sandbox)}
+        [stage] = [path for path in self.stage_files(sandbox) if path.is_dir()]
+        self.assertIn(f"; in a stage 1: the entry from {moved} is in {PRIVATE / stage.name / '0'}: [Errno {errno.EEXIST}]",
+                      result.stdout)
+        self.assert_next_sweep_lists_the_stage(sandbox)
+
+    def test_a_delete_that_does_not_start_gives_the_place_of_the_part(self) -> None:
+        sandbox, sizes, result = self.run_case("failed-start")
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        [moved] = sizes.keys() - {path for path, _, _ in self.rows(sandbox)}
+        [stage] = [path for path in self.stage_files(sandbox) if path.is_dir()]
+        self.assertIn(f"; in a stage 1: the entry from {moved} is in {PRIVATE / stage.name / '0'}: [Errno {errno.EIO}]",
+                      result.stdout)
+        self.assertNotIn("; kept ", result.stdout)
+        self.assert_next_sweep_ends_the_stage(sandbox)
+
+    def test_one_held_name_affects_only_one_part(self) -> None:
+        sandbox, sizes, result = self.run_case("name-held")
+        self.assert_all_removed(sandbox, sizes, result)
+        self.assertIn("another program holds the name", result.stderr)
+        self.assertIn("stages: 1 ", result.stdout)
+
+    def test_the_hold_of_a_part_that_stays_counts(self) -> None:
+        sandbox, _, result = self.run_case("slow-check")
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertEqual(len(self.rows(sandbox)), 2, printed)
+        line = r"longest Cargo lock hold (\d+\.\d\d) s \(checks (\d+\.\d\d) s\); kept 1: a build changed the part"
+        [(hold, step)] = cast(list[tuple[str, str]], re.findall(line, result.stdout))
+        self.assertGreaterEqual(float(hold), float(step), printed)
+        self.assertGreaterEqual(float(step), 1.5, printed)
+
+    def test_a_part_goes_in_place_when_the_rename_fails(self) -> None:
+        sandbox, sizes, result = self.run_case("no-move")
+        self.assert_all_removed(sandbox, sizes, result)
+        self.assertIn("stages: 1 errors not used: 0\n", result.stdout)
+
+    def test_a_full_disk_without_the_lease_does_not_stop_the_delete(self) -> None:
+        sandbox, sizes, result = self.run_case("no-lease")
+        self.assert_all_removed(sandbox, sizes, result)
+
+    def test_a_failed_delete_keeps_the_stage_for_the_next_sweep(self) -> None:
+        sandbox, sizes, result = self.run_case("failed-delete")
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        rows = self.rows(sandbox)
+        self.assertEqual([path for path, _, _ in rows], sorted(sizes), printed)
+        self.assertEqual(sorted(extent for _, _, extent in rows), ["partial", "whole", "whole"], printed)
+        self.assertIn("; in a stage 1: the entry from ", result.stdout)
+        self.assertEqual([path for path in sizes if sandbox.host_path(Path(path)).exists()], [], printed)
+        self.assertEqual(len(self.stage_files(sandbox)), 3, printed)
+        self.assert_next_sweep_ends_the_stage(sandbox)
+
+    def test_a_part_goes_in_place_when_the_disk_has_no_space_for_a_stage(self) -> None:
+        sandbox, sizes, result = self.run_case("full-disk")
+        self.assert_all_removed(sandbox, sizes, result)
+        self.assertIn(f"no removal stage beside {PRIVATE / 'live'}: [Errno {errno.ENOSPC}] the disk is full", result.stderr)
+        # Each part tries again with a new stage name, but the output gets one line.
+        self.assertEqual(result.stderr.count("no removal stage beside"), 1, result.stderr)
+        self.assertRegex(result.stdout, r"longest Cargo lock hold \d+\.\d\d s \((?:names|checks|delete) \d+\.\d\d s\)")
+
+    def test_a_folder_that_took_the_place_of_the_part_goes_back(self) -> None:
+        sandbox, sizes, result = self.run_case("swapped")
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        [kept] = [path for path in sizes if sandbox.host_path(Path(path)).exists()]
+        self.assertEqual({path for path, _, _ in self.rows(sandbox)}, sizes.keys() - {kept}, printed)
+        self.assertIn("; kept 1: removal did not complete\n", result.stdout)
+        self.assertEqual(self.stage_files(sandbox), [], printed)
+
+    def test_the_removal_of_the_output_does_not_stop_the_delete(self) -> None:
+        sandbox, _, result = self.run_case("output-goes")
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertEqual([extent for _, _, extent in self.rows(sandbox)], ["whole"], printed)
+        self.assertIn(", 1 removed (", result.stdout)
+        self.assertEqual(self.stage_files(sandbox), [], printed)
+
+    def test_only_a_folder_that_the_sweep_searches_gets_a_stage(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-part-place-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        units = ("unit", "ci", "main", "p-0a1b2c3d")
+        for unit in units:
+            sandbox.host_path(sandbox.build / "proof" / unit / "live").mkdir(parents=True)
+        result = sandbox.python("-c", PART_PLACE_PROOF, str(LINUX_CHECKOUT), str(sandbox.build / "proof"), *units)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         ["unit stage", "ci in place", "main in place", "p-0a1b2c3d in place"], result.stderr)
 
 
 # Verify allocates each folder. A checkout below rust/proof has a repository name. A checkout below plain has none.
