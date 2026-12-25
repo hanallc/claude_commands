@@ -350,7 +350,8 @@ On 2026-12-20, 44 units had about 2,600 open phases. About 2,060 of them had no 
   1. Its item is open or Delivered, or the List cannot find it: it stays open. The item ends it later.
   2. Its last commit is not on the main branch, or git cannot tell: it stays open, and the list shows it to the showrunner. The showrunner merges the work or drops it.
   3. Its item is Closed, or its last commit is on the main branch: it ends as completed.
-  4. It has no item and no commit: it ends as dropped, with the reason "no work in 7 days".
+  4. It is the phase of a style ticket: it ends as completed when the ticket is merged, and as dropped when the ticket is dropped. Otherwise it stays open.
+  5. It has no item, no commit and no style ticket: it ends as dropped, with the reason "no work in 7 days".
 - The end time is the time of this step. So its folder stays for `keep_days` more days.
 - `worker.py restore` and `worker.py list` print the present path of a reply from before a unit move.
 - The step removes no file. A phase that starts again clears its end.

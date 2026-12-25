@@ -7,7 +7,11 @@ Each old phase gets the first answer that fits:
 2. Its List item is not Closed, or the List cannot read it: it stays open.
 3. Its last commit is not on the main branch, or Git cannot tell: it stays open.
 4. Its item is Closed, or its last commit is on the main branch: it ends as completed.
-5. It has no item and no commit: it ends as dropped.
+5. It is the phase of a style ticket. The style ledger gives the answer:
+   - The ticket is merged: it ends as completed.
+   - The ticket is dropped: it ends as dropped.
+   - The ticket is in another state, or the ledger cannot tell: it stays open.
+6. It has no item, no commit and no style ticket: it ends as dropped.
 
 The command removes no file. --dry-run prints each answer and ends nothing.
 """
@@ -19,9 +23,10 @@ except FileNotFoundError:
 
 import argparse
 import math
+import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -32,6 +37,9 @@ from scripts.direct import progress_history, recorder_state
 from scripts.lint import ended_work
 from scripts.production import staff, stranded_checkpoints
 from scripts.production.development_roles import is_test_kind
+from scripts.style import style_ledger
+
+type Tickets = Mapping[str, style_ledger.TicketEnd]
 
 
 class Outcome(Enum):
@@ -46,7 +54,38 @@ class Answer:
     reason: str
 
 
-def answer(phase: progress_history.OldPhase, items: Mapping[str, ended_work.WorkEnd]) -> Answer:
+def ticket_ledgers(repositories: Iterable[str]) -> dict[str, Tickets]:
+    """Read the tickets of each repository, and each ledger one time. A ledger that cannot be read gives no entry."""
+    ledgers: dict[Path, Tickets] = {}
+    found: dict[str, Tickets] = {}
+    for repository in sorted(set(repositories) - {""}):
+        try:
+            database = style_ledger.ledger_location(Path(repository)).database
+            if database not in ledgers:
+                ledgers[database] = style_ledger.ticket_ends(database)
+        except (OSError, sqlite3.Error, style_ledger.LedgerError) as error:
+            print(f"end_old_phases: the style ledger of {repository}: {error}", file=sys.stderr)
+            continue
+        found[repository] = ledgers[database]
+    return found
+
+
+def ticket_answer(ticket: str, tickets: Tickets) -> Answer:
+    """Say how the phase of a style ticket ends."""
+    end = tickets.get(ticket)
+    if end is None:
+        return Answer(Outcome.OPEN, f"the style ledger cannot tell the state of ticket {ticket}")
+    match end.state:
+        case "merged":
+            return Answer(Outcome.COMPLETED, f"ticket {ticket} is merged: commit {end.commit[:10]}")
+        case "dropped":
+            return Answer(Outcome.DROPPED, f"ticket {ticket} is dropped in the style ledger")
+        case _:
+            return Answer(Outcome.OPEN, f"ticket {ticket} is {end.state} in the style ledger")
+
+
+def answer(phase: progress_history.OldPhase, items: Mapping[str, ended_work.WorkEnd],
+           ledgers: Mapping[str, Tickets]) -> Answer:
     """Say how one old phase ends, or why it stays open."""
     if phase.use:
         return Answer(Outcome.OPEN, phase.use)
@@ -66,6 +105,8 @@ def answer(phase: progress_history.OldPhase, items: Mapping[str, ended_work.Work
         return Answer(Outcome.COMPLETED, f"commit {commit} is on main")
     if phase.item:
         return Answer(Outcome.COMPLETED, f"{phase.item} is Closed")
+    if phase.ticket:
+        return ticket_answer(phase.ticket, ledgers.get(phase.repository, {}))
     return Answer(Outcome.DROPPED, f"no work in {ended_work.keep_seconds() // ended_work.DAY_SECONDS} days")
 
 
@@ -81,9 +122,10 @@ def end_phases(units: Mapping[str, Path], now: float, *, dry_run: bool) -> bool:
             print(f"end_old_phases: {name}: {error}", file=sys.stderr)
             complete = False
     items = ended_work.item_ends(phase.item for phases in old.values() for phase in phases if phase.item)
+    ledgers = ticket_ledgers(phase.repository for phases in old.values() for phase in phases if phase.ticket)
     totals: Counter[Outcome] = Counter()
     for name, phases in old.items():
-        answers = {phase.instance: answer(phase, items) for phase in phases}
+        answers = {phase.instance: answer(phase, items, ledgers) for phase in phases}
         if not dry_run:
             ends = {instance: given.reason if given.outcome is Outcome.DROPPED else ""
                     for instance, given in answers.items() if given.outcome is not Outcome.OPEN}

@@ -8488,12 +8488,16 @@ def _record_phase_finish(state: dict[str, object], phase: dict[str, object], sta
 
 @dataclass(frozen=True)
 class OldPhase:
-    """An open phase with no event since a given time. `use` says what still uses it, or is empty."""
+    """An open phase with no event since a given time. `use` says what still uses it, or is empty.
+
+    `ticket` is the style ticket of the phase. It is empty for other work.
+    """
 
     id: str
     instance: str
     last_event: float
     item: str
+    ticket: str
     commit: str
     repository: str
     use: str
@@ -8568,12 +8572,21 @@ def _old_phases(session_dir: Path, state: dict[str, object], events: list[dict[s
             use = "a wait is open"
         else:
             use = _claim_use(session_dir, phase_id)
-        prompt = phase_paths.phase_directory(session_dir, phase_id) / "implementation_prompt.md"
+        folder = phase_paths.phase_directory(session_dir, phase_id)
+        work = recorded_work(state, phase, folder / "implementation_prompt.md")
         commit = commits.get(instance, {})
-        found.append(OldPhase(phase_id, instance, last_event, recorded_work(state, phase, prompt).item,
+        found.append(OldPhase(phase_id, instance, last_event, work.item, _style_ticket(phase, work, folder),
                               pass_recorder.string(commit.get("checkpoint_commit")), _existing_folder(
                                   commit.get("checkpoint_repository"), commit.get("working_dir"), state.get("working_dir")), use))
     return found
+
+
+def _style_ticket(phase: dict[str, object], work: work_names.Work, folder: Path) -> str:
+    """Return the ticket of a style phase. The work record gives the kind of a phase whose state has none."""
+    kind = work.kind
+    if not phase.get("kind") and isinstance(record := work_record.read(folder), work_record.WorkRecord):
+        kind = record.kind
+    return (work.title.removeprefix("style-") or work.phase) if kind is work_record.WorkKind.STYLE else ""
 
 
 def _existing_folder(*paths: object) -> str:
