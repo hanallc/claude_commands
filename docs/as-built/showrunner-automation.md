@@ -1026,6 +1026,8 @@ The page shows the time of each log entry beside its source.
 The command refuses a `--source` that ends with a clock time.
 The List producer can use every command.
 A unit or showrunner can update the latest status, next step and ETA of its own item.
+It can also use `--title` on its own item that nate filed with New item, until the first title change.
+After any title change, only the producer, the List producer or nate can change the title.
 The owner update marks the item unread and sends no message to the producer.
 A field update on a Question leaves the unread mark.
 Other producers can add items assigned to themselves.
