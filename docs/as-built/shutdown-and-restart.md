@@ -884,6 +884,10 @@ A change that starts and then fails can leave the pause ended.
 If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript.
 It does this for an open pane also, because the new session can wait there for its task.
 The command prints the new session, its program, its account and its pane.
+It also finishes a switch that has no saved request, from the claim, the journal and the model row, as the account move does (`accounts.md`).
+The restore holds the worker lock, which proves that no other process runs this switch.
+If the model row names the old program again, the old session returns on its old account.
+If the switch also did not change the worker, the restore clears the switch and continues as for a worker with no open change.
 The checks use the program and the account that the change starts, because the model row can still name the old program.
 On the way back, this is the old program and its account.
 The same checks apply to a change that is scheduled and has not started.
@@ -894,9 +898,11 @@ These cases keep the change open:
 - The worker is paused or exited. A restore that is not `agents resume <worker>` refuses and names that command with the staff ID of the worker.
 - No-worker mode is on and the change starts Codex.
 - A hold on worker starts applies to the program or the account that the change starts.
+- The switch has no saved request and cannot be read. The restore exits 8 and prints the reason.
 - The process of the Move still runs. The restore changes nothing, exits 8 and names `agents resume <staff ID>` for a later time.
 
 A group move keeps the claim of each finished worker until the group ends. In that time, a restore handles this worker as a worker with no open change, also if its pane stopped.
+A restore also handles a test worker as a worker with no open change when no saved request matches its switch.
 
 ## Producer launch and admission
 
@@ -1707,6 +1713,7 @@ When the new agent’s composer is ready, the command starts a new snapshot for 
 It reads the source pane and the pane and agent lists again for each check.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
+For a worker, it names the staff ID in place of `NAME`.
 A confirmed restart removes the row's entry from the restart record.
 The command prints one result line.
 

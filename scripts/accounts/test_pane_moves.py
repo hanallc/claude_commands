@@ -66,10 +66,11 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         before = moves.read_member_move_claims(row.id)
         result = pane_moves.move_worker(row, staff.snapshot(), "codex2", "Hand move.", fixture.run_dir)
         self.assertEqual(result, accounts.SessionMoveRefused(row.id, f"{row.name}: the move to codex2 is still open."
-            + " The account move could not finish it: profile switch source: expected a JSON object"))
+            + " The switch cannot be read: profile switch source: expected a JSON object."))
         for held, state in ((row, ""), (replace(row, paused=staff.Paused("now", "user", "Fixture pause.")), ", and the worker is paused"),
                             (replace(row, exited=staff.Exited("now", "user", "Fixture exit.")), ", and the worker exited")):
-            self.assertEqual(stop_resume.open_move_refusal(held, request), f"{row.name}: the move to codex2 is still open{state}.")
+            self.assertEqual(stop_resume.open_move_refusal(held, request), f"{row.name}: the move to codex2 is still open{state}."
+                             + " The switch cannot be read: profile switch source: expected a JSON object.")
         self.assertEqual(moves.read_member_move_claims(row.id), before)
         self.assertEqual(fixture.world.launches, [])
 
@@ -92,8 +93,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
         outcome, = (entry for entry in entries if entry["move_id"] == "group" and entry["kind"] != "requested")
         assert outcome["kind"] == "confirmed", outcome
         name = staff.snapshot().qualified_name(stayed)
-        reason = (stop_resume.open_move_refusal(stayed, request)
-                  + " The account move could not finish it: profile switch source: expected a JSON object")
+        reason = stop_resume.open_move_refusal(stayed, request)
         self.assertEqual(outcome.get("unmoved"), {name: reason})
         lines = accounts._move_status_lines(entries, timezone.utc)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([line.endswith(f"; not moved: {name} ({reason})") for line in lines if " workers: " in line], [True, True], lines)

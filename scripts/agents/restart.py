@@ -3004,7 +3004,7 @@ def _restart_one(reference: str, why: str) -> str:
         if isinstance(live, herdr.UnknownConversation):
             raise OSError(live.reason)
         if isinstance(live, herdr.StoppedConversation):
-            raise OSError(f"The session has no unique live process. Run agents resume {shlex.quote(row.name)}")
+            raise OSError(f"The session has no unique live process. Run agents resume {staff.command_reference(row)}")
         if len(live.pids) != 1:
             raise OSError("The session has no unique live process")
         pid = live.pids[0]

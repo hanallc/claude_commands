@@ -613,10 +613,14 @@ Without a saved request, it also refuses when the switch needs its work file and
 It also refuses the switch of a test worker when no saved request has the operation ID of its claim, because a group move of test workers releases the worker lock between two steps.
 A group move of test workers with two or more directors gives such IDs. A repeat of its `set-model` request finishes the switch.
 The refusal names the reason. It also names the command that finishes the switch, except in the cases below. Without a saved request, that command is `agents move <staff ID> <account>`. Its account is the pin of the worker, or the role account for the program of the model row.
-For a paused or exited worker with a saved request, the command is `agents resume <staff ID>`, which also ends the pause or the exit.
+For a paused or exited worker, the command is `agents resume <staff ID>`, with or without a saved request. It also ends the pause or the exit.
 A `move` or `resume` command in a refusal names a worker by its staff ID (`staff.command_reference`). Workers of different directors can have the same name.
-The refusal names no command for a paused or exited worker without a saved request, or for a test worker without a matching request.
-Without a saved request, it also names no command for a damaged or missing journal, or for a work file that the switch needs and that is damaged or missing.
+Without a saved request, the refusal names no command in these cases, and gives the reason that the switch cannot be read:
+
+- The worker is a test worker.
+- The journal is damaged or missing.
+- The switch needs its work file, and that file is damaged or missing.
+
 `agents move <worker> <account>` uses the same worker move for a Codex target or an open switch (`accounts._move_pane_worker`).
 It waits for the run lock. Then it reads the staff row and checks the program again.
 For a Codex worker, the account must be the workers role. The command refuses a Claude worker with a Codex target and no open switch, and names `agents set-model`.

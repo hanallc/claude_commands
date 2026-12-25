@@ -1476,7 +1476,7 @@ def _completion_notices() -> CompletionNotices:
 
 
 class ProgramSwitch(Protocol):
-    def worker_change_start(self, row: staff.StaffRow
+    def worker_change_start(self, row: staff.StaffRow, hold: worker_panes.WorkerLockHold
                             ) -> stop_results.ProgramChangeStart | stop_results.ResumeFailed | Enum: ...
 
     def resume_worker_program(self, row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -3842,7 +3842,7 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
         return state.reason if state is not None else "the pane scan omitted the worker"
     row = state.row
-    start = _program_switch().worker_change_start(row)
+    start = _program_switch().worker_change_start(row, hold)
     if isinstance(start, stop_results.ResumeFailed):
         return start.reason
     if not isinstance(start, Enum):
@@ -4066,7 +4066,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     def finish_change(row: staff.StaffRow, hold: worker_panes.WorkerLockHold) -> bool:
         """Start or finish a saved change between Claude and Codex. Return false for a worker that has no step left."""
         nonlocal changed
-        start = _program_switch().worker_change_start(row)
+        start = _program_switch().worker_change_start(row, hold)
         if isinstance(start, stop_results.ResumeFailed):
             failed(row, start.reason)
             return True
