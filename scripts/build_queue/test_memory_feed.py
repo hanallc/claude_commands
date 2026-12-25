@@ -4448,7 +4448,7 @@ process.stdout.write($("leftover-rows").innerHTML);
             from scripts.build_queue.test_memory_feed_render import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
-            address = shared_chrome_debugger(Holder)
+            address = shared_chrome_debugger(Holder).address
             signal.signal(signal.SIGTERM, lambda *_: None)
             print(address, flush=True)
             sys.stdin.read()

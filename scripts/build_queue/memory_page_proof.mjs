@@ -1640,7 +1640,8 @@ try {
       });
       browserProof: try {
         ws = new WebSocket(endpoint);
-        ws.addEventListener('close', () => rejectPending(new Error('Chrome debugger connection closed.')));
+        ws.addEventListener('close', ({code, reason}) => rejectPending(
+          new Error(`Chrome debugger connection closed. Code ${code}.${reason && ` ${reason}`}`)));
         await new Promise((resolve, reject) => {
           ws.addEventListener('open', resolve);
           ws.addEventListener('close', () => reject(debuggerError));

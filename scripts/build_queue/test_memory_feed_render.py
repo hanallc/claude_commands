@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 import ctypes
+from dataclasses import dataclass
 import functools
 import json
 import os
@@ -16,6 +17,7 @@ import tempfile
 import threading
 from typing import IO, ClassVar, cast, override
 import unittest
+from unittest import mock
 
 from scripts.lib import build_folders, test_hang_guard
 from scripts.lib.process_group import run_process_group
@@ -53,8 +55,22 @@ def end_with_this_thread() -> Callable[[], None]:
     return set_death_signal
 
 
+@dataclass(frozen=True)
+class HeldChrome:
+    """A Chrome that chrome_debugger holds, with the messages that it wrote."""
+    address: str
+    process: subprocess.Popen[str]
+    messages: list[str]
+
+    def report(self) -> str:
+        """Say how Chrome is now. A proof that lost its debugger then names the cause."""
+        status = self.process.poll()
+        state = "still runs" if status is None else f"ended with status {status}"
+        return f"The shared Chrome {state}. Its messages:\n{''.join(self.messages)}"
+
+
 @contextmanager
-def chrome_debugger() -> Generator[str]:
+def chrome_debugger() -> Generator[HeldChrome]:
     """Hold one headless Chrome and give its debugger address.
 
     Chrome lives no longer than the process that starts it: it stays in that process's group, so a group stop
@@ -76,13 +92,13 @@ def chrome_debugger() -> Generator[str]:
                            preexec_fn=end_with_this_thread() if sys.platform == "linux" else None) as chrome):
         errors: IO[str] | None = chrome.stderr
         assert errors is not None
+        output: list[str] = []
         # Read the rest of stderr until Chrome exits, so a full pipe never blocks Chrome.
-        drain = threading.Thread(target=errors.read, daemon=True)
+        drain = threading.Thread(target=output.extend, args=(errors,), daemon=True)
         # A Chrome that gives no address ends after this time, so the read below also ends.
         start_limit = threading.Timer(test_hang_guard.TEST_HANG_GUARD_SECS, chrome.kill)
         start_limit.start()
         try:
-            output: list[str] = []
             for line in errors:
                 output.append(line)
                 if match := re.search(r"DevTools listening on (ws://\S+)", line):
@@ -91,7 +107,7 @@ def chrome_debugger() -> Generator[str]:
                 raise AssertionError("Chrome closed before its debugger started.\n" + "".join(output))
             start_limit.cancel()
             drain.start()
-            yield match[1]
+            yield HeldChrome(match[1], chrome, output)
         finally:
             start_limit.cancel()
             chrome.terminate()
@@ -104,8 +120,8 @@ def chrome_debugger() -> Generator[str]:
                 drain.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
 
 
-def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
-    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab."""
+def shared_chrome_debugger(case: type[unittest.TestCase]) -> HeldChrome:
+    """Start one headless Chrome for the class. Each proof opens its own tab."""
     return case.enterClassContext(chrome_debugger())
 
 
@@ -117,19 +133,19 @@ def hold_proof_chrome() -> None:
     Node does not pass the hold of a copy run to this process, so the run folder is never inside a numbered copy.
     """
     parent = prepare_test_runs_parent(Path(__file__).resolve().parents[2], inside_copy=False)
-    with test_run_folder(parent) as folder, chrome_debugger() as address:
-        print(json.dumps([str(folder), address]), flush=True)
+    with test_run_folder(parent) as folder, chrome_debugger() as chrome:
+        print(json.dumps([str(folder), chrome.address]), flush=True)
         _ = sys.stdin.read()
 
 
 class BuildsPageProofFixture(unittest.TestCase):
-    chrome_debugger: ClassVar[str] = ""
+    chrome: ClassVar[HeldChrome]
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.chrome_debugger = shared_chrome_debugger(cls)
+        cls.chrome = shared_chrome_debugger(cls)
 
     def run_page_proof(self, *, gate: bool, mode: str | None = None,
                        kill_cell: str = "") -> tuple[Path, dict[str, object]]:
@@ -146,7 +162,7 @@ class BuildsPageProofFixture(unittest.TestCase):
         if kill_cell:
             command.append(kill_cell)
         environment = {**os.environ, "PYTHON": sys.executable, "PAGE_PROOF_FIXTURE": str(page_proof_fixture()),
-                       "CHROME_DEBUGGER": self.chrome_debugger}
+                       "CHROME_DEBUGGER": self.chrome.address}
         for setting in ("MEMORY_PAGE_SHOT", "SWAP_BEFORE_PAGE", "STEADY_BASELINE"):
             _ = environment.pop(setting, None)
         write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
@@ -158,8 +174,8 @@ class BuildsPageProofFixture(unittest.TestCase):
                 timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         except subprocess.TimeoutExpired as stopped:
             # The proof names its open DevTools requests on the guard's stop; the failure keeps that text.
-            self.fail(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.fail(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}\n{self.chrome.report()}")
+        self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}\n{self.chrome.report()}")
         verdict = cast(dict[str, object], json.loads(result.stdout.splitlines()[-1]))
         self.assertIs(verdict.get("pass"), True)
         return directory, verdict
@@ -198,6 +214,23 @@ def needs_all_page_proof_views(repo: Path) -> bool:
     except (OSError, ValueError):
         return False
     return isinstance(lease, dict) and cast(dict[str, object], lease).get("work") == "test-nightly"
+
+
+class HeldChromeTests(unittest.TestCase):
+    def test_a_chrome_that_ends_reports_its_status_and_its_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            chrome = Path(directory) / "chrome"
+            _ = chrome.write_text("""#!/bin/sh
+echo 'DevTools listening on ws://127.0.0.1:1/browser' >&2
+echo 'fixture crash' >&2
+kill -TRAP $$
+""", encoding="utf-8")
+            chrome.chmod(0o755)
+            with mock.patch.dict(os.environ, {"CHROME": str(chrome)}), chrome_debugger() as held:
+                self.assertEqual(held.address, "ws://127.0.0.1:1/browser")
+                _ = held.process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertIn(f"The shared Chrome ended with status -{signal.SIGTRAP.value}.", held.report())
+            self.assertIn("fixture crash\n", held.report())
 
 
 class BuildsPageProofTests(BuildsPageProofFixture):
