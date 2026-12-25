@@ -975,7 +975,7 @@ class RunDelivery:
     notices: tuple[ScheduledNotice, ...]
 
     def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
-        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        """Settle the instruction and drop a held message that the producer did not get yet."""
         return replace(self, notices=tuple(
             replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
             if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
@@ -1165,6 +1165,8 @@ class ListItem:
     proofs: tuple[ListProof, ...] = ()
     agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
+    # A display row has no messages. It names the questions of nate that wait in its conversation here.
+    waiting_question_ids: tuple[str, ...] = data_field(default=(), compare=False, repr=False)
     # A published row has no log, so it carries the result of the_list.nate_waits_for_team.
     published_team_turn: bool | None = data_field(default=None, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
@@ -3604,14 +3606,15 @@ def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
                       naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
-                      skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
+                      skip_recursive_rows: bool = True,
+                      stopping: Callable[[], bool] = lambda: False) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
     With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
     the decode of each row. A key that JSON or the record header can escape selects every row.
     A row with damaged links can have lost a key, so the scan reads it too and reports its damage.
 
-    A missing root is an incomplete scan when the caller requires the root.
+    A missing root is an incomplete scan when the caller requires the root. A stop also gives an incomplete scan.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
@@ -3645,6 +3648,8 @@ def scan_list_records(*, require_root: bool = False,
                         or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
                 location = f"{keeper}/{stem}"
+                if stopping():
+                    raise IncompleteListScan("the scan stopped")
                 if wanted:
                     row = path / name
                     # The read below reports a row that this read cannot open.

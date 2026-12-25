@@ -3386,7 +3386,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                      estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
                      complete_days: Sequence[CompleteDayAmount] = (),
                      gate_charges: dict[str, tuple[ChargedInterval, ...]] | None = None,
-                     only_day: date | Literal['all'] = 'all',
                      skip_days: frozenset[str] = _NO_KEPT_REPORT_DAYS) -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
@@ -3471,8 +3470,6 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
         for kind, region in {(r.instance_type, r.region) for r in state.hana_compute if r.instance_type}}
     if hana:
         last = max(last, datetime.fromtimestamp(max(r.end for r in hana) - 1, zone).date())
-    if isinstance(only_day, date):
-        first, last = max(first, only_day), min(last, only_day)
     days: list[DailySpend] = []
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
@@ -3939,7 +3936,6 @@ class ReportDayInputs:
 class _ReportDayWindow:
     first: int
     attempts: Sequence[str] = ()
-    only_day: date | Literal['all'] = 'all'
     journal_ends: Mapping[str, int] = field(default_factory=dict[str, int])
 
 
@@ -6073,8 +6069,7 @@ class CostLedger:
                         if day not in floor_days and day not in inputs.estimate_days
                         and bill.period_end <= earliest_open
                         and bill.period_start % 86400 == 0 and bill.period_end == bill.period_start + 86400
-                        and bill.period_start // 86400 < today
-                        and (window.only_day == 'all' or day == window.only_day.isoformat())}
+                        and bill.period_start // 86400 < today}
             if not eligible:
                 return ReportDaysNeedFullRead()
             # Price settings depend on the entire selected history, including days already kept.
@@ -6123,11 +6118,9 @@ class CostLedger:
             kept_days = {day for day, name in eligible.items() if name in kept}
             selected: list[_GateStartBooking] = []
             pruned: set[str] = set()
-            target = (None if window.only_day == 'all'
-                      else period_bounds(window.only_day, ZoneInfo('UTC'))[0] // 86400)
             for row in stored:
                 span = spans[row.number]
-                if all(day in kept_days for day in span) or (target is not None and target not in span):
+                if all(day in kept_days for day in span):
                     pruned.add(row.attempt)
                 else:
                     selected.append(history._booking(row.number, row.attempt, row.body,  # pyright: ignore[reportPrivateUsage]
@@ -6195,12 +6188,11 @@ class CostLedger:
             raise LedgerUnavailable(f'trial booking evidence is unavailable: {error}') from error
 
     def spend_days(self, settings: SpendingSettings, now: int, *,
-                   journal: GateLaunchHistory | None = None,
-                   only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
-        return retry_gate_spending(lambda: self._spend_days(settings, now, journal, only_day))
+                   journal: GateLaunchHistory | None = None) -> tuple[DailySpend, ...]:
+        return retry_gate_spending(lambda: self._spend_days(settings, now, journal))
 
-    def _spend_days(self, settings: SpendingSettings, now: int, journal: GateLaunchHistory | None,
-                    only_day: date | Literal['all']) -> tuple[DailySpend, ...]:
+    def _spend_days(self, settings: SpendingSettings, now: int, journal: GateLaunchHistory | None
+                    ) -> tuple[DailySpend, ...]:
         inputs = self.report_day_inputs(settings, now)
         readings = inputs.readings
         if journal is None:
@@ -6227,7 +6219,7 @@ class CostLedger:
                              known_launches=launches, price_settings=price_settings)
             gate_charges: dict[str, tuple[ChargedInterval, ...]] = {}
             raw_days = _gate_spend_days(state, settings, readings, now, reserve=False, estimate_days=estimate_days,
-                                       gate_charges=gate_charges, only_day=only_day, skip_days=skip_days)
+                                       gate_charges=gate_charges, skip_days=skip_days)
             days = _spend_parts(state, settings, readings, now, raw_days, estimate_days, gate_charges)
             runs = logged_runs.copy()
             runs.update(datetime.fromtimestamp(row.at, utc).date().isoformat() for row in state.gate_reservations
@@ -6238,7 +6230,7 @@ class CostLedger:
             return render(selection.evidence, selection.price_settings, frozenset(selection.kept))
 
         kept = self._render_kept_report(inputs, launch_index, kind='spend',
-            window=_ReportDayWindow(since, attempts, only_day),
+            window=_ReportDayWindow(since, attempts),
             extra=tuple((day, logged_runs[day]) for day in sorted(bills)), decode=_decode_kept_spend_day,
             encode=lambda day: cast(object, json.loads(json.dumps(asdict(day), default=str))),
             day_of=lambda day: day.day, render=render_selected)
@@ -8545,6 +8537,16 @@ class GateLaunchHistory:
             return
         launches = self._latest_launch_positions(attempt for _, attempt in found)
         pairs = [(position, launches.get(attempt)) for position, attempt in found]
+        if self.records.store.has_outcomes():
+            try:
+                saved = self._saved_outcomes({*launches.values(), *(position for position, _ in found)})
+            except SpendingInputsChanged:
+                # The journal still has the rows that the outcome table lost.
+                pass
+            else:
+                for position, launch in pairs:
+                    yield saved[position], saved[launch] if launch is not None else {}
+                return
         with closing(self.records.rows_at(position for pair in pairs for position in pair if position is not None)) as rows:
             for _, launch in pairs:
                 yield next(rows), next(rows) if launch is not None else {}
@@ -8555,6 +8557,14 @@ class GateLaunchHistory:
             + "AND result = 'launched' AND slim IS NOT NULL GROUP BY attempt",
             {'attempts': _json_list(set(attempts))})))
 
+    def _saved_outcomes(self, positions: set[int]) -> dict[int, Mapping[str, object]]:
+        """Read the rows at the positions from the outcome table. Refuse a missing or damaged row."""
+        saved = {position: _slim_mapping(body) for position, _, body, _ in self.records.store.outcomes(
+            'position IN (SELECT value FROM json_each(:positions))', {'positions': _json_list(positions)})}
+        if len(saved) != len(positions):
+            raise SpendingInputsChanged('The launch outcome index has missing rows')
+        return saved
+
     def page_run_rows(self, since: float, end: float) -> tuple[list[tuple[float, Mapping[str, object]]],
                                                                dict[str, Mapping[str, object]]]:
         """Read the page window and the last launches of its outcomes from the index."""
@@ -8564,10 +8574,7 @@ class GateLaunchHistory:
         completed = [(position, attempt) for _, position, _, result, attempt in found if result in ('finished', 'expired')]
         launches = self._latest_launch_positions(attempt for _, attempt in completed) if completed else {}
         positions = {*launches.values(), *(position for position, _ in completed)}
-        saved = {position: _slim_mapping(body) for position, _, body, _ in self.records.store.outcomes(
-            'position IN (SELECT value FROM json_each(:positions))', {'positions': _json_list(positions)})} if positions else {}
-        if len(saved) != len(positions):
-            raise SpendingInputsChanged('The launch outcome index has missing rows')
+        saved = self._saved_outcomes(positions) if positions else {}
         rows = [(at, saved[position] if position in saved else _slim_mapping(slim)) for at, position, slim, _, _ in found]
         return rows, {attempt: saved[position] for attempt, position in launches.items()}
 
@@ -8636,9 +8643,10 @@ class GateLaunchHistory:
         """Return the first and last positions that bound the time window in time order."""
         store = self.records.store
         bounds = {'since': since, 'before': before}
-        first = store.rows('SELECT position FROM {rows} WHERE at >= :since AND at < :before '
+        # Select at too. Without it, SQLite sorts the whole window and does not merge the two parts by rows_at.
+        first = store.rows('SELECT position, at FROM {rows} WHERE at >= :since AND at < :before '
                            + 'ORDER BY at, position LIMIT 1', bounds)
-        last = store.rows('SELECT position FROM {rows} WHERE at >= :since AND at < :before '
+        last = store.rows('SELECT position, at FROM {rows} WHERE at >= :since AND at < :before '
                           + 'ORDER BY at DESC, position DESC LIMIT 1', bounds)
         return (cast(int, first[0][0]), cast(int, last[0][0])) if first and last else (-1, -1)
 

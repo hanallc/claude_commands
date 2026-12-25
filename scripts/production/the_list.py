@@ -89,7 +89,7 @@ from scripts.production.list_records import (
 from scripts.review_links import console_paths, item_links
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
-from scripts.lib import conf, operation_deadline, process_group
+from scripts.lib import conf, operation_deadline, process_group, stamped_rows
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_locked_atomic,
     write_rebuildable_locked_atomic, write_text_atomic,
@@ -1736,6 +1736,10 @@ class ListProjectionScan:
     link_versions: tuple[tuple[Path, ListLinkVersion], ...] = ()
 
 
+# The new item, the item with the question, the question, its answerer, whether the answerer has no staff ID, and the time.
+_StoredSource = tuple[int, int, str, str, bool, str]
+
+
 class _SavedListProjection(TypedDict):
     version: int
     stamp: record_store.FileStamp
@@ -1745,14 +1749,14 @@ class _SavedListProjection(TypedDict):
     zone: str
     has_unread_reply: bool
     news_time: str
-    sources: list[tuple[int, int, str, str, bool, str]]
+    sources: list[_StoredSource]
     closed: ClosedRowDisplay | None
     studio_fields: dict[str, str]
     studio_next_step: str
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 11
+_LIST_PROJECTION_VERSION = 12
 _TEAM_TURN = "nate_waits_for_team"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
@@ -1806,7 +1810,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1823,15 +1827,14 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 if (allowed and turn_known and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or (_no_work_facts(data["version"], data["fields"]["kind"], content)
-                                           and _compatible_delivery_fields(content)))):
+                        and (not older or _compatible_older_row(data["version"], data["fields"]["kind"], content))):
                     if data["version"] < 8:
                         data["work"] = plan_state.SavedWorkFacts(
                             step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
                             not_before="", is_question=False)
                     elif data["version"] == 8:
                         data["work"].update(not_before="", is_question=False)
-                    if older:
+                    if data["version"] < 11:
                         data["studio_facts"]["answer_deliveries"] = ()
                     data["version"] = _LIST_PROJECTION_VERSION
                     data["stamp"] = stamp
@@ -1852,6 +1855,14 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         saved = replace(saved, publication=ProjectionPublication.CURRENT, pending=False)
         _cache_projection(path, written, saved, limit)
     return saved.row, saved.pending
+
+
+def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
+    """Reuse a row only when the record rules out each field missing from that version."""
+    # Version 12 names the waiting questions of nate. Only a question item has them.
+    if b"\nquestion_registration:" in content:
+        return False
+    return version == 11 or (_no_work_facts(version, kind, content) and _compatible_delivery_fields(content))
 
 
 def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
@@ -1915,12 +1926,20 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
     return kept[1]
 
 
-def _saved_sources(data: _SavedListProjection) -> tuple[tuple[int, NewItemSource], ...]:
+def _stored_sources(sources: Iterable[tuple[int, NewItemSource]]) -> list[_StoredSource]:
+    return [(target, source.number, source.question,
+             source.answerer.name if isinstance(source.answerer, list_exchange.RecordedAnswerer) else source.answerer,
+             isinstance(source.answerer, list_exchange.RecordedAnswerer),
+             source.answered.isoformat() if isinstance(source.answered, datetime) else "")
+            for target, source in sources]
+
+
+def _saved_sources(stored: Iterable[_StoredSource]) -> tuple[tuple[int, NewItemSource], ...]:
     return tuple((target, NewItemSource(
         number, question,
         list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
         datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
-        for target, number, question, answerer, recorded, answered in data["sources"])
+        for target, number, question, answerer, recorded, answered in stored)
 
 
 def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
@@ -1945,7 +1964,7 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
         work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
         work["is_question"], tags)
-    sources = _saved_sources(data)
+    sources = _saved_sources(data["sources"])
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
     return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
@@ -1983,6 +2002,7 @@ def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListPr
                     list_exchange.ConversationTurn(turn) if turn in list_exchange.ConversationTurn else staff.StaffId(turn), ())
                     if direction and turn else None)
     return replace(item, state=ItemState(fields["state"]), conversation=conversation, display_only=True, unknown_fields=(),
+                   waiting_question_ids=tuple(cast(list[str], json.loads(fields.get("waiting_question_ids", "[]")))),
                    marks=read_marks(cast(object, json.loads(fields["marks"]))),
                    published_team_turn=cast(bool, json.loads(fields[_TEAM_TURN])) if _TEAM_TURN in fields else None)
 
@@ -2052,11 +2072,6 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
         "related_to": json.dumps(item.related_to), "start_delay_hours": str(item.start_delay_hours),
         "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
     }
-    sources = [(target, source.number, source.question,
-                source.answerer.name if isinstance(source.answerer, list_exchange.RecordedAnswerer) else source.answerer,
-                isinstance(source.answerer, list_exchange.RecordedAnswerer),
-                source.answered.isoformat() if isinstance(source.answered, datetime) else "")
-               for target, source in new_item_sources(store.owner, item)]
     project_studio = cast(Callable[[staff.StaffId, ListItem, str], tuple[StudioRowFacts, ClosedRowDisplay | None]],
                          import_module("scripts.review_links.list_page").project_studio_row)
     facts, closed = project_studio(store.owner, item, revision)
@@ -2070,7 +2085,7 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
         "work": plan_state.saved_work_facts(item),
         "has_unread_reply": bool(replies),
         "news_time": time_text(_projection_news(item, replies)),
-        "sources": sources,
+        "sources": _stored_sources(new_item_sources(store.owner, item)),
         "closed": closed,
         "studio_fields": studio_fields,
         "studio_next_step": item.next_step if item.state is not ItemState.CLOSED or bool(replies) else "",
@@ -2137,6 +2152,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
     if item.conversation is not None:
         fields["conversation_origin"] = item.conversation.origin
         fields["conversation_turn"] = item.conversation.turn
+    if native := waiting_native_questions(item):
+        fields["waiting_question_ids"] = json.dumps([waiting.question.question_id for waiting in native])
     if (team_turn := nate_waits_for_team(item)) or _question_of_nate_waits(fields):
         fields[_TEAM_TURN] = json.dumps(team_turn)
     return fields
@@ -6894,8 +6911,11 @@ def _with_run_delivery(item: ListItem, delivery: RunDelivery, moment: datetime, 
 
 def _settle_run_confirmations(item: ListItem, moment: datetime) -> ListItem:
     for delivery in item.run_deliveries:
-        if isinstance(delivery.confirmation, (AwaitingArrival, AwaitingConfirmation)):
-            sent = delivery.end_hold() if isinstance(delivery.confirmation, AwaitingArrival) else delivery
+        # A close during the send settles the run, so the later save of the result changes nothing.
+        closed_in_send = (item.state is ItemState.CLOSED
+                          and ScheduledNotice(RunNotice.OWNER_START, NoticeState.SENDING) in delivery.notices)
+        if closed_in_send or isinstance(delivery.confirmation, (AwaitingArrival, AwaitingConfirmation)):
+            sent = delivery if isinstance(delivery.confirmation, AwaitingConfirmation) else delivery.end_hold()
             settled = replace(sent, confirmation=RunResult.MANUALLY_SETTLED)
             item = _with_run_delivery(item, settled, moment)
     return item
@@ -6934,6 +6954,7 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
             expired = replace(delivery, confirmation=RunResult.NOT_CONFIRMED, notices=notices)
             item = _with_run_delivery(item, expired, moment, model=model)
         elif (isinstance(confirmation, AwaitingArrival) and moment >= confirmation.report_at
+              and delivery.owner != delivery.producer
               and all(notice.kind is not RunNotice.PRODUCER_HELD for notice in delivery.notices)):
             late = replace(delivery, notices=(*delivery.notices, ScheduledNotice(RunNotice.PRODUCER_HELD)))
             item = _with_run_delivery(item, late, moment, model=model)
@@ -6971,13 +6992,11 @@ def confirm_scheduled(keeper: staff.StaffId, identity: str, caller: staff.StaffR
         moment = now()
         if confirmation is RunResult.CONFIRMED:
             return
-        if confirmation is AwaitingInstruction.OWNER:
-            raise ListError("the scheduled run is waiting for its owner instruction")
         if confirmation is RunResult.MANUALLY_SETTLED:
             raise ListError("a manual state change settled the scheduled run")
-        if isinstance(confirmation, AwaitingArrival):
-            # Only the instruction gives the run key, so the key proves the arrival before the next check.
-            if run_key != delivery.key:
+        if isinstance(confirmation, (AwaitingInstruction, AwaitingArrival)):
+            # Only the instruction gives the run key, so the key proves the arrival before the List saves it.
+            if run_key != delivery.key or ScheduledNotice(RunNotice.OWNER_START, NoticeState.READY) in delivery.notices:
                 raise ListError("the scheduled run is waiting for its owner instruction")
             delivery = delivery.end_hold()
         elif not isinstance(confirmation, AwaitingConfirmation) or moment >= confirmation.deadline:
@@ -6990,19 +7009,42 @@ def _scheduled_notice_key(identity: str, delivery: RunDelivery, notice: RunNotic
     return f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"
 
 
-def _held_copies() -> Callable[[str], bool]:
-    """Give a test for a key: does the sender still hold its copy? The first use reads the sender's records for all keys."""
+class CopyRecord(Enum):
+    """What the sender's records on this machine prove about the copy of a notice."""
+    MAY_WAIT = auto()
+    RECIPIENT_CLAIMED = auto()
+    NO_PROOF = auto()
+
+
+# The sender uses this address for its queue to the other machine. It does not name the recipient.
+_PEER_QUEUE_PREFIX = "peer:"
+
+
+def _copy_records() -> Callable[[str], CopyRecord]:
+    """Give the copy record for a key. The first use reads the sender's records for all keys."""
     @cache
-    def waiting_keys() -> Callable[[str], bool]:
+    def read_records() -> Callable[[str], CopyRecord]:
         from scripts.message import send
 
         try:
-            return partial(send.copy_waits, send.read_key_states(require_readable=True))
+            states = send.read_key_states(require_readable=True)
         except (OSError, ValueError) as error:
+            # A hold is the safe answer: a later check corrects it, and the producer hears of it at the report time.
             print(f"the_list: held instructions stay held, the sender's records are unreadable: {error}", file=sys.stderr)
-            return lambda _: True
+            return lambda _: CopyRecord.MAY_WAIT
 
-    return lambda key: waiting_keys()(key)
+        def copy_record(key: str) -> CopyRecord:
+            if send.copy_waits(states, key):
+                return CopyRecord.MAY_WAIT
+            state = states.get(key)
+            # After a copy enters the queue to the other machine, only that machine knows if it arrived.
+            if state is None or not state["last"] or any(slot.startswith(_PEER_QUEUE_PREFIX) for slot in state["last"]):
+                return CopyRecord.NO_PROOF
+            return CopyRecord.RECIPIENT_CLAIMED
+
+        return copy_record
+
+    return lambda key: read_records()(key)
 
 
 def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> tuple[list[str], str]:
@@ -7202,7 +7244,7 @@ def _settle_notice(store: record_store.NumberedRecords, item: ListItem, delivery
 
 
 def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str, run_key: str,
-                              kind: RunNotice, wait: timedelta, *, require_full_budget: bool) -> bool:
+                              kind: RunNotice, wait: timedelta, record: CopyRecord, *, require_full_budget: bool) -> bool:
     """Return whether the deadline prevented the sender from starting."""
     operation_deadline.check()
     with ExitStack() as capture_files, ExitStack() as preparing:
@@ -7216,7 +7258,9 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
         if notice is None:
             return False
         if notice.state is NoticeState.SENDING:
-            _settle_notice(store, item, delivery, kind, NoticeState.UNCERTAIN, wait)
+            # An earlier pass did not save the result of its send.
+            held = kind is RunNotice.OWNER_START and record is CopyRecord.MAY_WAIT
+            _settle_notice(store, item, delivery, kind, NoticeState.HELD if held else NoticeState.UNCERTAIN, wait)
             return False
         if notice.state not in (NoticeState.READY, NoticeState.HELD):
             return False
@@ -7233,7 +7277,9 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
                                              require_full_budget=require_full_budget)
         except (ListError, OSError, subprocess.SubprocessError) as error:
             print(f"the_list: {identity}: {kind}: {error}", file=sys.stderr)
-            result = NoticeState.UNCERTAIN
+            # The copy can wait on the owner's machine, so a failed call does not end a hold that has no proof here.
+            result = (NoticeState.HELD if saved is NoticeState.HELD and record is CopyRecord.NO_PROOF
+                      else NoticeState.UNCERTAIN)
         if result is NoticeState.READY:
             # A restore failure before replacement leaves SENDING, so the next pass records UNCERTAIN.
             if saved is NoticeState.SENDING:
@@ -7279,7 +7325,7 @@ def _run_workflow_scan(keeper: staff.StaffId, identity: str) -> None:
 
 
 def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, moment: datetime,
-                         normal_window: timedelta, held_copy: Callable[[str], bool]) -> FiringResult:
+                         normal_window: timedelta, copy_record: Callable[[str], CopyRecord]) -> FiringResult:
     """COMPLETE ends the work of this pass, not the run. A held instruction keeps its run open for the next pass."""
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
@@ -7309,20 +7355,22 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
     attempted = deferred = False
     try:
         with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SENDS * _scheduled_send_seconds()):
-            for delivery in prepared.run_deliveries:
-                for notice in delivery.notices:
-                    if not notice.needs_check() or (
-                            notice.state is NoticeState.HELD
-                            and held_copy(_scheduled_notice_key(identity, delivery, notice.kind))):
-                        continue
-                    if (attempted and notice.state is not NoticeState.SENDING
-                            and _scheduled_send_budget_is_short(operation_deadline.remaining())):
-                        deferred = True
-                        continue
-                    if _deliver_scheduled_notice(store, identity, delivery.key, notice.kind, wait,
-                                                 require_full_budget=attempted):
-                        deferred = True
-                    attempted = attempted or notice.state is not NoticeState.SENDING
+            checks = [(delivery, notice, CopyRecord.NO_PROOF if notice.state is NoticeState.READY
+                       else copy_record(_scheduled_notice_key(identity, delivery, notice.kind)))
+                      for delivery in prepared.run_deliveries for notice in delivery.notices if notice.needs_check()]
+            # A hold with no proof here can use the full time on each pass, so it goes after the other notices.
+            checks.sort(key=lambda check: check[1].state is NoticeState.HELD and check[2] is CopyRecord.NO_PROOF)
+            for delivery, notice, record in checks:
+                if notice.state is NoticeState.HELD and record is CopyRecord.MAY_WAIT:
+                    continue
+                if (attempted and notice.state is not NoticeState.SENDING
+                        and _scheduled_send_budget_is_short(operation_deadline.remaining())):
+                    deferred = True
+                    continue
+                if _deliver_scheduled_notice(store, identity, delivery.key, notice.kind, wait, record,
+                                             require_full_budget=attempted):
+                    deferred = True
+                attempted = attempted or notice.state is not NoticeState.SENDING
     except TimeoutError:
         return FiringResult.DEFERRED
     return FiringResult.DEFERRED if deferred else FiringResult.COMPLETE
@@ -7367,7 +7415,7 @@ def fire_scheduled(interval: timedelta) -> None:
         resume_after = previous
         deferred_after = ""
         workflow_scan = ""
-        held_copy = _held_copies()
+        copy_record = _copy_records()
         for index, path in enumerate(ordered):
             try:
                 operation_deadline.check()
@@ -7382,7 +7430,7 @@ def fire_scheduled(interval: timedelta) -> None:
                     fields = record_store.read_header(path, keys=_SCHEDULED_CHECK_FIELDS)
                     moment = now()
                     due = _schedule_due(fields, moment, lambda name: store.field(path.stem, name))
-                result = (_fire_scheduled_item(store, path.stem, moment, 2 * interval, held_copy) if due
+                result = (_fire_scheduled_item(store, path.stem, moment, 2 * interval, copy_record) if due
                           else FiringResult.COMPLETE)
                 if result is FiringResult.WORKFLOW_SCAN:
                     workflow_scan = path.stem
@@ -7460,22 +7508,102 @@ def remind_late_producers(store: record_store.NumberedRecords, members: staff.St
 
 
 class QuestionReminder(StrEnum):
-    """The two orders for a question of nate with no answer (List 2495)."""
+    """The two orders for a question of nate with no answer (List 2495). A New item question uses QuestionHolders."""
     OWNER = "owner"
     PRODUCER = "producer"
 
 
-_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state"})
+_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state", "question_registration"})
+
+
+@dataclass(frozen=True)
+class NativeQuestion:
+    """A question of nate from New item. Only the conversation of its item holds it (List 5816).
+
+    The question ID is the ID that Studio shows.
+    """
+    question: question_record.Question
+    asked: staff.StaffId
+    message: str
+    reply: list_exchange.Message | None
+
+
+def native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
+    """Return the questions from New item, with their replies. item.questions and the changes hold the others."""
+    conversation, origin = item.conversation, item.native_question
+    if conversation is None or not item.question_registration or not (
+            isinstance(origin, NativeQuestionItem) and origin.kind is QuestionItemKind.FROM_NATE):
+        return ()
+    asks = [message for message in conversation.messages
+            if message.action is list_exchange.ConversationAction.ASK and message.sender == list_exchange.Nate.USER
+            and not message.local_question
+            and not (message.source_slot and message.id.rpartition("/")[0] in item.record_details)]
+    asked, _, fields = update_registration.read_question_metadata(item.id, item.question_registration)
+    shown, replies = str(fields.get("review_id", item.id)), conversation.replies()
+    return tuple(NativeQuestion(
+        question_record.Question(shown if number == 1 else f"{shown}-{number}",
+                                 ask.time.isoformat() if isinstance(ask.time, datetime) else "", ask.words),
+        asked, ask.id, replies.get(ask.id)) for number, ask in enumerate(asks, 1))
+
+
+def waiting_native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
+    """Return the questions from New item that have no reply and no cancel."""
+    conversation = item.conversation
+    if conversation is None or conversation.turn is list_exchange.ConversationTurn.CLOSED:
+        return ()
+    waiting = {message.id for message in conversation.waiting()}
+    return tuple(native for native in native_questions(item) if native.message in waiting) if waiting else ()
+
+
+def question_answer_command(keeper: staff.StaffId, identity: str, question_id: str) -> str:
+    return (f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {identity} "
+            + f"--keeper {keeper} --question {question_id} --text '<your answer>'")
+
+
+def question_route(asked: staff.StaffId, members: staff.StaffSnapshot, keeper: staff.StaffId) -> tuple[staff.StaffRow, ...]:
+    """Return the agents that can answer a New item question, in order, each one time.
+
+    The agent that nate asked is first, then its producer, then the holder of the last resort duty.
+    The List producer takes the last place while no one holds the duty.
+    """
+    from scripts.production import producer_map
+    mapped = producer_map.producer_for(asked, members)
+    holder = staff.duty_holder(members, staff.Duty.MISSING_AGENT_QUESTIONS)
+    last = holder.id if isinstance(holder, staff.StaffRow) and _at_work(holder.id, members) else keeper
+    producer = (mapped.producer.id,) if isinstance(mapped, producer_map.MappedProducer) else ()
+    working = [identity for identity in (asked, *producer) if _at_work(identity, members)]
+    return tuple(row for identity in dict.fromkeys((*working, last)) if (row := members.by_id(identity)) is not None)
+
+
+def newest_question_reply(path: Path) -> tuple[staff.StaffId, str] | None:
+    """Return the first agent on the route and the answer command of the newest waiting New item question."""
+    keeper, item = list_records.question_store(path).owner, list_records.load_question_item(path)
+    waiting = waiting_native_questions(item)
+    if not waiting:
+        return None
+    route = question_route(waiting[-1].asked, staff.snapshot(), keeper)
+    return (route[0].id if route else waiting[-1].asked,
+            question_answer_command(keeper, item.id, waiting[-1].question.question_id))
+
+
+def _session_stopped(member: staff.StaffRow) -> bool:
+    """Tell if the session of this member is proved stopped. A session that cannot be checked here counts as live."""
+    from scripts.message import session_records
+    machine = staff.member_machine(member)
+    if (isinstance(member.resume_pending, staff.ResumePending)
+            or isinstance(member.home, staff.SessionHome) and member.home.path.name.startswith(".codex")
+            or machine and not staff.same_worktree_host(machine, remote.local_machine())):
+        return False
+    return isinstance(session_records.session_liveness(member.current_session), session_records.SessionNotLive)
 
 
 def _question_receipts(keeper_folder: Path) -> Path:
     return keeper_folder / ".question-reminders"
 
 
-def _question_receipt(receipts: Path, subject: str, question: question_record.Question,
-                      reminder: QuestionReminder) -> Path:
+def _question_receipt(receipts: Path, subject: str, question_id: str, reminder: QuestionReminder) -> Path:
     """The subject is the List item number, also for a question on a change that names an item."""
-    return receipts / f"{subject}-{question.question_id}-{reminder.value}"
+    return receipts / f"{subject}-{question_id}-{reminder.value}"
 
 
 def _stored_moment(text: str) -> datetime | None:
@@ -7493,6 +7621,14 @@ def question_wait_minutes() -> tuple[int, int]:
     return settings.whole("question_answer.owner_minutes"), settings.whole("question_answer.producer_minutes")
 
 
+def _question_order_sent(receipt: Path) -> datetime | None:
+    """Return the time of the order, or None. An unreadable receipt gives its file time."""
+    try:
+        return _stored_moment(receipt.read_text()) or datetime.fromtimestamp(receipt.stat().st_mtime, UTC)
+    except FileNotFoundError:
+        return None
+
+
 def _question_reminder_due(subject: str, question: question_record.Question, receipts: Path,
                            moment: datetime) -> QuestionReminder | None:
     """Return the next order that is due, or None.
@@ -7501,39 +7637,100 @@ def _question_reminder_due(subject: str, question: question_record.Question, rec
     so the owner always gets its full wait.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
-    owner_receipt = _question_receipt(receipts, subject, question, QuestionReminder.OWNER)
-    try:
-        owner_sent = _stored_moment(owner_receipt.read_text())
-    except FileNotFoundError:
-        asked = _stored_moment(question.asked_at)
-        if asked is None or moment < asked + timedelta(minutes=owner_minutes):
+    owner_sent = _question_order_sent(_question_receipt(receipts, subject, question.question_id, QuestionReminder.OWNER))
+    if owner_sent is None:
+        start = _stored_moment(question.asked_at)
+        if start is None or moment < start + timedelta(minutes=owner_minutes):
             return None
         return QuestionReminder.OWNER
-    if _question_receipt(receipts, subject, question, QuestionReminder.PRODUCER).exists():
+    if _question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER).exists():
         return None
-    if owner_sent is None:
-        # An unreadable receipt starts the wait at its file time.
-        owner_sent = datetime.fromtimestamp(owner_receipt.stat().st_mtime, UTC)
     if moment < owner_sent + timedelta(minutes=producer_minutes):
         return None
     return QuestionReminder.PRODUCER
 
 
+_LATE_QUESTION = "late"
+
+
+@dataclass(frozen=True)
+class QuestionHolders:
+    """The agents that had one New item question, in order. The last one is its present agent since this time.
+
+    The first save comes before the first order. While the order to the present agent is not delivered,
+    order_reason has the words that say why this agent gets it. The delivery removes them.
+    """
+    agents: tuple[staff.StaffId, ...]
+    since: datetime
+    late: bool = False
+    order_reason: str = ""
+
+
+def _holders_path(receipts: Path, item_id: str, question_id: str) -> Path:
+    return receipts / f"{item_id}-{question_id}-route"
+
+
+def _read_holders(path: Path) -> QuestionHolders | None:
+    try:
+        state, _, order_reason = path.read_text(encoding="utf-8").partition("\n")
+    except FileNotFoundError:
+        return None
+    time_word, mark, *agents = state.split()
+    since = _stored_moment(time_word)
+    if since is None or not agents:
+        raise ValueError(f"Cannot read the agents of the question in {path}.")
+    return QuestionHolders(tuple(staff.StaffId(agent) for agent in agents), since, mark == _LATE_QUESTION,
+                           order_reason.strip())
+
+
+@contextmanager
+def _report_file_fault(path: Path) -> Generator[None]:
+    """Report a fault in a file of a New item question, and go on. The order goes out, and its key stops a second copy."""
+    try:
+        yield
+    except OSError as error:
+        print(f"the_list: {path.name}: question reminder: {error}", file=sys.stderr)
+
+
+def _save_holders(path: Path, holders: QuestionHolders) -> None:
+    mark = _LATE_QUESTION if holders.late else "waiting"
+    state = " ".join((holders.since.isoformat(), mark, *holders.agents))
+    order_reason = f"{holders.order_reason}\n" if holders.order_reason else ""
+    with _report_file_fault(path):
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        write_text_atomic(path, f"{state}\n{order_reason}", new_file_mode=0o600)
+
+
+def _native_question_late(path: Path) -> bool:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").split()[1:2] == [_LATE_QUESTION]
+    except OSError:
+        return False
+
+
 def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
-    """List 2495: a question of nate is Late after its producer order was sent, until it has an answer."""
-    if item.state is ItemState.CLOSED or not any(question.answer is None for question in item.questions):
+    """Tell if a question of nate waits too long.
+
+    A List question is Late after its producer order (List 2495). A New item question is Late when it went on
+    because of no answer, or when the wait of its present agent ended.
+    """
+    if item.state is ItemState.CLOSED:
         return False
     receipts = _question_receipts(folder(keeper))
-    return any(question.answer is None
-               and _question_receipt(receipts, item.id, question, QuestionReminder.PRODUCER).exists()
-               for question in item.questions)
+    from_new_item = item.waiting_question_ids or tuple(
+        native.question.question_id for native in waiting_native_questions(item))
+    return (any(_question_receipt(receipts, item.id, identity, QuestionReminder.PRODUCER).exists()
+                for identity in open_question_ids(item))
+            or any(_native_question_late(_holders_path(receipts, item.id, identity)) for identity in from_new_item))
 
 
-def _question_owner(item: ListItem, question: question_record.Question, keeper: staff.StaffId) -> staff.StaffId:
-    recipient = question.recipient_id(keeper)
-    if recipient == keeper and not isinstance(item.owner, UnassignedOwner):
-        return item.owner
-    return recipient
+def _question_agents(item: ListItem, question: question_record.Question, keeper: staff.StaffId
+                     ) -> tuple[staff.StaffId, staff.StaffId]:
+    """Return the agents of the first and the second order for a List question. Each of them can answer it."""
+    owner = question.recipient_id(keeper)
+    if owner == keeper and not isinstance(item.owner, UnassignedOwner):
+        owner = item.owner
+    return owner, item.producer or keeper
 
 
 @dataclass(frozen=True)
@@ -7548,13 +7745,12 @@ class QuestionOrder:
     answer_command: str
 
 
-def _question_order_text(order: QuestionOrder, asked: datetime | None, owner_name: str) -> str:
-    waited = ("has no answer" if order.reminder is QuestionReminder.OWNER or order.owner is None
-              else f"still has no answer from {owner_name}")
+def _question_order_text(place: str, question: question_record.Question, waited: str, answer_command: str) -> str:
+    asked = _stored_moment(question.asked_at)
     asked_at = f" at {shown_time(asked, labeled=True)}" if asked is not None else ""
-    return (f"URGENT: nate asked a question on {order.place}{asked_at}, and it {waited}. Answer it now. Run this command:\n"
-            f"{order.answer_command}\n"
-            f"nate's question: {order.question.words}")
+    return (f"URGENT: nate asked a question on {place}{asked_at}, and {waited}. Answer it now. Run this command:\n"
+            f"{answer_command}\n"
+            f"nate's question: {question.words}")
 
 
 def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.StaffSnapshot) -> None:
@@ -7563,12 +7759,16 @@ def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.St
     target = owner if order.reminder is QuestionReminder.OWNER else members.by_id(order.producer)
     if target is None:
         return
-    receipt = _question_receipt(receipts, order.subject, order.question, order.reminder)
-    text = _question_order_text(order, _stored_moment(order.question.asked_at),
-                                owner.name if owner is not None else "its owner")
-    _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+    receipt = _question_receipt(receipts, order.subject, order.question.question_id, order.reminder)
+    waited = ("it has no answer" if order.reminder is QuestionReminder.OWNER or order.owner is None
+              else f"it still has no answer from {owner.name if owner is not None else 'its owner'}")
+    text = _question_order_text(order.place, order.question, waited, order.answer_command)
+    saved = now().isoformat()
+    # Two orders of one question can go to two agents. The key names the agent and the owner of the wait.
+    key = ":".join(("list-question-late", receipt.name, target.id, *([order.owner] if order.owner is not None else [])))
+    _ = _send_assignment_notice(target, text, urgent=True, once_key=key)
     receipts.mkdir(mode=0o700, exist_ok=True)
-    write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
+    write_text_atomic(receipt, saved + "\n", new_file_mode=0o600)
 
 
 type QuestionHeaders = dict[str, dict[str, str]]
@@ -7589,20 +7789,39 @@ def question_headers(store: record_store.NumberedRecords) -> QuestionHeaders:
     return found
 
 
+def _timed_question(question: question_record.Question) -> question_record.Question:
+    """A question with no readable time is old, so its first order is due now."""
+    return (question if _stored_moment(question.asked_at) is not None
+            else replace(question, asked_at=datetime.min.replace(tzinfo=UTC).isoformat()))
+
+
 def due_question_reminders(store: record_store.NumberedRecords, moment: datetime, headers: QuestionHeaders | None = None
                            ) -> list[tuple[ListItem, question_record.Question, QuestionReminder]]:
-    """Return the orders that are due now. A Closed or Parked item gets no order."""
+    """Return the orders that are due now for the List questions. A Closed or Parked item gets no order.
+
+    The questions field or the conversation holds an open question. The loaded item joins the two by question ID.
+    A question on a change has no local ID, so it is not here.
+    """
     receipts = _question_receipts(store.folder())
     due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
     for identity, fields in (question_headers(store) if headers is None else headers).items():
-        if fields.get("state") == ItemState.CLOSED or "null" not in fields.get("questions", ""):
+        in_field, conversation_text = "null" in fields.get("questions", ""), fields.get("conversation", "")
+        if fields.get("state") == ItemState.CLOSED or not (in_field or '"local_question": "Q' in conversation_text):
             continue
         operation_deadline.check()
         try:
+            conversation = list_exchange.decode_conversation(conversation_text)
+            if not in_field and (conversation is None
+                                 or not any(message.local_question for message in conversation.waiting())):
+                continue
             item = list_records.load(store.owner, identity)
             if item.parked_until is not NoTimestamp.UNSET:
                 continue
-            due.extend((item, question, reminder) for question in item.questions if question.answer is None
+            # The questions field can still hold a question that the conversation cancelled.
+            cancelled = {message.local_question for message in conversation.messages
+                         if message.id in conversation.cancelled} if conversation is not None else set[str]()
+            due.extend((item, question, reminder) for question in item.questions
+                       if question.answer is None and question.question_id not in cancelled
                        for reminder in (_question_reminder_due(item.id, question, receipts, moment),)
                        if reminder is not None)
         except (ListError, ValueError, OSError) as error:
@@ -7610,10 +7829,229 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
     return due
 
 
+def _available_for_question(member: staff.StaffRow, receipts: Path, subject: str) -> bool:
+    """A stopped session must show in two checks, because an account move stops a session for a short time."""
+    seen = receipts / f"{subject}-stopped-{member.id}"
+    stopped = _session_stopped(member)
+    with _report_file_fault(seen):
+        if not stopped:
+            seen.unlink(missing_ok=True)
+        elif seen.exists():
+            return False
+        else:
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            write_text_atomic(seen, now().isoformat() + "\n", new_file_mode=0o600)
+    return True
+
+
+def _holders_from_receipts(item: ListItem, native: NativeQuestion, route: tuple[staff.StaffRow, ...],
+                           receipts: Path) -> QuestionHolders | None:
+    """Make the record from receipts with one file for each order.
+
+    The next-agent receipt names its agent. The producer receipt does not, so this takes the next agent of the route
+    with a live session now. That is a different agent if a session stopped or started after the order.
+    """
+    question_id = native.question.question_id
+    # A List question with the same ID owns the owner receipt and the producer receipt.
+    shared = any(question.question_id == question_id for question in item.questions)
+    orders: dict[str, tuple[datetime, str]] = {}
+    for order in ("next-agent",) if shared else ("next-agent", "owner", "producer"):
+        receipt = receipts / f"{item.id}-{question_id}-{order}"
+        with suppress(FileNotFoundError):
+            time_word, _, agent = receipt.read_text(encoding="utf-8").strip().partition(" ")
+            orders[order] = _stored_moment(time_word) or datetime.fromtimestamp(receipt.stat().st_mtime, UTC), agent
+    if not orders:
+        return None
+    moved, second = orders.get("next-agent"), orders.get("producer")
+    ids, agents = [row.id for row in route], [native.asked]
+    if moved is not None:
+        holder = staff.StaffId(moved[1])
+        agents.extend(ids[:ids.index(holder) + 1] if holder in ids else (*ids[:-1], holder))
+    if second is not None and (moved is None or second[0] >= moved[0]):
+        held = ids.index(agents[-1]) if agents[-1] in ids else -1
+        target = next((row.id for row in route[held + 1:] if row.id not in agents and not _session_stopped(row)), ids[-1])
+        agents.extend(ids[:ids.index(target) + 1])
+    return QuestionHolders(tuple(dict.fromkeys(agents)), max(sent for sent, _ in orders.values()), second is not None)
+
+
+def _next_holders(native: NativeQuestion, saved: QuestionHolders | None, route: tuple[staff.StaffRow, ...],
+                  members: staff.StaffSnapshot, moment: datetime, available: Callable[[staff.StaffRow], bool]
+                  ) -> QuestionHolders:
+    """Return the state of one question from New item now. An order is due while this state has an order reason.
+
+    The asked agent gets one order after the owner wait. The question goes on to the next agent of its route
+    after the producer wait with no answer, or at once when its present agent is gone. It never goes back.
+    The wait starts at the first try of an order, and again at its delivery. So a failed send never stops the question.
+    """
+    owner_minutes, producer_minutes = question_wait_minutes()
+    # A question with no readable time is old, so its first order is due now.
+    holders = saved or QuestionHolders(
+        (native.asked,), _stored_moment(native.question.asked_at) or datetime.min.replace(tzinfo=UTC))
+    waited = moment >= holders.since + timedelta(minutes=owner_minutes if saved is None else producer_minutes)
+    unanswered = saved is not None and waited
+    holders = replace(holders, late=holders.late or unanswered)
+    present = holders.agents[-1]
+    place = next((number for number, row in enumerate(route) if row.id == present), None)
+    gone = place is None or not available(route[place])
+    if gone or unanswered:
+        following = [row for row in route[0 if place is None else place + 1:] if row.id not in holders.agents]
+        if following:
+            target = next((row for row in following if available(row)), following[-1])
+            member = members.by_id(present)
+            name = member.name if member is not None else "the agent before you"
+            reason = (f"{name} is no longer its agent" if place is None else f"{name} is not available" if gone
+                      else f"it still has no answer from {name}")
+            return QuestionHolders((*holders.agents, target.id), moment, holders.late, reason)
+    if saved is None and waited:
+        return replace(holders, since=moment, order_reason="it has no answer")
+    return holders
+
+
+def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.StaffId, receipts: Path,
+                          members: staff.StaffSnapshot, moment: datetime) -> None:
+    """Save the present agent of one question from New item, then send the order that is due."""
+    question_id = native.question.question_id
+    route = question_route(native.asked, members, keeper)
+    if not route:
+        raise ListError("No agent can answer the question.")
+    path = _holders_path(receipts, item.id, question_id)
+    try:
+        saved = _read_holders(path)
+        # One machine writes and reads this file, and an earlier run wrote it. So a later time is damage.
+        if saved is not None and saved.since > moment:
+            raise ValueError(f"The time in {path} is in the future.")
+    except (ValueError, OSError) as error:
+        # The route starts again. A second copy of an order is better than a question that stops.
+        print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+        saved = None
+    if saved is None and (saved := _holders_from_receipts(item, native, route, receipts)) is not None:
+        _save_holders(path, saved)
+    holders = _next_holders(native, saved, route, members, moment,
+                            partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"))
+    if saved is None and not holders.order_reason:
+        return
+    if holders != saved:
+        # The wait and the Late mark must not depend on the result of the send.
+        _save_holders(path, holders)
+    if not holders.order_reason:
+        return
+    target = members.by_id(holders.agents[-1])
+    if target is None:
+        raise ListError(f"The agent {holders.agents[-1]} has no staff row.")
+    text = _question_order_text(f"List item {item.number}", native.question, holders.order_reason,
+                                question_answer_command(keeper, item.id, question_id))
+    since = now()
+    # The key stops a second copy when the job ends between the send and the save.
+    _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{path.name}:{target.id}")
+    _save_holders(path, replace(holders, since=since, order_reason=""))
+
+
+def _open_native_questions(store: record_store.NumberedRecords, headers: QuestionHeaders
+                           ) -> Iterator[tuple[ListItem, NativeQuestion]]:
+    """Read the waiting questions from New item. A Closed or Parked item gives none."""
+    for identity, fields in headers.items():
+        if fields.get("state") == ItemState.CLOSED or not fields.get("question_registration"):
+            continue
+        operation_deadline.check()
+        try:
+            item = list_records.load(store.owner, identity)
+            waiting = waiting_native_questions(item) if item.parked_until is NoTimestamp.UNSET else ()
+        except (ListError, ValueError, OSError) as error:
+            print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
+            continue
+        yield from ((item, native) for native in waiting)
+
+
+def _send_native_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot, moment: datetime,
+                           headers: QuestionHeaders) -> None:
+    for item, native in _open_native_questions(store, headers):
+        try:
+            _send_native_question(item, native, store.owner, _question_receipts(store.folder()), members, moment)
+        except (ListError, staff.StaffRefused, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+
+
 def _at_work(identity: staff.StaffId, members: staff.StaffSnapshot) -> bool:
     """Tell if this member is in the current staff and has no exit request."""
     member = members.by_id(identity)
     return member is not None and not isinstance(member.exited, staff.Exited) and member in staff.active(members, member.kind)
+
+
+def _change_of_question(item: ListItem, question_id: str) -> str | None:
+    """Return the key of the change that holds this waiting question."""
+    from scripts.production import item_changes
+    if any(question.question_id == question_id for question in item.questions):
+        return None
+    return next((key for key, question in item_changes.open_questions(item) if question.question_id == question_id), None)
+
+
+def _answer_refusal(item: ListItem, question_id: str, reason: str) -> str:
+    """Name the ID of each other question that waits on the item."""
+    from scripts.production import item_changes
+    others = [question.question_id for _, question in item_changes.open_questions(item)]
+    others.extend(native.question.question_id for native in waiting_native_questions(item))
+    if any(question.question_id == question_id for question in item.questions) or not others:
+        return reason
+    return "Unknown question. Use " + " or ".join(
+        f"--question {identity}" for identity in (*sorted(open_question_ids(item)), *others)) + "."
+
+
+def _question_answerers(keeper: staff.StaffId, item: ListItem, native: NativeQuestion,
+                        members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    """Return the agents on the route of a New item question, then the agents that had it before the route changed."""
+    route = question_route(native.asked, members, keeper)
+    holders: QuestionHolders | None = None
+    # An unreadable record must not stop an answer.
+    with suppress(ValueError, OSError):
+        holders = _read_holders(_holders_path(_question_receipts(folder(keeper)), item.id, native.question.question_id))
+    identities = dict.fromkeys((*(row.id for row in route), *(holders.agents if holders is not None else ())))
+    return tuple(row for identity in identities if (row := members.by_id(identity)) is not None)
+
+
+def _repeats_native_answer(keeper: staff.StaffId, item: ListItem, native: NativeQuestion, words: str,
+                           answerer: staff.StaffRow) -> bool:
+    """Tell if this agent already saved these words as the answer of a New item question."""
+    key = console_text.key_for_identity("reply", f"list/{keeper}/{item.id}/{native.question.question_id}")
+    return (native.reply is not None and native.reply.sender == answerer.id
+            and native.reply.words == console_text.saved_form(words, key))
+
+
+def answer_native_question(keeper: staff.StaffId, item: ListItem, native: NativeQuestion, words: str,
+                           answerer: staff.StaffRow, members: staff.StaffSnapshot) -> None:
+    """Save the answer of an agent that has or had a New item question. The first saved answer stays."""
+    if _repeats_native_answer(keeper, item, native, words, answerer):
+        return
+    question_id = native.question.question_id
+    answerers = _question_answerers(keeper, item, native, members)
+    if answerer.id not in (row.id for row in answerers):
+        raise ListError(f"Only {' or '.join(row.name for row in answerers)} can answer this question.")
+    key = console_text.key_for_identity("reply", f"list/{keeper}/{item.id}/{question_id}")
+
+    def repeated(current: ListItem) -> bool:
+        found = next((found for found in native_questions(current) if found.message == native.message), None)
+        if found is None or (reply := found.reply) is None:
+            return False
+        if _repeats_native_answer(keeper, current, found, words, answerer):
+            return True
+        sender = members.by_id(staff.StaffId(str(reply.sender)))
+        raise ListError(f"{sender.name if sender is not None else reply.sender} already answered this question. "
+                        + "The first answer stays.")
+
+    if repeated(item):
+        return
+    settled = console_text.settle(words, "reply", key=key)
+    try:
+        # The old reply command uses the same request, so the two commands cannot save two answers.
+        saved = save_message(keeper, item.id, sender=answerer.id, action=list_exchange.ConversationAction.REPLY,
+                             words=settled.words, reply_to=native.message, request=f"source-reply/{native.message}",
+                             log_source=answerer.name, review_unavailable=settled.unavailable or "")
+    except ListError:
+        if repeated(list_records.load(keeper, item.id)):
+            return
+        raise
+    if saved is None:
+        raise ListError(f"Cannot save the answer to {item.id} {question_id}.")
+    console_text.clear_refusal(key)
 
 
 def _change_question_owner(row: Mapping[str, str], members: staff.StaffSnapshot) -> staff.StaffId | None:
@@ -7657,10 +8095,8 @@ def change_question_order(store: record_store.NumberedRecords, key: str, item_id
         return None
     subject = item_id or key.replace("/", "-")
     receipts = _question_receipts(store.folder())
-    waiting = (question if _stored_moment(question.asked_at) is not None
-               else replace(question, asked_at=datetime.min.replace(tzinfo=UTC).isoformat()))
-    reminder = _question_reminder_due(subject, waiting, receipts, moment)
-    if reminder is None or _question_receipt(receipts, subject, question, QuestionReminder.PRODUCER).exists():
+    reminder = _question_reminder_due(subject, _timed_question(question), receipts, moment)
+    if reminder is None or _question_receipt(receipts, subject, question.question_id, QuestionReminder.PRODUCER).exists():
         return None
     if owner is None or not _at_work(owner, members):
         owner, reminder = None, QuestionReminder.PRODUCER
@@ -7688,8 +8124,8 @@ def _delivery_question_order(store: record_store.NumberedRecords, key: str, row:
 def _keep_change_receipts(receipts: Path, key: str, item_id: str, question: question_record.Question) -> None:
     """Copy the receipts that name the change to the name of its item. The old files stay."""
     for reminder in QuestionReminder:
-        earlier = _question_receipt(receipts, key.replace("/", "-"), question, reminder)
-        receipt = _question_receipt(receipts, item_id, question, reminder)
+        earlier = _question_receipt(receipts, key.replace("/", "-"), question.question_id, reminder)
+        receipt = _question_receipt(receipts, item_id, question.question_id, reminder)
         if earlier.exists() and not receipt.exists():
             write_text_atomic(receipt, earlier.read_text(), new_file_mode=0o600)
 
@@ -7763,23 +8199,28 @@ def _send_question_orders(orders: Iterable[QuestionOrder], receipts: Path, membe
             print(f"the_list: {order.subject}: question reminder: {error}", file=sys.stderr)
 
 
+def _item_question_order(item: ListItem, waiting: question_record.Question, reminder: QuestionReminder,
+                         keeper: staff.StaffId) -> QuestionOrder:
+    owner, producer = _question_agents(item, waiting, keeper)
+    return QuestionOrder(item.id, f"List item {item.number}", waiting, reminder, owner, producer,
+                         question_answer_command(keeper, item.id, waiting.question_id))
+
+
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
     """Send the urgent orders for a question of nate with no answer, on a List item or on a change (List 2495).
 
     The owner gets an order after the first wait. The producer gets one after the second wait,
     measured from the owner order. A receipt file keeps each order to one send.
+    A question from New item goes along its route instead.
     A fault in the change read never stops the orders of the List items.
     """
     from scripts.production import change_review
     receipts = _question_receipts(store.folder())
     moment = now()
     headers = question_headers(store)
-    answer = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer"
-    orders = [QuestionOrder(item.id, f"List item {item.number}", question, reminder,
-                            _question_owner(item, question, store.owner), item.producer or store.owner,
-                            f"{answer} {item.id} --keeper {store.owner} --question {question.question_id} --text '<your answer>'")
-              for item, question, reminder in due_question_reminders(store, moment, headers)]
-    _send_question_orders(orders, receipts, members)
+    _send_question_orders([_item_question_order(item, waiting, reminder, store.owner)
+                           for item, waiting, reminder in due_question_reminders(store, moment, headers)], receipts, members)
+    _send_native_questions(store, members, moment, headers)
     try:
         changes = due_change_question_orders(store, members, moment, headers)
     except (change_review.ChangeReviewError, ValueError, OSError) as error:
@@ -8392,8 +8833,68 @@ class _FolderRow:
     dependencies: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class _FolderIndex:
+    """All rows of one List folder. The settings apply to each row."""
+
+    settings: stamped_rows.RowsHead
+    rows: Mapping[Path, _FolderRow]
+
+
+# Increase this number when the fields of a saved row or their meaning change.
+_LINK_ROWS_VERSION = 1
+# These settings match no others, so such an index is not saved.
+_MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
-_after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
+_after_indexes: dict[Path, _FolderIndex] = {}
+
+
+def _link_settings(zone: ZoneInfo | None, allowance: record_store.FileStamp) -> stamped_rows.RowsHead:
+    return {"version": [_LINK_ROWS_VERSION, _LIST_PROJECTION_VERSION],
+            "zone": zone.key if zone is not None else None, "allowance_stamp": list(allowance)}
+
+
+def _link_rows_file() -> Path:
+    return record_store.state_root() / "counts" / "list-links.json"
+
+
+def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
+    return stamped_rows.StampedRow(row.stamp, [row.number, row.befores, row.related, _stored_sources(row.sources),
+                                               row.tags, row.dependencies])
+
+
+def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path, _FolderRow]:
+    """Give the rows that the last server saved. The caller compares the stamp of each row with its file."""
+    rows: dict[Path, _FolderRow] = {}
+    for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
+        try:
+            number, befores, related, sources, tags, dependencies = cast(
+                tuple[object, object, object, list[_StoredSource], object, object], saved.value)
+            if type(number) is not int:
+                raise ListError("invalid item number")
+            rows[folder / name] = _FolderRow(
+                saved.stamp, number, read_related_items(befores), read_related_items(related),
+                _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies))
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def save_link_rows() -> None:
+    """Save the link rows for the next start of the server.
+
+    This waits for no reader. An index goes into the dict only when it is complete.
+    """
+    zone = kept_zone()
+    if zone is None or isinstance(record_store.list_view().backup, Path):
+        return
+    settings = _link_settings(zone, _projection_allowance_stamp())
+    root = record_store.state_root()
+    stamped_rows.save(_link_rows_file(), settings, {
+        folder: {path.name: _stored_link_row(row) for path, row in index.rows.items()}
+        for folder, index in _after_indexes.copy().items()
+        # The folders of a backup have a different root.
+        if folder.parent.parent == root and index.settings == settings})
 
 
 def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: record_store.FileStamp,
@@ -8408,7 +8909,7 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
         links = read_dependencies(cast(object, json.loads(fields["blocked_by"])))
         return _FolderRow(stamp, int(fields["number"]),
                           tuple(link.number for link in links if link.condition == AFTER_CONDITION),
-                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data),
+                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data["sources"]),
                           tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
                           tuple(link.number for link in links))
     except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
@@ -8423,8 +8924,12 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     zone = kept_zone()
     allowance = _projection_allowance_stamp()
     limit = _projection_cache_limit()
+    settings = _link_settings(zone, allowance)
     with _after_index_lock:
-        known = _after_indexes.get(folder, {})
+        index = _after_indexes.get(folder)
+        if index is None:
+            index = _FolderIndex(settings, _saved_link_rows(folder, settings))
+        known = index.rows
         rows: dict[Path, _FolderRow] = {}
         for path in folder.glob(f"{store.prefix}*.md"):
             stamp = record_store.file_stamp(path)
@@ -8447,7 +8952,7 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
                 except (OSError, ListError, UnicodeError):
                     continue
             rows[path] = row
-        _after_indexes[folder] = rows
+        _after_indexes[folder] = _FolderIndex(settings if index.settings == settings else _MIXED_SETTINGS, rows)
     return rows.values()
 
 
@@ -12267,7 +12772,7 @@ def save_words_recipients(item: ListItem, feedback: PageFeedback) -> PageFeedbac
     if feedback.typed_words or feedback.origin is PageNoticeOrigin.CLI:
         return feedback
     closed = item.state is ItemState.CLOSED
-    if closed and feedback.action not in ("remove", "action-words", "read"):
+    if closed and feedback.action not in ("remove", "action-words", "read", "tell"):
         return feedback
     if feedback.action == "action-words":
         request = _page_requests(item).get(feedback.request.removesuffix("-words"))
@@ -12284,7 +12789,9 @@ def save_words_recipients(item: ListItem, feedback: PageFeedback) -> PageFeedbac
         return feedback
     if not words.strip():
         return feedback
-    choices = tuple(ask for ask in open_asks(item) if ask.kind is AskKind.CHOICE)
+    # A close makes each choice inactive, so a Tell on a closed item goes only to its usual recipients.
+    choices = (() if closed and feedback.action == "tell"
+               else tuple(ask for ask in open_asks(item) if ask.kind is AskKind.CHOICE))
     if not choices and feedback.action == "tell" and feedback.origin is PageNoticeOrigin.LIST_PAGE:
         return feedback
     targets = tuple(ask.target for ask in choices)
@@ -12480,15 +12987,17 @@ GO_NOT_STARTED = "not-started"
 
 
 def require_go_return(ask: Ask, reason: str, *, caller: staff.StaffRow) -> None:
-    """Refuse the return of a Go that is not running. An older Go has no running state, so its ledger record decides.
+    """Refuse the return of an ask that is not a running Go. An older Go has no running state, so its ledger record decides.
 
     Only the target ran the check, so only the target knows that no part of the action ran.
     """
     validate_one_line(reason, "Go result")
+    if ask.kind is not AskKind.GO:
+        raise ListError(f"{ask.ask_id} is an ask of the kind {ask.kind}; only a Go can wait for its start again")
     if caller.id != ask.target:
         target = staff.snapshot().by_id(ask.target)
         raise ListError(f"only {target.name if target is not None else ask.target}, the target of this Go, can return it")
-    if ask.kind is not AskKind.GO or not isinstance(ask.status, (GoRunning, AskGiven)):
+    if not isinstance(ask.status, (GoRunning, AskGiven)):
         raise ListError(f"{ask.ask_id} is {ask.state}; only a running Go can wait for its start again")
 
 
@@ -12753,6 +13262,7 @@ def _mark_request_time(item: ListItem) -> Timestamp:
 def nate_waits_for_team(item: ListItem) -> bool:
     """Tell if nate's open question is newer than each ask, mark and question that waits for him.
 
+    Equal words select the open question again, so the time of the last ask counts.
     Needs me, its Go rows and all its counts use this rule. A request after his question shows at once.
     A request with no recorded time also shows.
     """
@@ -12768,6 +13278,9 @@ def nate_waits_for_team(item: ListItem) -> bool:
               and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN and isinstance(exchange.asked_at, datetime)]
     if not asked:
         return False
+    opened = open_question_ids(item)
+    asked += [entry.time for entry in item.log
+              if isinstance(entry.what, QuestionRequestReceipt) and entry.what.question_id in opened]
     requests: list[Timestamp | list_exchange.TimeNotRecorded] = [ask.opened for ask in open_asks(item)]
     if _marked_for_nate(item):
         requests.append(_mark_request_time(item))
@@ -13204,9 +13717,9 @@ class ListQuestionStore:
         if question is None or question.answer is not None:
             raise ActionChanged("This item has no open question with that id.")
         answerer = self.answerer
-        allowed = (self.keeper, question.recipient_id(self.keeper))
+        allowed = (self.keeper, question.recipient_id(self.keeper), *_question_agents(current, question, self.keeper))
         if answerer is NoQuestionAnswerer.ABSENT or answerer.member.id not in (*allowed, answerer.list_keeper):
-            raise question_record.AnswerRefused("Only the question recipient or the List producer can answer.")
+            raise question_record.AnswerRefused("Only the question recipient, the item producer or the List producer can answer.")
         return answerer
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
@@ -14141,12 +14654,23 @@ def _cli_review_texts(changes: ItemChanges, add_evidence: str) -> list[tuple[str
     return fields
 
 
+_SETTINGS_MARK = "settings:"
+
+
+def _draft_marks(record: Path) -> set[str]:
+    """Read the marks of a draft. A parallel call can remove the file, so a missing file has no marks."""
+    with suppress(FileNotFoundError):
+        return set(record.read_text(encoding="utf-8").split())
+    return set()
+
+
 @dataclass(frozen=True)
 class NewItemDraft:
     """The refusal draft of one new item, and the file that lets the next call of its caller find it.
 
     The title tells one item from another. A call with another title can be an edit of a refused item or a
-    different item. It uses the earlier refusal, but it takes only the marks that it shares (List 2237).
+    different item. It uses the earlier refusal and takes the shared texts and the settings from that draft.
+    After this, only the texts that stay can find the earlier draft (List 2237).
     """
     key: review.QuestionKey
     record: Path
@@ -14158,29 +14682,40 @@ class NewItemDraft:
     def keep(self) -> None:
         """Keep the draft after a refusal, so that the edited call uses its one refusal."""
         try:
-            if self.refused_record != self.record:
-                console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
-                self._take_shared_marks()
-            kept = set(self.record.read_text(encoding="utf-8").split()) if self.record.is_file() else set[str]()
-            self.record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+            with self._locked():
+                kept = _draft_marks(self.record)
+                write_text_atomic(self.record, "\n".join(sorted(kept | self.marks)) + "\n", new_file_mode=0o600)
+                if self.refused_record != self.record:
+                    console_text.keep_refusal(console_text.draft_field_key(self.key, "title"))
+                    self._take_marks()
         except OSError as error:
             print(f"Could not keep the List add draft. {error}", file=sys.stderr)
 
     def forget(self, review_keys: list[review.QuestionKey]) -> None:
         """Clear the refusal of this item after its save. The refusal of an item with another title stays."""
-        if self.refused_record != self.record:
-            with suppress(OSError):
-                self._take_shared_marks()
-            return
-        for key in review_keys:
-            console_text.clear_refusal(key)
-        with suppress(OSError):
+        with suppress(OSError), self._locked():
+            if self.refused_record != self.record:
+                self._take_marks()
+                return
+            for key in review_keys:
+                console_text.clear_refusal(key)
             self.record.unlink(missing_ok=True)
 
-    def _take_shared_marks(self) -> None:
-        left = set(self.refused_record.read_text(encoding="utf-8").split()) - self.marks
-        write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
+    def _locked(self) -> AbstractContextManager[LockResult]:
+        """Lock all drafts of the caller while one call reads and writes them."""
+        folder = self.record.parent
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return exclusive(folder.with_suffix(".lock"))
+
+    def _take_marks(self) -> None:
+        """Take the shared texts and all settings from the earlier draft. Remove that draft when no text stays."""
+        left = {mark for mark in _draft_marks(self.refused_record) - self.marks if not mark.startswith(_SETTINGS_MARK)}
+        if left:
+            write_text_atomic(self.refused_record, "\n".join(sorted(left)) + "\n", new_file_mode=0o600)
+            return
+        for key in console_text.draft_field_refusals(self.refused_key):
+            console_text.clear_refusal(key)
+        self.refused_record.unlink(missing_ok=True)
 
 
 def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate, changes: ItemChanges,
@@ -14192,7 +14727,7 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
     from scripts.notify import review
 
     settings = tuple(str(changes.get(name, "")) for name in ("owner", "unit", "item_type", "requested_by", "related_to"))
-    settings_mark = review.question_part_digest(("settings", *settings))
+    settings_mark = _SETTINGS_MARK + review.question_part_digest(("settings", *settings))
     texts = {field[0]: review.question_part_digest(field) for field in _cli_review_texts(changes, add_evidence) if field[1].strip()}
     marks = frozenset({settings_mark, *texts.values()})
     folder = review.state_path() / "console-refusals" / "new-items" / review.question_part_digest(("list-field", keeper, caller))
@@ -14201,7 +14736,7 @@ def _new_item_draft(keeper: staff.StaffId, caller: staff.StaffId | list_exchange
         return console_text.draft_key("list-field", keeper, "new", caller, record.name)
 
     saved: list[tuple[Path, set[str]]] = []
-    for path in sorted(folder.glob("*")):
+    for path in sorted(folder.glob("[!.]*")):
         with suppress(OSError):
             saved.append((path, set(path.read_text(encoding="utf-8").split())))
     title, status = ({digest for name, digest in texts.items() if name == field} for field in ("title", "latest_status"))
@@ -14687,7 +15222,8 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = answer.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + _CALLER_FIRST_HELP)
     ask = commands.add_parser("ask", help="ask nate for a choice, a Go or an approval")
     _ = ask.add_argument("id", help="the List item ID, such as L1")
-    _ = ask.add_argument("--kind", required=True, choices=[kind.value for kind in AskKind])
+    _ = ask.add_argument("--kind", required=True, choices=[kind.value for kind in AskKind],
+                         help="go: only when work stops until the answer; approval: work continues; choice: a question with 2 to 4 answers")
     _ = ask.add_argument("--target", required=True, help="the staff ID of the session that needs the answer")
     _ = ask.add_argument("--what", required=True, help="the question or the change that needs approval")
     _ = ask.add_argument("--why", required=True, help="why the session needs nate's word")
@@ -14695,7 +15231,7 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = ask.add_argument("--then", help="say what happens after the choice")
     _ = ask.add_argument("--config", action="store_true", help="the change is a settings.json, CLAUDE.md or config change")
     _ = ask.add_argument("--team", help="the staff ID of the team that needs the Go")
-    _ = ask.add_argument("--stops", help="what waits for the Go")
+    _ = ask.add_argument("--stops", help="for a Go: the exact work that stops until the answer")
     _ = ask.add_argument("--command", dest="go_command", help="the refused command and reason on one line")
     for name in ("go-result", "go-close-in-tab"):
         go = commands.add_parser(name)
@@ -15207,17 +15743,38 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             answerer = _QuestionAnswerer(caller, answer_keeper)
             text = new_item_answer.checked_text(cast(str, args.text), cast(str, args.new_item), keeper=keeper)
             item = list_records.load(keeper, identity)
-            if item.conversation is not None:
+            if (change := _change_of_question(item, question)) is not None:
+                answer_change = cast(Callable[[list[str]], int], import_module("scripts.review_links.change_page").main)
+                return answer_change(["answer-question", "--item", change, "--question", question, "--text", text])
+            native = next((native for native in native_questions(item) if native.question.question_id == question), None)
+            listed = next((row for row in item.questions if row.question_id == question), None)
+            native_saved = listed_saved = f"answered {item.id}"
+            if native is not None and listed is not None:
+                # The two questions have the same ID, so the output names the one that got the answer.
+                native_saved += f': the question from New item, "{native.question.words}"'
+                listed_saved += f': the List question, "{listed.words}"'
+            native_first = (native is not None and native in waiting_native_questions(item)
+                            and caller in _question_answerers(keeper, item, native, record))
+            if item.conversation is not None and not native_first:
                 prior = next((message for message in item.conversation.messages
                               if message.request == f"reply/{question}"), None)
                 key = console_text.key_for_identity("reply", f"list/{keeper}/{identity}/{question}")
                 if prior is not None and prior.sender == caller.id and prior.words == console_text.saved_form(text, key):
-                    print(f"answered {item.id}")
+                    print(listed_saved)
                     return 0
+            # A List question can have the same ID. An open question gets the answer. When both are open,
+            # the New item question is first for an agent that can answer it. A repeat of its answer saves nothing.
+            still_open = question in open_question_ids(item)
+            if native is not None and (native_first or not still_open
+                                       or _repeats_native_answer(keeper, item, native, text, caller)):
+                answer_native_question(keeper, item, native, text, caller, record)
+                print(native_saved + (f". A List question with the ID {question} is still open. "
+                                      + "Answer it with the same command and other words." if still_open else ""))
+                return 0
             result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, question_answers.AnswerRefused):
-                raise ListError(result.reason)
-            print(f"answered {item.id}")
+                raise ListError(_answer_refusal(item, question, result.reason))
+            print(listed_saved)
             return 0
         if name == "go-result" and cast(str, args.state) == GO_NOT_STARTED:
             # The server owns the ledger, so this works from each machine and from a session that cannot write there.

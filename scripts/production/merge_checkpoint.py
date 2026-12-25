@@ -3165,10 +3165,12 @@ def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, 
     if owner is not None and (is_test_kind(owner.kind) or isinstance(request.kind, CodeCheckpoint)):
         try:
             work = _checkpoint_work(request, owner, report_folders=True)
-            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head,
-                                                           work=work, repository=request.production.checkout)
+            release = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head,
+                                                                 work=work, repository=request.production.checkout)
         except (OSError, ValueError) as error:
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
+        if release.state is phase_reservation.BoundReleaseState.STAYS_HELD:
+            checkpoint_gate.report("record", "warning", release.detail)
     record(request, merge_head, tests_green)
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)

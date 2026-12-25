@@ -194,6 +194,18 @@ class ReplyProofTests(unittest.TestCase):
         self._assert_startup_moves_archived_question(question, question.path.read_bytes())
         self.assertEqual(journal.read_text().splitlines().count(entry), 1)
 
+    def test_a_skipped_backup_leaves_no_saved_fact(self) -> None:
+        question = self._archive_legacy_question_in_former_store()
+        self._assert_startup_moves_archived_question(question, question.path.read_bytes())
+        self.assertTrue(review_submissions.reply_proofs_moved())
+        (question.backup / ".git" / "HEAD").unlink()
+        with self.assertRaisesRegex(record_store.ReviewScanRefusal, re.escape(str(question.backup))):
+            _ = review_submissions.legacy_reply_proof_returned(stopping=lambda: False)
+        self.assertFalse(review_submissions.reply_proofs_moved())
+        cache = review_page.ReviewSnapshotCache(review_link.review_root(), start_worker=False, initialize_on_start=True)
+        self.addCleanup(cache.close)
+        self.assertFalse(review_submissions.reply_proofs_moved())
+
     def test_startup_syncs_a_skip_line_after_journal_sync_fails(self) -> None:
         question = self._archive_legacy_question_in_former_store()
         (question.backup / ".git" / "HEAD").unlink()

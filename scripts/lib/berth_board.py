@@ -9,6 +9,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
 
+# A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
+CHECK_TIMEOUT_SECONDS = 90
+
 
 class BoardSection(TypedDict):
     journal_position: dict[str, object]
@@ -341,6 +344,7 @@ def read_board(repo: Path) -> Board | BoardUnavailable:
     try:
         result = subprocess.run(
             ["cargo-berth", "board", "--json"], cwd=repo, capture_output=True, text=True, check=False,
+            timeout=CHECK_TIMEOUT_SECONDS,
         )
         if not result.stdout.strip():
             return BoardUnavailable(result.stderr.strip() or f"cargo-berth returned no board (exit {result.returncode})")
@@ -348,5 +352,5 @@ def read_board(repo: Path) -> Board | BoardUnavailable:
         return _parse_board(value)
     except LedgerMissing as error:
         return BoardUnavailable(str(error), ledger_missing=True)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
         return BoardUnavailable(str(error))

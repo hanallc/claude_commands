@@ -624,7 +624,7 @@ async function followGoDelivery(path,data,check,notice,itemName,buttonName){
   do{
    const response=await heldFetch(path,{method:'POST',body,keepalive:false,allowUndo:false,itemName,buttonName,
     requestTimeoutSeconds:listRequestSeconds()});
-   if(!response.ok) return;
+   if(!response.ok){notice('The sender has not confirmed delivery.',false);return;}
    result=await response.json();
   }while(result.words_delivery==='pending');
   if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure),goDeliveryFailed(result));
@@ -666,9 +666,14 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
  const countLabel=section.querySelector('[data-stops-count]');
  const path=section.dataset.stopsPath,cardPath=section.dataset.cardPath;
  const pending=new Set(),cleared=new Set(),loadingFailures=new WeakSet();
- // The items that wait for the answer to a question of nate: 'sending', then 'saved' until the next read.
+ // The items that wait for the answer to a question of nate.
+ // An item is 'sending', then 'saved' until the next good read.
  const asked=new Map();
+ // The rows of these items that a good read could not read again.
+ const answered=new WeakSet();
  let count=0,reading=null,applied=0;
+ // The failed delivery that the notice shows: its text, and the request that reads its result again.
+ let undelivered=null;
  function drawUnavailable(){
   unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
  }
@@ -676,7 +681,7 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
  function held(card){
   const id=card.dataset.clearId;
   return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
-   asked.has(itemKey(card.dataset.listKey)) ||
+   asked.has(itemKey(card.dataset.listKey)) || answered.has(card) ||
    (id!==undefined && (pending.has(id) || cleared.has(id)));
  }
  function drawCards(){
@@ -712,22 +717,27 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
   const next=[...(fresh?.querySelectorAll('[data-action]') ?? [])].map(node=>{
    const previous=old.get(node.dataset.action);
    old.delete(node.dataset.action);
-   if(previous && (pending.has(previous.dataset.action) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
+   if(previous && (pending.has(previous.dataset.action) || previous.dataset.cardRevision===node.dataset.cardRevision)){
+    answered.delete(previous);
+    return previous;
+   }
    const failure=previous?.querySelector('[data-go-failure]');
    if(failure) node.querySelector('.stop-main').append(failure);
    previous?.replaceWith(node);
    return node;
   });
+  const kept=[];
   for(const node of old.values()){
    const hasDelivery=node.hasAttribute('data-refusal-delivery');
    // A failed read keeps the rows. A read without them removes them.
    if(!fresh || unread.has(node.dataset.action.split('/')[0]) ||
-      pending.has(node.dataset.action) || (hasDelivery && !refusalsComplete)) next.push(node);
+      pending.has(node.dataset.action) || (hasDelivery && !refusalsComplete)) kept.push(node);
    else{
     if(hasDelivery) sent.hidden=false;
     node.remove();
    }
   }
+  next.push(...kept);
   if(unread.size) next.sort((a,b)=>Number(a.dataset.stopAt ?? Infinity)-Number(b.dataset.stopAt ?? Infinity));
   // Move only the rows that change place. A moved row loses the text selection in it.
   const keep=new Set(next);
@@ -747,12 +757,38 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
   if(focused && !button.isConnected){
    cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
   }
-  if(fresh) for(const [key,state] of asked) if(state==='saved') asked.delete(key);
+  // A kept row comes from an older read, so it stays away. A new request of the item shows.
+  if(fresh) for(const [key,state] of asked){
+   if(state!=='saved') continue;
+   for(const node of kept) if(itemKey(node.dataset.listKey)===key) answered.add(node);
+   asked.delete(key);
+  }
   drawCards();
   if(fresh) for(const status of cards.querySelectorAll('[data-refusal-failure]')) void readFailure(status);
  }
+ // The server sends a failed answer again, so remove its text after it arrives. Keep each other message.
+ async function clearDelivered(){
+  const failure=undelivered;
+  if(!failure || notice.hidden || notice.textContent!==failure.text) return;
+  undelivered=null;
+  let response,result;
+  try{
+   // This read is no press of nate, so it does not go through the save outbox.
+   response=await fetch(failure.path,{method:'POST',body:failure.body,signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
+   result=await response.json();
+  }catch{
+   // The next refresh reads the result again.
+  }
+  // The server refuses each later read too, so the text stays.
+  if(response?.status===400) return;
+  if(result?.words_delivery!=='delivered') undelivered ??= failure;
+  else if(!undelivered && notice.textContent===failure.text){
+   notice.hidden=true;notice.textContent='';drawCards();
+  }
+ }
  function refresh(){
   reading ??= (async()=>{
+   void clearDelivered();
    try{
     const response=await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
     if(!response.ok) throw new Error('The actions could not be read.');
@@ -886,6 +922,10 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
    report(failure,'Not sent: '+reason);
   },(message,failed)=>{
    report(notice,failed ? message+' The server sends it again until it arrives.' : message);
+   // An answer that did not apply has no delivery.
+   const body=new URLSearchParams(data);
+   body.set('delivery-mode','status');
+   undelivered=failed===undefined ? null : {text:notice.textContent,path:form.action,body};
    drawCards();
   },card.querySelector('h2').textContent,form.querySelector('button').textContent);
   pending.delete(key);
@@ -960,7 +1000,7 @@ function createStopsNow({section,openItem,itemKey,itemRoot,dialog,seconds,change
    asked.set(key,'sending');
    drawCards();
   },
-  /** Bring the rows back, or keep them away until a read has the saved question. */
+  /** Bring the rows back, or keep them away until a complete read has the saved question. */
   async askEnded(key,saved){
    if(!asked.has(key)) return;
    const shown=[...cards.querySelectorAll('[data-list-key]')].some(card=>itemKey(card.dataset.listKey)===key);

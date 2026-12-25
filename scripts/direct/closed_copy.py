@@ -1,7 +1,7 @@
 """Run one program on a closed copy of a unit run and a repository.
 
 `closed_copy.py --session-dir <run> --repo <repository> -- <program> [argument ...]` gives the program each real path,
-but a write to the run folder, the shared Git folder or the state folder goes to a layer that ends with the program.
+but a write to the run and its phase folders, the shared Git folder or the state folder goes to a layer that ends with the program.
 Each other place is read only, except an empty /tmp. The program has no network.
 It reaches no socket of /run, /tmp, the pane sessions, the Claude and Codex apps or the Nix daemon: these folders are empty.
 A socket in a different folder stays reachable, because a read-only file system does not close it.
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.herdr import pane_reader
-from scripts.lib import git_files
+from scripts.lib import git_files, session_folder
 
 STATE = Path(".local/state")
 SYSTEM = Path("/run/current-system")
@@ -36,7 +36,7 @@ def socket_folders() -> list[Path]:
 
 def command(session: Path, repository: Path, program: Sequence[str]) -> list[str]:
     """Give the bwrap command that runs the program with throw-away layers over the three folders."""
-    layers = [session.resolve(strict=True), git_files.at(repository).common_dir.resolve(strict=True),
+    layers = [session_folder.copy_layer(session.resolve(strict=True)), git_files.at(repository).common_dir.resolve(strict=True),
               (Path.home() / STATE).resolve(strict=True)]
     binds = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/dev/shm", "--tmpfs", "/tmp",
              "--tmpfs", "/run"]
@@ -51,7 +51,8 @@ def command(session: Path, repository: Path, program: Sequence[str]) -> list[str
 
 def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("--session-dir", type=Path, required=True, help="the run folder that the program can change")
+    _ = parser.add_argument("--session-dir", type=Path, required=True,
+                            help="the run folder; the program can change it and its phase folders")
     _ = parser.add_argument("--repo", type=Path, required=True, help="a worktree of the repository that the program can change")
     _ = parser.add_argument("program", nargs="+", help="the program and its arguments")
     options = parser.parse_args(arguments)

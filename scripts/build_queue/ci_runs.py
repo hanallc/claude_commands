@@ -84,7 +84,7 @@ def saved_answer() -> RunnerJobs:
 
 
 def read_github() -> RunnerJobs:
-    """Ask GitHub for the running jobs on our runners: one request for the runs, then one for the jobs of each run."""
+    """Ask GitHub for the running jobs on our runners: two requests for the runs, then one for the jobs of each run."""
     # A job that GitHub reports after this time still ran at this time.
     read_at = time.time()
     jobs: list[RunnerJob] = []
@@ -100,8 +100,7 @@ def read_github() -> RunnerJobs:
 
 def refresh() -> None:
     """Save a new answer. Without an answer from GitHub, the last one stays."""
-    if not ci.warm():
-        return
+    ci.check_sign_in()
     write_text_atomic(answer_path(), json.dumps(asdict(read_github())), new_file_mode=0o600)
 
 
@@ -112,6 +111,7 @@ class RunnerJobsRefresh:
     def __init__(self) -> None:
         self._pending: Future[None] | None = None
         self._next_at: float = 0.0
+        self._reported_cause: str = ""
 
     def update(self, now: float) -> None:
         if self._pending is not None:
@@ -119,8 +119,12 @@ class RunnerJobsRefresh:
                 return
             try:
                 self._pending.result()
+                self._reported_cause = ""
             except (ci.GhError, OSError, ValueError, KeyError, TypeError) as error:
-                print(f"Builds: cannot read the GitHub jobs: {error}", file=sys.stderr)
+                cause = error.cause if isinstance(error, ci.GhError) else repr(error)
+                if cause != self._reported_cause:
+                    print(f"Builds: cannot read the GitHub jobs: {error}", file=sys.stderr)
+                self._reported_cause = cause
             self._pending = None
         if now >= self._next_at:
             self._next_at = now + queue_view.mac_activity_refresh_seconds()

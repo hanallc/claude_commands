@@ -1,7 +1,7 @@
 """Cost evidence must survive retries and refuse unsafe spending."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Iterator, MutableMapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import closing, contextmanager, redirect_stderr
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -37,7 +37,7 @@ from scripts.aws_target.ledger import send_limit_event
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, account_reply, charge_readings, git_only, instant, write_settled_bill,
 )
-from scripts.build_queue import limits_view, memory_feed
+from scripts.build_queue import memory_feed
 from scripts.build_targets import target_config
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop
@@ -203,7 +203,7 @@ class LedgerTests(CostFixture):
         self.book.record_inventory(ledger.ResourceInventory(
             at, (ledger.PricedResource("retained-storage", Decimal(monthly)),), "priced fixture inventory"))
 
-    def test_money_metric_matches_today_in_the_full_spend_report(self) -> None:
+    def test_spend_report_names_the_source_of_today_and_an_unreadable_bill(self) -> None:
         today = '2026-01-15'
         now = self.start + 3600
         yesterday = self.start - 86400
@@ -220,13 +220,9 @@ class LedgerTests(CostFixture):
                     assert isinstance(full, spend.Spend), full
                     day = next(day for day in full.days if day.day == today)
                     self.assertEqual(day.source, source)
-                    self.assertEqual(limits_view.spending(now), limits_view.Metric(
-                        'money', float(day.usd), float(full.daily_limit), 'USD', 'estimate'))
             _ = (self.state / 'charges' / '2026-01-14.json').write_text('invalid')
             full = spend.read_spend(self.settings, self.state, now, today)
             self.assertIsInstance(full, config.MeasurementUnavailable)
-            self.assertEqual(spend.read_today_spend(self.settings, self.state, now), full)
-            self.assertTrue(limits_view.spending(now).unreadable)
 
     def test_spend_days_read_only_the_bookings_and_launches_in_scope(self) -> None:
         first = instant('2026-02-01T00:00:00Z')
@@ -8085,6 +8081,129 @@ class SpotPriceEvidenceTests(CostFixture):
                     else:
                         self.assertEqual(tuple(previous.records), (old, new))
                     self.assertEqual(index.read_bytes()[:16], b'SQLite format 3\0')
+
+    def write_launches(self, name: str, rows: Sequence[dict[str, object]], indexed: int) -> ledger.GateSpendingReader:
+        """Write the rows to a new journal. Put only the first rows in the index file."""
+        directory = self.state / name
+        directory.mkdir()
+        path = ledger.CostLedger(directory).launch_history_path
+        reader = ledger.GateSpendingReader(directory)
+        for row in rows[:indexed]:
+            store.append_line(path, row)
+        if indexed:
+            _ = reader.read_pricing_launch_history()
+        for row in rows[indexed:]:
+            store.append_line(path, row)
+        return reader
+
+    def cold_history(self, read: Callable[[], ledger.GateLaunchHistory], indexed: int, count: int
+                     ) -> ledger.GateLaunchHistory:
+        """Read in a new thread, which has no saved history, and check the source of the rows."""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            history = pool.submit(read).result()
+        base = history.records.store.base
+        self.assertEqual((base.count if base is not None else 0, len(history.records)), (indexed, count))
+        return history
+
+    def test_span_matches_a_sort_of_the_journal_and_reads_the_time_index(self) -> None:
+        times = (30, 10, None, 20, 10, 30, 20)
+        rows: list[dict[str, object]] = [{'result': 'refused'} if at is None else {'time': at, 'result': 'refused'}
+                                         for at in times]
+        plans: list[str] = []
+        query = ledger._LaunchStore.rows  # pyright: ignore[reportPrivateUsage]
+
+        def explained(launches: ledger._LaunchStore, sql: str,  # pyright: ignore[reportPrivateUsage]
+                      parameters: Mapping[str, object] | None = None) -> list[tuple[object, ...]]:
+            plans.extend(str(step[3]) for step in query(launches, 'EXPLAIN QUERY PLAN ' + sql, parameters))
+            return query(launches, sql, parameters)
+
+        for count, indexed in ((0, 0), (len(rows), 0), (len(rows), 4), (len(rows), len(rows))):
+            reader = self.write_launches(f'span-{count}-{indexed}', rows[:count], indexed)
+            # The pricing read comes last: it adds the memory rows to the index file.
+            for read in (reader.read_launch_history, reader.read_pricing_launch_history):
+                history = self.cold_history(read, indexed, count)
+                for since, before in ((0, 40), (10, 30), (11, 31), (20, 21), (15, 20), (40, 50)):
+                    timed = sorted((at, position) for position, at in enumerate(times[:count])
+                                   if at is not None and since <= at < before)
+                    expected = (timed[0][1], timed[-1][1]) if timed else (-1, -1)
+                    with self.subTest(count=count, indexed=indexed, read=read.__name__, since=since, before=before):
+                        plans.clear()
+                        with mock.patch.object(ledger._LaunchStore, 'rows', explained):  # pyright: ignore[reportPrivateUsage]
+                            self.assertEqual(history.span(since, before), expected)
+                            with history.report_queries():
+                                self.assertEqual(history.span(since, before), expected)
+                        searches = [plan for plan in plans if plan.startswith(('SCAN', 'SEARCH'))]
+                        self.assertEqual(bool(searches), count > 0)
+                        self.assertEqual([plan for plan in searches if 'INDEX rows_at' not in plan], [])
+                        self.assertEqual([plan for plan in plans if 'TEMP B-TREE' in plan], [])
+
+    # Each outcome in the window, in time order, with the time of its launch.
+    OUTCOME_PAIRS: tuple[tuple[str, object], ...] = (
+        ('no-launch', None), ('modules', 13), ('retried', '14.25'), ('no-step', 16), ('early', 5), ('nightly', 15))
+
+    def outcome_rows(self) -> list[dict[str, object]]:
+        def row(at: object, attempt: str, result: str, step: str = '', **fields: object) -> dict[str, object]:
+            job = {'gate_job': {'step': step, 'unit': 'fixture'}} if step else {}
+            return {'time': at, 'attempt': attempt, 'result': result, 'instance_type': 'm7a.4xlarge',
+                    'notes': ['not saved'], **job, **fields}
+
+        return [
+            row(5, 'early', 'launched', 'test-all', region='us-west-2'),
+            row(40.125, 'early', 'finished', 'test-all', gate_s=30),
+            row(12, 'retried', 'launched', 'test-all'),
+            row('14.25', 'retried', 'launched', 'test-affected', instance_type='c7a.8xlarge'),
+            row(20, 'no-launch', 'finished', 'test-affected', region='us-east-1'),
+            row(13, 'modules', 'launched', 'test-modules'),
+            row(15, 'nightly', 'launched', 'test-nightly'),
+            row(16, 'no-step', 'launched'),
+            row(30, 'retried', 'expired', 'test-affected'),
+            row(25, 'modules', 'finished', 'test-modules'),
+            row(40.125, 'nightly', 'finished', 'test-nightly'),
+            row(35, 'no-step', 'finished'),
+            row(9, 'before', 'finished', 'test-all'),
+            row(50, 'after', 'finished', 'test-all'),
+            row(22, 'refused', 'refused', 'test-all'),
+        ]
+
+    def assert_outcomes_match_the_journal(self, history: ledger.GateLaunchHistory, *, opens_journal: bool) -> None:
+        def outcomes() -> tuple[run_cost.RecordedGateOutcome, ...]:
+            return tuple(run_cost.recorded_gate_outcomes(history, 10, 50, 'us-east-2'))
+
+        with mock.patch.object(ledger._LaunchStore, 'has_outcomes', return_value=False):  # pyright: ignore[reportPrivateUsage]
+            expected = outcomes()
+        journal = ledger._JournalRows  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(journal, '_open', autospec=True,
+                               side_effect=journal._open) as opened:  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(outcomes(), expected)
+            pairs = tuple((row['attempt'], launch.get('time')) for row, launch in history.outcomes_with_launches(
+                10, 50, ('finished', run_cost.EXPIRED_RESULT)))
+        self.assertEqual(pairs, self.OUTCOME_PAIRS if len(history.records) else ())
+        self.assertEqual(opened.called, opens_journal)
+
+    def test_saved_outcomes_match_the_journal_without_opening_it(self) -> None:
+        rows = self.outcome_rows()
+        for count, indexed in ((0, 0), (len(rows), 0), (len(rows), 7), (len(rows), len(rows))):
+            with self.subTest(count=count, indexed=indexed):
+                reader = self.write_launches(f'outcomes-{count}-{indexed}', rows[:count], indexed)
+                history = self.cold_history(reader.read_launch_history, indexed, count)
+                self.assert_outcomes_match_the_journal(history, opens_journal=False)
+
+    def test_outcomes_come_from_the_journal_when_the_outcome_table_cannot_supply_them(self) -> None:
+        rows = self.outcome_rows()
+        for name, change, current in (
+                ('no-table', 'DROP TABLE report_outcomes', False),
+                ('no-mark', 'DELETE FROM report_outcomes WHERE position = -1', False),
+                ('missing-outcome', 'DELETE FROM report_outcomes WHERE position = 1', True),
+                ('missing-launch', 'DELETE FROM report_outcomes WHERE position = 0', True),
+                ('wrong-seal', 'UPDATE report_outcomes SET seal = seal + 1 WHERE position = 1', True)):
+            with self.subTest(change=name):
+                reader = self.write_launches(name, rows, len(rows))
+                index = ledger.CostLedger(self.state / name).launch_history_path.with_suffix('.index.sqlite')
+                with closing(sqlite3.connect(index.resolve())) as connection, connection:
+                    connection.execute(change).close()
+                history = self.cold_history(reader.read_launch_history, len(rows), len(rows))
+                self.assertEqual(history.records.store.has_outcomes(), current)
+                self.assert_outcomes_match_the_journal(history, opens_journal=True)
 
     def test_pricing_cache_detects_a_launch_time_rewritten_as_a_boolean(self) -> None:
         book = ledger.CostLedger(self.state)

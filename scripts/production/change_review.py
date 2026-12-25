@@ -1215,14 +1215,14 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
                 return item_changes.finish_validation(changed, key, *validation)
             return changed
 
-        with _image_reference_lock():
+        with image_reference_lock():
             item_changes.edit_change(path, row, edit)
         return results[0]
     if item_changes.native(row):
         raise ChangeReviewError(f"{row} is a List change. The table command cannot change it.")
     path.parent.mkdir(parents=True, exist_ok=True)
     with _list_lock(path):
-        with _image_reference_lock():
+        with image_reference_lock():
             text = path.read_text(encoding="utf-8") if path.exists() else skeleton(path, production, day)
             lines = text.splitlines(keepends=True)
             result = write(lines)
@@ -1692,7 +1692,7 @@ def _join_list_locks(path: Path, root: Path) -> Generator[None]:
         _ = locks.enter_context(_list_lock(path))
         if path.is_file():
             if root.is_dir():
-                _ = locks.enter_context(_image_reference_lock())
+                _ = locks.enter_context(image_reference_lock())
             console_folder = root / change_routing.CONSOLE_FOLDER
             if console_folder.is_dir():
                 _ = locks.enter_context(file_lock.exclusive(console_folder / change_routing.SEEN_LOCK))
@@ -2069,6 +2069,12 @@ class _ItemPublication:
         self.recovered: set[Path] = set()
         self.legacy: dict[tuple[Path, str], str] = {}
         entries = index.entries.get(intent.listing.name, {})
+        def other_item(position: int, key: str, row: Mapping[str, str]) -> bool:
+            """A new record can take the number of a withdrawn entry. The key keeps the first item of the entry after a move."""
+            item = change.item if isinstance(change := changes[position], PublicationChange) else change
+            return (_withdrawn(row) and item.from_record and isinstance(item.work_item, WorkListItem)
+                    and item.work_item.identity in index.items and item_changes.native(key)
+                    and key.split("/")[2] != item.work_item.identity)
         for path, saved in self.journals.items():
             for binding in saved["bindings"]:
                 key = binding["row"]
@@ -2093,15 +2099,19 @@ class _ItemPublication:
                 self.recovered.add(path)
                 self.bindings[position] = binding
                 self.sources[position] = path
-                if key in entries:
+                if key in entries and not other_item(position, key, entries[key]):
                     self.saved[position] = entries[key]
         self.retry |= bool(self.recovered)
         for key, holder in index.holders.items():
             details = cast(new_records.ChangeDetails, index.items[holder].item.record_details[key])
-            if not details.get("withdrawn") and "entry" in details and details["merge"] == merge:
+            if "entry" in details and details["merge"] == merge:
                 position = wanted.get((details["request"], details["entry"]))
                 if position is not None:
-                    _ = self.saved.setdefault(position, index.entries[details["listing"]][key])
+                    row = index.entries[details["listing"]][key]
+                    # A person who withdrew the row answered the change. A live row of the same change goes first.
+                    if (not _unlinked(row) and not other_item(position, key, row)
+                            and (position not in self.saved or _withdrawn(self.saved[position]))):
+                        self.saved[position] = row
         if intent.request_id and not self.retry and len(self.saved) == len(changes):
             raise ChangeReviewError(f"{self.saved[0]['#']}: the add request is already saved")
 
@@ -2145,7 +2155,7 @@ class _ItemPublication:
         """Name the row of each settled change that had its entry before this write."""
         found: dict[str, Visible] = {}
         for i in settled:
-            if isinstance(change := changes[i], PublicationChange) and i in self.saved:
+            if isinstance(change := changes[i], PublicationChange) and i in self.saved and not _withdrawn(self.saved[i]):
                 found[self.saved[i]["#"]] = change.item
         return found
 
@@ -2164,9 +2174,12 @@ class _ItemPublication:
                     self.persist(path)
         if self.retry or self.manual and self.saved and self.bindings:
             written = {row_id(row): row for row in rows}
-            return [_join_cells(_cell(value) for value in self.saved[i].values()) if i in self.saved
-                    else written[self.bindings[i]["row"]] for i in sorted(self.bindings.keys() | self.saved.keys())
-                    if i in self.saved or self.bindings[i]["row"] in written]
+            # A scan does not report a row that a person withdrew. A stopped publication still gets a row that a tool
+            # took back, so this uses _answered. A manual add always gets its row.
+            saved = {i: row for i, row in self.saved.items() if self.manual or not _answered(row)}
+            return [_join_cells(_cell(value) for value in saved[i].values()) if i in saved
+                    else written[self.bindings[i]["row"]] for i in sorted(self.bindings.keys() | saved.keys())
+                    if i in saved or self.bindings[i]["row"] in written]
         return rows
 
 
@@ -2538,7 +2551,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             links_saved = binding.links_saved
 
     if item_changes.moved():
-        with (nullcontext() if rehearsal else _image_reference_lock(),
+        with (nullcontext() if rehearsal else image_reference_lock(),
               nullcontext() if rehearsal else record_store.list_destination_lock()):
             if rehearsal is None:
                 item_changes.drop_index()
@@ -2567,7 +2580,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             path.parent.mkdir(parents=True, exist_ok=True)
         with _list_lock(path) if bind_items else nullcontext():
             if bind_items:
-                with _image_reference_lock():
+                with image_reference_lock():
                     publication = publication_intent(path, production, merged, items, request_id,
                                                       automatic_image=automatic_image, requested_item=requested_item)
                     intent, request_id = publication.path, publication.request_id
@@ -2845,7 +2858,7 @@ def _answered(row: Mapping[str, str]) -> bool:
     """
     if not _withdrawn(row):
         return False
-    latest = next((event.words for event in reversed(review_events.decode(_plain(row.get("Review log", ""))))
+    latest = next((event.words for event in reversed(review_events.decode(row.get("Review log", "")))
                    if event.words.startswith(WITHDRAWAL_PREFIX)), "")
     return latest not in ("", WITHDRAWAL_PREFIX + TAKE_BACK_REASON)
 
@@ -5143,7 +5156,7 @@ def checked_review_write(path: Path, root: Path, check: Callable[[], Result]) ->
 @contextmanager
 def _list_image_lock(folder: Path) -> Generator[None]:
     """Lock the Review directory and then the shared images."""
-    with _list_directory_lock(folder), _image_reference_lock():
+    with _list_directory_lock(folder), image_reference_lock():
         yield
 
 
@@ -5159,13 +5172,13 @@ def linked_answer_read_lock(root: Path) -> Generator[None]:
 @contextmanager
 def item_link_write(path: Path) -> Generator[None]:
     """Keep the List destination stable until the Review row saves its Item."""
-    with (_image_reference_lock() if item_changes.moved() else _list_image_lock(path.parent),
+    with (image_reference_lock() if item_changes.moved() else _list_image_lock(path.parent),
           record_store.list_destination_lock()):
         yield
 
 
 @contextmanager
-def _image_reference_lock() -> Generator[None]:
+def image_reference_lock() -> Generator[None]:
     """Protect image checks, row writes, and image cleanup across all lists."""
     lock = change_routing.review_root().resolve() / ".change-image-references.lock"
     held = _held_review_locks.get()
@@ -5250,7 +5263,7 @@ class RowWrite[Result]:
 @item_changes.session
 def _remove_unused_image(path: Path, identity: str) -> None:
     """Remove an image only after all known review lists release it."""
-    with _image_reference_lock():
+    with image_reference_lock():
         item_changes.drop_index()
         try:
             paths = {path, *path.parent.glob(PREFIX + "*.md"), *lists_directory().glob(PREFIX + "*.md")}
@@ -5664,8 +5677,8 @@ def _caller_name() -> str:
 def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: Path, *, off_item: bool = False) -> bool:
     """Close a row as withdrawn and keep its earlier verdict in the log.
 
-    A withdrawn row stays on its List item as withdrawn. off_item also takes the link off the item:
-    a take-back and the repair of an entry on the wrong item use it.
+    A withdrawn row stays on its List item as withdrawn. While the change tables hold the changes,
+    off_item also takes the link off the item. A take-back and the repair of an entry on the wrong item use it.
     """
     reason = _words("reason", words)
     event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)
@@ -6419,12 +6432,12 @@ def _move_item(target: ReviewRowTarget, separate: WorkListItem, work: WorkListIt
         raise ChangeReviewError("--from and --item must name different items")
     path, row = target.path, target.row
     if item_changes.moved():
-        with review_delivery_lock(change_routing.review_root()), _image_reference_lock():
+        with review_delivery_lock(change_routing.review_root()), image_reference_lock():
             item_changes.transfer(path, row, work.identity, separate.identity)
         return
     key = f"{_owner(path)}/{row}"
     items_api = _list_items_api()
-    with review_delivery_lock(change_routing.review_root()), _list_lock(path), _image_reference_lock():
+    with review_delivery_lock(change_routing.review_root()), _list_lock(path), image_reference_lock():
         lines = path.read_bytes().decode().splitlines(keepends=True)
         matches: list[tuple[list[str], int]] = []
         for section in (SECTION, REVIEWED):
@@ -7014,7 +7027,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     root = change_routing.review_root()
     root.mkdir(parents=True, exist_ok=True)
     delivery = change_routing.delivery_path(root, path, local_row)
-    with (review_delivery_lock(root), _image_reference_lock() if item_changes.moved() else nullcontext(),
+    with (review_delivery_lock(root), image_reference_lock() if item_changes.moved() else nullcontext(),
           record_store.list_destination_lock() if item_changes.moved() else nullcontext()):
         if item_changes.moved():
             key = item_changes.row_key(path, local_row)
@@ -8399,7 +8412,7 @@ def batch(file: Path) -> list[str]:
     if item_changes.moved():
         root.mkdir(parents=True, exist_ok=True)
         finishes: list[Callable[[], list[str]]] = []
-        with review_delivery_lock(root), _image_reference_lock(), record_store.list_destination_lock():
+        with review_delivery_lock(root), image_reference_lock(), record_store.list_destination_lock():
             holders = item_changes.index().holders
             keys = [item_changes.row_key(item.path, item.row) for item in items]
             for item, key in zip(items, keys):
@@ -8436,7 +8449,7 @@ def batch(file: Path) -> list[str]:
     items[0].path.parent.mkdir(parents=True, exist_ok=True)
     root.mkdir(parents=True, exist_ok=True)
     after: list[Callable[[], list[str]]] = []
-    with review_delivery_lock(root), _list_lock(items[0].path), _image_reference_lock():
+    with review_delivery_lock(root), _list_lock(items[0].path), image_reference_lock():
         original: dict[Path, str] = {}
         lines_by_path: dict[Path, list[str]] = {}
         for item in items:

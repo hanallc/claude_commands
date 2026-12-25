@@ -7,8 +7,10 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
+from io import StringIO
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -541,6 +543,71 @@ class MergeRecordTests(unittest.TestCase):
         fetch = cast(tuple[str, ...], git.call_args_list[0].args)
         self.assertIn("+refs/heads/main:refs/remotes/origin/main", fetch)
         self.assertIn("+refs/heads/linus:refs/remotes/origin/linus", fetch)
+
+    @staticmethod
+    def add_record(item: str, subject: str) -> None:
+        delivery_store.save(delivery_store.DeliveryRecord(
+            "a" * 40, item, DeliveryKind.MERGE, "b" * 40, "main", (("a" * 40, subject),), ("One — line",),
+            delivery_store.NoVisibleChange("test runner only", "astra"), "2026-12-09T00:00:00Z"))
+
+    @staticmethod
+    def restarted_records() -> tuple[list[delivery_store.DeliveryRecord], set[str], str]:
+        """Clear the memory as a restart does. Give the records, the record files that were opened, and the errors."""
+        opened: set[str] = set()
+        read_text = Path.read_text
+
+        def read(path: Path, encoding: str | None = None) -> str:
+            if path.parent == delivery_store.folder():
+                opened.add(path.name)
+            return read_text(path, encoding=encoding)
+
+        never_read = delivery_store._ReadFolder(Path(), 0, {})  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(delivery_store, "_last_read", never_read), redirect_stderr(StringIO()) as errors,
+              mock.patch.object(Path, "read_text", autospec=True, side_effect=read)):
+            return delivery_store.records(), opened, errors.getvalue()
+
+    def test_only_new_and_changed_record_files_are_read(self) -> None:
+        for item in ("L12", "L13", "L14"):
+            self.add_record(item, "first")
+        bad = delivery_store.folder() / "L15-bad.json"
+        _ = bad.write_text("{}", encoding="utf-8")
+        with redirect_stderr(StringIO()):
+            full = delivery_store.records()
+        self.assertEqual([record.item for record in full], ["L12", "L13", "L14"])
+        delivery_store.save_read_files()
+        records, opened, errors = self.restarted_records()
+        self.assertEqual((records, opened), (full, {bad.name}))
+        self.assertIn(f"{bad}: unreadable", errors)
+
+        bad.unlink()
+        self.add_record("L11", "new")
+        self.add_record("L13", "changed")
+        delivery_store.record_path("a" * 40, "L14").unlink()
+        records, opened, _ = self.restarted_records()
+        self.assertEqual([(record.item, record.commits[0][1]) for record in records],
+                         [("L11", "new"), ("L12", "first"), ("L13", "changed")])
+        self.assertEqual(opened, {delivery_store.record_path("a" * 40, item).name for item in ("L11", "L13")})
+        # The process that read the old folder also opens only these two files.
+        with mock.patch.object(delivery_store, "_decoded", side_effect=delivery_store._decoded) as decoded:  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(delivery_store.records(), records)
+        self.assertEqual(decoded.call_count, 2)
+
+    def test_an_unusable_file_of_saved_records_gives_a_full_read(self) -> None:
+        for item in ("L12", "L13"):
+            self.add_record(item, "first")
+        full = delivery_store.records()
+        delivery_store.save_read_files()
+        saved = delivery_store.folder().with_name("delivery_records.json")
+        complete = saved.read_text(encoding="utf-8")
+        names = {delivery_store.record_path("a" * 40, item).name for item in ("L12", "L13")}
+        changed = cast(dict[str, dict[str, dict[str, list[object]]]], json.loads(complete))
+        damaged = changed["folders"][str(delivery_store.folder())][min(names)]
+        damaged[1] = "{}"
+        for damage, content, reads in (("cut", complete[:len(complete) // 2], names), ("zeros", "\0" * 9, names),
+                                       ("no head", "{}", names), ("one bad row", json.dumps(changed), {min(names)})):
+            with self.subTest(damage=damage):
+                _ = saved.write_text(content, encoding="utf-8")
+                self.assertEqual(self.restarted_records(), (full, reads, ""))
 
     def test_a_record_that_cannot_be_written_stops_the_merge(self) -> None:
         source, merge = self.unit_merge("work for List 12")
