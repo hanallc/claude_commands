@@ -7251,8 +7251,10 @@ def settle_priority_request(key: PriorityRequestKey,
 
 def forget_retired_producer_state(row: StaffRow) -> None:
     """Remove the retired producer's idle locks."""
-    for key in (row.id, "producer-first-" + row.name, "producer-marker-" + row.name.casefold()):
-        _prune_slot_file(key)
+    _prune_slot_file(row.id)
+    for name in row.current_and_former_names:
+        _prune_slot_file("producer-first-" + name)
+        _prune_slot_file("producer-marker-" + name.casefold())
 
 
 class DutyMove(NamedTuple):
