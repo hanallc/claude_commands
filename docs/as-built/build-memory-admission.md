@@ -2607,7 +2607,7 @@ With `--skip-closed`, a complete search with no match returns `ABSENT` with exit
 An unknown Codex thread identity prevents the sender from confirming absence.
 After automatic forwarding, the sender accepts a peer's `ABSENT` result only if its local search also proved absence.
 When the roster shows only closed or stopped worker panes, send returns `CLOSED` with exit 7.
-Release records `WorkerClosed`. The next assignment resumes the worker.
+Release records `WorkerClosed`. The next assignment starts the worker.
 Release records a confirmed missing session as `RecipientGone`.
 If the staff row is also absent, release removes the recipient from the cycle's recipient list.
 Release recovery uses each session's first saved outcome to decide whether to restore a removed recipient.
