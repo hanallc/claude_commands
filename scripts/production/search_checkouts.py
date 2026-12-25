@@ -122,6 +122,10 @@ def _end_checkout(path: Path, source: Path, group_id: str, rows: frozenset[str])
                 return reason
             if commit := _unheld_commit(path, merged):
                 return f"no ref that stays holds its commit {commit}"
+            # Git removes ignored files with no check. Cargo writes target/ inside a search checkout.
+            ignored = worktrees.ignored_files_check(path, generated=("target/",))
+            if isinstance(ignored, worktrees.Kept):
+                return ignored.reason
             if lock:
                 _ = worktrees.git(source, "worktree", "unlock", str(path))
             try:

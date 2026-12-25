@@ -75,7 +75,7 @@ SETUP = COMMON + """
 origin = home / "proof.git"
 git(home, "init", "-q", "--bare", "--initial-branch=main", str(origin))
 git(source, "remote", "set-url", "origin", str(origin))
-(source / ".gitignore").write_text("target/\\n")
+(source / ".gitignore").write_text("target/\\nsaved-notes\\n")
 (source / "tracked").write_text("main")
 git(source, "add", ".")
 git(source, "commit", "-q", "-m", "Start the fixture")
@@ -136,6 +136,7 @@ other_lock = make("gate-search14")
 git(source, "worktree", "unlock", str(other_lock))
 git(source, "worktree", "lock", "--reason", "another purpose", str(other_lock))
 begin_removal(merge(make("gate-search15"), ROWS[0]))
+(make("gate-search16") / "saved-notes").write_text("no tool makes this again")
 """
 
 
@@ -151,7 +152,7 @@ with subprocess.Popen([sys.executable, "-c", "print('ready', flush=True); input(
         fcntl.flock(cargo, fcntl.LOCK_EX | fcntl.LOCK_NB)
         end()
     process.communicate("\\n")
-for slot in (2, 3, 4, 5, 9, 10, 11):
+for slot in (2, 3, 4, 5, 9, 10, 11, 16):
     assert (record(unit / f"gate-search{slot}") / "locked").read_text().strip() == "checkpoint-gate-level:g-own", slot
 """
 
@@ -203,7 +204,8 @@ class SearchCheckoutProofTests(unittest.TestCase):
         reasons = {2: "a process works in the checkout", 3: "a process holds the checkout lock",
                    4: "git worktree remove: ", 5: unheld, 6: "no Git record of ", 9: ".cargo-lock held", 10: unheld,
                    11: unheld, 12: "no Git record of ", 13: "no Git record of ",
-                   14: "its Git lock has another purpose: another purpose", 15: unheld}
+                   14: "its Git lock has another purpose: another purpose", 15: unheld,
+                   16: "ignored files that only the worktree holds: saved-notes"}
         lines = [line for line in printed.splitlines() if line.startswith("kept ")]
         self.assertEqual(len(lines), len(reasons), printed)
         for slot, reason in reasons.items():
