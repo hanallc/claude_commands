@@ -46,6 +46,7 @@ from scripts.review_links import answer_sources, efficiency_reviews, image_store
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.start_order import StartJob
+from scripts.review_links.start_steps import StartSteps, end_build_step, review_build_steps
 from scripts.review_links.studio_cache import PageReaders, SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
@@ -1405,15 +1406,21 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
                             efficiency_ledgers: tuple[tuple[Path, staff.StaffId], ...]) -> SnapshotReviewRecords:
     """Use the prepared Questions for Review cards and List detail."""
     documents = review_items.local_review_documents(members)
+    end_build_step("documents")
     active = review_items.selected_states('active')
     changes = review_items.change_items(root, members, zone=zone, states=active, sources=sources)
+    end_build_step("changes")
     list_publication = ListReviewPublicationInputs.read()
+    end_build_step("List publication")
     reports = review_items.investigation_items(members, zone=zone, sources=sources,
                                                history=list_publication.investigation_history)
+    end_build_step("investigations")
     proposals = review_items.proposal_items(members, documents, zone=zone, states=active, sources=sources,
                                             include_registered=True)
+    end_build_step("proposals")
     efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources,
                                                  prepared_ledgers=efficiency_ledgers)
+    end_build_step("efficiencies")
     items = review_items.with_later([*questions, *changes, *reports, *proposals, *efficiencies], sources, zone=zone)
     cards = review_items.ordered([item for item in items if item.state in active or review_items.question_moved(item)], sources, zone)
     for item in reports:
@@ -1426,6 +1433,7 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     cards = [item for item in cards if item.state is not ReviewState.DONE or item.key not in open_keys]
     numbered = review_items.ordered([item for item in items if numbered_review(item)],
                                     sources, zone)
+    end_build_step("order")
     return SnapshotReviewRecords(cards, tuple(numbered), list_publication)
 
 
@@ -1703,10 +1711,12 @@ def prepare_review_questions(root: Path, *,
             path = Path(label)
             if path.parent == folder and path.suffix == ".json" and (path, "") not in sources.notices:
                 sources.loaded(path)
+    end_build_step("actions")
     documents = review_items.local_review_documents(actions.members)
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)
                  else review_items.question_items(actions.members, documents, zone=zone, sources=sources))
+    end_build_step("questions")
     change_folder = change_review.lists_directory()
     ranges = change_review.prepare_reviewed_ranges(
         source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
@@ -1725,6 +1735,7 @@ def prepare_review_questions(root: Path, *,
             if isinstance(error, FileNotFoundError) and stamp != record_store.MISSING_STAMP:
                 raise record_store.ReviewSourceRevisionChanged(str(path)) from error
             indexes[path] = review_items.PreparedEfficiencyLedger(stamp, error)
+    end_build_step("ranges and ledgers")
     return PreparedReviewQuestions(questions, sources, zone, actions, ranges,
                                    tuple((path, owner) for path, owner in ledgers if path in indexes),
                                    indexes, started, read_at)
@@ -1776,6 +1787,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history, item_changes.shown_changes())
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
+    end_build_step("handoffs")
     for item in items:
         path = review_items.source_path(item)
         with guard_source(path, sources, entry=item.id, stage="snapshot"):
@@ -1797,6 +1809,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
             if listed_in_review(item):
                 entries.append(summary)
             records[item.key] = item
+    end_build_step("cards")
     browser = change_page.ReviewBrowser(token, initial)
     settings = conf.read('review_links')
     words_rows = settings.whole('review_words_rows')
@@ -1812,6 +1825,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
           review_items.supplied_efficiency_ledgers(prepared.efficiency_indexes)):
         list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews,
                                             list_publication, handoff_index)
+    end_build_step("List records")
     notices = tuple(sources.notices.values())
     snapshot = ReviewSnapshot('',records,entries,members,
         browser,words_rows,refresh_seconds,request_timeout,card_motion,assets,zone,sources.before_read,later,names,log_max_height,read_at=read_at,
@@ -1822,6 +1836,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
         item_targets=list_records.item_targets, saved_links=list_records.saved_links)
     complete = pack_complete_snapshot(snapshot, prepared.started)
+    end_build_step("page")
     if sources.pending_loads and not actions.unavailable:
         # Review reads card details only when the user opens the card.
         retained = sources.failed_reads | {
@@ -2657,11 +2672,18 @@ class ReviewSnapshotCache:
         self.readers.review.last_build = started
         if self._idle_build:
             cause = f"{self.readers.review.idle_cause()}, {cause}"
-        fresh = build()
+        steps = StartSteps(time.time_ns()) if self.report is not None and not self._builds else None
+        token = review_build_steps.set(steps)
+        try:
+            fresh = build()
+            end_build_step("clean-up")
+        finally:
+            review_build_steps.reset(token)
         self._builds += 1
         if self.report is not None:
             seconds, cpu_seconds = time.monotonic() - started, time.thread_time() - cpu
-            self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
+            parts = f": {steps.parts()}" if steps is not None else ""
+            self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause}){parts}")
         return fresh
 
     def _build_from_stores(self) -> ReviewSnapshot:

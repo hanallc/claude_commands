@@ -27,8 +27,9 @@ from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
 
 
-def fixture_claim(tree: Path, tools: Path, target: str, *, retry: bool = False, rewritten: bool = False) -> dict[str, str]:
-    """Use a private ledger in gate guests that lack cargo-berth."""
+def fixture_claim(tree: Path, tools: Path, target: str, *, retry: bool = False, rewritten: bool = False,
+                  protected: str = "HEAD") -> dict[str, str]:
+    """Use a private ledger in gate guests that lack cargo-berth. An open claim protects the commit `protected`."""
     from scripts.direct.test_phase_reservation import checkout_board
 
     board = checkout_board(tree)
@@ -43,8 +44,12 @@ verb, *args = sys.argv[1:]
 claims = ["fixture-claim", "second-claim"] if {retry!r} else ["fixture-claim"]
 claim = args[args.index("--reservation") + 1] if "--reservation" in args else args[-2] if verb == "release" else ""
 ledger = Path(__file__).with_name(claim + ".json")
-if verb == "board" and "--reservation" in args:
+if verb == "board" and "--reservation" in args and ledger.is_file():
     print(ledger.read_text())
+elif verb == "board" and "--reservation" in args:
+    tip = subprocess.run(["git", "rev-parse", {protected!r}], capture_output=True, text=True, check=True).stdout.strip()
+    print(json.dumps(dict(payload=dict(data=dict(
+        reservation_id=claim, lifecycle=dict(status="outstanding", protected_tip=tip))))))
 elif verb == "board":
     board = json.loads({json.dumps(board)!r})
     entries = board["payload"]["data"]["targets"][0]["reservations"]
@@ -994,6 +999,33 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(self.git(self.repository, "rev-parse", ref), origin)
                 self.assertEqual((tree / "work.txt").exists(), not removed)
                 self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
+
+    def test_finish_discard_saves_a_reserved_commit_that_the_branch_lost(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        for absent in (True, False):
+            with self.subTest(absent=absent):
+                tree = self.trees / f"moved-{absent}".lower()
+                self.make(tree, tree.name)
+                lost = "2" * 40 if absent else self.commit(tree, "code.txt", "first\n")
+                if not absent:
+                    _ = self.git(tree, "reset", "--hard", "HEAD~1")
+                kept = self.commit(tree, "code.txt", "second\n")
+                _ = fixture_claim(tree, self.root / "unconfigured", "unit-home", protected=lost)
+
+                result = self.finish_worktree(tree, discard=True)
+
+                if absent:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"cannot save protected commit {lost}: the repository lacks commit {lost}", result.stdout)
+                    self.assertEqual(self.git(tree, "rev-parse", "HEAD"), kept)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_ended(tree, tree.name)
+                for tip in (lost, kept):
+                    ref = f"refs/rescue/discarded/{tree.name}/{tip[:12]}"
+                    self.assertEqual(self.git(self.repository, "rev-parse", ref), tip)
+                    self.assertIn(f"{ref}: git push origin {tip}:refs/heads/{tree.name}\n", result.stdout)
 
     def test_finish_discard_keeps_a_worktree_in_use(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",

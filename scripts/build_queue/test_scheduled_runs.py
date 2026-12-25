@@ -22,6 +22,7 @@ from unittest import mock
 
 from scripts.build_queue import scheduled_runs
 from scripts.console_text.test_support import accepting_console_text
+from scripts.lib import journal_files
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import gate, the_list
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
@@ -145,6 +146,8 @@ class ScheduledRunsTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "GATE_STATE_DIR": str(self.state), "USER_ZONE": "America/New_York",
         })))
+        _ = self.enterContext(mock.patch.object(journal_files, "MACHINE_ID", root / "machine-id"))
+        _ = self.enterContext(mock.patch.object(journal_files, "JOURNAL_ROOTS", (root / "journal",)))
 
     def test_only_user_systemctl_gets_a_missing_runtime_directory(self) -> None:
         with mock.patch.dict(os.environ), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run:
@@ -260,17 +263,19 @@ class ScheduledRunsTests(unittest.TestCase):
         """)
         command = (sys.executable, "-I", "-S", "-c", source, str(runs), str(round(since * 1_000_000)),
                    service, scheduled_runs.STARTED, scheduled_runs.ACTIVATED)
-        reader = scheduled_runs.ScheduledRuns()
-        tracemalloc.start()
-        try:
-            with mock.patch.object(scheduled_runs, "journal_command", return_value=command):
-                reader.read_history({service}, {service}, since, at)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        self.assertEqual(len(reader.invocations), runs)
-        self.assertIsInstance(reader.invocations[f"{runs - 1:032x}"], scheduled_runs.CompletedInvocation)
-        self.assertLess(peak, 64 * 1024**2)
+        for method in (scheduled_runs.ScheduledRuns.read_history, scheduled_runs.ScheduledRuns.read_new_history):
+            with self.subTest(method=method.__name__):
+                reader = scheduled_runs.ScheduledRuns()
+                tracemalloc.start()
+                try:
+                    with mock.patch.object(scheduled_runs, "journal_command", return_value=command):
+                        method(reader, {service}, {service}, since, at)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(len(reader.invocations), runs)
+                self.assertIsInstance(reader.invocations[f"{runs - 1:032x}"], scheduled_runs.CompletedInvocation)
+                self.assertLess(peak, 64 * 1024**2)
 
     def test_scheduled_journal_timeout_stops_the_reader_child(self) -> None:
         command = (sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.buffer.read()")
@@ -304,6 +309,49 @@ class ScheduledRunsTests(unittest.TestCase):
                            tuple(arg for arg in command if arg.startswith("USER_UNIT="))) for command in history[1:]],
                          [(cutoff, (f"USER_UNIT={NIGHTLY}.service",)),
                           (int(READ_AT.timestamp() * 1_000_000), (f"USER_UNIT={SYNC}.service",))])
+
+    def test_only_a_later_refresh_names_the_journal_files(self) -> None:
+        folder = journal_files.JOURNAL_ROOTS[0] / "fixture-machine"
+        folder.mkdir(parents=True)
+        _ = journal_files.MACHINE_ID.write_text("fixture-machine\n")
+        open_file = folder / f"user-{os.getuid()}.journal"
+        open_file.touch()
+        (folder / "system.journal").touch()
+        fixture = TimerFixture((SYNC,))
+        fixture.journal.extend(journal_run(SYNC, 1, READ_AT + timedelta(minutes=1), seconds=60))
+        reader = scheduled_runs.ScheduledRuns()
+
+        with fixture.commands_from_fixture():
+            _ = reader.refresh(READ_AT)
+            report = reader.refresh(READ_AT + timedelta(minutes=5))
+
+        named = [[word for word in command if word.startswith("--file=")]
+                 for command in fixture.commands if command[0] == "journalctl"]
+        self.assertEqual(named, [[], [f"--file={open_file}"]])
+        self.assertEqual(report["jobs"][0]["week"]["count"], 1)
+
+    def test_a_named_file_that_fails_during_the_read_adds_no_boundary(self) -> None:
+        folder = journal_files.JOURNAL_ROOTS[0] / "fixture-machine"
+        folder.mkdir(parents=True)
+        _ = journal_files.MACHINE_ID.write_text("fixture-machine\n")
+        (folder / f"user-{os.getuid()}.journal").touch()
+        service = f"{SYNC}.service"
+        start, failed, ended = ({"USER_UNIT": service, "USER_INVOCATION_ID": f"{1:032x}", "MESSAGE_ID": kind,
+                                 "__REALTIME_TIMESTAMP": str(int((READ_AT.timestamp() + second) * 1_000_000))}
+                                for second, kind in enumerate((STARTED, FAILED, scheduled_runs.DEACTIVATED)))
+
+        def lines(*command: str) -> Generator[bytes]:
+            named = any(word.startswith("--file=") for word in command)
+            for row in (start, ended) if named else (start, failed, ended):
+                yield json.dumps(row).encode()
+            if named:
+                raise subprocess.CalledProcessError(1, command)
+
+        reader = scheduled_runs.ScheduledRuns()
+        with mock.patch.object(scheduled_runs, "journal_lines", side_effect=lines):
+            reader.read_new_history([service], [], READ_AT.timestamp(), READ_AT.timestamp() + 10)
+        self.assertEqual(reader.invocations, {f"{1:032x}": scheduled_runs.CompletedInvocation(
+            service, READ_AT.timestamp(), READ_AT.timestamp() + 1, "failed")})
 
     def test_service_activation_counts_as_running_until_deactivation(self) -> None:
         for service_type in ("simple", "exec", "notify", "notify-reload", "forking", "dbus", "idle"):

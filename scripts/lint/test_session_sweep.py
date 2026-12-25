@@ -17,11 +17,10 @@ from typing import final, override
 from unittest import mock
 
 from scripts.lib import build_folder_lock, build_folders, cargo_output, copy_record, finished_output, removal_guard, scratch, session_folder
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
+from scripts.lib.removal_bwrap_test_support import HOLD, LINUX_CHECKOUT, RemovalSandbox, set_removal_mode
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
-from scripts.lint.test_sweep_finished import HOLD, set_removal_mode
 
 LOCK = """
 import fcntl
@@ -41,7 +40,11 @@ import subprocess
 import sys
 import time
 
-checkout, tools, hold, lock, proved = sys.argv[1:]
+checkout, tools, hold, lock, records = sys.argv[1:]
+sys.path.insert(0, checkout)
+from scripts.lib.removal_approval import RemovalKind
+from scripts.lib.removal_bwrap_test_support import check_kept_without_approval
+
 # The sweep cannot read the fd folder of one process of this user, as it cannot read pid 1 on natedev.
 DENY = '''
 import errno
@@ -155,13 +158,15 @@ def sweep():
     return run("-c", DENY, str(unreadable.pid), str(Path(checkout) / "scripts/lint/sweep.py"), "--unused-folders")
 
 
-if proved == "proved":
+if records != "unproved":
     # Three report runs, then the proof record that names their removal lists.
     runs = [sweep() for _ in range(3)]
     lists = [line.removeprefix("removal list: ") for found in runs for line in found.stdout.splitlines()
              if line.startswith("removal list: ")]
     prove = run(str(Path(checkout) / "scripts/lint/sweep.py"), "prove", "session", *lists)
     assert prove.returncode == 0, [found.stdout + found.stderr for found in (*runs, prove)]
+if records == "approved":
+    check_kept_without_approval(RemovalKind.SESSION, sweep, root)
 result = sweep()
 for child in holders:
     child.stdin.close()
@@ -189,7 +194,8 @@ def target(folder: str) -> Path:
 class SessionSweepProofTests(unittest.TestCase):
     """Rule A removes an ended folder whole; rule B removes only old clone targets elsewhere."""
 
-    def sweep(self, mode: str, proved: str) -> tuple[RemovalSandbox, str]:
+    def sweep(self, mode: str, records: str) -> tuple[RemovalSandbox, str]:
+        """Run the sweep in the sandbox. With "approved", one run without the approval comes first and removes nothing."""
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-session-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
@@ -197,7 +203,7 @@ class SessionSweepProofTests(unittest.TestCase):
         outside = sandbox.outside.read_bytes()
         git = shutil.which("git")
         assert git is not None
-        result = sandbox.python("-c", SESSION_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD, LOCK, proved)
+        result = sandbox.python("-c", SESSION_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD, LOCK, records)
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         self.assertNotIn("kept every session folder", printed)
@@ -234,7 +240,7 @@ class SessionSweepProofTests(unittest.TestCase):
         self.assert_nothing_removed(sandbox, printed)
 
     def test_remove_mode_removes_the_ended_folder_and_old_targets_with_the_proof_record(self) -> None:
-        sandbox, printed = self.sweep("remove", "proved")
+        sandbox, printed = self.sweep("remove", "approved")
         self.assertNotIn("session proof record is missing", printed)
         self.assertIn(f"removed ended session folder {str(ENDED)!r}", printed)
         self.assertFalse(sandbox.host_path(ENDED).exists())

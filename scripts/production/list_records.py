@@ -3582,7 +3582,7 @@ _WRITTEN_HEADER = re.compile(
 _LINK_FIELDS = ("reviews", "filed_exchanges", "later_reports")
 
 
-def _links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
+def links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
     """Check the header and the link fields of a row. Decode the full header only when it is not as written here."""
     try:
         text = saved.decode()
@@ -3661,7 +3661,7 @@ def scan_list_records(*, require_root: bool = False,
                     # The read below reports a row that this read cannot open.
                     with suppress(OSError):
                         saved = row.read_bytes()
-                        if not any(key in saved for key in wanted) and _links_are_whole(store, stem, saved):
+                        if not any(key in saved for key in wanted) and links_are_whole(store, stem, saved):
                             continue
                 try:
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None

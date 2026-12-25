@@ -294,7 +294,7 @@ class StyleProposalsTests(unittest.TestCase):
         with mock.patch.object(style_proposals, "_withdrawal_plan", wraps=cast(object, getattr(style_proposals, "_withdrawal_plan"))) as plan:
             output = self._compare_follow(ledger.database, (issue,))
             pending = {finding.finding_id: {"issue": str(issue), "reason": {"kind": "declaration_gone", "value": tip}}}
-            self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending, mock.ANY)] * 2)
+            self.assertEqual(plan.call_args_list, [mock.call(mock.ANY, pending)] * 2)
         self.assertIn(f"close {issue}:", output)
         self.assertEqual(frontmatter(issue)["status"], ["closed"])
 
