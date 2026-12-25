@@ -863,7 +863,7 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
 def ignored_files_check(path: Path, *, generated: tuple[str, ...] = ()) -> Kept | Clean:
     """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them.
 
-    The caller names its own build output in generated.
+    The caller names more files that do not keep the checkout in generated.
     """
     entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
                   "--untracked-files=all").stdout.split("\0")

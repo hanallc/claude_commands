@@ -1638,6 +1638,7 @@ A search uses only checkouts that it made (`search_checkouts.py`). A number whos
 - The file `checkpoint-search-group` in the Git record of a checkout and the Git lock reason `checkpoint-gate-level:<group id>` name the maker.
 - At its end, a search removes the checkouts of its group with their build output. The next search of the same group first removes the rest of a killed search. So each search builds all again.
 - A checkout stays when a process works in it, a lock of it or of its build output is held, it has an untracked file, it has an ignored file that no build or tool makes again, or its Git lock has another reason. It also stays when a commit of HEAD has no ref that stays. A `validation` ref does not stay.
+- Before the removal, `git reset --hard` discards the changes of tracked files in the checkout.
 - A temporary merge needs no ref: its second parent is a row of the group, and both marks name the group. The form of a merge does not prove its content. This is acceptable because only the search commits there.
 - One line on stderr names each checkout of the group that stays. It does not change the result of the group.
 - Only the end after a normal search waits for a worktree move, at most `disk_cleanup.lock_wait_seconds`.
