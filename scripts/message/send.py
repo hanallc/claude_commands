@@ -11500,7 +11500,7 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
             legacy = review_hold.staff_legacy_review_keys(identity, row.current_session, previous_session)
             keys = (key, *review_keys_for_owner(legacy, identity, membership))
             try:
-                with review_hold.producer_release():
+                with review_hold.producer_release(wait_for_message_state=not urgent_id):
                     return release_review_files(keys, FixedStaffLookup.for_member(row, membership),
                                                 review_hold.director_pause(row, directory=STATE),
                                                 grouped=True, urgent_id=urgent_id, timer_unit=timer_unit)
@@ -12171,6 +12171,10 @@ def save_director_receipt(error: DirectorReceiptBusy) -> None:
     log(message, Result("sent", "The relay accepted the group before the message lock became busy."), now())
 
 
+# retry_busy_message_state sets this value while it repeats a release.
+_repeats_busy_release: ContextVar[bool] = ContextVar("repeats_busy_release", default=False)
+
+
 def release_director_batch(session: str, *, force: bool = False, stopped: bool = False,
                            retired: staff.StaffRow | None = None, schedule: bool = True,
                            wait_for_message_state: bool = True) -> Result:
@@ -12189,7 +12193,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             operation_deadline.check()
             review_hold.scan_director_batches().require_complete()
             if wait_for_message_state and not stopped:
-                # Wait before either conversation lock. Later attempts under those locks cannot wait.
+                # Wait before either conversation lock. Each wait under those locks is short.
                 with locked():
                     pass
             caller_deadline = worker_lifecycle.effective_deadline()
@@ -12353,12 +12357,14 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
         return Result("retry", str(error))
     except review_hold.DirectorReleaseLockBusy as error:
         if isinstance(error, DirectorReceiptBusy):
-            # Save acceptance before the next reservation check. A caller that still holds a conversation lock does not wait.
+            # Save acceptance before the next reservation check. The wait is short if the caller still holds a conversation lock.
             with review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped):
                 save_director_receipt(error)
         # A deadline does not replace the busy result. The next release reports the other messages.
-        with suppress(TimeoutError), review_hold.try_director_release_locks():
-            report_overdue_messages(review_hold.BatchRecipientKey.director(session))
+        # The first attempt reports the late messages before the repeats.
+        if not _repeats_busy_release.get():
+            with suppress(TimeoutError), review_hold.try_director_release_locks():
+                report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return busy_release(error)
     except OSError as error:
         if isinstance(error, (TimeoutError, ConnectionError, BlockingIOError)) or _transient_socket_error(str(error)):
@@ -16852,11 +16858,15 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
         if time.monotonic() >= deadline:
             break
         # A previous attempt can replace the timer. Read the reservations again.
-        with operation_deadline.within(deadline):
-            if scan:
-                result = release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), schedule=False)
-            else:
-                result = release_producer_batch(key, worker=True, previous_session=previous_session)
+        token = _repeats_busy_release.set(True)
+        try:
+            with operation_deadline.within(deadline):
+                if scan:
+                    result = release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), schedule=False)
+                else:
+                    result = release_producer_batch(key, worker=True, previous_session=previous_session)
+        finally:
+            _repeats_busy_release.reset(token)
         if not isinstance(result, BatchMessageStateBusy):
             break
         # The lock can be free at each check and busy again during each release.

@@ -286,10 +286,12 @@ If the successor does not start, the first worker continues and tries again afte
 Only one of the two workers runs the requests of a recipient at a time. The other worker waits, and the request stays on disk.
 At its limit, the first worker also runs its saved scan tasks. The mailbox lock and the conversation locks still permit only one delivery.
 The director release waits for the shared message lock before it takes the conversation locks.
-Director and producer releases try the shared lock without a wait while they hold a conversation lock.
-If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
+A due director or producer release waits up to `release_state_wait_seconds` for the shared lock while it holds a conversation lock.
+The deadline of the caller also limits this wait. A release for a stopped session does not wait there.
+If the shared lock stays busy, the worker releases the conversation locks before it waits again for the shared lock.
 The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
 If the release finds the shared lock busy again, the worker pauses before the next lock check.
+The first attempt reports the late messages of a director group. The repeated attempts do not report them again.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.

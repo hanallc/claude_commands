@@ -5228,6 +5228,7 @@ class SendTests(SendFixture):
 
     def test_worker_retries_two_busy_message_locks_before_timer_renewal(self) -> None:
         due = self.producer_batch() + timedelta(minutes=1)
+        _ = write_config_fixture(self.root / "config/send.conf", "release_state_wait_seconds=0.001")
         self.assertEqual(self.send_producer("Contended report.").outcome, "kept")
         timer, = FakeProducerTimers(self.root).active_callbacks()
         key = review_hold.BatchRecipientKey("recipient")
@@ -5243,7 +5244,8 @@ class SendTests(SendFixture):
 
             def unlock(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
                 nonlocal current
-                if path == shared and seconds > 0 and current < due + timedelta(seconds=3):
+                # The short wait under the conversation lock expires. The wait after the release is longer.
+                if path == shared and seconds > 1 and current < due + timedelta(seconds=3):
                     with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as available:
                         self.assertTrue(available)
                     self.assertGreaterEqual(seconds, 1.5)
@@ -5371,8 +5373,79 @@ class SendTests(SendFixture):
                 self.assertNotIn(owner, retries)
                 self.assertFalse(send.read_queue(send.queue_for(owner)))
 
+    def check_short_state_wait(self, step: str, release: Callable[[], send.Result]) -> None:
+        """Hold the message state lock at one step until the release waits under its conversation lock."""
+        shared = send.STATE / ".lock"
+        identity = self.staff_rows["recipient"].id
+        original = cast(Callable[..., object], getattr(send, step))
+        acquire = file_lock.exclusive_within
+        contended = False
+        waits: list[float] = []
+        with ExitStack() as holder:
+            def contend(*args: object, **options: object) -> object:
+                nonlocal contended
+                if not contended:
+                    contended = True
+                    self.assertIs(holder.enter_context(file_lock.exclusive(shared, wait=False)), file_lock.LockResult.ACQUIRED)
+                return original(*args, **options)
+
+            def unlock(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+                if path == shared and contended and not waits:
+                    with review_hold.try_pause_lock(identity) as available:
+                        self.assertFalse(available)
+                    waits.append(seconds)
+                    holder.close()
+                return acquire(path, seconds)
+
+            with (mock.patch.object(send, step, side_effect=contend),
+                  mock.patch.object(file_lock, "exclusive_within", side_effect=unlock)):
+                result = release()
+        self.assertEqual(result.outcome, "sent", result.detail)
+        wait, = waits
+        self.assertGreater(wait, 0)
+        self.assertLessEqual(wait, review_hold.release_state_wait_seconds())
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_due_director_release_waits_briefly_for_shared_state(self) -> None:
+        at = self.director_batch()
+        for index, step in enumerate(("director_batch_receipt", "new_queue_order")):
+            start = at + timedelta(hours=index)
+            with self.subTest(step=step), mock.patch.object(send, "now", return_value=start) as clock:
+                self.relayed.clear()
+                self.assertEqual(self.send_director(f"Report {index}.").outcome, "kept")
+                clock.return_value = start + timedelta(minutes=16)
+                self.check_short_state_wait(step, lambda: send.release_director_batch("recipient"))
+
+    def test_due_producer_release_waits_briefly_for_shared_state(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        for index, step in enumerate(("once_relay_status", "new_queue_order")):
+            start = at + timedelta(hours=index)
+            with self.subTest(step=step), mock.patch.object(send, "now", return_value=start) as clock:
+                self.relayed.clear()
+                self.assertEqual(self.send_producer(f"Report {index}.").outcome, "kept")
+                clock.return_value = start + timedelta(minutes=2)
+                self.check_short_state_wait(step, lambda: send.try_producer_batch(key, worker=True))
+
+    def test_repeated_releases_do_not_report_late_messages_again(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        busy = [*(review_hold.MessageStateBusy("the lock .lock is busy") for _ in range(3)),
+                review_hold.DirectorReleaseLockBusy("the batch lock is busy")]
+        with (mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+              mock.patch.object(review_hold, "batches_without_timers", return_value=[key]),
+              mock.patch.object(review_hold, "record_resumed_producer_batches", side_effect=busy) as attempts,
+              mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+              mock.patch.object(send, "report_overdue_messages") as report):
+            _ = send.release_waiting_batches()
+        self.assertEqual(attempts.call_count, 4)
+        # The first attempt and the worker after the last attempt report.
+        self.assertEqual(report.call_args_list, [mock.call(key), mock.call(key)])
+
     def test_producer_release_keeps_the_batch_when_queue_order_cannot_take_shared_state(self) -> None:
         at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "release_state_wait_seconds=0.001")
         self.assertEqual(self.send_producer("Retry this report.").outcome, "kept")
         key = review_hold.BatchRecipientKey("recipient")
         shared = send.STATE / ".lock"
