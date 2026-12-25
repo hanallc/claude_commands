@@ -646,7 +646,16 @@ The same sweep reads the session root (`scripts/lint/session_sweep.py`, List 282
 It does not read a dot name, `claude-<uid>` (`tmp_sweep`) or `run` (`unit_runs`).
 
 Claude starts share publication holds on `.holds`, `.id` and `.lock`.
-Each start holds its candidate folder names exclusively while it checks the session registry.
+Each start reads its candidate names in order without a hold. It skips a name that the record or the files show as taken.
+At the first name whose record it could take, it reads the session registry one time for this walk.
+It skips a name only when this read proves that the recorded session runs.
+It holds each other name exclusively, one name at a time. If the name has a record, it tries the folder lock under this hold.
+A busy folder lock needs no more registry reads. With a free lock, the start reads the registry again and checks the recorded session.
+If that read finds an unreadable registry record, the start reads the registry one more time for that session.
+It then takes the root lock and the folder lock. If the name is no longer free, it releases all and tries the next name.
+Thus the count of open files at a start does not grow with the count of used names.
+For a session without a usable index link, the session mover (`scripts/lib/session_move.py`) holds each candidate name at the same time, through the first name with no prior claim.
+Until the migration of legacy records ends, each hold also includes the legacy names.
 The launcher keeps a folder if its session runs or the launcher cannot confirm that the session ended.
 The root lock protects the final selection, the records and the index.
 Claude inherits the folder lock and uses `<session folder>/unit/tmp` as `TMPDIR`.
