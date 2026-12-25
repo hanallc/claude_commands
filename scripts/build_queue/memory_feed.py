@@ -1423,18 +1423,11 @@ def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMac
     return RunsOn((LOCAL_TARGET,))
 
 
-def candidate_runs_on(candidates: Sequence[placement.CandidateEligibility]) -> tuple[str, ...]:
-    """The machines of the queue's own placement reading that no fixed reason excludes, in the queue's order (L2918)."""
-    names = (candidate.destination.target for candidate in candidates
-             if not isinstance(candidate.eligibility, placement.FixedExclusion))
-    return tuple(dict.fromkeys(names))
-
-
 def step_runs_on(route: target_config.StepRoute, routes: target_availability.MacRoutes, step: str, folder: str,
                  package: str | admission_records.PackageNotRecorded, *,
                  candidates: Sequence[placement.CandidateEligibility] = ()) -> RunsOn:
     """The targets that can take a queue step: the queue's candidates, else the route and the Mac routes."""
-    if named := candidate_runs_on(candidates):
+    if named := placement.candidate_runs_on(candidates):
         return RunsOn(named, route.reason if isinstance(route, target_config.LocalRequired) else "")
     if isinstance(route, target_config.LocalRequired):
         return RunsOn((LOCAL_TARGET,), route.reason)
@@ -1607,7 +1600,7 @@ def gate_placement_route(step: admission_records.WaitingStep | admission_records
                          ) -> GatePlacementRoute | NoGatePlacementRoute:
     """Read the gate's target list without formatting reasons."""
     candidates = step.placement_candidates
-    names = candidate_runs_on(candidates)
+    names = placement.candidate_runs_on(candidates)
     selection = step.gate_targets
     if selection is None and not old_claude_gate(step.step, step.folder, step.project):
         if any(admission_state.is_mac_linux_guest(item.destination) and item.destination.target in names
@@ -6230,7 +6223,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         waiter, excluded = waiting_hosts.display_step(waiter)
         targets = waiter.placement_targets
         if targets and waiter.placement_candidates:
-            targets = candidate_runs_on(waiter.placement_candidates)
+            targets = placement.candidate_runs_on(waiter.placement_candidates)
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         target_text = " or ".join(targets)
         local_memory_reason = False
