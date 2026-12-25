@@ -7610,10 +7610,15 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                            check_absent: Callable[[], None] | None = None, refuse_git: bool = False,
                            ) -> StageRemoved | StageMetadataKept | StageKept | ReadyStage:
     """A sweep supplies the stage itself. A recorded removal supplies the source and the stage identity."""
+    from scripts.lib import removal_guard
+
     git: list[Path] = []
 
     def find_git(folder: Path, folders: set[str], files: set[str]) -> None:
-        git.extend(folder / name for name in folders | files if name.casefold() == ".git")
+        names = folders | files
+        git.extend(folder / name for name in names if name.casefold() == ".git")
+        if removal_guard.BARE_REPOSITORY_NAMES <= names:
+            git.append(folder)
 
     review = action is _StageAction.REVIEW
     strict = action is not _StageAction.RECOVER

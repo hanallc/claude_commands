@@ -1719,7 +1719,8 @@ def unknown_output_names(path: Path) -> tuple[str, ...]:
         if not entry.is_dir(follow_symlinks=False):
             return False
         return (entry.name in CARGO_TARGET_DIRS or entry.name == build_folders.TEST_RUNS_NAME
-                or _is_profile_folder(entry) or _is_target_triple(entry))
+                or entry.name in CARGO_PROFILES or os.path.isfile(os.path.join(entry.path, LOCK_NAMES[0]))
+                or _is_target_triple(entry))
 
     with os.scandir(path) as entries:
         return tuple(sorted(entry.name for entry in entries if not known(entry)))

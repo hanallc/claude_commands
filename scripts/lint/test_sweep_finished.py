@@ -686,6 +686,26 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(list(plan.rows), judged[:1])
         self.assertIn("the sweep stopped, 4 of 5 not assessed", printed.getvalue())
 
+    def test_the_random_order_sets_the_order_of_the_unused_outputs(self) -> None:
+        paths = tuple(self.build / "proof/unit" / name for name in ("first", "second", "third"))
+        order = [paths[1], paths[2], paths[0]]
+        judged: list[Path] = []
+
+        def assess(path: Path, _rows: removal_guard.RemovalList, _on_failure: object) -> None:
+            judged.append(path)
+
+        with (mock.patch.object(removal_guard, "read"),
+              mock.patch.object(finished_output.UnusedOutputAssessment, "read",
+                                return_value=mock.Mock(assess=assess)),
+              mock.patch("random.sample", return_value=list(order)) as sample):
+            status = sweep.sweep_idle_outputs(
+                finished_output.FinishedBuildFolders(idle_worktree_outputs=paths),
+                removal_guard.RemovalList(removal_guard.Tool.BUILD), 0, sweep.SweepNotices(), removing=False)
+        self.assertEqual(status, 0)
+        sample.assert_called_once_with(paths, len(paths))
+        # The sweep takes the outputs from the end of the list.
+        self.assertEqual(judged, order[::-1])
+
     def head_commit(self, source: Path) -> str:
         return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True,
                               text=True, timeout=30).stdout.strip()

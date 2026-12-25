@@ -173,6 +173,35 @@ print(f"build ended {build.returncode}: {printed}")
 raise SystemExit(status)
 """
 
+# A Cargo call in a build scope starts when the sweep has read the age of the output and still holds its lock.
+AT_ASSESSMENT = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, name, front, scope = sys.argv[1:]
+sys.path.insert(0, checkout)
+from scripts.lib import removal_guard
+from scripts.lint import sweep
+
+survey = removal_guard.survey
+
+
+def build_then_survey(path, *arguments, **options):
+    if path.name == name:
+        environment = {**os.environ, "PATH": front + os.pathsep + os.environ["PATH"], "CARGO_WRAPPER_CGROUP_FILE": scope}
+        build = subprocess.run([Path(checkout) / "scripts/build_hold/cargo", "check"], env=environment, timeout=30,
+                               cwd=Path.home() / "worktrees/proof/unit" / name, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+        print(f"build ended {build.returncode}: {build.stdout}")
+    return survey(path, *arguments, **options)
+
+
+removal_guard.survey = build_then_survey
+raise SystemExit(sweep.main(["--unused-folders"]))
+"""
+
 # The build queue starts a step after the folder check. Here no queue service runs, so the step starts at once.
 QUEUE_STEP = """
 import os
@@ -284,9 +313,11 @@ class IdleOutputProofTests(unittest.TestCase):
             "hold": "a build hold protects this folder", "cargo-lock": "the Cargo lock is busy",
             "doc-lock": "the rustdoc lock is held", "lease": "", "keep": "a keep file protects the output",
             "busy": "works in", "cargo": "runs cargo in", "mend": "runs cargo-mend in", "rustc": "runs rustc in",
+            "clippy": "runs clippy-driver in",
             "nextest": "runs cargo-nextest in", "verify": "runs verify.sh in",
             "git-top": "Git", "git-tmp": "Git", "git-deep": "Git", "git-bare": "Git",
             **{name: f"no build tool makes these names: {name}" for name in PERSON_FOLDERS},
+            "measure-1": "no build tool makes these names: measure-1",
             "shots": "no build tool makes these names: shots", "homed": "a staff home folder is in this output",
             "mounted": "mount between the build root and the path", "mount-below": "mount between the build root and the path",
         }
@@ -322,6 +353,8 @@ class IdleOutputProofTests(unittest.TestCase):
         for name in PERSON_FOLDERS:
             (folders[name] / name).mkdir()
             _ = (folders[name] / name / "notes.md").write_text(CANARY)
+        (folders["measure-1"] / "measure-1/.fingerprint").mkdir(parents=True)
+        _ = (folders["measure-1"] / "measure-1/notes.md").write_text(CANARY)
         (folders["shots"] / "shots").mkdir()
         _ = build_folders.copy_keep_file(folders["keep"]).write_text("")
         (folders["doc-lock"] / "doc").mkdir()
@@ -357,6 +390,7 @@ class IdleOutputProofTests(unittest.TestCase):
             printed = self.sweep(renewed=str(UNIT / "race"), programs=(
                 ("bash", units / "shell"), ("claude", units / "shell"), ("cargo", units / "cargo"),
                 ("cargo-mend", units / "mend"), ("bash", UNIT / "busy/debug"), ("rustc", units / "rustc"),
+                ("clippy-driver", units / "clippy"),
                 ("cargo-nextest", units / "nextest"), ("verify.sh", units / "verify")))
 
         for name in gone:
@@ -452,6 +486,28 @@ class IdleOutputProofTests(unittest.TestCase):
         for name in ("cargo", "during", "queue", "verify"):
             with self.subTest(name=name):
                 self.assertEqual((folders[name] / "debug/built").read_text(), "built\n")
+
+    def test_a_scoped_build_during_the_assessment_keeps_the_output(self) -> None:
+        folders = self.add_worktrees("free", "used")
+        # The first build of the output made its lock file. The assessment holds that lock.
+        folders["used"].with_name("used.lock").touch(mode=0o600)
+        front = self.sandbox.home / "front"
+        cargo = self.sandbox.host_path(front) / "cargo"
+        cargo.parent.mkdir()
+        _ = cargo.write_text("#!/bin/sh\necho cargo runs\n")
+        cargo.chmod(0o700)
+        scope = self.sandbox.home / "cgroup"
+        _ = self.sandbox.host_path(scope).write_text("0::/user.slice/builds.slice/run-42.scope\n")
+
+        result = self.sandbox.python("-c", AT_ASSESSMENT, str(LINUX_CHECKOUT), "used", str(front), str(scope))
+
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        self.assertIn("build ended 0: cargo runs\n", printed)
+        self.assertFalse(folders["free"].exists(), printed)
+        self.assertIn(f"would remove {UNIT / 'used'}: ", printed)
+        self.assert_kept(printed, {"used": "a build used the output after the cutoff"})
+        self.assertEqual((folders["used"] / "debug/output").read_text(), CANARY)
 
     def assert_queue_keeps(self, reason: str) -> None:
         self.assert_kept(self.sweep(), {"queued": reason})

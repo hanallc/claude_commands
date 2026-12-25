@@ -7208,7 +7208,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     status = 0
     # Each kind removes only with its own approval record (List 2828); a kind without one stays in report mode.
     # The published list is the record of each removal, and it exists before the first removal.
-    # Whole outputs go first, then finished worktrees, sessions and copies. The parts go last, because their
+    # Whole outputs go first, then finished worktrees, sessions and copies. The parts go after them, because their
     # backlog has no fixed end: each kept output is judged, listed and cleared before the next one (List 2901).
     # The unused outputs of open worktrees use only the time that is left after the other kinds (List 6356).
     scans = PROFILE_USES.set({})

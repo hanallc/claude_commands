@@ -277,16 +277,15 @@ cargo_git_config_current() {
 
 # Succeed when the mark shows that this call can use the output. The assignment text is proof from cargo_folder.py.
 # An empty mark comes from verify_target.py or the unused-folder sweep and proves nothing. A call in a build scope
-# starts with or without proof, so it accepts an empty mark only to refresh it. When the Git config is newer than
-# the proof, that call empties the mark: the use is true, and the next call outside a scope writes a new proof.
+# starts with or without proof, so it accepts each mark only to refresh it. It empties a mark that is no current proof:
+# the Git config is newer, or the text names another path, as after a rename. The use is true, and the next call
+# outside a scope writes a new proof.
 cargo_stamp_accepted() {
     local checkout=$1 stamp=$2 assignment proof_current=0
     # Check the time before the text. Another call can empty an old proof between the two steps. The time is then new.
-    # A call in a build scope looks for an empty mark after the text read, so it also accepts a mark emptied meanwhile.
     if cargo_git_config_current "$checkout" "$stamp"; then proof_current=1; fi
     { ! IFS= LC_ALL=C read -r -d '' assignment &&
-      [[ "$assignment" == "$checkout"$'\n' ]]; } < "$stamp" ||
-        { (( in_build_scope )) && [[ ! -s "$stamp" ]]; return; }
+      [[ "$assignment" == "$checkout"$'\n' ]]; } < "$stamp" || proof_current=0
     (( proof_current )) || { (( in_build_scope )) && : > "$stamp"; }
 }
 
@@ -296,7 +295,7 @@ cargo_output_assigned() {
     local build_root workspace_root claude_repo_word=
     cargo_output_roots || return 1
     [[ "$output" == "$build_root/"* && ! -L "$output" ]] || return 1
-    physical=$(cd -- "$parent" && pwd -P) || return 1
+    physical=$(cd -- "$parent" 2>/dev/null && pwd -P) || return 1
     [[ "$parent" == "$physical" ]] || return 1
     suffix=${output#"$build_root/"}
     local metadata='\.(lock|lease\.json(\.[0-9a-f]{16}\.tmp)?)(/|$)'
@@ -336,21 +335,29 @@ cargo_make_missing_output() {
     [[ ! -d "$1" || -L "$1" ]] || cargo_make_missing_file "$1/.lint-sweep-used" ''
 }
 
-# Hold the shared lock of the assigned output and refresh its mark. Cargo inherits the lock. A call in a build scope
-# first makes what is missing. A removal in progress holds the lock, so this call then changes nothing.
+# Give the present time to an existing mark that this call can use. Make no file. Another process can remove the output
+# during these steps when this call does not hold the lock, so an error gives no text.
+cargo_refresh_stamp() {
+    local checkout=$1 output=$2 stamp="$2/.lint-sweep-used"
+    [[ -d "$output" && ! -L "$output" && -f "$stamp" && ! -L "$stamp" && -r "$stamp" ]] &&
+        cargo_one_link "$stamp" && cargo_stamp_accepted "$checkout" "$stamp" && touch -c -h -- "$stamp"
+} 2>/dev/null
+
+# Hold the shared lock of the assigned output and refresh its mark. Cargo and its child processes inherit the lock. A
+# call in a build scope first makes what is missing. The sweep holds the exclusive lock while it examines or removes the
+# output. Such a call then makes nothing, but it refreshes the mark, so that the sweep sees the use and keeps the output.
 cargo_hold_output() {
-    local checkout=$1 output=$2 lock="$2.lock" stamp="$2/.lint-sweep-used"
+    local checkout=$1 output=$2 lock="$2.lock"
     # The text is the lock mark of build_folder_lock.py.
     (( ! in_build_scope )) || cargo_make_missing_file "$lock" $'build-folder-lock\n'
     [[ -f "$lock" && ! -L "$lock" ]] || return 1
-    exec {cargo_output_fd}<> "$lock" || return 1
-    if flock -sn "$cargo_output_fd" &&
-       [[ -f "$lock" && ! -L "$lock" && "$lock" -ef "/dev/fd/$cargo_output_fd" ]] &&
+    { exec {cargo_output_fd}<> "$lock"; } 2>/dev/null || return 1
+    if ! flock -sn "$cargo_output_fd"; then
+        (( ! in_build_scope )) || cargo_refresh_stamp "$checkout" "$output" || true
+    elif [[ -f "$lock" && ! -L "$lock" && "$lock" -ef "/dev/fd/$cargo_output_fd" ]] &&
        [[ $(readlink -- "$checkout/target") == "$output" ]] && cargo_one_link "$lock" &&
        { (( ! in_build_scope )) || cargo_make_missing_output "$output"; } &&
-       [[ -d "$output" && ! -L "$output" && -f "$stamp" && ! -L "$stamp" && -r "$stamp" ]] &&
-       cargo_one_link "$stamp" && cargo_stamp_accepted "$checkout" "$stamp" &&
-       touch -h -- "$stamp"; then
+       cargo_refresh_stamp "$checkout" "$output"; then
         return 0
     fi
     exec {cargo_output_fd}<&-
@@ -358,8 +365,9 @@ cargo_hold_output() {
 }
 
 # Record the use of the output that the target link of this checkout names, for a call in a build scope. A removal
-# takes the folder and its lock file, and real Cargo cannot use a target link with no folder. The Cargo config and the
-# arguments do not matter here: a mark that is too new only keeps the folder longer.
+# takes the folder and its lock file, and real Cargo cannot use a target link with no folder. This step reads no
+# Cargo config and no argument: a mark that is too new only keeps the folder longer. The checkout is that of the current
+# folder, so a call with the --manifest-path of another worktree marks the output of the current one.
 cargo_use_output_in_scope() {
     local checkout output
     checkout=$(pwd -P) || return 1
