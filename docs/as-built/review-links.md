@@ -5322,7 +5322,7 @@ A unit producer belongs to its current staff showrunner.
 A showrunner producer belongs to that showrunner.
 An empty Producer cell belongs to the list's showrunner.
 A rename leaves the Producer cell as saved.
-An unknown id or a broken parent chain belongs to `unrouted`.
+An unknown id, a producer with no current session or a broken parent chain belongs to `unrouted`.
 The page shows its note under the change.
 The router prints the note and change id to stderr.
 A verdict on an unrouted row saves without sending a message or recording a delivery failure.
@@ -5330,16 +5330,18 @@ An unrouted row offers no question control.
 The server refuses its question submissions without saving.
 The Production cell supplies no tab or message recipient.
 The console server logs each unrouted row and sends no alert: `serve.main` sets `change_routing.UnroutedAlertPolicy.LOG_ONLY` before it starts.
-Commands outside the server alert the duty holder about new unrouted rows in the change-review folder.
+Commands outside the server send one alert for each new unrouted row in the change-review folder.
 The list's resolved parent must equal `change_routing.configured_lists_directory().resolve()`.
 The `lists_directory` setting names this folder.
 `CHANGE_REVIEW_DIR` is a test override for the reader folder.
 This override never makes a list real.
 Lists outside this folder print the routing note without sending an alert or writing an alert record.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-`unrouted_alert_recipient` in `config/review_links.conf` names the duty for unrouted alerts.
+When the producer of the row has no current session, the alert goes to the holder of `missing-agent-questions`.
+If that holder has no session, the message waits in its queue.
+`unrouted_alert_recipient` in `config/review_links.conf` names the duty for all other unrouted alerts.
 A routed change goes to this root showrunner when its list has no staff showrunner or its production document is gone.
-An unknown producer id or a broken parent chain keeps the change unrouted.
+An unknown producer id, a producer with no current session or a broken parent chain keeps the change unrouted.
 An unrouted change uses the list's document when available.
 Otherwise, it takes only the root showrunner's document and keeps its owner.
 The page, the verdict and the footer counts use the same owner.
@@ -6656,11 +6658,11 @@ The List and Review pages read the parking settings at each render.
 `later_week_day` is a full English weekday name with an initial capital. It starts at Monday.
 `later_week_time` uses the same format as `later_morning` and starts at 09:00.
 `park_time_step_minutes` is 1 to 60 minutes and starts at 15.
-The duty in `unrouted_alert_recipient` selects the recipient of routing alerts.
+The duty in `unrouted_alert_recipient` selects the recipient of routing alerts, except for a producer with no current session.
 The duty holder takes changes with a missing production document if the holder is a showrunner.
 Otherwise, the showrunner in `console.conf` under `owner.default` takes those changes.
 This owner rule applies to routed changes when the list has no staff showrunner or its production document is gone.
-An unknown producer id or a broken parent chain keeps the change unrouted.
+An unknown producer id, a producer with no current session or a broken parent chain keeps the change unrouted.
 If the list has no document, the unrouted change takes only the root showrunner's document.
 If no document is available for the change or the root showrunner, the page shows the unavailable message.
 `unrouted_alert_retry_seconds` controls repeated alerts.
