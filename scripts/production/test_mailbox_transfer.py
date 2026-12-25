@@ -211,17 +211,16 @@ class MailboxTransferTests(StaffTestCase):
         with self.subTest(refusal="worker"):
             self.assert_refused(f"impl ({worker.id})", "the row is a worker", member=worker.id)
 
-    def test_another_member_reads_the_failed_messages(self) -> None:
+    def test_one_reader_of_failed_messages_stays_with_send_py(self) -> None:
         reader = staff.require_duty_holder(staff.snapshot(), staff.Duty.MESSAGE_OWNER_NOTICES)
         _ = self.change(reader.id, self.make_transferable)
         _ = self.change(self.member.id, lambda row: replace(row, duties=(staff.Duty.UNROUTED_ALERTS,)))
-        cause = ("no other member can read the notices of failed messages. "
-                 + "Give the duty message-owner-notices or unrouted-alerts to another member")
-        # Each of the two readers can move, because a transferred reader gets its notices through cargo-courier.
-        for name in ("courier", "reader"):
-            self.assertEqual(self.transfer("start", name)[0], 0)
-        for name in ("courier", "reader"):
-            self.assertEqual(self.transfer("rollback", name)[0], 0)
+        cause = "Give the duty message-owner-notices or unrouted-alerts to a member whose mailbox stays with send.py"
+        self.assertEqual(self.transfer("start")[0], 0)
+        self.assert_refused(f"reader ({reader.id})", cause, member="reader")
+        self.assertEqual(self.transfer("rollback")[0], 0)
+        self.assertEqual(self.transfer("start", "reader")[0], 0)
+        self.assertEqual(self.transfer("rollback", "reader")[0], 0)
         _ = self.change(reader.id, lambda row: replace(row, duties=()))
         _ = self.change(self.member.id, lambda row: replace(
             row, duties=(staff.Duty.MESSAGE_OWNER_NOTICES, staff.Duty.UNROUTED_ALERTS)))

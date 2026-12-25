@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from scripts.message import sessions
-from scripts.message.address import CODEX_PREFIX, DIRECTOR_BATCH_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, USER
+from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, USER
+from scripts.message.batch_key import DIRECTOR_BATCH_PREFIX
 from scripts.production import staff
 
 # A record without this text has no transferred row, so no check must parse the record.
