@@ -4,9 +4,13 @@ start MEMBER     give the mailbox to cargo-courier, if the old mailbox is empty
 rollback MEMBER  give the mailbox back to send.py
 
 MEMBER is a staff name or a staff ID. Each command is safe to run again.
+No person writes the field `mailbox` of the staff record by hand, because such a write checks nothing.
 Before the first start, each send.py release worker, each detached_runs.py program and each detached account move of
 stop_resume.py that loaded send.py without mailbox_guard.py must end. Such a program can still write to the old mailbox.
-After a rollback, the mail in the mailbox of cargo-courier stays there, and the timers of cargo-courier deliver it.
+Before the first start, the hand-over of send.py to cargo-courier must also be on main. A send_later.py timer runs the
+send.py of main when it ends. Without the hand-over, send.py refuses its message for a transferred member.
+After a rollback, the mail in the mailbox of cargo-courier stays there. cargo-courier delivers it when the member is active and the
+route is on. While a message waits there, the staff writer starts its wakes and restores as for a member of cargo-courier.
 """
 from __future__ import annotations
 
@@ -16,11 +20,11 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import NamedTuple, cast
 
@@ -28,7 +32,7 @@ from scripts.accounts import moves
 from scripts.agents import remote, stop_resume
 from scripts.lib import conf, models_registry, peer_reach
 from scripts.message import mailbox_guard, postmaster, review_hold, send, sessions, switch_queue
-from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX
+from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER
 from scripts.production import courier_index, staff
 from scripts.production.development_roles import base_kind
 
@@ -38,60 +42,15 @@ PEER_ADDRESS = "peer:"
 PEER_QUEUE = send.file_name(PEER_ADDRESS)
 PARKED_PEER_QUEUE = send.file_name("parked-peer:")
 REPLIES = "unresolved-replies"
+# An address with one of these prefixes holds a complete ID, so the search knows if a staff member has it now.
+NATIVE_PREFIXES = (STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX)
 REQUESTS = "releases"
 # The answer of the other machine has only these fields. It never has the text of a message.
 ADDRESS_FIELDS = ("to", "stable_recipient", "relay_sender", "peer_host", "delivered_unconfirmed")
+# `scan_mail` adds this field: the address of the saved Claude recipient of the row.
+CLAUDE_RECIPIENT = "claude_address"
 # The file, the result of the search for the names of the member, and the selected fields. A damaged row has no fields.
 FoundRow = tuple[str, bool, dict[str, object]]
-
-
-def scan_mail(state: Path, identity: str, names: Sequence[str], fields: Sequence[str]) -> Iterator[FoundRow]:
-    """Find each saved row and request with a name of the member, and each reply without a recipient. Change nothing.
-
-    The other machine runs the source of this function, so it uses only parts that an older copy of the repository has.
-    """
-    # The release worker saves the recovered mail before it removes the request, so the requests come first.
-    for path in sorted((state / "releases").glob("*.json")):
-        with suppress(FileNotFoundError):
-            text = path.read_text(encoding="utf-8", errors="replace")
-            request = send.as_list(send.loads(text))
-            if request[1:3] == [identity, "--unread"] or not request and identity in text:
-                yield str(path), True, {}
-    for folder in ("queue", "unresolved-replies"):
-        for path in sorted((state / folder).glob("*.jsonl")):
-            for line in filter(str.strip, path.read_text(encoding="utf-8", errors="replace").split("\n")):
-                # send.py writes only ASCII. A replacement character shows damage, also in a row that is still JSON.
-                row = send.as_dict(None if "\N{REPLACEMENT CHARACTER}" in line else send.loads(line))
-                row = send.as_dict(row.get("run_result_v1") or row.get("receipt_message")) or row
-                found = {field: row[field] for field in fields if field in row}
-                saved = send.as_dict(row.get("claude_recipient"))
-                addresses = (path.name, row.get("to"), row.get("stable_recipient"), saved.get("conversation"),
-                             saved.get("staff_id"), f"uds:{send.as_dict(saved.get('generation')).get('socket')}")
-                # A damaged row can still be mail for this member.
-                is_named = any(address in names for address in addresses) or not found and any(name in line for name in names)
-                is_open_reply = folder == "unresolved-replies" and "stable_recipient" not in row
-                if is_open_reply and found and "relay_sender" not in row:
-                    # Only the machine of the reply has the record of its relay process.
-                    found["relay_sender"] = send.relay_sender(send.as_str(row.get("to")))
-                if is_named or is_open_reply:
-                    yield str(path), is_named, found
-
-
-REMOTE_SCAN = f"""from __future__ import annotations
-import json, sys
-from contextlib import suppress
-from scripts.message import review_hold, send
-{inspect.getsource(scan_mail)}
-state, (identity, *names) = review_hold.message_state_directory(), sys.argv[1:]
-print(json.dumps({{"rows": [*scan_mail(state, identity, names, {ADDRESS_FIELDS})]}}))
-"""
-
-
-class TransferRefused(staff.StaffRefused):
-    """The mailbox keeps its owner."""
-
-    def __init__(self, member: staff.StaffRow, cause: str) -> None:
-        super().__init__(f"{member.name} ({member.id}): {cause}")
 
 
 class SavedMail(StrEnum):
@@ -110,12 +69,158 @@ class SavedMail(StrEnum):
     RESERVATION = "delivery reservation"
 
 
+def list_files(folder: Path, suffix: str) -> list[Path]:
+    """List the files with this suffix. Only an absent folder is empty: an unreadable one raises an error, which Path.glob hides."""
+    try:
+        return sorted(path for path in folder.iterdir() if path.name.endswith(suffix))
+    except FileNotFoundError:
+        return []
+
+
+def scan_mail(state: Path, identity: str, names: Sequence[str], fields: Sequence[str]) -> Iterator[FoundRow]:
+    """Find each request for the member, and each saved row with its result of the search for the names. Change nothing.
+
+    A row without a name can still be for the member, because an address has more than one form. The caller finds its member.
+    A damaged row without a name is not in the result.
+    """
+    # The release worker saves the recovered mail before it removes the request, so the requests come first.
+    for path in list_files(state / "releases", ".json"):
+        with suppress(FileNotFoundError):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            request = send.as_list(send.loads(text))
+            if request[1:3] == [identity, "--unread"] or not request and identity in text:
+                yield str(path), True, {}
+    for folder in ("queue", "unresolved-replies"):
+        for path in list_files(state / folder, ".jsonl"):
+            for line in filter(str.strip, path.read_text(encoding="utf-8", errors="replace").split("\n")):
+                # send.py writes only ASCII. A replacement character shows damage, also in a row that is still JSON.
+                row = send.as_dict(None if "\N{REPLACEMENT CHARACTER}" in line else send.loads(line))
+                row = send.as_dict(row.get("run_result_v1") or row.get("receipt_message")) or row
+                found = {field: row[field] for field in fields if field in row}
+                saved = send.as_dict(row.get("claude_recipient"))
+                if owner := send.as_str(saved.get("staff_id")):
+                    found["claude_address"] = f"staff:{owner}"
+                elif conversation := send.as_str(saved.get("conversation")):
+                    found["claude_address"] = f"session:{conversation}"
+                addresses = (path.name, row.get("to"), row.get("stable_recipient"), saved.get("conversation"),
+                             saved.get("staff_id"), f"uds:{send.as_dict(saved.get('generation')).get('socket')}")
+                # A damaged row can still be mail for this member.
+                is_named = (any(address in names for address in addresses)
+                            or not found and any(name.casefold() in line.casefold() for name in names))
+                is_open_reply = folder == "unresolved-replies" and "stable_recipient" not in row
+                if is_open_reply and found and "relay_sender" not in row:
+                    # Only the machine of the reply has the record of its relay process.
+                    found["relay_sender"] = send.relay_sender(send.as_str(row.get("to")))
+                if is_named or is_open_reply or found:
+                    yield str(path), is_named, found
+
+
+def scan_groups(member: staff.StaffRow) -> Iterator[SavedMail]:
+    """Find each group of review messages that waits for the member. An unreadable folder raises an error."""
+    identity, session = member.id, member.current_session
+    directors = review_hold.scan_director_batches()
+    directors.require_complete()
+    keys = {review_hold.BatchRecipientKey(identity), review_hold.BatchRecipientKey(session),
+            *map(review_hold.BatchRecipientKey.director, (session, *directors.conversations_for(identity, session))),
+            *review_hold.staff_legacy_review_keys(identity, session, require_readable=True)}
+    for key in keys:
+        if review_hold.reservation_snapshot(key).saved:
+            yield SavedMail.GROUP
+
+
+def scan_pause(member: staff.StaffRow) -> Iterator[SavedMail]:
+    """Find the messages of a pause, and a resume message that the member did not accept."""
+    files = {review_hold.PauseFiles(member.id, "").path}
+    pause = review_hold.director_pause(member, directory=send.STATE)
+    if isinstance(pause, review_hold.DirectorPauseHold):
+        # An older pause file has the name of its resume key.
+        files.add(pause.sealed_path.with_suffix("").with_suffix(".held.md"))
+        if not isinstance(pause.stage, review_hold.PausedDirector):
+            yield SavedMail.RESUME
+    for path in files:
+        if path.exists():
+            yield SavedMail.PAUSE
+
+
+def scan_attempts(member: staff.StaffRow, names: Collection[str]) -> Iterator[SavedMail]:
+    """Find each delivery to the member that has no result."""
+    membership = staff.local_snapshot()
+    for state in send.read_key_states(require_readable=True).values():
+        for recipient, attempt in send.pending_deliveries(state, include_failed=False).items():
+            mailbox = send.as_dict(attempt.get("recipient"))
+            parts = (("session:", mailbox.get("conversation")), ("staff:", mailbox.get("staff_id")),
+                     ("uds:", send.as_dict(mailbox.get("generation")).get("socket")))
+            addresses = {recipient, attempt.get("codex_pane_logical_recipient", ""),
+                         *(prefix + value for prefix, part in parts if (value := send.as_str(part)))}
+            if not is_open(attempt):
+                continue
+            targets = [send.resolve_staff_recipient(address, membership) for address in addresses if address]
+            if not addresses.isdisjoint(names) or member.id in {row.id for row in targets if isinstance(row, staff.StaffRow)}:
+                yield SavedMail.RESERVATION if "postmaster" in attempt else SavedMail.CLAIM
+
+
+def is_open(attempt: send.PendingDelivery) -> bool:
+    """An attempt is open until its time limit, or while the postmaster has its entry and no result."""
+    reservation = attempt.get("postmaster")
+    if reservation is not None and reservation["stage"] == "resolved":
+        return False
+    if send.now() - datetime.fromisoformat(attempt["started"]) < timedelta(seconds=attempt["limit_seconds"]):
+        return True
+    return (reservation is not None and reservation["stage"] == "publishing"
+            and isinstance(postmaster.receipt(send.STATE, reservation["entry_id"]), postmaster.ResultPending)
+            and not postmaster.unpublished(send.STATE, reservation["entry_id"]))
+
+
+# The other machine runs the same functions with its copy of the repository. If that copy does not have a function that they
+# use, or does not have the row, the program ends with an error, and `start` refuses.
+REMOTE_SCAN = f"""from __future__ import annotations
+import json, sys
+from contextlib import suppress
+from datetime import datetime, timedelta
+from enum import StrEnum
+from scripts.message import postmaster, review_hold, send
+from scripts.production import staff
+{"\n".join(map(inspect.getsource, (SavedMail, list_files, scan_mail, scan_groups, scan_pause, scan_attempts, is_open)))}
+state, (identity, *names) = review_hold.message_state_directory(), sys.argv[1:]
+member = staff.local_snapshot().by_id(staff.StaffId(identity))
+if member is None:
+    raise LookupError(f"the staff record of this machine has no row {{identity}}")
+print(json.dumps({{"rows": [*scan_mail(state, identity, names, {ADDRESS_FIELDS})],
+                  "files": [*scan_groups(member), *scan_pause(member), *scan_attempts(member, names)]}}))
+"""
+
+
+class TransferRefused(staff.StaffRefused):
+    """The mailbox keeps its owner."""
+
+    def __init__(self, member: staff.StaffRow, cause: str) -> None:
+        super().__init__(f"{member.name} ({member.id}): {cause}")
+
+
+class RowOwner(IntEnum):
+    """The answer of one address of a saved row. The lowest answer of all addresses of the row is its owner."""
+
+    THIS_MEMBER = 0
+    ANOTHER = 1
+    # The address has a complete ID, and no staff member has it now. It can be a former session of each member.
+    NO_MEMBER = 2
+    UNKNOWN = 3
+    # The address of a relay names no recipient.
+    NOT_NAMED = 4
+
+
 class SavedMessage(NamedTuple):
     """One message in the old mailbox. send.py delivers a message without a step for a person."""
 
     form: SavedMail
     file: str = ""
     step: str = ""
+
+
+class MessageWithoutMember(NamedTuple):
+    """One message to an ID that no staff member has now. It stops no start, and the move does not change it."""
+
+    file: str
 
 
 @dataclass(frozen=True)
@@ -134,15 +239,23 @@ class OldMailbox:
         return cls(member, frozenset((*keys, *(send.queue_path(key).name for key in keys), member.id, member.name, session,
                                       SESSION_PREFIX + session, *sockets)))
 
-    def saved_mail(self) -> list[SavedMessage]:
+    def saved_mail(self) -> list[SavedMessage | MessageWithoutMember]:
         """List the mail on this machine. The caller holds the locks of the old mailbox."""
         rows = scan_mail(send.STATE, self.member.id, [*self.addresses], (*ADDRESS_FIELDS, "from", "key"))
-        return [*self.messages(rows), *map(SavedMessage, (*self._groups(), *self._pause(), *self._attempts()))]
+        files = (*scan_groups(self.member), *scan_pause(self.member), *scan_attempts(self.member, self.addresses))
+        return [*self.messages(rows), *map(self.message_without_a_row, files)]
 
-    def messages(self, rows: Iterable[FoundRow], host: str = "") -> Iterator[SavedMessage]:
-        """Select the mail of the member from the rows of one machine. An empty host is this machine."""
+    def message_without_a_row(self, form: SavedMail) -> SavedMessage:
+        """send.py delivers the file of a pause only after the resume."""
+        is_paused = form is SavedMail.PAUSE and isinstance(self.member.paused, staff.Paused)
+        return SavedMessage(form, step=_resume_step(self.member) if is_paused else "")
+
+    def messages(self, rows: Iterable[FoundRow], host: str = "") -> Iterator[SavedMessage | MessageWithoutMember]:
+        """Select the mail of the member and of no member from the rows of one machine. An empty host is this machine."""
+        membership, records = staff.snapshot(), sessions.live_sessions()
         for path, is_named, fields in rows:
             folder, name = Path(path).parts[-2:]
+            is_open_reply = folder == REPLIES and "stable_recipient" not in fields
             file = f"{path} on {host}" if host else path
             if folder == REQUESTS:
                 yield SavedMessage(SavedMail.UNREAD_REQUEST, file)
@@ -152,7 +265,16 @@ class OldMailbox:
             if not fields:
                 part = "it" if folder == REPLIES else "the damaged row"
                 yield SavedMessage(form, file, f"{file} is damaged. A person must read it and remove {part}")
-            elif not is_named:
+                continue
+            owner = RowOwner.THIS_MEMBER if is_named or is_open_reply else self._row_owner(fields, host, membership, records)
+            if owner is RowOwner.UNKNOWN:
+                yield SavedMessage(form, file, f"The recipient of a message in {file} is not known. "
+                                   + "A person must read it, send it again if it is necessary, and remove the row")
+            elif owner is RowOwner.NO_MEMBER:
+                yield MessageWithoutMember(file)
+            elif owner is not RowOwner.THIS_MEMBER:
+                continue
+            elif is_open_reply and not is_named:
                 target = _relay_member(send.as_str(fields.get("relay_sender")))
                 if target is None:
                     yield SavedMessage(form, file, f"The staff member of the reply {file} is not known. send.py ends a reply after "
@@ -167,36 +289,29 @@ class OldMailbox:
             else:
                 yield SavedMessage(form, file)
 
-    def _groups(self) -> Iterator[SavedMail]:
-        identity, session = self.member.id, self.member.current_session
-        directors = review_hold.scan_director_batches()
-        directors.require_complete()
-        keys = {review_hold.BatchRecipientKey(identity), review_hold.BatchRecipientKey(session),
-                *map(review_hold.BatchRecipientKey.director, (session, *directors.conversations_for(identity, session))),
-                *review_hold.staff_legacy_review_keys(identity, session)}
-        for key in keys:
-            if review_hold.reservation_snapshot(key).saved:
-                yield SavedMail.GROUP
-
-    def _pause(self) -> Iterator[SavedMail]:
-        files = {review_hold.PauseFiles(self.member.id, "").path}
-        pause = review_hold.director_pause(self.member, directory=send.STATE)
-        if isinstance(pause, review_hold.DirectorPauseHold):
-            # An older pause file has the name of its resume key.
-            files.add(pause.sealed_path.with_suffix("").with_suffix(".held.md"))
-            if not isinstance(pause.stage, review_hold.PausedDirector):
-                yield SavedMail.RESUME
-        for path in files:
-            if path.exists():
-                yield SavedMail.PAUSE
-
-    def _attempts(self) -> Iterator[SavedMail]:
-        for state in send.read_key_states(require_readable=True).values():
-            for recipient, attempt in send.pending_deliveries(state, include_failed=False).items():
-                addresses = {recipient, attempt.get("codex_pane_logical_recipient", ""),
-                             *_mailbox_addresses(attempt.get("recipient"))}
-                if not self.addresses.isdisjoint(addresses) and _is_open(attempt):
-                    yield SavedMail.RESERVATION if "postmaster" in attempt else SavedMail.CLAIM
+    def _row_owner(self, fields: Mapping[str, object], host: str, membership: staff.StaffSnapshot,
+                   records: list[sessions.SessionRecord]) -> RowOwner:
+        """Find the member of a row whose addresses do not have the exact form of a name of this member."""
+        answers = [RowOwner.NOT_NAMED]
+        for field in (CLAUDE_RECIPIENT, "stable_recipient", "to"):
+            address = send.as_str(fields.get(field))
+            for prefix in (mailbox_guard.QUEUE_SESSION_PREFIX, review_hold.DIRECTOR_BATCH_PREFIX):
+                if address.startswith(prefix):
+                    address = SESSION_PREFIX + address.removeprefix(prefix)
+            is_socket = address.startswith(SOCKET_PREFIX)
+            # A socket of the other machine is not a socket of this member. Another prefix is a queue of send.py.
+            if not address or (host if is_socket else ":" in address and not address.startswith(NATIVE_PREFIXES)):
+                continue
+            target = send.resolve_staff_recipient(address, membership, records=records)
+            if isinstance(target, staff.StaffRow):
+                answers.append(RowOwner.THIS_MEMBER if target.id == self.member.id else RowOwner.ANOTHER)
+            elif address.startswith(NATIVE_PREFIXES):
+                answers.append(RowOwner.NO_MEMBER)
+            elif address == USER or address in {SOCKET_PREFIX + record["messagingSocketPath"] for record in records}:
+                answers.append(RowOwner.ANOTHER)
+            else:
+                answers.append(RowOwner.UNKNOWN)
+        return min(answers)
 
 
 def _relay_member(sender: str) -> staff.StaffRow | None:
@@ -221,49 +336,51 @@ def _removal_step(file: str, fields: Mapping[str, object], host: str) -> str:
     return f"Read the message in {file}, then run: {command}{scope}"
 
 
-def _mailbox_addresses(saved: object) -> set[str]:
-    """Return the addresses of a saved Claude recipient."""
-    mailbox = send.as_dict(saved)
-    parts = ((SESSION_PREFIX, mailbox.get("conversation")), (STAFF_PREFIX, mailbox.get("staff_id")),
-             (SOCKET_PREFIX, send.as_dict(mailbox.get("generation")).get("socket")))
-    return {prefix + value for prefix, part in parts if (value := send.as_str(part))}
-
-
-def _is_open(attempt: send.PendingDelivery) -> bool:
-    """An attempt is open until its time limit, or while the postmaster has its entry and no result."""
-    reservation = attempt.get("postmaster")
-    if reservation is not None and reservation["stage"] == "resolved":
-        return False
-    if send.now() - datetime.fromisoformat(attempt["started"]) < timedelta(seconds=attempt["limit_seconds"]):
-        return True
-    return (reservation is not None and reservation["stage"] == "publishing"
-            and isinstance(postmaster.receipt(send.STATE, reservation["entry_id"]), postmaster.ResultPending)
-            and not postmaster.unpublished(send.STATE, reservation["entry_id"]))
-
-
 def start(name: str) -> str:
     """Give the mailbox to cargo-courier and return the result for the user."""
     member = _member(name)
     _require_transferable(member)
-    if member.mailbox_owner is staff.MailboxOwner.CARGO_COURIER:
-        # An earlier start can stop before the index build and the wake. The staff writer completes them.
-        _ = staff.set_mailbox_owner(member, staff.MailboxOwner.CARGO_COURIER)
-        return f"{member.name} ({member.id}): cargo-courier already owns the mailbox"
-    _require_courier(member)
-    _require_empty_peer(member)
+    is_owned = member.mailbox_owner is staff.MailboxOwner.CARGO_COURIER
+    if not is_owned:
+        _require_courier(member)
+    # A request of this machine can go to the other machine and leave this one. Such a request must stop the start here,
+    # before the search there. A later request needs a new session, and the check of the session below finds that.
+    _ = _require_empty(member)
+    if not is_owned:
+        _require_active(member)
+    on_peer = _require_empty_peer(member)
     # Each sender takes the two locks in this order. The staff transaction takes its lock after them.
     with review_hold.pause_lock(member.id):
-        member = _member(member.id)
+        checked, member = member, _member(member.id)
+        if (member.current_session, member.mailbox_owner) != (checked.current_session, checked.mailbox_owner):
+            raise TransferRefused(member, "the session or the mailbox owner changed during the check. Run the command again")
+        if is_owned:
+            # A person can write the field with mail in the old mailbox. An earlier start can also stop before the index
+            # build and the wake. The staff writer completes them.
+            with send.locked():
+                without_member = [*_require_empty(member), *on_peer]
+                _ = staff.set_mailbox_owner(member, staff.MailboxOwner.CARGO_COURIER)
+            return f"{member.name} ({member.id}): cargo-courier already owns the mailbox{_mail_without_member(without_member)}"
         _require_transferable(member)
+        _require_active(member)
         session = SessionInput(member)
         session.require_read()
         with send.locked():
             _require_no_move(member)
             _require_notice_reader(member)
-            _require_empty(member)
+            without_member = [*_require_empty(member), *on_peer]
             session.require_still_read()
             _ = staff.set_mailbox_owner(member, staff.MailboxOwner.CARGO_COURIER)
-    return f"{member.name} ({member.id}): cargo-courier owns the mailbox"
+    return f"{member.name} ({member.id}): cargo-courier owns the mailbox{_mail_without_member(without_member)}"
+
+
+def _mail_without_member(messages: list[MessageWithoutMember]) -> str:
+    """Give one more line about old mail that can be for a former session. The staff record does not have those sessions."""
+    if not messages:
+        return ""
+    files = ", ".join(dict.fromkeys(message.file for message in messages))
+    return (f"\nMessages with an address that no staff member has now: {len(messages)}, in {files}. The move does not change them. "
+            + "If one address is a former session of the member, a person must read them")
 
 
 def rollback(name: str) -> str:
@@ -271,7 +388,16 @@ def rollback(name: str) -> str:
     member = _member(name)
     already = "already " if member.mailbox_owner is staff.MailboxOwner.SEND_PY else ""
     _ = staff.set_mailbox_owner(member, staff.MailboxOwner.SEND_PY)
-    return f"{member.name} ({member.id}): send.py {already}owns the mailbox"
+    return f"{member.name} ({member.id}): send.py {already}owns the mailbox\n{_mail_that_stays(member)}"
+
+
+def _mail_that_stays(member: staff.StaffRow) -> str:
+    """Tell how a person finds the mail that cargo-courier still has. It has no command that lists waiting mail."""
+    mailboxes = staff.courier_mailboxes(member)
+    folders = " and ".join(str(courier_index.pending_folder(name)) for name in mailboxes)
+    wakes = "; ".join(shlex.join(["cargo-courier", "wake", "--mailbox", name]) for name in mailboxes)
+    return ("Mail that is already in cargo-courier stays there. cargo-courier delivers it when the member is active and the route is "
+            + f"on. Each file in {folders} is one message that waits. This command starts only the work that is due: {wakes}")
 
 
 def _member(name: str) -> staff.StaffRow:
@@ -295,6 +421,15 @@ def _require_transferable(member: staff.StaffRow) -> None:
         raise TransferRefused(member, f"the member is on another machine: {machine}")
 
 
+def _resume_step(member: staff.StaffRow) -> str:
+    return f"Run `agents resume {member.name}` first"
+
+
+def _require_active(member: staff.StaffRow) -> None:
+    if isinstance(member.paused, staff.Paused):
+        raise TransferRefused(member, f"the member is paused. {_resume_step(member)}")
+
+
 def _require_courier(member: staff.StaffRow) -> None:
     try:
         _ = courier_index.find_courier()
@@ -308,8 +443,11 @@ def _require_courier(member: staff.StaffRow) -> None:
         raise TransferRefused(member, f"the route is off: {route} in send.conf is not {ROUTE_ON}")
 
 
-def _require_empty_peer(member: staff.StaffRow) -> None:
-    """Refuse mail for the member that waits on the other machine. The call only reads, and it holds no lock."""
+def _require_empty_peer(member: staff.StaffRow) -> list[MessageWithoutMember]:
+    """Refuse mail for the member that waits on the other machine, and return the mail of no member there.
+
+    The call only reads, and it holds no lock.
+    """
     host, mailbox = remote.other_machine(), OldMailbox.of(member)
     names = sorted(address for address in mailbox.addresses if not address.startswith(SOCKET_PREFIX))
     command = f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([REMOTE_SCAN, member.id, *names])}'
@@ -317,12 +455,13 @@ def _require_empty_peer(member: staff.StaffRow) -> None:
         code, output, errors = peer_reach.run(host, [command], lambda args: send.run(args, "", send.delivery_timeout()))
     except (OSError, subprocess.SubprocessError) as error:
         raise TransferRefused(member, f"{host} did not answer the check for saved mail: {error}") from error
-    answer = send.as_dict(send.loads(output)).get("rows")
-    if code != 0 or answer is None:
+    answer = send.as_dict(send.loads(output))
+    if code != 0 or not {"rows", "files"} <= answer.keys():
         raise TransferRefused(member, f"{host} did not answer the check for saved mail: {errors or output}")
     rows = ((send.as_str(path), is_named is True, send.as_dict(fields))
-            for path, is_named, fields in map(send.as_list, send.as_list(answer)))
-    _refuse_mail(member, f"{host} has saved mail for the member", [*mailbox.messages(rows, host)])
+            for path, is_named, fields in map(send.as_list, send.as_list(answer["rows"])))
+    files = (mailbox.message_without_a_row(SavedMail(form)) for form in map(send.as_str, send.as_list(answer["files"])))
+    return _refuse_mail(member, f"{host} has saved mail for the member", [*mailbox.messages(rows, host), *files])
 
 
 def _require_no_move(member: staff.StaffRow) -> None:
@@ -345,18 +484,21 @@ def _require_notice_reader(member: staff.StaffRow) -> None:
                               + "to a member whose mailbox stays with send.py") from error
 
 
-def _require_empty(member: staff.StaffRow) -> None:
+def _require_empty(member: staff.StaffRow) -> list[MessageWithoutMember]:
+    """Refuse mail for the member on this machine, and return the mail of no member."""
     try:
         saved = OldMailbox.of(member).saved_mail()
     except review_hold.BATCH_READ_ERRORS as error:
         raise TransferRefused(member, f"the old mailbox is not readable: {error}") from error
-    _refuse_mail(member, "the old mailbox is not empty", saved)
+    return _refuse_mail(member, "the old mailbox is not empty", saved)
 
 
-def _refuse_mail(member: staff.StaffRow, cause: str, saved: list[SavedMessage]) -> None:
-    """Refuse the saved mail, and tell a person how to continue."""
+def _refuse_mail(member: staff.StaffRow, cause: str,
+                 found: list[SavedMessage | MessageWithoutMember]) -> list[MessageWithoutMember]:
+    """Refuse the saved mail of the member, and tell a person how to continue. Return the mail of no member."""
+    saved = [message for message in found if isinstance(message, SavedMessage)]
     if not saved:
-        return
+        return [message for message in found if isinstance(message, MessageWithoutMember)]
     forms = ", ".join(f"{form.value}: {count}" for form, count in Counter(message.form for message in saved).items())
     steps = list(dict.fromkeys(message.step for message in saved if message.step))
     waiting = [message.file for message in saved if not message.step]
@@ -376,15 +518,20 @@ class SessionInput:
         self._scans: dict[str, send.UnreadScan] = {}
 
     def require_read(self) -> None:
-        """Search the complete input. The caller holds the pause lock, so no sender starts a new delivery."""
-        if self._is_codex:
-            self._require_codex_read()
-        else:
-            self.require_still_read()
+        """Search the complete input. The caller holds the pause lock, so few deliveries start after this search.
+
+        A delivery of a kept message and an announcement without a key do not take that lock.
+        """
+        self.require_still_read()
 
     def require_still_read(self) -> None:
-        """Search the part of the Claude transcript that is new since the last search."""
+        """Search the part of the Claude transcript that is new since the last search, or the Codex queue again.
+
+        The last search is under the message lock and after the check of the old mailbox. That check finds a delivery in
+        progress by its row or its claim, and this search finds the message of a complete delivery.
+        """
         if self._is_codex:
+            self._require_codex_read()
             return
         session, owner = self._member.current_session, send.staff_queue_key(self._member.id)
         damage: list[str] = []
@@ -407,8 +554,11 @@ class SessionInput:
 
     def _refuse_unread(self, count: int) -> None:
         if count:
+            has_ended = isinstance(self._member.exited, staff.Exited) or not self._is_codex and isinstance(
+                sessions.session_liveness(self._member.current_session), sessions.SessionNotLive)
+            step = f"The session ended. {_resume_step(self._member)}. " if has_ended else ""
             raise TransferRefused(self._member, f"the session did not read all its mail (messages: {count}). "
-                                  + "Start again after the session reads it")
+                                  + f"{step}Start again after the session reads it")
 
 
 def main(argv: list[str]) -> int:
