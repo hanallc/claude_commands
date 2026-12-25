@@ -5984,8 +5984,8 @@ build_seconds() {
 # the other kind on the same tree, also for another lint package. The third word
 # names the remote target of a test pass, or of the clippy judgment of a lint
 # pass (`host=<target>`). A natedev-pinned call reuses no remote pass. A Mac
-# test call reuses only a Mac pass; a Mac lint call reuses no record. Fails when there is nothing to record, or when the tree has
-# changed since that verdict.
+# test call reuses only a Mac pass; a Mac lint call reuses no record. Fails when
+# there is nothing to record, or when the tree has changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
     TZ="$("$PY" -S "$(dirname "${VERIFY_ENTRY_SCRIPT:-${BASH_SOURCE[0]}}")/../lib/user_zone.py" 2>/dev/null)" date '+%Y-%m-%d %H:%M:%S %Z'
@@ -7517,7 +7517,7 @@ finish_formatted_coverage_clippy() {
     local status=$1
     if (( LINT_FORMATTED_MEND_STATUS != 0 )); then status=$LINT_FORMATTED_MEND_STATUS; fi
     finish_coverage_watch
-    (( status == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$status"; }
+    (( status == 0 )) || exit "$status"
     VERIFY_COVERAGE_SOURCE_KEY="" VERIFY_COVERAGE_OWNS_WATCH=0
     record_formatted_mac_fix
 }
@@ -7854,7 +7854,6 @@ run_lint_sequence() {
     }
 
     finish_initial_held_lint() {
-        if [[ "${LINT_HELD_CLIPPY_FAILED:-0}" == 1 ]]; then LINT_WORKSPACE_FAILED=1; fi
         exit "$1"
     }
 

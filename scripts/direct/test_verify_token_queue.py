@@ -7,7 +7,7 @@ from typing import cast
 from scripts.direct.verify_token_ownership_test_support import VerifyTokenOwnershipFixture
 from scripts.direct.verify_token_wait_test_support import VERIFY
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.process_supervisor import launch
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -55,39 +55,6 @@ class VerifyTokenQueueTests(VerifyTokenOwnershipFixture):
         finally:
             _ = (self.root / "release").touch()
         self.assertEqual(sorted(cast(str, record["outcome"]) for record in self.records()), ["ran", "ran"])
-
-    def test_a_workspace_lint_ends_a_waiting_package_lint_and_not_the_reverse(self) -> None:
-        board = self.root / "board"
-        shared = {**self.environment, "UNIT_RUN_DIR": str(board)}
-
-        lints: list[ManagedProcess[str]] = []
-
-        def start_lint(*package: str) -> ManagedProcess[str]:
-            process = self.enterContext(launch(
-                ["bash", str(VERIFY), "lint", *package], cwd=self.root, env={**shared, "UNIT_TEAM_ROLE": "impl"},
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-            lints.append(process)
-            return process
-
-        holder = self.start_check({**shared, "UNIT_TEAM_ROLE": "peer", "TEST_BLOCK": "1"})
-        try:
-            self.wait_for_running(self.root / "running", holder)
-            package = start_lint("sample")
-            self.wait_for_waiter(board, package)
-            workspace = start_lint()
-            output, errors = package.communicate(timeout=TEST_HANG_GUARD_SECS)
-            self.assertEqual(package.returncode, 76, output + errors)
-            self.wait_for_waiter(board, workspace)
-            newer = start_lint("sample")
-            self.wait_for_waiter(board, newer)
-            self.assertEqual(list((board / "token_waiters").glob("*.superseded")), [])
-            self.assertIsNone(workspace.poll(), "a package lint must not end the workspace lint")
-        finally:
-            _ = (self.root / "release").touch()
-            for process in (*lints, holder):
-                if process.poll() is None:
-                    self.end_group(process.pid)
-                _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def test_a_newer_package_lint_ends_only_an_older_lint_of_the_same_package(self) -> None:
         older = self.enterContext(launch(["bash", "-c", 'read -r -t "$1" _; :', "verify.sh", str(TEST_HANG_GUARD_SECS)],

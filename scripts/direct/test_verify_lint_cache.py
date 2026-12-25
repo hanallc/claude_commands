@@ -157,21 +157,30 @@ if arguments[:2] == ["+nightly", "fmt"] and ("--all" in arguments or "other" in 
         self.assert_recorded(self.verify("lint"), False)
         self.assertEqual(source.read_text(encoding="utf-8"), FORMATTED)
 
-    def assert_failure(self, arguments: tuple[str, ...], status: int, recorded: bool) -> None:
+    def assert_failure(self, arguments: tuple[str, ...], status: int, recorded: bool, taplo_status: int = 0) -> None:
         with self.subTest(arguments=arguments, recorded=recorded):
-            result = self.invoke_verify(*arguments, cwd=self.root)
+            result = self.invoke_verify(*arguments, cwd=self.root, taplo_status=taplo_status)
             self.assertEqual(result.returncode, status, result.stdout + result.stderr)
             self.assertEqual("(recorded)" in result.stdout, recorded, result.stdout + result.stderr)
 
     def test_a_workspace_tool_failure_answers_each_lint(self) -> None:
         cache, _ = self.two_package_cache()
-        self.environment["TEST_CLIPPY_STATUS"] = "43"
-        self.assert_failure(("lint", "sample"), 43, False)
-        for arguments in (("lint", "sample"), ("lint", "other"), ("lint",)):
-            self.assert_failure(arguments, 43, True)
-        self.environment["TEST_CLIPPY_STATUS"] = "0"
-        self.assert_recorded(self.verify("lint", "sample", "--no-cache"), False)
-        self.assertEqual(list(cache.glob("*.fail")), [])
+        cargo = self.root / "bin/cargo"
+        _ = cargo.write_text(cargo.read_text(encoding="utf-8") + '''
+if arguments[:1] == ["mend"]:
+    raise SystemExit(int(os.environ["TEST_MEND_STATUS"]))
+''', encoding="utf-8")
+        for tool, status in (("mend", 1), ("clippy", 43), ("taplo", 1)):
+            with self.subTest(tool=tool):
+                taplo_status = status if tool == "taplo" else 0
+                for name in ("mend", "clippy"):
+                    self.environment[f"TEST_{name.upper()}_STATUS"] = str(status if name == tool else 0)
+                self.assert_failure(("lint", "sample", "--no-cache"), status, False, taplo_status)
+                for arguments in (("lint", "sample"), ("lint", "other"), ("lint",)):
+                    self.assert_failure(arguments, status, True, taplo_status)
+                self.environment.update({"TEST_MEND_STATUS": "0", "TEST_CLIPPY_STATUS": "0"})
+                self.assert_recorded(self.verify("lint", "sample", "--no-cache"), False)
+                self.assertEqual(list(cache.glob("*.fail")), [])
 
     def test_a_rustfmt_failure_answers_only_the_same_call(self) -> None:
         cache, _ = self.two_package_cache()
