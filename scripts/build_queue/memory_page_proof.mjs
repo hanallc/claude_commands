@@ -8290,7 +8290,8 @@ try {
               rows:tooltipRows(${JSON.stringify(key)},latest)};
           })()`);
           const {rows, labels, values} = shape;
-          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,2,1,true,true],name);
+          // The box of a running row has a third column for its status. The other boxes have two columns.
+          assert.deepEqual([shape.grids,shape.columns,shape.title,shape.dark,shape.fits],[1,name==='running' ? 3 : 2,1,true,true],name);
           assert.ok(labels.every(([align,left])=>align==='left' && left===labels[0][1]),name);
           assert.ok(values.every(([align,right])=>align==='right' && right===values[0][1]),name);
           assert.ok(rows.every(({label,value})=>!label.includes(':') && !/[.!?]$/.test(value)),name);
