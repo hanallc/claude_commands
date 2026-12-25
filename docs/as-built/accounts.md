@@ -603,16 +603,19 @@ An account move ends an open switch between Claude and Codex before it moves the
   - The model row names the program that the worker gets. When the row names the old program before the switch finishes, the old session returns. A DONE that this session wrote before its stop is recorded first.
   - When the new program does not start, the old session returns and the row gets the old settings from the journal.
   - A switch that already failed ends with the reason in its journal. The move reports that reason, or continues when its target uses the old program.
+  - The journal keeps the settings that the start of the old session uses. A later move checks that session against these settings, also when the row changed again.
   - A switch with no journal and no work file (`.work.json`) did not change the worker. The move clears it. When only the journal is missing, the move refuses.
-- A switch that reserved a pane stays on its account until that account has quota.
+- A switch that reserved a pane cannot continue until its account has quota.
 
 A group move also selects a worker whose old session ended, because its row names no program until the switch ends.
 The move refuses when another process runs the switch, the worker is paused or exited, the switch journal is damaged or missing, or a step fails.
+Without a saved request, it also refuses when the switch needs its work file and that file is missing or damaged. A work file without `run` is damaged.
 It also refuses the switch of a test worker when no saved request has the operation ID of its claim, because a group move of test workers releases the worker lock between two steps.
 A group move of test workers with two or more directors gives such IDs. A repeat of its `set-model` request finishes the switch.
-The refusal names the reason and the command that finishes the switch. Without a saved request, that command is `agents move <staff ID> <account>`. Its account is the pin of the worker, or the role account for the program of the model row.
+The refusal names the reason. It also names the command that finishes the switch, except in the cases below. Without a saved request, that command is `agents move <staff ID> <account>`. Its account is the pin of the worker, or the role account for the program of the model row.
 A `move` command in a refusal names a worker by its staff ID. Workers of different directors can have the same name.
-The refusal names no command for a paused or exited worker, a damaged or missing journal, or a test worker without a matching request.
+The refusal names no command for a paused or exited worker, or for a test worker without a matching request.
+Without a saved request, it also names no command for a damaged or missing journal, or for a work file that the switch needs and that is damaged or missing.
 `agents move <worker> <account>` uses the same worker move for a Codex target or an open switch (`accounts._move_pane_worker`).
 It waits for the run lock. Then it reads the staff row and checks the program again.
 For a Codex worker, the account must be the workers role. The command refuses a Claude worker with a Codex target and no open switch, and names `agents set-model`.

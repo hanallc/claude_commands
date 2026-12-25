@@ -759,6 +759,34 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         current = self.check_worker_runs(source, "claude1", "claude:opus:high")
         self.assertEqual(current.current_session, source.current_session)
 
+    def test_a_move_ends_a_return_with_a_changed_effort_that_stopped_before_its_end(self) -> None:
+        for first, second, model, own, other in (("claude", "codex", "claude:opus", "claude2", "codex2"),
+                                                 ("codex", "claude", "codex:gpt-test", "codex2", "claude2")):
+            # The user can change the effort again while the return is open. The old session still runs with "low".
+            for target, effort in ((own, "low"), (other, "low"), (other, "medium")):
+                with self.subTest(first=first, target=target, effort=effort), ExitStack() as scope:
+                    case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                    source = case.worker("codex" if first == "codex" else "claude")
+                    with (case.connected(source),
+                          patch.object(case.fixture.world, "command_footer", return_value=("gpt-test low", "claude2 | Opus 5.5 low"))):
+                        case.leave_unsaved_switch(source, "codex" if second == "codex" else "claude", "_reserve_profile_destination")
+                        _ = write_registry(case.registry, {"roles": {f"worker.{source.id}": f"{model}:low"}}, update=True)
+                        with patch.object(staff, "publish_switch_owner", side_effect=OSError("Fixture stop.")):
+                            stopped = accounts.move(source.name, f"{first}1")
+                        self.assertIn("The account move could not finish it: Fixture stop.", str(stopped))
+                        self.assertEqual(len(case.fixture.world.requests), 1)
+                        _ = write_registry(case.registry, {"roles": {f"worker.{source.id}": f"{model}:{effort}"}}, update=True)
+                        if target == "codex2":
+                            case.set_workers_role(target)
+                        result = accounts.move(source.name, target)
+                    if target == other:
+                        self.assertIsInstance(result, accounts.MoveStartFailed, result)
+                        self.assertIn(f"writer runs {first}: the model row names {first} again", str(result))
+                    else:
+                        self.assertIsInstance(result, accounts.MoveStarted, result)
+                    current = case.check_worker_runs(source, target if target == own else f"{first}1", f"{model}:{effort}")
+                    self.assertEqual(current.current_session, source.current_session)
+
     def test_a_move_reports_a_switch_with_no_saved_request_that_failed_before_the_move(self) -> None:
         for at in ("publish_switch_owner", "finish_member_move"):
             for target, account in (("codex2", "claude1"), ("claude2", "claude2")):
@@ -808,19 +836,38 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             self.set_workers_role("codex2")
             claims = moves.read_member_move_claims(source.id)
             journal = self.switch_journal(source)
-            for damage, reason in (("", "the journal of the switch is missing"),
-                                   ("{", "Expecting property name enclosed in double quotes"),
-                                   ("{}", "profile switch source: expected a JSON object")):
-                with self.subTest(damage=damage):
-                    if damage:
-                        _ = journal.write_text(damage)
-                    else:
-                        journal.unlink()
-                    result = accounts.move(source.name, "codex2")
-                    assert isinstance(result, accounts.MoveStartFailed), result
-                    self.assertIn(f"is still open. The account move could not finish it: {reason}", result.stderr)
-                    self.assertEqual(moves.read_member_move_claims(source.id), claims)
+            work = journal.with_suffix(".work.json")
+            # The work file is first, because a move reads it only after a good journal.
+            for path, damage, reason in ((work, "", "the work file of the switch is missing"),
+                                         (work, "{", "the work file of the switch is damaged"),
+                                         (work, "{}", "the work file of the switch is damaged"),
+                                         (journal, "", "the journal of the switch is missing"),
+                                         (journal, "{", "Expecting property name enclosed in double quotes"),
+                                         (journal, "{}", "profile switch source: expected a JSON object")):
+                if damage:
+                    _ = path.write_text(damage)
+                else:
+                    path.unlink()
+                for profile, target in (("codex:gpt-test:high", "codex2"), ("claude:opus:high", "claude1")):
+                    with self.subTest(file=path.suffixes, damage=damage, target=target):
+                        _ = write_registry(self.registry, {"roles": {f"worker.{source.id}": profile}}, update=True)
+                        result = accounts.move(source.name, target)
+                        assert isinstance(result, accounts.MoveStartFailed), result
+                        self.assertIn(f"is still open. The account move could not finish it: {reason}", result.stderr)
+                        self.assertEqual(moves.read_member_move_claims(source.id), claims)
         self.assertEqual(self.fixture.world.requests, [])
+
+    def test_a_source_that_did_not_stop_returns_without_the_work_file(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.leave_unsaved_switch(source, "codex", "stop")
+            self.switch_journal(source).with_suffix(".work.json").unlink()
+            _ = write_registry(self.registry, {"roles": {f"worker.{source.id}": "claude:opus:high"}}, update=True)
+            result = accounts.move(source.name, "claude1")
+        self.assertIsInstance(result, accounts.MoveStarted, result)
+        current = self.check_worker_runs(source, "claude1", "claude:opus:high")
+        self.assertEqual(current.current_session, source.current_session)
+        self.assertEqual((self.fixture.world.stops, self.fixture.world.requests), ([], []))
 
     def test_a_switch_whose_journal_is_lost_after_the_new_session_started_stays_open(self) -> None:
         source = self.worker("claude")

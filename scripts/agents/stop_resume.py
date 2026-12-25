@@ -2372,7 +2372,8 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         return ProfileSwitchPending("the legacy successor has no ownership receipt")
     if journal.step is not ProfileSwitchStep.ROLLBACK_RESERVED:
         expected = source if current.current_session == source.current_session else current
-        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, rollback_owner=expected)
+        # A repeat checks the old session against the settings that this start gives it.
+        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, rollback_owner=expected, source_settings=original)
         journal.save(path)
     client = herdr.Herdr(herdr.shared_session())
     expected = journal.rollback_owner if isinstance(journal.rollback_owner, staff.StaffRow) else source
@@ -4116,8 +4117,32 @@ def _open_worker_switch(row: StaffRow, request: moves.MemberMoveRequest, journal
     if journal.step in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK):
         # The switch failed before this move. It ends as failed, as a switch with a saved request does.
         failed = models_registry.LaunchSettings("claude" if original.kind == "codex" else "codex", "", "", "")
-        return OpenProfileMove(request, original, failed, lambda: None, partial(_restore_model_row, row, original))
-    return _move_to_model_row(row, original, request, configured)
+        move = OpenProfileMove(request, original, failed, lambda: None, partial(_restore_model_row, row, original))
+    else:
+        move = _move_to_model_row(row, original, request, configured)
+    _check_switch_work(row, journal, path.with_suffix(".work.json"), move)
+    return move
+
+
+def _check_switch_work(row: StaffRow, journal: ProfileSwitchJournal, path: Path, move: OpenProfileMove) -> None:
+    """Refuse a switch that needs its work file when the file is missing or damaged."""
+    starts = journal.step is ProfileSwitchStep.ADMITTED
+    if journal.terminal or _left_live_switch(row) or starts and not _source_is_fenced(row):
+        return
+    returns = isinstance(move.settings, SourceProgram)
+    if (returns and (starts or journal.step is ProfileSwitchStep.FENCED)
+            and isinstance(herdr.read_conversation(row.current_session, move.original.kind), herdr.LiveConversation)):
+        return  # The source did not stop, so it only gets its ownership back.
+    try:
+        work = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        if starts and not returns:
+            return  # The switch writes the file again.
+        raise ValueError("the work file of the switch is missing") from None
+    except ValueError:
+        work = None
+    if not isinstance(work, dict) or "run" not in work:
+        raise ValueError("the work file of the switch is damaged")
 
 
 def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_panes.WorkerLockHold, target: str
