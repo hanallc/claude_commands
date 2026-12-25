@@ -1793,10 +1793,10 @@ STEP_TARGET_TABLE=""
 HOLD_LINT=0
 
 # A stop during a Mac fix return leaves a record in the git folder (fix_return.py).
-# A run finishes it before its first step. Only a left record costs a Python call.
+# The next run in the worktree finishes it. Only a left record costs a Python call.
 finish_mac_fix() {
     local record
-    # An admission request writes no file. The run that follows it finishes the fix.
+    # An admission request writes no file.
     [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || return 0
     record="$(git rev-parse --git-path mac-fix.json 2>/dev/null)" || return 0
     [[ -e "$record" ]] || return 0
