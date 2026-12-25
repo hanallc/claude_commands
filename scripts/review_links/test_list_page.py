@@ -951,6 +951,7 @@ class ListPageTests(ListPageFixture):
  for(const action of ['answer-question','question']){
   submit(action,reply);
   check(!reply.getClientRects().length,'immediate response');
+  if(action==='question') check(!row.hidden && chip.dataset.filterCount==='1','Ask question back keeps the item.');
   check(requests.at(-1).get('question_id')==='W1','question identity');
   finishPost({reason:'Cannot save '+action});
   await waitForAction(()=>reply.getClientRects().length);
@@ -975,6 +976,240 @@ class ListPageTests(ListPageFixture):
  check(requests.at(-1).get('words')==='Use dark blue.','The next press sends the changed words.');
  finishPost({reason:'Storage unavailable.'});
  await waitForAction(()=>!field.readOnly);
+""", add_item=False, open_number=item.number)
+
+    def browser_answer_sequence(self, steps: str) -> None:
+        """Run the steps on three items with one open question each. The test ends each save."""
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        first, *_ = items = [self.add(title) for title in ("Check the colors", "Check the width", "Check the font")]
+        for item in items:
+            _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which one?", waits=True, request="choice")
+        numbers = json.dumps([str(item.number) for item in items])
+        self.browser_action_sequence("const [first,second,third]=" + numbers + r""";
+ const rowOf=(number,page=document)=>page.querySelector('[data-list-item][data-number="'+number+'"]');
+ const replyOf=number=>recordDetails(rowOf(number)).querySelector('[data-agent-reply]');
+ const chip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="question"]').dataset.filterCount;
+ const status=()=>document.querySelector('[data-hidden-action-status]');
+ const openReply=async number=>{
+  if(!recordIsOpen(rowOf(number))) rowOf(number).querySelector('.list-toggle').click();
+  await waitForAction(()=>replyOf(number)?.getClientRects().length);
+  return replyOf(number);
+ };
+ const answer=async(number,words)=>{
+  const reply=await openReply(number);
+  reply.elements.words.value=words;
+  reply.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit('answer-question',reply);
+  return finishPost;
+ };
+ // The server page before and after the answers to these items.
+ const pageAfter=(...numbers)=>{
+  const page=new DOMParser().parseFromString(startPage,'text/html');
+  for(const number of numbers) rowOf(number,page).dataset.workQuestion='false';
+  return studioFixtureMarkup(page.documentElement);
+ };
+ const saved={item_state:'Working',unread:'false',work_question:'false'};
+ // End the save, and wait until the page shows the new server page.
+ const savePage=async(numbers,finish)=>{
+  const old=rowOf(third);
+  refreshMarkup=pageAfter(...numbers);
+  finish(saved);
+  await waitForAction(()=>rowOf(third)!==old);
+ };
+ show('question');
+ const startPage=listSnapshot();
+ refreshMarkup=startPage;
+ check(chip()==='3','Three questions wait: '+chip());
+""" + steps, add_item=False, open_number=first.number)
+
+    def test_browser_answered_question_leaves_before_the_save_ends(self) -> None:
+        self.browser_answer_sequence(r"""
+ const finish=await answer(first,'Use blue.');
+ check(rowOf(first).hidden,'The answered question must leave at the press, before the save ends.');
+ check(chip()==='2','The count must change at the press: '+chip());
+ check(!rowOf(second).hidden && rowOf(second).contains(document.activeElement),'The focus goes to the next question.');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();
+ check(rowOf(first).hidden && chip()==='2','A refresh during the save does not return the question.');
+ show('all');
+ check(!rowOf(first).hidden && chip()==='2','All keeps the item and does not count the question.');
+ show('question');
+ await savePage([first],finish);
+ check(rowOf(first).hidden && chip()==='2','The question stays away after the save.');
+""")
+
+    def test_browser_answered_question_leaves_with_a_different_item_open(self) -> None:
+        self.browser_answer_sequence(r"""
+ const finish=await answer(first,'Use blue.');
+ // Before the repair the row still shows here, so its own click cannot hide the fault.
+ rowOf(second).querySelector('.list-toggle').click();
+ await waitForAction(()=>recordIsOpen(rowOf(second)) && replyOf(second));
+ check(rowOf(first).hidden,'The answered question must leave while a different item is open.');
+ check(chip()==='2','The count must change while a different item is open: '+chip());
+ await savePage([first],finish);
+ check(rowOf(first).hidden && recordIsOpen(rowOf(second)),'The different item stays open after the save.');
+""")
+
+    def test_browser_failed_answer_returns_the_question_with_its_words(self) -> None:
+        self.browser_answer_sequence(r"""
+ const order=()=>[...document.querySelectorAll('[data-list-item]')].filter(item=>!item.hidden).map(item=>item.dataset.number).join();
+ const place=order();
+ for(const other of [false,true]){
+  const finish=await answer(first,'Use blue.');
+  check(rowOf(first).hidden,'The question leaves at the press.');
+  if(other) await openReply(second);
+  finish({reason:'Disk full.'});
+  await waitForAction(()=>!rowOf(first).hidden);
+  check(order()===place && chip()==='3','The question returns to its place: '+order());
+  const above='Item '+rowOf(first).dataset.number+': Disk full.';
+  check(status().hidden===!other && status().textContent===(other ? above : ''),'The reason above the rows: '+status().textContent);
+  if(other) check(status().getClientRects().length && recordIsOpen(rowOf(second)),'The reason shows and the other item stays open.');
+  const reply=await openReply(first);
+  check(reply.elements.words.value==='Use blue.' && !reply.elements.words.readOnly,'The words return.');
+  check(reply.querySelector('[role=alert]').textContent==='Disk full.' && !reply.querySelector('[role=alert]').hidden,'The item shows the reason.');
+ }
+ const finish=await answer(first,'Use blue.');
+ const reads=pageReads;
+ finish({kept:true,applied:false,words_saved:false,reason:'W1 is no longer open.',status:200});
+ await waitForAction(()=>!rowOf(first).hidden);
+ check(replyOf(first).querySelector('[role=alert]').textContent==='W1 is no longer open.','An answer that did not apply shows a reason.');
+ await waitForAction(()=>pageReads>reads).catch(()=>check(false,'A refused answer must request a refresh.'));
+""")
+
+    def test_browser_refused_answer_with_saved_words_shows_its_reason(self) -> None:
+        self.browser_answer_sequence(r"""
+ const reason='The owner changed. Open the item again.';
+ const refuse=async(number,page)=>{
+  const finish=await answer(number,'Use blue.'),old=rowOf(third);
+  refreshMarkup=page;
+  finish({kept:true,applied:false,words_saved:true,unread:'false',reason,status:200});
+  await waitForAction(()=>rowOf(third)!==old);
+  check(status().textContent.includes('Item '+number+': '+reason),'A refused answer with saved words must show its reason: '+status().textContent);
+ };
+ await refuse(first,startPage);
+ check(!rowOf(first).hidden && chip()==='3','A question that is still open returns.');
+ const reply=await openReply(first);
+ check(!reply.elements.words.value,'The box does not offer the saved words again.');
+ check(reply.querySelector('[role=alert]').textContent===reason,'The box of the open question shows the reason.');
+ await refuse(second,pageAfter(second));
+ check(rowOf(second).hidden && chip()==='2','A question that is no longer open stays away.');
+""")
+
+    def test_browser_reply_of_an_earlier_action_does_not_return_the_question(self) -> None:
+        self.browser_answer_sequence(r"""
+ await openReply(first);
+ const composer=recordDetails(rowOf(first)).querySelector('[data-feedback-form]');
+ composer.elements.words.value='Check the logs.';
+ composer.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('tell',composer);
+ const finishTell=finishPost;
+ const finish=await answer(first,'Use blue.');
+ await openReply(second);
+ finishTell({item_state:'Working',unread:'false',work_question:'true'});
+ await flush();
+ check(rowOf(first).hidden && chip()==='2','The reply of an earlier action must not return the question: '+chip());
+ await savePage([first],finish);
+ check(rowOf(first).hidden && chip()==='2','The question stays away after the save.');
+""")
+
+    def test_browser_two_answers_do_not_return_a_question(self) -> None:
+        self.browser_answer_sequence(r"""
+ const finishFirst=await answer(first,'Use blue.');
+ const finishSecond=await answer(second,'Use the wide one.');
+ check(rowOf(first).hidden && rowOf(second).hidden && chip()==='1','Both questions leave: '+chip());
+ finishFirst(saved);
+ await flush();
+ check(rowOf(first).hidden && rowOf(second).hidden && chip()==='1','The first save returns no question.');
+ await savePage([first,second],finishSecond);
+ check(rowOf(first).hidden && rowOf(second).hidden && chip()==='1','The second save returns no question.');
+""")
+
+    def browser_two_question_sequence(self, steps: str) -> None:
+        """Run the steps on one item with the open questions W1 and W2."""
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        for words in ("Which color?", "Which width?"):
+            _ = the_list.ask_question(MORTY.id, item.id, OWNER, words, waits=True, request=words.split()[1])
+        self.browser_action_sequence(r"""
+ const reply=id=>recordDetails(row).querySelector('[data-agent-reply="'+id+'"]');
+ const answer=id=>{
+  reply(id).elements.words.value='Use this for '+id;
+  reply(id).elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit('answer-question',reply(id));
+  return finishPost;
+ };
+""" + steps, add_item=False, open_number=item.number)
+
+    def test_browser_answered_question_stays_for_its_other_question(self) -> None:
+        self.browser_two_question_sequence(r"""
+ show('question');
+ const finishFirst=answer('W1');
+ check(!row.hidden && !reply('W1').getClientRects().length && reply('W2').getClientRects().length,'The item stays for W2.');
+ const finishSecond=answer('W2');
+ check(row.hidden,'The item leaves after its last answer.');
+ finishFirst({item_state:'Working',unread:'false',work_question:'true'});
+ await flush();
+ check(row.hidden,'The first save does not return the item.');
+ finishSecond({reason:'Disk full.'});
+ await waitForAction(()=>!row.hidden);
+ check(reply('W2').elements.words.value==='Use this for W2' && !reply('W1'),'Only the failed answer returns.');
+""")
+
+    def test_browser_item_window_shows_the_reason_of_a_refused_answer(self) -> None:
+        self.browser_two_question_sequence(r"""
+ const link=document.createElement('a');
+ link.href='#'+new URLSearchParams({item:row.dataset.key});
+ link.dataset.listLinkedCard='';
+ recordDetails(row).append(link);
+ link.click();
+ const dialog=document.querySelector('[data-list-review-dialog]');
+ const boxOf=id=>dialog.querySelector('[data-agent-reply="'+id+'"]');
+ await waitForAction(()=>boxOf('W1')?.getClientRects().length);
+ const times=(place,reason)=>place.innerText.split(reason).length-1;
+ for(const [id,action] of [['W1','answer-question'],['W2','question']]){
+  const reason=id+' has a different owner.',box=boxOf(id);
+  box.elements.words.value='Use blue.';
+  box.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit(action,box);
+  finishPost({kept:true,applied:false,words_saved:true,unread:'false',reason,status:200});
+  await waitForAction(()=>!box.elements.words.readOnly || !box.isConnected);
+  await flush();
+  check(times(dialog,reason)===1,'The item window must show the reason one time for '+action+': '+times(dialog,reason));
+  check(!boxOf(id)?.elements.words.value,'The item window does not offer the saved words again.');
+  const list=[...recordDetails(row).querySelectorAll('[role=alert]'),document.querySelector('[data-hidden-action-status]')];
+  const shown=list.filter(place=>place.getClientRects().length && place.textContent.includes(reason)).length;
+  check(shown===1,'The List must show the reason one time for '+action+': '+shown);
+ }
+""")
+
+    def test_browser_item_from_a_link_stays_for_its_other_question(self) -> None:
+        self.browser_two_question_sequence(r"""
+ const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+ location.hash=new URLSearchParams({show:'delivered',item:row.dataset.key,reveal:'1'});
+ await changed;
+ await waitForAction(()=>reply('W1')?.getClientRects().length);
+ answer('W1');
+ check(!row.hidden,'An item from a link must stay for its other question.');
+ const finish=answer('W2');
+ check(row.hidden,'The item leaves after its last answer.');
+ finish({reason:'Disk full.'});
+ await waitForAction(()=>!row.hidden);
+""")
+
+    def test_browser_answer_releases_the_row_that_unpark_keeps(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        _ = the_list.park(MORTY.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
+        self.browser_action_sequence(r"""
+ show('question');
+ submit('unpark',await openItem());
+ check(!row.hidden,'Unpark keeps the row.');
+ const reply=recordDetails(row).querySelector('[data-agent-reply]');
+ reply.elements.words.value='Use blue.';
+ reply.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('answer-question',reply);
+ check(row.hidden,'An answer must release the row that Unpark keeps.');
 """, add_item=False, open_number=item.number)
 
     def test_browser_answer_without_a_reply_waits_under_the_outage_page(self) -> None:
