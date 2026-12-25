@@ -542,6 +542,15 @@ class OutcomeTests(OutcomeFixture):
                          [("2026-10-10T22:00:00+00:00", "read", 50)])
         self.assertEqual(self.cursor_for(path), path.stat().st_size)
 
+    def test_account_reading_import_skips_usage_refusals(self) -> None:
+        _ = self.collect()
+        path = self.root / "readings.jsonl"
+        self.append_bytes(path, b'{"account":"claude4","at":"2026-10-10T22:00:00Z","http_status":429,"retry_after_seconds":null}\n')
+        output = self.collect()
+        self.assert_outcomes_added(output, "readings", 0)
+        self.assertEqual(self.rows("SELECT * FROM account_readings WHERE account = 'claude4'"), [])
+        self.assertEqual(self.cursor_for(path), path.stat().st_size)
+
     def test_checkpoint_subjects_committer_times_and_latest_active_phase_mapping(self) -> None:
         self.append_bytes(self.history_path(), json.dumps({
             "event_id": "phase-restart", "event_type": "phase_started", "timestamp": "2026-10-10T21:30:00Z",

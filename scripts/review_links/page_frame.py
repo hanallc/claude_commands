@@ -2161,8 +2161,12 @@ function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
    const key=CSS.escape(card.dataset.key);
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
-  card.toggleAttribute('data-send-held',held);
-  motion?.toggleAttribute('data-send-held',held);
+  // Only the latest hold of a card shows it again.
+  if(held) card.latestHold=setHeld;
+  if(card.latestHold===setHeld){
+   card.toggleAttribute('data-send-held',held);
+   motion?.toggleAttribute('data-send-held',held);
+  }
   changed?.(held);
   return true;
  }
