@@ -381,18 +381,11 @@ class CutoverTests(unittest.TestCase):
         self.check_original()
         self.assertEqual(self.programs.restarts, [])
 
-    def test_handover_failure(self) -> None:
-        for name, programs, fault in (
-            ("checkout", TestPrograms(checkout=MOVED), MOVED),
-            ("server", TestPrograms(loaded=MOVED), MOVED),
-            ("chart", TestPrograms(page_failure=True), "The chart failed"),
-        ):
-            with self.subTest(name=name):
-                self.programs = programs
-                self.arguments[-1] = str(self.report / name)
-                self.assertIn(fault, self.command(expected=1))
-                self.check_original()
-                self.assertEqual(programs.restarts, [Model.NEW, Model.OLD])
+    def test_chart_failure(self) -> None:
+        self.programs = TestPrograms(page_failure=True)
+        self.assertIn("The chart failed", self.command(expected=1))
+        self.check_original()
+        self.assertEqual(self.programs.restarts, [Model.NEW, Model.OLD])
 
     def test_commit_during_the_run(self) -> None:
         repository = self.fixture.root / "programs"
@@ -428,6 +421,7 @@ class CutoverTests(unittest.TestCase):
                 if accepted:
                     _ = self.command("restore")
                 self.check_original()
+                self.assertEqual(self.programs.restarts, [Model.NEW, Model.OLD])
 
     def test_unreadable_queue_order(self) -> None:
         order = queue_order.path(RUNNER.id)

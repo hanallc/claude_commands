@@ -282,7 +282,7 @@ class Programs(Protocol):  # restart(), facts(), check_pages()
 - `scripts/production/the_list.py`, `scripts/production/test_the_list.py` — the model of a command that waited
 - `docs/plans/workqueue-cutover-runbook.md` — the commands, the persons and the measured times
 
-**Binds later work:** `cutover.py run` needs the exact revision of main. A commit on main during the cutover causes a restore.
+**Binds later work:** `cutover.py run` needs the exact revision of main. A commit on main before the revision compare causes a restore if it changes a file outside `config/`.
 
 ### Phase 9 — The cutover (step 31)  · status: todo
 
