@@ -3496,8 +3496,8 @@ SAVE_STAGE_MARKS = {
         'const pendingSaves=new Map(),recovering=new Map();'
         + 'window.fixtureSavePage=()=>({saves:pendingSaves.size,rowMotion:view.hasActiveRowAnimations});',
     'await saved(result);': "traceFixtureSave('saved start');await saved(result);traceFixtureSave('saved end');",
-    'await finished(conflict);':
-        "traceFixtureSave('finished start');await finished(conflict);traceFixtureSave('finished end');",
+    'await finished(conflict,result);':
+        "traceFixtureSave('finished start');await finished(conflict,result);traceFixtureSave('finished end');",
     "if(outcome==='later') await afterRowAnimations(applySaved);":
         "if(outcome==='later'){traceFixtureSave('later wait');await afterRowAnimations(applySaved);"
         + "traceFixtureSave('later applied');}",
