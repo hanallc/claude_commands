@@ -30,7 +30,7 @@ from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_targets import build_targets
-from scripts.lib import conf, process_start as process_identity
+from scripts.lib import conf, machines, process_start as process_identity
 
 from scripts.build_hold import build_hold, override_guard
 from scripts.build_hold import owning_session as session_owner
@@ -436,6 +436,8 @@ class StatusTests(IsolatedBuildTargetTest):
         _ = self.enterContext(pacific_zone())
         _ = self.enterContext(mock.patch.object(targets, "utc_now", return_value=NOW))
         _ = self.enterContext(mock.patch.object(roster, "unit_labels_for", return_value={}))
+        # These tests can run on the Mac. Status runs as on natedev, which has the queue.
+        _ = self.enterContext(mock.patch.object(machines, "_platform", return_value="linux"))
         self.show_queue()
 
     def show_queue(self, *, running: tuple[admission_records.RunningStep, ...] = (),
@@ -520,6 +522,13 @@ class StatusTests(IsolatedBuildTargetTest):
         for error in (admission_protocol.AdmissionUnavailable("no socket"), conf.Unusable("no usable committed value")):
             with self.subTest(error=error), mock.patch.object(admission_client, "view", side_effect=error):
                 self.assertEqual(self.natedev_status(), "natedev: the queue did not answer\n")
+
+    def test_natedev_line_on_the_mac_names_the_place_of_the_queue(self) -> None:
+        with mock.patch.object(machines, "_platform", return_value="darwin"), \
+             mock.patch.object(admission_client, "view", side_effect=AssertionError("The queue is not read")):
+            for enabled in ("on", "off"):
+                with self.subTest(enabled=enabled):
+                    self.assertEqual(self.natedev_status(enabled), "natedev: the queue is on natedev; read it there\n")
 
     def test_switched_off_natedev_shows_the_runs_of_the_queue(self) -> None:
         self.show_queue(running=(queue_running(1, "clippy", SINCE),))

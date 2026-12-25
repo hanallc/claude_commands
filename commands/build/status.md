@@ -2,7 +2,7 @@
 description: Show build target status.
 ---
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/build_targets.py status` and show its lines unchanged. `$ARGUMENTS` accepts only `--probe`: add it to run `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/build_targets.py status --probe`. Without it, this command only reads coordination state and the live build queue. `/build:mac status` instead settles block state and can change it.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/build_targets.py status` and show its lines unchanged. `$ARGUMENTS` accepts only `--probe`: add it to run `~/.claude/scripts/lib/py ~/.claude/scripts/build_targets/build_targets.py status --probe`. Without it, this command only reads coordination state and, on natedev, the live build queue. `/build:mac status` instead settles block state and can change it.
 
 Use `/build:page` for waiting steps, their wait reasons, and running steps' promised and measured memory.
 
@@ -14,8 +14,8 @@ The first line is `MAC IDLE` when no natedev build or test runs on the Mac for t
   A start on an earlier day shows its date.
   The line leaves out a repository or a unit that the queue does not know, and the count when no run waits.
   Start work through its normal gate; the queue gives it a place.
-- `natedev: the queue did not answer`: the work on natedev is unknown. Do not read it as `free`. On natedev, run the command again.
-  On the Mac, this line is normal, because only natedev has the queue. Run the command on natedev.
+- `natedev: the queue did not answer`: the work on natedev is unknown. Do not read it as `free`. Run the command again.
+- `natedev: the queue is on natedev; read it there`: this line is normal on the Mac, because only natedev has the queue. Run the command on natedev.
 - `kept for cleanup: <owner> <what> since <time>`: a claim whose owner ended keeps its Mac place for cleanup. It holds no work and has no timer. Confirm that the remote work ended, then release it as for `running`.
 - `running` on another target: let the named job finish. The Mac lists each repository claim with its job and start time. `/build:mac status` shows remote work that remains after its owner exits. Confirm that the remote work ended. Read the identity fields from the claim record. Run `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_test.py release --pid <pid> --claim-id <claim_id> --episode <episode> --attempt <attempt>`.
   Claims and holds with a known holder session add ` (showrunner <name>, unit <name>)` after `since <time>`. Missing relationships show `—`; an unknown holder or failed lookup keeps the original line.

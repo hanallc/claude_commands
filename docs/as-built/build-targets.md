@@ -218,7 +218,8 @@ Without a matching row, `target_platform` returns no answer and status 1.
   A held line adds `until <time>` or `release expected <time>` when the record has a release time.
   A running line adds `idle since <time>` when the watcher records idle time.
   Status also reports `unreachable` or `state unreadable` with the reason.
-- The natedev line shows the live build queue when natedev has no hold, also when natedev is switched off:
+- The natedev line shows the live build queue when natedev has no hold, also when natedev is switched off.
+  On the Mac, the line names natedev as the place to read the queue:
 
   | Queue | Line |
   | --- | --- |
@@ -227,9 +228,10 @@ Without a matching row, `target_platform` returns no answer and status 1.
   | No run at work | `natedev: no run at work; <n> runs wait` |
   | No run at work, none waits, a run is between two steps | `natedev: no run at work` |
   | No live run and none waits | `natedev: free` |
-  | No answer | `natedev: the queue did not answer` |
+  | No answer on natedev | `natedev: the queue did not answer` |
+  | Not asked, because the command runs on the Mac | `natedev: the queue is on natedev; read it there` |
 
-  `queue_line` reads the queue one time with `admission_client.view()` and counts runs, not steps.
+  On natedev, `queue_line` reads the queue one time with `admission_client.view()` and counts runs, not steps.
   A run is at work when one of its steps uses a reservation on natedev. A run between two steps is not at work.
   A run that prepares on natedev for another machine holds a reservation there, so it counts as at work.
   A run waits when natedev can take one of its waiting steps.

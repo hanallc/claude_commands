@@ -394,12 +394,18 @@ def guest_slot_status(name: str, state: TargetState,
 
 
 def queue_line(name: str) -> str:
-    """Name the runs that the build queue has at work on this machine and count the runs that wait for it."""
+    """Name the runs that the build queue has at work on the named machine and count the runs that wait for it.
+
+    Only that machine has the queue. On another machine, name the place to read it.
+    """
     from scripts.build_queue import admission_client, admission_protocol, admission_records
     from scripts.build_queue.scope_activity import LiveBuildRun
+    from scripts.lib import machines
 
     shown = display_field(name)
     try:
+        if machines.this_machine() != name:
+            return f"{shown}: the queue is on {shown}; read it there"
         view = admission_client.view().view
     except (admission_protocol.AdmissionUnavailable, conf.Unusable):
         return f"{shown}: the queue did not answer"
