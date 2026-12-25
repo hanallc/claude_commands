@@ -116,7 +116,7 @@ The check covers the staff ID, the queue key, and the session or socket address 
 2. It runs `cargo-courier move stop --mailbox <name>` for each one. The mailbox then refuses each new message, and the command prints its messages. The program runs the command again after exit 5 (a delivery is open) and after a list whose lines do not agree with the counts in its first line. It stops after 120 seconds.
 3. The sender of each uncertain message gets one notice. The member can have such a message, so no program sends it again. If the sender is no staff member or is retired, the reader for failed messages gets the notice.
 4. Under the pause lock and the message lock, it saves all waiting messages in one write in the staff queue of the member. Then it writes `taken` in the mark of each mailbox that it read, and only then it removes the field.
-5. A send that began before the change can make the first message of a mailbox. So it does steps 1 to 4 again for a mailbox that has no `taken` mark.
+5. A send that began before the change can make the first message of a mailbox. So it does steps 1 to 4 again for a mailbox that has no `taken` mark and that cargo-courier can stop.
 6. `send.py` delivers the saved messages with their first sender. The command prints the number of messages in each state, and the ID and the sender of each failed message. No program sends a failed message again.
 
 If cargo-courier cannot stop one of the mailboxes, the command changes no owner and names the mailbox. Run `mailbox_transfer.py rollback MEMBER` to give the mailbox to `send.py` without that mail. It takes the mail of each mailbox that stops, removes the field, and prints the name of each mailbox whose mail stays in cargo-courier. That mark stays `stopping`, so a later `--take-mail` can take the mail.
@@ -126,7 +126,6 @@ A member without the field can also use `--take-mail`, for example when cargo-co
 
 - After `rollback`, a mailbox with the mark `taken` gets no wake, no restore and no notice from the staff writer. A mailbox with `stopping` still has its mail, so it gets them.
 - `start` refuses a mailbox whose mark is `stopping`, because `move start` removes the waiting messages from cargo-courier. `rollback` without the option then also takes the mail. After `taken`, `start` removes the mark just before the mailbox takes mail. If `move start` then fails, `--take-mail` can give the member a second copy of mail that it already has. No person runs `cargo-courier move start` by hand.
-- While the member has the field, a second run reads a mailbox with `taken` again. Mail that came after a `start` that did not end is then not lost.
 - Mail in the mailbox of a former conversation is not taken, except in a mailbox whose stop did not end.
 - A review page asks for the proof of words that cargo-courier accepted before the move. After `--take-mail`, `send.py` can deliver these words, and the page stays open. A person must close it.
 - The holder of the duty in the setting `courier.alert.duty` of cargo-courier moves in first and moves back last, because cargo-courier saves its alerts only for a member of cargo-courier.

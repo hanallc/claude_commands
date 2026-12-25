@@ -430,15 +430,15 @@ def take_back(name: str, *, needs_all: bool = True) -> str:
     cannot stop stays there, and send.py owns the mailbox of the member.
     """
     member = _member(name)
-    stopped = _stop_mailboxes(member)
+    stopped = _stop_mailboxes(member, {})
     if stopped.faults and needs_all:
         step = (f". If this fault stays, `mailbox_transfer.py rollback {member.name}` gives the mailbox to send.py without this mail"
                 if member.mailbox_owner is staff.MailboxOwner.CARGO_COURIER else "")
-        raise TransferRefused(member, "; ".join(stopped.faults) + step)
+        raise TransferRefused(member, "; ".join(stopped.faults.values()) + step)
     _store(member, stopped)
     # A send that started before the owner changed can make the first message of a mailbox now.
     member = _member(member.id)
-    late = _stop_mailboxes(member)
+    late = _stop_mailboxes(member, stopped.faults)
     if late.mailboxes:
         _store(member, late)
     _ = review_hold.request_kept_delivery(member.id)
@@ -451,8 +451,9 @@ def take_back(name: str, *, needs_all: bool = True) -> str:
                   if message.state is courier_move.MessageState.FAILED]:
         text += f"\nNo program sends a failed message again: {', '.join(failed)}"
     if late.faults:
-        text += (f"\nMail can stay in cargo-courier, and no program delivers it: {'; '.join(late.faults)}. When cargo-courier works "
-                 + f"again, `mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
+        text += (f"\nMail can stay in cargo-courier, and no program delivers it: {'; '.join(late.faults.values())}. "
+                 + "When cargo-courier works again, "
+                 + f"`mailbox_transfer.py rollback {member.name} --take-mail` gives that mail to send.py")
         if needs_all:
             raise TransferRefused(member, text)
     return f"{member.name} ({member.id}): {text}"
@@ -464,8 +465,8 @@ class StoppedMail(NamedTuple):
     # cargo-courier gave the complete list of each of these mailboxes.
     mailboxes: list[str]
     messages: list[courier_move.CourierMessage]
-    # One text for each mailbox that cargo-courier did not stop. Its mark stays `stopping`.
-    faults: list[str]
+    # The text for each mailbox that cargo-courier did not stop. Its mark stays `stopping`.
+    faults: dict[str, str]
 
 
 def _all_mailboxes(member: staff.StaffRow) -> list[str]:
@@ -473,14 +474,18 @@ def _all_mailboxes(member: staff.StaffRow) -> list[str]:
     return list(dict.fromkeys((*staff.courier_mailboxes(member), *courier_index.find_stopping(staff.record_path(), member.id))))
 
 
-def _stop_mailboxes(member: staff.StaffRow) -> StoppedMail:
-    """Stop each mailbox whose mail is not with send.py. The mark comes first, so a start waits for the end of the stop."""
-    record, stopped = staff.record_path(), StoppedMail([], [], [])
+def _stop_mailboxes(member: staff.StaffRow, faults: dict[str, str]) -> StoppedMail:
+    """Stop each mailbox whose mail is not with send.py, except the mailboxes in `faults`.
+
+    The mark comes first, so a start waits for the end of the stop.
+    """
+    record, stopped = staff.record_path(), StoppedMail([], [], dict(faults))
     for mailbox in _all_mailboxes(member):
+        if mailbox in faults:
+            continue
         try:
             mark = courier_index.read_stop(record, mailbox)
-            # While cargo-courier owns the mailbox, nothing leaves the queue of send.py. So another read makes no second copy.
-            if mark is courier_index.MailboxStop.TAKEN and member.mailbox_owner is staff.MailboxOwner.SEND_PY:
+            if mark is courier_index.MailboxStop.TAKEN:
                 continue
             if courier_index.has_mailbox(mailbox):
                 courier_index.save_stop(record, mailbox, courier_index.MailboxStop.STOPPING, member.id)
@@ -488,7 +493,7 @@ def _stop_mailboxes(member: staff.StaffRow) -> StoppedMail:
             elif mark is None:
                 continue
         except (OSError, conf.Unusable) as error:
-            stopped.faults.append(f"{mailbox}: {error}")
+            stopped.faults[mailbox] = f"{mailbox}: {error}"
         else:
             stopped.mailboxes.append(mailbox)
     for message in stopped.messages:
