@@ -9006,8 +9006,10 @@ class _FolderIndex:
     rows: Mapping[Path, _FolderRow]
 
 
-# Increase this number when the fields of a saved row or their meaning change.
-_LINK_ROWS_VERSION = 3
+# Increase the first number when the fields of a saved row or their meaning change.
+# The second number stays 14, so a new server can use the file of the server before this change.
+# A new index version keeps these rows, so the first item after a restart does not wait for the new index.
+_LINK_ROWS_VERSION = 3, 14
 # These settings match no others, so such an index is not saved.
 _MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
@@ -9015,7 +9017,7 @@ _after_indexes: dict[Path, _FolderIndex] = {}
 
 
 def _link_settings(zone: ZoneInfo | None, allowance: record_store.FileStamp) -> stamped_rows.RowsHead:
-    return {"version": [_LINK_ROWS_VERSION, _LIST_PROJECTION_VERSION],
+    return {"version": list(_LINK_ROWS_VERSION),
             "zone": zone.key if zone is not None else None, "allowance_stamp": list(allowance)}
 
 
