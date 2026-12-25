@@ -427,10 +427,10 @@ def change_history_fields(path: Path, row: str, transport: object) -> object:
     if not path.name.startswith(change_review.PREFIX) or not item_changes.moved():
         return transport
     key = item_changes.row_key(path, row)
-    index = item_changes.index()
-    if key not in index.holders:
+    holder = item_changes.holder(key)
+    if holder is item_changes.NoChangeHolder.ABSENT:
         return transport
-    item = index.items[index.holders[key]].item
+    item = holder.item
     details = cast(new_records.ChangeDetails, item.record_details[key])
     fields = dict(cast(dict[str, object], transport)) if isinstance(transport, dict) else {}
     validation = details.get("validation", {})

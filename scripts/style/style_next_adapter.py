@@ -1,8 +1,4 @@
-"""Take the refill selection from `cargo style next` and apply its reply with the Python ledger writers.
-
-Python stays the only ledger writer until S8. The reply names each write as an ordered effect, and this module
-applies the effects only when the state that the reply observed is still the live state.
-"""
+"""Check the observed state before applying ordered effects from `cargo style next`."""
 
 from __future__ import annotations
 
@@ -10,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -27,10 +22,9 @@ from pathlib import Path
 from scripts.lib import berth_board
 from scripts.production import record_store, staff
 from scripts.production.proposal_issue import Refusal
-from scripts.style import declarations, rules, style_config, style_ledger, style_proposals, style_stage_times
+from scripts.style import declarations, rules, style_ledger, style_proposals, style_stage_times
 from scripts.style.live_proposals import LiveProposals, ProposalFiles, ProposalReader, read_proposal
 from scripts.style.refill_findings import encode_proof
-from scripts.style.style_reader import TicketWriter
 from scripts.style.unit_plans import PilotCrates, PilotScope
 from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
 
@@ -127,10 +121,7 @@ class SelectionState:
             "production_id": self.production_id,
             "mechanical_rules": sorted(self.mechanical_rules),
         }
-        if self.wait_registered:
-            state["wait_registered"] = True
-        else:
-            state["second_board"] = _board_value(BoardNotRead())
+        state["board_pass"] = "after_wait" if self.wait_registered else {"first": _board_value(BoardNotRead())}
         if self.pending_sync is not None:
             state["pending_sync"] = self.pending_sync
         if self.proposals_folder is not None:
@@ -229,19 +220,9 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
                        pins, NoLedgerRevision() if revision is None else _revision_number(revision))
 
 
-@cache
-def _selection_writer() -> TicketWriter:
-    """Check selection values without a ledger or a reader process."""
-    connection = sqlite3.connect(":memory:", check_same_thread=False)
-    try:
-        return TicketWriter(connection)
-    except BaseException:
-        connection.close()
-        raise
-
-
 def _selection_check(action: str, *inputs: object) -> dict[str, object]:
-    row = cast(tuple[str], _selection_writer().connection.execute(
+    writer = style_ledger.inventory_writer()
+    row = cast(tuple[str], writer.connection.execute(
         "SELECT style_ticket_write(?,?)", ("decide-follow-" + action, json.dumps(inputs))).fetchone())
     result = json_object(cast(object, json.loads(row[0])))
     if "refused" in result:
@@ -319,7 +300,7 @@ def _digest_matches(path: Path, expected: str) -> bool:
 
 
 def decisions_match(value: object, inputs: Sequence[DecisionInput], *, digests: DecisionDigests | None = None) -> bool:
-    """Compare the decision paths, owners, sources, and bytes with the Python inputs."""
+    """Compare the decision paths, owners, sources, and bytes with the expected inputs."""
     reported: dict[str, tuple[str | None, str | None, str, str]] = {}
     try:
         for item in json_list(value):
@@ -356,7 +337,7 @@ def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: Se
     with tempfile.TemporaryDirectory(prefix="style-selection-") as folder:
         path = Path(folder) / "state.json"
         _ = path.write_text(json.dumps(state.value(), sort_keys=True), encoding="utf-8")
-        arguments = [str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
+        arguments = [str(binary or reader_binary(use="ticket")), command, "--repo", str(repo), "--ledger", str(ledger),
                      "--unit", unit, "--state", str(path)]
         times = next_stage_times.get() if command == "next" else None
         if times is None:
@@ -453,63 +434,6 @@ def reply_declaration(value: object) -> declarations.Declaration:
     return declarations.Declaration(json_text(item["keyword"]), json_text(item["name"]), scope)
 
 
-def _follow_mutates_finding(claim: Mapping[str, object]) -> bool:
-    match json_object(claim["declaration"])["status"]:
-        case "declaration_moved" | "declaration_renamed" | "declaration_removed":
-            return True
-        case "finding_site":
-            return json_object(claim["site_evidence"])["status"] == "unchanged"
-        case ("declaration_not_read" | "declaration_in_place" | "declared_in_several_files" |
-              "declared_in_another_crate" | "rename_awaiting_approval" | "declaration_gone_from_file" |
-              "kept_for_open_build" | "trait_identity_uncertain" | "outside_rename_unresolved" |
-              "statement_not_followed" | "approval_unobserved"):
-            return False
-        case status:
-            raise style_ledger.LedgerError(f"cargo style next replied with an unknown follow outcome {status!r}")
-
-
-def _follow_anchor(value: object) -> style_ledger.FindingAnchor:
-    fields = json_object(value)
-    if fields["status"] != "anchored":
-        raise StaleSelection("stale selection: the follow outcome has no proved source anchor")
-    return _source_anchor(fields)
-
-
-def _source_anchor(fields: Mapping[str, object]) -> style_ledger.FindingAnchor:
-    return style_ledger.FindingAnchor(json_text(fields["commit"]), json_text(fields["path"]),
-                                      json_integer(fields["line"]))
-
-
-def _follow_matches(claim: Mapping[str, object], outcome: style_ledger.DeclarationOutcome) -> bool:
-    declaration = json_object(claim["declaration"])
-    status = declaration["status"]
-    match outcome:
-        case style_ledger.DeclarationMoved() | style_ledger.DeclarationRenamed():
-            if isinstance(outcome, style_ledger.DeclarationRenamed):
-                if status != "declaration_renamed" or reply_declaration(declaration["renamed"]) != outcome.renamed:
-                    return False
-            elif status != "declaration_moved":
-                return False
-            return (reply_declaration(declaration["declaration"]) == outcome.declaration
-                    and (json_text(declaration["path"]), json_integer(declaration["line"])) == (outcome.path, outcome.line))
-        case style_ledger.DeclarationRemoved():
-            if status != "declaration_removed":
-                return False
-            subject = declaration["declaration"]
-            if isinstance(outcome.declaration, str):
-                return subject == outcome.declaration
-            return reply_declaration(subject) == outcome.declaration
-        case style_ledger.FindingSite(evidence=style_ledger.UnchangedSite() as evidence):
-            if status != "finding_site":
-                return False
-            site = json_object(claim["site_evidence"])
-            target = json_object(site["site"])
-            return ((json_text(target["path"]), json_integer(target["line"])) == (evidence.path, evidence.line)
-                    and _source_anchor(json_object(site["anchor"])) == evidence.anchor)
-        case _:
-            return False
-
-
 def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str, ...], tip: str,
                               claims: Sequence[Mapping[str, object]]) -> None:
     if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
@@ -517,12 +441,8 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
         raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
     if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
-    rust = style_config.ticket_source() == style_config.ReaderSource.RUST
-    if rust:
-        selected = _selection_check("candidates", claims)
-        mutations = {identities[index]: claims[index] for index in map(json_integer, json_list(selected["mutations"]))}
-    else:
-        mutations = {json_text(claim["finding_id"]): claim for claim in claims if _follow_mutates_finding(claim)}
+    selected = _selection_check("candidates", claims)
+    mutations = {identities[index]: claims[index] for index in map(json_integer, json_list(selected["mutations"]))}
     if not mutations:
         return
 
@@ -534,29 +454,14 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
                 raise StaleSelection(f"stale selection: {error}") from error
 
     def validate(reading: style_ledger.DeclarationReading) -> None:
-        if rust:
-            anchors = {outcome.finding.finding_id: {"commit": anchor.commit, "path": anchor.path, "line": anchor.line}
-                       for outcome in reading.outcomes
-                       if isinstance(anchor := ledger.finding_anchor(outcome.finding), style_ledger.FindingAnchor)}
-            checked = _selection_check("proof", tip, tuple(mutations.values()), encode_proof(reading), anchors)
-            issues = tuple(Path(json_text(path)) for path in json_list(checked["issues"]))
-            proposals = ProposalReader(issues)
-            for issue in issues:
-                require_refreshable(issue, proposals)
-            return
-        if reading.tip != tip or tuple(outcome.finding.finding_id for outcome in reading.outcomes) != tuple(mutations):
-            raise StaleSelection("stale selection: the ledger read different follow candidates or a different tip")
-        proposals = ProposalReader(style_proposals.filed_decisions(outcome.finding for outcome in reading.outcomes))
-        for outcome in reading.outcomes:
-            finding = outcome.finding
-            identity = finding.finding_id
-            claim = mutations[identity]
-            file_removed = isinstance(outcome, style_ledger.DeclarationRemoved) and isinstance(outcome.declaration, str)
-            if (not _follow_matches(claim, outcome)
-                    or (not file_removed and ledger.finding_anchor(finding) != _follow_anchor(claim["anchor"]))):
-                raise StaleSelection(f"stale selection: the follow proof for {identity} changed")
-            if isinstance(finding.state, style_ledger.Filed) and not isinstance(outcome, style_ledger.DeclarationRenamed):
-                require_refreshable(finding.state.proposal, proposals)
+        anchors = {outcome.finding.finding_id: {"commit": anchor.commit, "path": anchor.path, "line": anchor.line}
+                   for outcome in reading.outcomes
+                   if isinstance(anchor := ledger.finding_anchor(outcome.finding), style_ledger.FindingAnchor)}
+        checked = _selection_check("proof", tip, tuple(mutations.values()), encode_proof(reading), anchors)
+        issues = tuple(Path(json_text(path)) for path in json_list(checked["issues"]))
+        proposals = ProposalReader(issues)
+        for issue in issues:
+            require_refreshable(issue, proposals)
 
     approved = (style_proposals.approved_decision if staff.is_owner() else
                 style_proposals.approval_check(style_proposals.filed_decisions(ledger.named_held(mutations))))
@@ -608,7 +513,7 @@ def _refresh_group(context: EffectContext, folder: Path, effects: Iterator[Mappi
 
 
 def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
-    """Write one reply effect with the Python writer that the Python selection uses for it."""
+    """Apply one effect. The Rust extension writes the ledger. The adapter handles external operations."""
     ledger = context.ledger
     pending = style_ledger.publication_path(context.worktree, "pending-sync")
     match json_text(effect["kind"]):

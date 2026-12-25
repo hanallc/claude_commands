@@ -10,9 +10,11 @@ Callers handle `ProcessLookupError` when the group has ended.
 Shell callers use their checkout's helper through `scripts/lib/py`.
 The helper returns exit 3 for a missing group and exit 2 for refusal or failure.
 `test_process_group.unguarded_group_signals` checks Python references, embedded scripts, and shell commands for unguarded signals.
-`run_process_group(command, timeout=..., env=...)` runs a command in its own group and returns its text output.
+`run_process_group(command, timeout=..., cwd=..., env=...)` runs a command in its own group and returns its text output.
 It waits up to the timeout for the command to exit, then stops the whole group.
 After a timeout it stops the group and raises `subprocess.TimeoutExpired` with the output.
+In a `deferred_stops` region, a signal ends the wait, but it does not interrupt the start or the stop of the group.
+On macOS, a group that holds only its exited leader gives a permission error, which the stop accepts.
 Output goes to temporary files, so a helper process that keeps the output open cannot delay the result.
 Bytes that are not UTF-8 decode as replacement characters.
 `stop_process_group(process)` sends TERM, then KILL, to the group of a `start_new_session` child and closes its pipes.

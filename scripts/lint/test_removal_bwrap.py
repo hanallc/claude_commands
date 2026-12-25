@@ -110,7 +110,7 @@ staff.write_text(json.dumps(data))
 records = retired_units.record_folder()
 records.mkdir(parents=True)
 paths = {}
-for index, name in enumerate(("gone", "busy", "ahead", "reused", "claimed", "unknown")):
+for index, name in enumerate(("gone", "busy", "ahead", "reused", "claimed", "unknown", "linted")):
     identity = f"s{index:011d}"
     paths[name] = records / (identity + ".json")
     paths[name].write_text(json.dumps(dict(staff_id=identity, name=name, former_names=[], retired_ns=1)))
@@ -121,6 +121,7 @@ for name in ("unit", "exited", "reused", "gone", "busy", "claimed"):
     output.mkdir(parents=True)
     (output / "file").write_text(name)
 (root / "gone/empty").mkdir()
+(root / "linted/work/package/verify-lint-copy").mkdir(parents=True)
 (root / "gone/prodnames.lock").touch()
 (root / "unknown").mkdir()
 (root / "unknown/save").write_text("keep")
@@ -142,6 +143,13 @@ for name in ("gone", "ahead"):
             first = commit_repository(copy.path, "Keep this commit")
             (copy.path / "file").write_text("second")
             tip = commit_repository(copy.path, "Keep the second commit")
+for number in (1, 2):
+    with build_copies.take_copy(source, commit, showrunner="proof", unit="linted", work="test", purpose="test",
+                                selection=build_copies.ExactCopyRequest(number)):
+        pass
+# Git status shows no empty folder.
+copied = "target/package/verify-lint-copy"
+(root / "linted/1" / copied).mkdir(parents=True)
 
 def git(*args):
     return subprocess.check_output(["git", "-C", source, *args], text=True).strip()
@@ -172,6 +180,7 @@ def claim(event, args):
     if event == "os.rename" and Path(args[1]).suffix == ".jsonl" and not late.exists():
         late.touch()
         Path("/build/proof/unknown/changed.lock").write_text("private data")
+        Path("/build/proof/linted/2/target/package/verify-lint-copy").mkdir(parents=True)
         staff = Path.home() / "staff.json"
         data = json.loads(staff.read_text())
         data["rows"].append(dict(data["rows"][-1], name="claimed", id="s00000000023"))
@@ -219,7 +228,8 @@ for mode in ("report", "report", "report", "remove"):
     lists.append(str(listing))
     rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
     assert {r.path for r in rows} == {root / p for p in (
-        "ahead", "ahead/1", "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work", "unknown/late", "unknown/changed")}, (text, rows)
+        "ahead", "ahead/1", "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work", "linted/2", "unknown/late",
+        "unknown/changed")}, (text, rows)
     assert all(sweep.row_kind(row) is kind for row in rows)
 approval.write_bytes(saved)
 text = run(take=True)
@@ -229,7 +239,10 @@ assert (root / "unknown/Cargo.lock").read_text() == "version = 4"
 assert (root / "unknown/changed.lock").read_text() == "private data"
 assert "keep file" in text and (root / "unknown/late.lock").read_bytes() == b"", text
 assert "worktree is present" in text and (root / "unknown/work").is_dir(), text
-assert sorted(p.name for p in root.iterdir()) == ["busy", "claimed", "exited", "reused", "unit", "unknown"], text
+for name, copy in (("work", "package/verify-lint-copy"), ("1", copied), ("2", copied)):
+    assert f"kept '{root / 'linted' / name}': the folder holds a lint copy" in text, text
+    assert (root / "linted" / name / copy).is_dir(), text
+assert sorted(p.name for p in root.iterdir()) == ["busy", "claimed", "exited", "linted", "reused", "unit", "unknown"], text
 assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"]}, text
 assert git("rev-parse", ref) == tip and git("rev-parse", ref + "^") == first
 assert git("show", ref + ":file") == "second" and git("show", ref + "^:file") == "private"

@@ -79,7 +79,7 @@ A gate request sends the `gate.py --box-type` and `--region` pin (List 931) in `
 `macos` needs proof: a Mac job of the code (the nightly run or the folder sweep), an earlier lint step of the run that failed on the Mac, or a lint step under a natedev hold. A Mac permission is also proof. A request without proof gets one refusal line.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session. The staff row of that session holds the permission.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
-The record must be in the `detached_runs` folder of that staff row's open run. A record path in another folder proves nothing.
+The record must be in the `detached_runs` folder of that staff row's open run or of its staff folder (`unit_runs.staff_run_folder`). A run that starts with no open run keeps its record in the staff folder. The staff folder does not count for a producer, because no tool starts a director run for one. A record path in another folder proves nothing.
 A failed read refuses only that request; the service keeps serving.
 A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
 The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
@@ -103,6 +103,7 @@ A step outside a run (for example `mac_queue_run.py --kind install`) binds the p
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 A step with the `macos` fact stays on the Mac when the permission is for a machine that is not a macOS target. The permission stays for the next run that fits.
 The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
+When the Mac has no lane or a lane of 0 for the repository of a permitted gate or hand command at the first request of the run, the wait text in the run log and on the Builds page says: "This repository has no place on the Mac, so the permission has no effect." The producer gets one message with this sentence for each permission (List 6427).
 When the machine closes while such a run waits with a pin, the queue removes the pin at the run's next request. The run keeps its place in the line, and it gets no pin again. When no other machine can take the run, it keeps the pin. A run that already has an assignment on the machine keeps it.
 A verify step keeps its pin, because `verify.sh` reads the same permission.
 An unused permission ends at its `--until` time.
@@ -110,7 +111,7 @@ A natedev permission whose words name a reservation (reserve, hold, blocked, cla
 A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
-The record must be in the detached runs folder of that row's open run. A worker's record can also be in the open run folder of the unit it reports to (List 2762).
+The record must be in the detached runs folder of that row's open run or, except for a producer, of its staff folder. A worker's record can also be in the open run folder of the unit it reports to (List 2762). The staff folder of the unit does not count for a worker.
 `verify.sh` asks the queue for the caller's waiting permission at each verify call, and sends its run (`BUILDLOG_RUN`). A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
