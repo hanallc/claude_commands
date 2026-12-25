@@ -3405,9 +3405,10 @@ def _worktree_work_name(phase: OpenPhase) -> str:
 def _print_default_order(root: Path, scopes: list[str], answer: CheckAnswer) -> None:
     """Tell the unit director of each order that this check or claim recorded without a request."""
     if orders := default_orders(root, scopes, answered=answer.answered, after=answer.after):
-        print("phase reservation: " + default_order_notice(
+        print(default_order_notice(
             orders, "Continue your work. Decide the order if this is wrong. "
-            + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder."))
+            + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.",
+            prefix="phase reservation:"))
 
 
 def _record_active_command(args: argparse.Namespace) -> int:
