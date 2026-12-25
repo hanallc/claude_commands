@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
@@ -50,6 +51,8 @@ DUE_SCRIPT = 'due=$1 reason=$2; shift 2; "$@" && [ "$(cat "$due")" = "$reason" ]
 # The boot whose restore was due last.
 BOOT_STATE = "staff.courier.boot"
 COURIER_LOG = "staff.courier.log"
+# Each file in this folder names a mailbox that `mailbox_transfer.py rollback --take-mail` stops, and holds a `MailboxStop`.
+COURIER_STOPPED = "staff.courier.stopped"
 # The names in the state root of cargo-courier. Its source has them in src/mailbox/constants.rs.
 MAILBOXES_FOLDER = "mailboxes"
 PENDING_FOLDER = "pending"
@@ -67,6 +70,15 @@ class IndexFault:
     notice_at: float = 0.0
     # The time of the last build that reached the time limit.
     stopped_at: float = 0.0
+
+
+class MailboxStop(StrEnum):
+    """How far `rollback --take-mail` is with one mailbox. The next start of the mailbox needs `TAKEN`, because it removes the
+    waiting messages from cargo-courier."""
+
+    STOPPING = "stopping"
+    # send.py has the waiting messages.
+    TAKEN = "taken"
 
 
 class CourierAbsent(OSError):
@@ -165,22 +177,60 @@ def pending_folder(mailbox: str) -> Path:
     return _mailboxes_folder() / mailbox / PENDING_FOLDER
 
 
-def find_waiting(mailboxes: Iterable[str]) -> set[str]:
+def has_mailbox(mailbox: str) -> bool:
+    """True if cargo-courier made this mailbox. An unreadable folder raises an error."""
+    return mailbox in _names_in(_mailboxes_folder())
+
+
+def save_stop(record: Path, mailbox: str, stop: MailboxStop) -> None:
+    atomic_file.write_text_atomic(record.with_name(COURIER_STOPPED) / mailbox, stop)
+
+
+def read_stop(record: Path, mailbox: str) -> MailboxStop | None:
+    """Return the saved stop, or None for a mailbox that takes mail. Damaged text counts as a stop that did not end."""
+    try:
+        text = (record.with_name(COURIER_STOPPED) / mailbox).read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    return MailboxStop.TAKEN if text == MailboxStop.TAKEN else MailboxStop.STOPPING
+
+
+def clear_stop(record: Path, mailbox: str) -> None:
+    (record.with_name(COURIER_STOPPED) / mailbox).unlink(missing_ok=True)
+
+
+def find_taken(record: Path) -> set[str]:
+    """The mailboxes whose waiting messages send.py has."""
+    return {name for name in _names_in(record.with_name(COURIER_STOPPED)) if read_stop(record, name) is MailboxStop.TAKEN}
+
+
+def _names_in(folder: Path) -> set[str]:
+    try:
+        return set(os.listdir(folder))
+    except FileNotFoundError:
+        return set()
+
+
+def find_waiting(record: Path, mailboxes: Iterable[str]) -> set[str]:
     """The mailboxes with a message that waits. A folder that is not readable counts, and the first error gives one line.
 
-    A private record has no mailboxes. The names come from one read, because most members have no mailbox.
+    A private record has no mailboxes. The names come from one read, because most members have no mailbox. A mailbox
+    whose messages `rollback --take-mail` took does not count.
     """
     if "STAFF_FILE" in os.environ:
         return set()
     try:
-        present = set(os.listdir(_mailboxes_folder()))
-    except FileNotFoundError:
-        return set()
+        present = _names_in(_mailboxes_folder())
     except OSError as error:
         report_no_start(error)
         return set(mailboxes)
     waiting, errors = set[str](), list[OSError]()
-    for name in present.intersection(mailboxes):
+    present = present and present.intersection(mailboxes)
+    try:
+        present = present and present - find_taken(record)
+    except OSError as error:
+        errors.append(error)
+    for name in present:
         try:
             with os.scandir(pending_folder(name)) as files:
                 if any(files):

@@ -180,7 +180,7 @@ from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicati
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
 from scripts.notify.push_catalog import NEEDS_GO_ASK, NEEDS_GO_TEXT
-from scripts.message import courier_send, mailbox_guard, review_hold, send_budget, session_send
+from scripts.message import courier_move, courier_send, mailbox_guard, review_hold, send_budget, session_send
 from scripts.message.review_hold import (
     log_release_wait as log_release_wait, machine as machine, now as now, report_release_error as report_release_error,
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
@@ -19021,6 +19021,53 @@ def keep_switched_inputs(identity: staff.StaffId, inputs: Iterable[tuple[str, st
         _write_queue(path, rows)
         write_key_states(states)
     _ = review_hold.request_kept_delivery(identity)
+
+
+def _courier_sender(message: courier_move.CourierMessage, membership: staff.StaffSnapshot) -> staff.StaffRow | None:
+    return (membership.by_id(staff.StaffId(message.sender_staff_id))
+            or membership.by_current_session(message.sender_native_id.partition(":")[2]))
+
+
+def keep_courier_mail(identity: staff.StaffId, messages: Iterable[courier_move.CourierMessage]) -> None:
+    """Save the waiting messages of a stopped mailbox of cargo-courier in one write. A saved ID is not saved again.
+
+    The caller holds the message lock, and the member still has its mailbox in cargo-courier. So nothing leaves this queue
+    before the owner changes.
+    """
+    owner = staff_queue_key(identity)
+    path, membership, at = queue_path(owner), staff.snapshot(), now()
+    delay = conf.read("send").number("session_batch_minutes") * 60
+    rows = _read_queue_rows(path)
+    saved = {row.message.get("kept_id") for row in rows if isinstance(row, ReadableQueueRow)}
+    for item in messages:
+        if item.id in saved:
+            continue
+        stamp: SenderStamp = UnavailableSender()
+        with suppress(ValueError):
+            stamp = read_sender_stamp(item.sender_native_id)
+        message = Message(owner, item.sender, item.text.partition("\n")[0], item.text, None, stamp=stamp)
+        entry = _queue_entry(message, "cargo-courier gave the message back.", item.sent_at)
+        entry["stable_recipient"] = owner
+        entry["kept_after_busy"] = True
+        entry["kept_id"] = item.id
+        entry["kept_notice_at"] = at.timestamp() + delay
+        if sender := _courier_sender(item, membership):
+            entry["sender_staff_id"] = sender.id
+        if item.is_urgent:
+            entry["urgent"] = True
+        _insert_queue_entry(rows, entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_queue(path, rows)
+    review_hold.mark_kept(identity)
+
+
+def report_courier_unknown(identity: staff.StaffId, message: courier_move.CourierMessage) -> None:
+    """Tell the sender one time that the result is not known. The member can have the message, so no program sends it again."""
+    membership = staff.snapshot()
+    reason = (f"The result of message {uuid.UUID(message.id)} is not known, because cargo-courier stopped during its delivery. No "
+              + f"program sends it again. Ask the recipient if it arrived.{sent_line(message.sent_at)}")
+    _ = keep_for_reader(staff_queue_key(identity), message.sender, "", reason, f"courier-back:{message.id}", membership,
+                        _courier_sender(message, membership), context=OrdinaryMessage.ORDINARY)
 
 
 def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], checkpoint: Path) -> bool:

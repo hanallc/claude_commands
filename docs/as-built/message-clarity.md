@@ -73,6 +73,7 @@ A message with `delivered_unconfirmed` can already be with the member, and `send
 `start` refuses a paused member. The refusal says to run `agents resume` first.
 A second `start` for a transferred member also refuses if the old mailbox has mail, and the field stays. No person writes the field by hand, because such a write checks nothing.
 `start` holds the message lock of `send.py` during the staff write and the index build. The build takes 5 seconds at most, and each sender waits for that time.
+Before the write of the field, `start` runs `cargo-courier move start --mailbox <name>` for the two mailboxes of the member. If one command does not end with 0, the field does not change. With exit 5, run `start` again later.
 An announcement without a key takes no pause lock. The last checks of `start` are under the message lock, so they find its message.
 Before the first `start`, the hand-over of `send.py` to cargo-courier must be on `main`. A `send_later.py` timer runs the `send.py` of `main`. Without the hand-over, its message for a transferred member is refused.
 
@@ -83,6 +84,7 @@ After a transfer:
 - After `mailbox_transfer.py rollback`, the mail in cargo-courier stays there. cargo-courier delivers it when the member is active and the route is on. No command lists it. The rollback prints the folders with the waiting messages. It also prints the `wake` commands, which start only the work that is due.
   While a message waits there, the member gets the wakes, the restore and the notices of a member of cargo-courier. `staff-accessors.md` gives the rule.
   Mail in `session-<conversation id>` or `codex-<conversation id>` counts only while that is the current conversation of the member. If the member starts a new conversation after the rollback, the mail in the mailbox of the former conversation counts no more, and nothing starts its delivery. Mail in `staff-<id>` is not affected.
+- If cargo-courier does not work, `mailbox_transfer.py rollback MEMBER --take-mail` brings its mail back. See "The way back from a cargo-courier that does not work".
 - If a rollback occurs before the recovery of unread messages ends, the reader for failed messages has a notice, and the member can also get the message.
 - A `start` can write the field between a new session of the member and the unread request for the previous session. The recovery then gives each unread message to the reader for failed messages, so no message is lost.
 
@@ -106,6 +108,27 @@ The check covers the staff ID, the queue key, and the session or socket address 
 - `send.py pending` and the Codex queue hook still show the saved messages of the queue folder to the member. They read only that folder, so they do not show held groups.
 - The sender of a message that waits in a queue or a group of the member gets no late notice. This can occur only if a person writes the field by hand. `start` prevents it, because it requires an empty mailbox.
 
+#### The way back from a cargo-courier that does not work
+
+`mailbox_transfer.py rollback MEMBER --take-mail` does these steps. `courier_move.py` runs the commands of cargo-courier and reads their lists.
+
+1. It saves a mark for each mailbox of the member that exists: the file `staff.courier.stopped/<name>` beside the staff record, with the word `stopping`.
+2. It runs `cargo-courier move stop --mailbox <name>` for each one. The mailbox then refuses each new message, and the command prints its messages. The program runs the command again after exit 5 (a delivery is open) and after a list whose lines do not agree with the counts in its first line. It stops after 120 seconds.
+3. The sender of each uncertain message gets one notice. The member can have such a message, so no program sends it again. If the sender is no staff member, the reader for failed messages gets the notice.
+4. Under the pause lock and the message lock, it saves all waiting messages in one write in the staff queue of the member. Then it writes `taken` in each mark, and only then it removes the field.
+5. A send that began before the change can make the first message of a mailbox. So it does steps 1 to 4 again for a mailbox that has no `taken` mark.
+6. `send.py` delivers the saved messages with their first sender. The command prints the number of messages in each state, and the ID and the sender of each failed message. No program sends a failed message again.
+
+If a step fails, or the program stops, the field stays or the mail is saved. Run the same command again. A saved message has the ID of cargo-courier in `kept_id`, so a second run saves no second copy while the message is in the queue.
+A member without the field can also use `--take-mail`, for example when cargo-courier fails after a usual rollback.
+
+- After `rollback`, a mailbox with the mark `taken` gets no wake, no restore and no notice from the staff writer. A mailbox with `stopping` still has its mail, so it gets them.
+- `start` refuses a mailbox whose mark is `stopping`, because `move start` removes the waiting messages from cargo-courier. `rollback` without the option then does the same work as `--take-mail`. After `taken`, `start` removes the mark as soon as the mailbox takes mail. No person runs `cargo-courier move start` by hand.
+- While the member has the field, a second run reads a mailbox with `taken` again. Mail that came after a `start` that did not end is then not lost.
+- Mail in the mailbox of a former conversation is not taken.
+- A review page asks for the proof of words that cargo-courier accepted before the move. After `--take-mail`, `send.py` can deliver these words, and the page stays open. A person must close it.
+- The holder of the duty in the setting `courier.alert.duty` of cargo-courier moves in first and moves back last, because cargo-courier saves its alerts only for a member of cargo-courier.
+
 #### The hand-over to cargo-courier
 
 `courier_send.py` makes the message ID and reads the results. `send.py` starts the program.
@@ -128,6 +151,7 @@ The claim stays until a result ends it. A repeat that finds the claim follows th
   Each other answer starts `cargo-courier send` again with the saved ID. The member can then get the message two times, and no message is lost.
 - Another text does not go out under this key, unless the repeat window is zero. `send.py` saves it in the outbox. The claim stays. `send.py reopen KEY` removes it.
 - If the program refuses the repeat, is absent or does not start, the result is `PENDING` and the claim stays.
+- `send.py` replaces wrong bytes in the output of each program that it starts, for all members. A result line with such bytes is then not usable, and `send.py` does not stop with an error.
 - If the time of the operation ends between the second `send` and `status`, the result is `PENDING` and the claim stays.
 
 A claim has a time limit. The repeat window of the present send sets it:
