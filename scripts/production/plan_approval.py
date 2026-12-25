@@ -130,6 +130,9 @@ def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequenc
     if exists:
         item = list_records.load(keeper, identity)
         if not item.log or item.log[0].source != source:
+            parent = the_list.add_to_plan(keeper, identity, plan.number, source=source)
+            if parent != plan.number:
+                problems.append(ProducerLine(line.title, f"Item {number} is part of Plan {parent} and stays there."))
             return False
 
     owner: list_records.ItemOwner = UnassignedOwner.NOT_RECORDED
@@ -239,9 +242,11 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
 
 def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], button: ApprovalButton,
            results: dict[int, ButtonResult], order_in_plan: tuple[int, ...],
-           queues: dict[staff.StaffId, list[int]], fault: LineFault) -> list[int]:
+           queues: dict[staff.StaffId, list[int]], redirected: set[int], fault: LineFault) -> list[int]:
     identities: list[str] = []
-    redirected: set[int] = set()
+    arrivals = redirected.intersection(numbers)
+    arrived: set[str] = set()
+    redirected.difference_update(numbers)
     try:
         with queue_order.locked(owner):
             for number in numbers:
@@ -260,9 +265,12 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
                     redirected.add(number)
                 else:
                     identities.append(item.id)
+                    if number in arrivals:
+                        arrived.add(item.id)
             if not identities:
                 return [number for number in numbers if number not in redirected]
-            order = queue_order.read(owner)
+            # The owner change put an arrived item last. Place it again in Plan order.
+            order = tuple(entry for entry in queue_order.read(owner) if entry not in arrived)
             if button == "Work on now":
                 # Keep each saved item in place. Insert new items after the nearest earlier item in this queue.
                 moving = set(identities)
@@ -438,6 +446,7 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
                                                   lines=tuple(saved[n] for n in lines if n in saved)))
 
     queues: dict[staff.StaffId, list[int]] = {}
+    redirected: set[int] = set()
     for number in lines:
         if number in results:
             if number not in saved and isinstance(results[number], Refused):
@@ -453,7 +462,7 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
     while queues:
         owner = next(iter(queues))
         numbers = queues.pop(owner)
-        settled = _place(keeper, owner, numbers, button, results, tuple(lines), queues, fault)
+        settled = _place(keeper, owner, numbers, button, results, tuple(lines), queues, redirected, fault)
         if settled:
             checkpoint(settled)
 

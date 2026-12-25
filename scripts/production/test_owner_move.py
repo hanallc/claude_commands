@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
-from scripts.production import owner_move, producer_map, queue_order, staff, the_list
+from scripts.production import list_settings, owner_move, producer_map, queue_order, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
@@ -165,6 +165,40 @@ class OwnerMoveTests(unittest.TestCase):
             first.id: (RUNNER.id, list_records.ItemState.WORKING, "", {list_records.ItemMark.NEEDS_ME}),
             working.id: (RUNNER.id, list_records.ItemState.WORKING, "tip-a", set())})
         self.assertEqual((queue_order.read(OWNER.id), queue_order.read(RUNNER.id)), ((earlier.id,), ()))
+
+    def test_the_backup_puts_back_a_queued_item_without_an_owner(self) -> None:
+        item = self.add("No owner")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = the_list.queue_item(MORTY.id, item.id, top=False, source="morty")
+        item = the_list.update(MORTY.id, item.id, {"owner": list_records.UnassignedOwner.NATE}, source="morty")
+        self.corrected((item, "show/example", "Queued"))
+        backup = self.folder / "backup.json"
+        _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
+        self.assertEqual(queue_order.read(OWNER.id), (item.id,))
+        _ = owner_move.restore(backup)
+        restored = list_records.load(MORTY.id, item.id)
+        self.assertEqual((restored.owner, restored.state), (item.owner, list_records.ItemState.QUEUED))
+        self.assertEqual(queue_order.read(OWNER.id), ())
+        self.assertFalse(queue_order.path(staff.StaffId(item.owner)).exists())
+
+    def test_a_refused_row_does_not_stop_the_restore(self) -> None:
+        earlier = self.add("Earlier in the queue", owner=OWNER.id)
+        _ = the_list.queue_item(MORTY.id, earlier.id, top=False, source="morty")
+        task = the_list.add(MORTY.id, "No owner", owner=list_records.UnassignedOwner.NATE, source="nate",
+                            changes={"item_type": list_records.ItemType.TASK, "state": list_records.ItemState.WORKING})
+        other = self.add("Other")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        self.corrected((task, "show/example", "Working"), (other, "show/example", "Queued"))
+        backup = self.folder / "backup.json"
+        _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
+        self.assertEqual(queue_order.read(OWNER.id), (earlier.id, other.id))
+        self.assertEqual(owner_move.restore(backup),
+                         "2 rows read, 1 owners put back, 1 states put back, 2 queues put back, 0 states kept\n"
+                         + f"{task.id}: not put back. Give the Task or Scheduled item an owner.\n")
+        restored = [list_records.load(MORTY.id, item.id) for item in (task, other)]
+        self.assertEqual([(item.owner, item.state) for item in restored],
+                         [(OWNER.id, list_records.ItemState.WORKING), (RUNNER.id, list_records.ItemState.NEW)])
+        self.assertEqual(queue_order.read(OWNER.id), (earlier.id,))
 
 
 if __name__ == "__main__":

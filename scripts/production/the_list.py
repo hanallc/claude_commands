@@ -3525,7 +3525,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             before_save(chosen)
         _save(store, item)
     if task:
-        _task_order(keeper, item, item)
+        _save_queue_order(keeper, item, item)
     return item
 
 
@@ -6004,7 +6004,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
         from scripts.production import change_review
         change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit):
-        _after_task_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
+        _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
             isinstance(result, SavedEdit) and not before_done(result.before)
             or isinstance(result, UnchangedEdit) and _new_model(keeper) and not isinstance(what, _FollowerStart)):
@@ -8656,7 +8656,7 @@ def wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem
     return rows
 
 
-def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, top: bool = False) -> None:
+def _save_queue_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, top: bool = False) -> None:
     """Repair the order after the item write. The item determines queue membership."""
     owners = {row.owner for row in (before, changed) if row.state is ItemState.QUEUED}
     for owner in owners:
@@ -8666,7 +8666,8 @@ def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, t
             with queue_order.locked(owner):
                 current = list_records.load(keeper, changed.id)
                 if current.owner == owner and current.state is ItemState.QUEUED:
-                    _place_in_queue(owner, changed.id, top=top, repeat=before.state is not ItemState.WORKING)
+                    _place_in_queue(owner, changed.id, top=top,
+                                    repeat=before.state is not ItemState.WORKING and before.owner == changed.owner)
                 else:
                     order = queue_order.read(owner)
                     if changed.id in order:
@@ -8676,16 +8677,18 @@ def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, t
                   file=sys.stderr)
 
 
-def _after_task_write(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, follower: bool = False) -> None:
+def _after_item_write(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, follower: bool = False) -> None:
     if (before.state is ItemState.WORKING and changed.state is ItemState.QUEUED
             and (follower or before.blocked_by != changed.blocked_by) and _new_model(keeper)):
         added = any(link not in before.blocked_by for link in changed.blocked_by)
-        _task_order(keeper, before, changed, top=added)
-    elif (ItemType.TASK in (item_type(before), item_type(changed)) and _new_model(keeper)
-            and (before.owner != changed.owner or before.blocked_by != changed.blocked_by
-                 or before.state is ItemState.QUEUED and changed.state is not ItemState.QUEUED
-                 or before.state is ItemState.CLOSED or item_type(before) != item_type(changed))):
-        _task_order(keeper, before, changed)
+        _save_queue_order(keeper, before, changed, top=added)
+    elif ((before.owner != changed.owner
+           or ItemType.TASK in (item_type(before), item_type(changed))
+           and (before.blocked_by != changed.blocked_by
+                or before.state is ItemState.QUEUED and changed.state is not ItemState.QUEUED
+                or before.state is ItemState.CLOSED or item_type(before) != item_type(changed)))
+          and _new_model(keeper)):
+        _save_queue_order(keeper, before, changed)
     for entry in changed.log[len(before.log):]:
         if isinstance(entry.what, PageFeedback) and entry.what.action == "follower-start":
             deliver_start_notice(keeper, changed.id, entry.what)
@@ -9477,7 +9480,7 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
         changed = _save_sequence_links(store, changed, request)
         result = list_records.load(keeper, identity) if changed.number == item.number else item
     if order is LinkOrder.AFTER:
-        _after_task_write(keeper, added, changed)
+        _after_item_write(keeper, added, changed)
     return result
 
 
@@ -9585,7 +9588,7 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
                 raise
         result = list_records.load(keeper, identity)
     for changed in edits:
-        _after_task_write(keeper, items[changed.number], changed)
+        _after_item_write(keeper, items[changed.number], changed)
     return result
 
 
@@ -10002,8 +10005,8 @@ def move_owner(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
         fields["owner"] = owner
         event = ItemChange(now(), FieldChange("Updated", changes), source)
         _write_projected_list_item(store, identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
-    if before is not None and item_type(before) is ItemType.TASK:
-        _task_order(keeper, before, replace(before, owner=owner))
+    if before is not None:
+        _save_queue_order(keeper, before, replace(before, owner=owner))
     return True
 
 
@@ -10850,6 +10853,48 @@ def turn_into(keeper: staff.StaffId, identity: str, target: ItemType, request: s
     return item
 
 
+def _save_plan_part(keeper: staff.StaffId, store: record_store.NumberedRecords, item: ListItem, plan: int,
+                    source: str) -> ListEdit:
+    """Make the item part of the Plan and end its wait for the Plan. The caller holds the store lock.
+
+    Call _after_item_write for a saved edit after the lock ends.
+    """
+    before = item
+    if plan in after_numbers(item):
+        item, released = _without_after(keeper, item, plan)
+        moment = now()
+        if released:
+            item = followers.finish(before, item, moment, _start_task)
+        note = f'Removed "After item {plan}" because this item is now part of that Plan.'
+        fields = followers.changed_fields(before, item)
+        fields.update(_mark_log_fields(before, item))
+        if fields:
+            change = ItemChange(moment, FieldChange("Updated", fields), source)
+            item = replace(item, log=(*item.log, change))
+        item = replace(item, log=(*item.log, ItemChange(moment, note, source)))
+    elif item.part_of == plan:
+        return UnchangedEdit(item)
+    item = replace(item, part_of=plan)
+    _save(store, item)
+    return SavedEdit(before, item)
+
+
+@admitted
+def add_to_plan(keeper: staff.StaffId, identity: str, plan: int, *, source: str) -> int:
+    """Make the item part of the Plan. An item of a different Plan stays there. Return the Plan of the item."""
+    store = item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, identity)
+        if item.number == plan:
+            raise ListError(f"Item {plan} is this Plan. A Plan cannot be part of itself.")
+        if isinstance(item.part_of, int) and item.part_of != plan:
+            return item.part_of
+        result = _save_plan_part(keeper, store, item, plan, source)
+    if isinstance(result, SavedEdit):
+        _after_item_write(keeper, result.before, result.item)
+    return plan
+
+
 @admitted
 def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], request: str, *,
               made_by: str = PAGE_SOURCE) -> ListItem:
@@ -10858,7 +10903,7 @@ def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], requ
     if not items:
         return plan
     store = item_store(keeper)
-    queued_members: list[SavedEdit] = []
+    edits: list[SavedEdit] = []
     with store.locked():
         plan = list_records.load(keeper, identity)
         source = f"plan conversion {plan.number}, request {request}"
@@ -10866,30 +10911,14 @@ def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], requ
                 or any(entry.source == source for entry in plan.log)):
             return plan
         for number in items:
-            item = list_records.load(keeper, f"L{number}")
-            if plan.number in after_numbers(item):
-                before = item
-                item, released = _without_after(keeper, item, plan.number)
-                moment = now()
-                if released:
-                    item = followers.finish(before, item, moment, _start_task)
-                note = f'Removed "After item {plan.number}" because this item is now part of that Plan.'
-                fields = followers.changed_fields(before, item)
-                fields.update(_mark_log_fields(before, item))
-                if fields:
-                    change = ItemChange(moment, FieldChange("Updated", fields), source)
-                    item = replace(item, log=(*item.log, change))
-                item = replace(item, log=(*item.log, ItemChange(moment, note, source)))
-                if before.state is ItemState.WORKING and item.state is ItemState.QUEUED:
-                    queued_members.append(SavedEdit(before, item))
-            elif item.part_of == plan.number:
-                continue
-            _save(store, replace(item, part_of=plan.number))
+            edit = _save_plan_part(keeper, store, list_records.load(keeper, f"L{number}"), plan.number, source)
+            if isinstance(edit, SavedEdit):
+                edits.append(edit)
         queued = ItemChange(now(), FieldChange("Updated", {"state": ItemState.QUEUED}), source)
         plan = replace(plan, state=ItemState.QUEUED, log=(*plan.log, queued))
         _save(store, plan)
-    for result in queued_members:
-        _after_task_write(keeper, result.before, result.item)
+    for result in edits:
+        _after_item_write(keeper, result.before, result.item)
     return plan
 
 

@@ -245,31 +245,39 @@ def restore(backup: Path) -> str:
     """Put back the owner, state, work group and queue order that the backup saved.
 
     Only a Queued state goes back, because the write changes no other state; the result names each other row.
+    A row that the List refuses stays as it is, and the result gives the reason.
     """
     saved = cast(Backup, json.loads(backup.read_text(encoding="utf-8")))
     keeper = staff.StaffId(saved["keeper"])
     owners = states = 0
     kept: list[str] = []
+    refused: list[str] = []
     for row in saved["rows"]:
         item = list_records.load(keeper, row["id"])
         changes: the_list.ItemChanges = {}
         if str(item.owner) != row["owner"]:
-            changes["owner"] = staff.StaffId(row["owner"])
-            owners += 1
+            changes["owner"] = (list_records.UnassignedOwner(row["owner"]) if row["owner"] in list_records.UnassignedOwner
+                                else staff.StaffId(row["owner"]))
         if item.state.value != row["state"]:
             if item.state is list_records.ItemState.QUEUED:
                 changes["state"] = list_records.ItemState(row["state"])
                 changes["work_group"] = row["work_group"]
-                states += 1
             else:
                 kept.append(f"{item.id}: {row['state']} at the backup, {item.state.value} now: state kept")
         if changes:
-            _ = the_list.update(keeper, item.id, changes, source=WRITE_SOURCE)
+            try:
+                _ = the_list.update(keeper, item.id, changes, source=WRITE_SOURCE)
+            except list_records.ListError as error:
+                refused.append(f"{item.id}: not put back. {error}")
+                continue
+            owners += "owner" in changes
+            states += "state" in changes
     for owner, order in saved["queues"].items():
         with queue_order.locked(staff.StaffId(owner)):
             queue_order.write(staff.StaffId(owner), tuple(order))
     return (f"{len(saved['rows'])} rows read, {owners} owners put back, {states} states put back, "
-            + f"{len(saved['queues'])} queues put back, {len(kept)} states kept\n" + "".join(f"{line}\n" for line in kept))
+            + f"{len(saved['queues'])} queues put back, {len(kept)} states kept\n"
+            + "".join(f"{line}\n" for line in (*kept, *refused)))
 
 
 def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot, backup: Path) -> str:

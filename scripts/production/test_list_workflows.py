@@ -205,6 +205,32 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual((saved.state, saved.marks), (ItemState.QUEUED, r.NO_ITEM_MARKS))
                     self.assertIn(task.id, queue_order.read(RUNNER.id))
 
+    def test_a_new_owner_gets_a_queued_item_of_each_type_last(self) -> None:
+        def add(title: str, kind: ItemType, owner: staff.StaffId) -> r.ListItem:
+            item = the_list.add(KEEPER, title, owner=owner, source="nate", changes={"item_type": kind})
+            return the_list.queue_item(KEEPER, item.id, top=False, source="morty")
+
+        for kind in (ItemType.BUG, ItemType.ENHANCEMENT, ItemType.INVESTIGATION):
+            with self.subTest(kind=kind):
+                kept, item = add("Kept", kind, RUNNER.id), add("Moved", kind, RUNNER.id)
+                _ = add("Earlier", kind, OTHER.id)
+                old, new = queue_order.read(RUNNER.id), queue_order.read(OTHER.id)
+                _ = the_list.update(KEEPER, item.id, {"owner": OTHER.id}, source="morty")
+                later = add("Later", kind, OTHER.id)
+                self.assertEqual(queue_order.read(OTHER.id), (*new, item.id, later.id))
+                self.assertEqual(queue_order.read(RUNNER.id), old[:-1])
+                self.assertTrue(the_list.move_owner(KEEPER, item.id, OTHER.id, RUNNER.id, source="morty"))
+                later = add("Later", kind, RUNNER.id)
+                self.assertEqual(queue_order.read(RUNNER.id), (*old, later.id))
+                self.assertEqual(queue_order.read(OTHER.id)[:-1], new)
+                _ = the_list.update(KEEPER, kept.id, {"owner": r.UnassignedOwner.NATE}, source="morty")
+                self.assertNotIn(kept.id, queue_order.read(RUNNER.id))
+                item, order = add("Old entry", kind, RUNNER.id), queue_order.read(OTHER.id)
+                with queue_order.locked(OTHER.id):
+                    queue_order.write(OTHER.id, (order[0], item.id, *order[1:]))
+                _ = the_list.update(KEEPER, item.id, {"owner": OTHER.id}, source="morty")
+                self.assertEqual(queue_order.read(OTHER.id), (*order, item.id))
+
     def test_queue_error_and_retry(self) -> None:
         first = self.fixture.add(changes={"item_type": ItemType.TASK})
         link = r.ItemDependency(first.number, r.AFTER_CONDITION)
