@@ -279,6 +279,7 @@ A clone stays if its current linked checkouts differ from the planned set.
 A move renames the checkout into the destination only when both paths are on the same mount.
 A move across mounts copies the checkout and renames the source into the backup.
 This includes bind mounts of the same filesystem.
+The move makes the stage itself and copies only into that open folder.
 After relocation, recovery continues with publication and repair.
 Recovery repairs nested linked checkouts at their paths under the verified destination.
 Both modes plan from the Git registrations that recovery would produce.

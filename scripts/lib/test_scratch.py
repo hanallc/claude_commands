@@ -3751,6 +3751,36 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                 self.assertEqual(scratch.end("gate:old"), [])
                 self.assertTrue(path.is_dir())
 
+    def test_remove_refuses_a_checkout_that_is_not_a_held_stage(self) -> None:
+        source = self.copy(name="source")
+        self.git(source, "commit", "-qm", "initial", "--allow-empty")
+        linked = self.base / "copies/show-maker/linked"
+        self.git(source, "worktree", "add", "-q", "--detach", str(linked))
+        with self.assertRaises(scratch.ScratchError):
+            scratch.remove(linked)
+        self.assertTrue((linked / ".git").is_file())
+        self.assertTrue((source / ".git/worktrees/linked").is_dir())
+
+    def test_temporary_folder_keeps_a_folder_that_replaced_it(self) -> None:
+        retired = self.base / "retired"
+        with (self.assertRaises(build_folders.RemovalTreeChanged),
+              scratch.temporary_folder("replaced") as path):
+            _ = path.rename(retired)
+            path.mkdir()
+            _ = (path / "work").write_text("kept\n")
+        self.assertEqual((path / "work").read_text(), "kept\n")
+        self.assertTrue(retired.is_dir())
+
+    def test_temporary_folder_keeps_the_body_error_first(self) -> None:
+        with (redirect_stderr(io.StringIO()) as errors, self.assertRaisesRegex(ValueError, "body failed") as failed,
+              scratch.temporary_folder("replaced") as path):
+            _ = path.rename(self.base / "retired")
+            path.mkdir()
+            raise ValueError("body failed")
+        self.assertIn("The removal failed too", failed.exception.__notes__[0])
+        self.assertIn(str(path), errors.getvalue())
+        self.assertTrue(path.is_dir())
+
     def test_waiting_record_writer_relocks_a_replacement_and_preserves_its_hand_over(self) -> None:
         path = self.copy(task="gate:old")
         retired = self.base / "retired"
@@ -3793,8 +3823,10 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
             transferred = False
             try:
                 self.assertTrue(waiting.wait(10), "writer did not open the old directory")
-                with self.assertRaises(build_folders.PublicationNameHeld):
-                    scratch.remove(path)
+                with (self.assertRaises(build_folders.PublicationNameHeld),
+                      build_folders.authorized_removal_parent(path) as parent,
+                      build_folders.hold_removal_names(path, parent)):
+                    self.fail("the removal took a name that a record writer holds")
                 _ = path.rename(retired)
                 _ = replacement_folder.rename(path)
                 replacement = path.lstat()

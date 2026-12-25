@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 from select import select
+from types import SimpleNamespace
 import shlex
 import shutil
 import signal
@@ -1747,6 +1748,82 @@ for path in paths:
                         self.assertEqual(worktrees.move_worktree(old, "origin", "fixture-unit", short), new)
                     self.assertEqual(observed, [old])
                     self.assertTrue(journal.backup.is_dir())
+
+    @contextmanager
+    def stage_copy(self, command: str) -> Generator[tuple[Path, Path]]:
+        """Give a source and a stage for one copy command. The source holds each kind of metadata."""
+        folder = self.trees / command
+        source, stage = folder / "source", folder / "stage"
+        (source / "nested").mkdir(parents=True)
+        _ = self.git(source, "init", "-q")
+        (source / "nested/run").touch(mode=0o500)
+        (source / "nested/link").symlink_to("run")
+        os.link(source / "nested/run", source / "second")
+        if command == "rsync":
+            (source / "target").mkdir()
+            (source / "target/tracked").touch()
+            _ = self.git(source, "add", "-f", "target/tracked")
+        if sys.platform == "linux":
+            for name in ("", "nested", "nested/run"):
+                (source / name).chmod(0o700)
+                os.setxattr(source / name, "user.fixture", b"kept")
+        (source / "nested/run").chmod(0o540)
+        source.chmod(0o751)
+        for number, path in enumerate([*sorted(source.rglob("*"), reverse=True), source]):
+            os.utime(path, ns=(10 ** 18 + number * 10 ** 9 + 123, 10 ** 18 + number * 10 ** 9 + 456),
+                     follow_symlinks=False)
+        platform = SimpleNamespace(platform="darwin" if command == "copytree" else "linux")
+        with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "sys", platform):
+            yield source, stage
+
+    @staticmethod
+    def stage_copy_commands() -> tuple[str, ...]:
+        return ("cp", "rsync", "copytree") if sys.platform == "linux" else ("copytree",)
+
+    @staticmethod
+    def metadata(folder: Path) -> dict[str, object]:
+        def one(path: Path) -> object:
+            status = path.lstat()
+            attributes = ([(name, os.getxattr(path, name, follow_symlinks=False))
+                           for name in os.listxattr(path, follow_symlinks=False)] if sys.platform == "linux" else [])
+            return (status.st_mode, status.st_mtime_ns, path.readlink() if path.is_symlink() else None, attributes)
+        return {str(path.relative_to(folder)): one(path) for path in (folder, *folder.rglob("*"))}
+
+    def test_stage_copy_keeps_the_metadata_of_the_source(self) -> None:
+        for command in self.stage_copy_commands():
+            with self.subTest(command=command), self.stage_copy(command) as (source, stage):
+                _ = worktrees._copy_worktree_source(source, stage)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(self.metadata(stage), self.metadata(source))
+                if command != "copytree":
+                    self.assertTrue((stage / "second").samefile(stage / "nested/run"))
+
+    def test_stage_copy_refuses_a_folder_that_took_the_stage_name(self) -> None:
+        for command in self.stage_copy_commands():
+            with self.subTest(command=command), self.stage_copy(command) as (source, stage):
+                stage.mkdir()
+                _ = (stage / "work").write_text("kept\n")
+                with self.assertRaises(FileExistsError):
+                    _ = worktrees._copy_worktree_source(source, stage)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual([path.name for path in stage.iterdir()], ["work"])
+
+    def test_stage_copy_writes_only_in_the_stage_that_it_made(self) -> None:
+        real_target = worktrees._is_real_target  # pyright: ignore[reportPrivateUsage]
+        for command in self.stage_copy_commands():
+            with self.subTest(command=command), self.stage_copy(command) as (source, stage):
+                retired = stage.with_name("retired")
+
+                def replace_stage(target: Path, stage: Path = stage, retired: Path = retired) -> bool:
+                    if stage.exists():
+                        _ = stage.rename(retired)
+                    stage.mkdir()
+                    _ = (stage / "work").write_text("kept\n")
+                    return real_target(target)
+
+                with patch.object(worktrees, "_is_real_target", side_effect=replace_stage):
+                    made = worktrees._copy_worktree_source(source, stage)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual([path.name for path in stage.iterdir()], ["work"])
+                self.assertTrue(made.matches(retired))
+                self.assertFalse(made.matches(stage))
 
     @unittest.skipUnless(sys.platform == "linux", "The tracked target copy uses rsync on Linux.")
     def test_rsync_and_git_keep_the_prefix_after_the_parent_exits(self) -> None:

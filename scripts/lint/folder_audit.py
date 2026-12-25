@@ -23,7 +23,7 @@ The audit only lists registered clones in the build root. It keeps their targets
 Other registered test clones use clone_max_hours from hana_instances.conf.
 Other folders use folder_remove_after_seconds from lint.conf.
 On the Mac, free_floor_gib from mac_test.conf can select younger idle clones too, oldest first.
-Under that floor, unsaved clones lose only target. These rules share all of the following keeps:
+A clone with unsaved work keeps its source and target. These rules share all of the following keeps:
 
   * no open hold (`scratch.py hold`) names it, a folder in it, or a folder that holds it;
   * no process works in it, holds a file in it open or maps one (one /proc scan; lsof on the Mac);
@@ -103,9 +103,6 @@ WOULD_REMOVE = "would remove"
 HELD = "a hold keeps it"
 TOO_LARGE = "too many entries to read"
 LIVE_SOCKET = "a live process binds a socket in it"
-TARGET_REMOVED = "removed target; kept unsaved source"
-NO_SPACE_FREED = "no space freed. Unsaved source stays"
-WOULD_REMOVE_TARGET = "would remove target; keep unsaved source"
 
 
 def listed(*, lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> str:
@@ -139,38 +136,6 @@ def is_clone(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredVal
 
 def free_bytes(path: Path) -> int:
     return shutil.disk_usage(path).free
-
-
-def remove_clone_targets(path: Path, removing: bool, *,
-    scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-) -> str:
-    """Keep unsaved source. Delete only build output from its independent clones."""
-    if isinstance(scratch_settings, UseConfiguredValue):
-        scratch_settings = conf.read("scratch")
-    targets = [repo / "target" for repo in scratch.repos(path, scratch_settings=scratch_settings)
-               if (repo / "target").is_dir() and not (repo / "target").is_symlink()]
-    # clean_cargo_outputs only lists external outputs. Only targets are deleted.
-    unsaved_target = False
-    for repo, result in tmp_sweep.git_checks(path):
-        if result is tmp_sweep.GitWork.UNREADABLE:
-            return result.value
-        if result is tmp_sweep.GitWork.UNSAVED and any(repo.is_relative_to(target) for target in targets):
-            unsaved_target = True
-    if unsaved_target:
-        return tmp_sweep.GitWork.UNSAVED.value
-    saved = scratch.save_cargo_outputs(path) if removing else ()
-    if not targets and not saved:
-        return tmp_sweep.GitWork.UNSAVED.value
-    if not removing:
-        return WOULD_REMOVE_TARGET
-    try:
-        scratch.clean_cargo_outputs(path, saved)
-        for target in targets:
-            tmp_sweep.delete_tree(str(target))
-        scratch.cargo_removal_mark(path.resolve()).unlink(missing_ok=True)
-    except OSError as error:
-        return f"target removal failed: {error}"
-    return TARGET_REMOVED if targets else NO_SPACE_FREED
 
 
 @dataclass(frozen=True)
@@ -613,8 +578,7 @@ def judge(found: list[tuple[Path, float]], now: float, removing: bool, proc: str
             resuming = isinstance(scratch.pending_removal(path, scratch_settings=scratch_settings), copy_record.Registered)
             git = tmp_sweep.GitWork.SAVED if resuming else tmp_sweep.git_work(path)
             if git is not tmp_sweep.GitWork.SAVED:
-                outcomes[path] = (remove_clone_targets(path, removing, scratch_settings=scratch_settings)
-                                  if below_floor and git is tmp_sweep.GitWork.UNSAVED else git.value)
+                outcomes[path] = git.value
             else:
                 outcomes[path] = (remove(path, changed[path], now, lint_settings=lint_settings,
                                          scratch_settings=scratch_settings, review=review) if removing else WOULD_REMOVE)
@@ -782,8 +746,8 @@ def message(folders: list[Loose], *,
 ) -> str:
     shown = "; ".join(f"{folder.path} ({folder.outcome})" for folder in folders)
     return (f"folder audit: loose folder(s) you made: {shown}. The audit keeps build clones and their targets. It uses hana_instances.conf clone_max_hours "
-            + f"for other clones and {tmp_sweep.wide_idle_seconds(lint_settings=lint_settings) / 86400:g} idle days for other folders. The Mac floor can remove idle clones sooner, "
-            + "or just their targets when source is unsaved. Holds and live processes keep them. Move each you need into a "
+            + f"for other clones and {tmp_sweep.wide_idle_seconds(lint_settings=lint_settings) / 86400:g} idle days for other folders. The Mac floor can remove idle clones sooner. "
+            + "Holds and live processes keep them. Move each you need into a "
             + "task's scratch (`~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py adopt <path> --task "
             + "<task>`) or hold it (`scratch.py hold <path> --reason <why>`). Make new scratch only with "
             + "`scratch.py new`.")

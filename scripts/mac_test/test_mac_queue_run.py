@@ -258,6 +258,63 @@ class QueueRunTests(unittest.TestCase):
         self.assertEqual(observed, [names[1].path / "lock"])
         self.assertFalse(names[0].path.exists())
 
+    def test_run_directory_keeps_a_folder_that_replaced_the_run(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with (mock.patch.dict(os.environ, queue_fixture(root), clear=True), redirect_stderr(io.StringIO()) as errors,
+              mac_queue_run.run_directory("episode") as folder):
+            _ = folder.rename(root / "retired")
+            folder.mkdir()
+            _ = (folder / "work").write_text("kept\n")
+        self.assertEqual((folder / "work").read_text(), "kept\n")
+        self.assertIn(f"mac queue: kept {folder}: ", errors.getvalue())
+
+    def test_ended_run_cleanup_keeps_a_folder_that_replaced_the_run(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = queue_fixture(root)
+        stale = root / mac_queue_run.RUNS / "stale"
+        stale.mkdir(parents=True)
+        (stale / "lock").touch()
+        _ = (stale / "run.json").write_text(json.dumps({"lifecycle_script": str(root / "callback"),
+                                                        "arguments": [], "host": "fake-mac"}))
+
+        def replace_run(*_arguments: object, **_options: object) -> int:
+            _ = stale.rename(root / "retired")
+            stale.mkdir()
+            _ = (stale / "work").write_text("kept\n")
+            return 0
+
+        with (mock.patch.dict(os.environ, environment, clear=True), redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(mac_queue_run, "run_callback", side_effect=replace_run) as callback):
+            mac_queue_run.clean_ended_runs(environment)
+        callback.assert_called_once()
+        self.assertEqual((stale / "work").read_text(), "kept\n")
+        self.assertIn(f"mac queue: kept {stale}: ", errors.getvalue())
+
+    def test_a_removal_error_does_not_stop_the_queue(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = queue_fixture(root)
+        runs = root / mac_queue_run.RUNS
+        for name in ("first", "second"):
+            (runs / name).mkdir(parents=True)
+            (runs / name / "lock").touch()
+        remove = build_folders.CheckedRemovalTree.remove
+
+        def fail_first(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False,
+                       metadata_last: tuple[str, ...] = ()) -> None:
+            if tree.path.name != "second":
+                raise RuntimeError("fixture removal error")
+            remove(tree, repair_access=repair_access, metadata_last=metadata_last)
+
+        with (mock.patch.dict(os.environ, environment, clear=True), redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(build_folders.CheckedRemovalTree, "remove", fail_first)):
+            mac_queue_run.clean_ended_runs(environment)
+            with mac_queue_run.run_directory("episode"):
+                pass
+        self.assertTrue((runs / "first/lock").is_file())
+        self.assertFalse((runs / "second").exists())
+        for name in ("first", "episode"):
+            self.assertIn(f"mac queue: kept {runs / name}: fixture removal error", errors.getvalue())
+
     def test_smoke_status_holds_its_stage_before_publishing(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         environment = queue_fixture(root)

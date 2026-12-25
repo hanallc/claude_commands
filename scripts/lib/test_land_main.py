@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import sys
@@ -53,23 +54,93 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
         common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "post-push-completed"
 
-    def test_exact_hook_checkout_keeps_its_prefix_until_cleanup(self) -> None:
+    @contextmanager
+    def private_hook_folder(self) -> Generator[None]:
+        """Make each hook checkout in a private build root with private folder rules."""
         from scripts.buildlog.store import host_name
         from scripts.lib.build_copies_test_support import write_private_build_roots
-        from scripts.lint.memory_test_support import require_prefix_before_legacy
 
         config = config_environment(self.root / "config")
         write_private_build_roots(Path(config["CONF_DIR"]) / "build_folders.conf", self.root, host_name())
         managed = self.root / "build"
         managed.mkdir(parents=True, exist_ok=True)
-        commit = self.git("rev-parse", "HEAD").stdout.strip()
         with (mock.patch.dict(os.environ, config),
               mock.patch.object(tempfile, "gettempdir", return_value=str(managed))):
+            yield
+
+    def test_exact_hook_checkout_keeps_its_prefix_until_cleanup(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with self.private_hook_folder():
             with land_main.exact_hook_checkout(self.repo, commit) as exact:
                 require_prefix_before_legacy(exact)
                 self.assertEqual(self.git("-C", str(exact), "rev-parse", "HEAD").stdout.strip(), commit)
             self.assertFalse(exact.exists())
 
+    def registered_worktrees(self) -> int:
+        return self.git("worktree", "list", "--porcelain").stdout.count("worktree ")
+
+    def replace_with_work(self, exact: Path) -> None:
+        _ = exact.rename(self.root / "retired")
+        exact.mkdir()
+        _ = (exact / "work").write_text("kept\n")
+
+    def hook_that_loses_its_checkout(self, status: int) -> str:
+        _ = self.write(self.repo / land_main.HOOK_PATH,
+                       f'mv "$PWD" {shlex.quote(str(self.root / "retired"))}\nmkdir "$PWD"\nexit {status}\n')
+        _ = self.git("add", land_main.HOOK_PATH)
+        commit = self.next_commit()
+        _ = self.git("push", "origin", "main")
+        return commit
+
+    def test_exact_hook_checkout_keeps_a_checkout_that_replaced_it(self) -> None:
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with (self.private_hook_folder(), redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(land_main.LandError, "could not remove the hook checkout: .*the removal folder changed"),
+              land_main.exact_hook_checkout(self.repo, commit) as exact):
+            _ = shutil.copy2(exact / ".git", self.root / "entry")
+            self.replace_with_work(exact)
+            _ = shutil.copy2(self.root / "entry", exact / ".git")
+        self.assertEqual((exact / "work").read_text(), "kept\n")
+
+    def test_exact_hook_checkout_removes_many_and_read_only_files(self) -> None:
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with self.private_hook_folder(), land_main.exact_hook_checkout(self.repo, commit) as exact:
+            output = exact / "output/nested"
+            output.mkdir(parents=True)
+            for number in range(500):
+                (output / str(number)).touch(mode=0o400)
+            (output / "outside").symlink_to(self.repo)
+            output.chmod(0o500)
+            output.parent.chmod(0)
+        self.assertFalse(exact.parent.exists())
+        self.assertEqual(self.registered_worktrees(), 1)
+        self.assertTrue((self.repo / "seed.txt").is_file())
+
+    def test_exact_hook_checkout_keeps_the_body_error_first(self) -> None:
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with (self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors,
+              self.assertRaisesRegex(ValueError, "body failed") as failed,
+              land_main.exact_hook_checkout(self.repo, commit) as exact):
+            self.replace_with_work(exact)
+            raise ValueError("body failed")
+        self.assertIn("could not remove the hook checkout", failed.exception.__notes__[0])
+        self.assertIn("could not remove the hook checkout", errors.getvalue())
+
+    def test_a_failed_hook_stays_the_result_when_the_checkout_removal_fails(self) -> None:
+        commit = self.hook_that_loses_its_checkout(9)
+        with self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors:
+            result = land_main.retry_hook(self.repo, commit, "main", "")
+        assert isinstance(result, land_main.HookFailed), result
+        self.assertEqual(result.exit_code, 9)
+        self.assertIn("could not remove the hook checkout", errors.getvalue())
+
+    def test_a_removal_error_after_a_successful_hook_is_a_land_error(self) -> None:
+        commit = self.hook_that_loses_its_checkout(0)
+        with (self.private_hook_folder(), redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(land_main.LandError, "could not remove the hook checkout")):
+            _ = land_main.retry_hook(self.repo, commit, "main", "")
 
     def test_fetches_the_symbolic_remote_head_without_updating_local_refs(self) -> None:
         writer = self.root / "writer"
@@ -413,7 +484,7 @@ with Path({str(log)!r}).open("a") as out:
 
         Path(self.environment["TEST_HOOK_FAIL"]).unlink()
         # The lock path read in main_push_lock is outside the landing Git calls.
-        with mock.patch.object(land_main, "run_git", wraps=land_main.run_git) as commands:
+        with self.private_hook_folder(), mock.patch.object(land_main, "run_git", wraps=land_main.run_git) as commands:
             self.assertIsInstance(land_main.retry_hook(self.repo, commit, "main", "", git_config=settings),
                                   land_main.HookDone)
         self.assertTrue(commands.call_args_list)

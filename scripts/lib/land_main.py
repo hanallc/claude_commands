@@ -29,7 +29,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from scripts.lib import build_folders, main_push_lock, output_sweep_request, public_items
+from scripts.lib import build_folders, git_files, main_push_lock, output_sweep_request, public_items
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -377,15 +377,31 @@ def commit_order(source: Path, current: str, requested: str, *,
 def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                         environment: dict[str, str] | None = None) -> Generator[Path]:
     """Supply the tracked hook and files from the recorded commit."""
+    # Load this before the body, which can install new code in the live checkout.
+    from scripts.lib import scratch
+
     folder = Path(tempfile.gettempdir()).resolve() / ("promotion-hook-" + uuid4().hex)
     exact = folder / "checkout"
-    with (build_folders.child_publication_descriptors((source, folder), repository=source),
-          ExitStack() as cleanup):
+    with build_folders.child_publication_descriptors((source, folder), repository=source), ExitStack() as cleanup:
         folder.mkdir(mode=0o700)
-        _ = cleanup.callback(folder.rmdir)
+        cleanup.enter_context(build_folders.remove_at_end(folder.rmdir))
         _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
                         environment=environment)
-        try:
+        made = exact.lstat()
+        entry = git_files.at(exact)
+        registration = scratch.WorktreeRemoval(entry.git_dir, entry.git_dir_status.st_dev,
+                                               entry.git_dir_status.st_ino, run_cleanup=False)
+
+        def remove_checkout() -> None:
+            try:
+                with build_folders.authorized_removal_parent(exact, root=folder) as parent:
+                    if parent.contains(exact.name):
+                        build_folders.CheckedRemovalTree(exact, parent, made).remove(repair_access=True)
+                    registration.remove(exact, parent)
+            except (OSError, ValueError, scratch.ScratchError) as error:
+                raise LandError(f"{exact}: could not remove the hook checkout: {error}") from error
+
+        with build_folders.remove_at_end(remove_checkout):
             local_hook = source / HOOK_PATH
             exact_hook = exact / HOOK_PATH
             if not exact_hook.resolve().is_relative_to(exact.resolve()):
@@ -398,8 +414,24 @@ def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                 exact_hook.parent.mkdir(parents=True, exist_ok=True)
                 _ = exact_hook.write_bytes(contents)
             yield exact
-        finally:
-            _ = checked_git(source, "worktree", "remove", "--force", str(exact), environment=environment)
+
+
+def run_in_hook_checkout[Result: Landed | HookAbsent | HookDone | HookSkipped | HookFailed](
+    source: Path, sha: str, run: Callable[[Path], Result], *, hook_digest: str = "",
+    environment: dict[str, str] | None = None,
+) -> Result:
+    """Run in the exact checkout. A failed hook stays the result if the removal then fails."""
+    finished: list[Result] = []
+    try:
+        with exact_hook_checkout(source, sha, hook_digest=hook_digest, environment=environment) as exact:
+            finished.append(run(exact))
+    except (LandError, OSError) as error:
+        failed = any(isinstance(result.hook if isinstance(result, Landed) else result, HookFailed)
+                     for result in finished)
+        if not failed:
+            raise
+        print(f"land_main: {error}", file=sys.stderr)
+    return finished[0]
 
 
 def retry_hook(source: Path, sha: str, branch: str, hook_digest: str, *,
@@ -426,11 +458,14 @@ def retry_hook(source: Path, sha: str, branch: str, hook_digest: str, *,
                 return HookSkipped()
             if order == CommitOrder.REQUESTED_ANCESTOR:
                 raise LandError(f"the hook completion record has a newer commit {completed}; hook retry for {sha} refused")
-        with exact_hook_checkout(source, sha, hook_digest=hook_digest, environment=environment) as exact:
+
+        def run(exact: Path) -> HookAbsent | HookDone | HookSkipped | HookFailed:
             hook = exact / HOOK_PATH
             if not hook.is_file():
                 raise LandError(f"{HOOK_PATH} is missing from the approved checkout")
             return run_hook(exact, hook, record, sha, branch, source, git_config=git_config)
+
+        return run_in_hook_checkout(source, sha, run, hook_digest=hook_digest, environment=environment)
 
 
 def hook_report(hook: HookAbsent | HookDone | HookSkipped | HookFailed) -> str:

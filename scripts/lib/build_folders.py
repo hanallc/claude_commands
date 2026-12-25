@@ -5482,6 +5482,21 @@ class CheckedRemovalTree:
                                repair_access=repair_access, mounts=self.authority.mounts, metadata_last=metadata_last)
 
 
+@contextmanager
+def remove_at_end(remove: Callable[[], None]) -> Generator[None]:
+    """Remove a folder when the body ends. An error of the body stays the first error."""
+    try:
+        yield
+    except BaseException as error:
+        try:
+            remove()
+        except Exception as kept:
+            error.add_note(f"The removal failed too: {kept}")
+            print(f"removal failed: {kept}", file=sys.stderr)
+        raise
+    remove()
+
+
 def write_checked_removal_text(parent: AuthorizedRemovalParent, name: str, text: str, *,
                                 before_publish: Callable[[], None] | None = None,
                                 on_publish: Callable[[os.stat_result], None] | None = None) -> None:

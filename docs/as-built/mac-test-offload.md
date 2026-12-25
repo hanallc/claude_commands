@@ -880,6 +880,8 @@ When a later queue run finds an ended run, it calls the installed natedev lifecy
 The saved script name identifies the callback.
 Custom callbacks use their saved path.
 The queue removes its run record and receipt after the callback confirms cleanup.
+It compares the folder identity before the removal, so a folder that replaced the run stays.
+A removal error prints `mac queue: kept <folder>` and does not stop the queue.
 
 ### The showrunner's Mac build — `scripts/production/mac_run.sh`
 
