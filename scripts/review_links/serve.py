@@ -2448,6 +2448,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     direct_save: send_hold.DirectSave | None = None
     # The hold of this save. Its ID differs from the ID of the request when an earlier save already has that ID.
     named_hold: str = ""
+    # The read of the shown answers that this action carries. The first reply of a saved action completes it.
+    answer_read: list_page.ShownAnswerRead | list_page.StoppedAnswerRead | None = None
     error_message_format: str = page_frame.complete_detail(SimpleHTTPRequestHandler.error_message_format.encode()).decode()
 
     @override
@@ -3598,7 +3600,29 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with reply_tokens.serving(server.store_folder):
                 return action()
         finally:
+            self.answer_read = None
             server.clear_staff_snapshot()
+
+    def take_answer_read(self, body: bytes) -> bytes:
+        """Compare the shown answers before the save, and give the form of the action without them."""
+        action, signed = list_page.split_answer_read(body)
+        if signed:
+            server = cast(ReviewLinksServer, self.server)
+            with server.list_store_access():
+                self.answer_read = list_page.prepare_answer_read(server.root, signed)
+        return action
+
+    def save_answer_read(self, status: int, fields: Mapping[str, object]) -> Mapping[str, object]:
+        """Read the shown answers after the save of the action and before its reply."""
+        read = self.answer_read
+        if read is None or not list_page.action_was_saved(status, fields):
+            return fields
+        self.answer_read = None
+        try:
+            with cast(ReviewLinksServer, self.server).list_store_access():
+                return {**fields, **read.save()}
+        except OSError as error:
+            return {**fields, **list_page.StoppedAnswerRead.failed(error).save()}
 
     def _change_post(self, page: change_page.ReviewPage) -> None:
         server = cast(ReviewLinksServer, self.server)
@@ -4925,12 +4949,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.list_tag_fields(fields)
             return
         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
-        # Read the presses before the page. A press that ends between the two reads stays hidden until the next read.
-        waiting = waiting_presses.read(server.send_holds, LIST_ACTION_PATHS)
         if fields.get("detail") == ["1"]:
             self.studio_item_detail(fields.get("item", [""])[0], delivery, request_started,
                                     copy=fields.get("copy") == ["1"])
             return
+        # Read the presses before the page. A press that ends between the two reads stays hidden until the next read.
+        waiting = waiting_presses.read(server.send_holds, LIST_ACTION_PATHS)
         try:
             with server.list_store_access(), server.staff_read_scope():
                 if "report" in fields:
@@ -5703,7 +5727,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         attempt = self.review_save_attempt()
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(size).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(size)).decode("utf-8")
             fields = review_page.review_fields(body)
         except ValueError as error:
             self.browser_failure(400, str(error), error)
@@ -6626,7 +6650,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List request size")
-            body = (self.rfile.read(length) if received is None else received).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(length) if received is None else received).decode("utf-8")
         except ValueError as error:
             self.browser_failure(400, str(error), error)
             return
@@ -6978,7 +7002,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List Go size")
-            body = self.rfile.read(length).decode("utf-8")
+            body = self.take_answer_read(self.rfile.read(length)).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             mode = fields.get("delivery-mode", [""])[0]
             if mode in ("lost", "unsent"):
@@ -7646,12 +7670,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             fields = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
             return ListSignature.check(server.root, fields) if "request" in fields else ListSignature.NOT_REQUIRED
         if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
-            return ListSignature.of(lambda: list_page.check_go(server.root, body.decode()))
+            return ListSignature.of(lambda: list_page.check_go(server.root, list_page.split_answer_read(body)[0].decode()))
         return ListSignature.NOT_REQUIRED
 
     @staticmethod
     def save_identity(path: str, body: bytes, token: object) -> bytes:
-        """A new token for the same New item draft keeps its original hold."""
+        """Name the action. A new token of a New item draft or a new read of the shown answers keeps its original hold."""
+        if path in CARD_SAVE_PATHS or path in LIST_ACTION_PATHS or path == go_ledger.GO_PATH:
+            return list_page.split_answer_read(body)[0]
         if path not in NEW_ITEM_PATHS or token is None:
             return body
         return send_hold.draft_identity(body)
@@ -7864,7 +7890,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if self.headers.get_content_type() != "application/x-www-form-urlencoded":
                     self.html_response(400, change_page.document("<p>Use the answer form on the review page.</p>"))
                     return
-                self.store_direct(route, lambda: self._write_post(self.list_post), original)
+                self.store_direct(route, lambda: self._write_post(self.list_post), body)
                 return
         except ValueError as error:
             self.hold_admission_refusal(route.path, 400, str(error))
@@ -7931,7 +7957,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 reason = "The server could not record the hold."
                 if route.path in CARD_SAVE_PATHS:
                     try:
-                        fields = review_page.review_fields(body.decode('utf-8'))
+                        fields = review_page.review_fields(list_page.split_answer_read(body)[0].decode('utf-8'))
                     except ValueError:
                         pass
                     else:
@@ -8025,6 +8051,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if cast(ReviewLinksServer, self.server).send_holds.result(key, wait=0) is send_hold.HoldState.CONFIRMED:
                 self.confirmed_reply()
                 return
+        if hold is None:
+            fields = self.save_answer_read(status, fields)
         content = json.dumps(fields).encode("utf-8")
         if self.direct_save is not None and hold is not send_hold.HoldHeader.HELD:
             response = send_hold.HeldResponse(status, "application/json; charset=utf-8", content,
@@ -8103,7 +8131,7 @@ class StudioSendHolds(send_hold.Holds):
         read = cast(send_hold.Check, import_module("scripts.review_links.save_receipts").check)
 
         def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -> send_hold.Receipt:
-            receipt = read(path, headers, body, request_id)
+            receipt = read(path, headers, list_page.split_answer_read(body)[0], request_id)
             if isinstance(receipt, send_hold.Partly) and receipt.missing == "not-applied":
                 note = unapplied_saves.find(folder.parent, request_id)
                 if not isinstance(note, unapplied_saves.Note):
@@ -8127,6 +8155,14 @@ class StudioSendHolds(send_hold.Holds):
                         and (receipt.kept or saved_read or moved_card(fields.get("row", [""])[0]))):
                     records.recover_kept(attempt, receipt.response.get("words_saved") is True,
                                          str(receipt.response.get("studio_url", "")))
+            if route in CARD_SAVE_PATHS or route in LIST_ACTION_PATHS or route == go_ledger.GO_PATH:
+                try:
+                    answer_read = list_page.recover_answer_read(folder.parent, route, body, receipt.status, receipt.response)
+                except Exception as error:
+                    # The action is saved, so an error in the read must not send its form again.
+                    answer_read = list_page.StoppedAnswerRead.failed(error).save()
+                if answer_read:
+                    return replace(receipt, response={**receipt.response, **answer_read})
             return receipt
 
         super().__init__(folder, replay, record_replay=records.record_hold_replay, tracked_paths=tracked_paths | CARD_SAVE_PATHS,
