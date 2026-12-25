@@ -1926,8 +1926,9 @@ def remote_file(session: Session) -> RemoteFile | None:
     folder = session.remote_folder
     if isinstance(folder, RemoteFolder) and folder.holder.poll() is not None:
         # A folder whose holder ended is gone there, so the run needs a new one.
+        session.remote_folder = RemoteFolderPending()
         end_remote_folder(folder, session.settings, capture_unanswered=False)
-        folder = RemoteFolderPending()
+        folder = session.remote_folder
     if isinstance(folder, RemoteFolderPending):
         folder = session.remote_folder = remote_folder(session.remote, session.settings)
     session.remote_shots += 1

@@ -3561,18 +3561,24 @@ class RemoteTests(HanaShotTest):
                 hana_shot.end_remote_folder(folder, conf.read("hana_shot"), capture_unanswered=False)
                 self.assertEqual((folder.holder.returncode, list(root.iterdir())), (0, []))
 
-    def test_the_removal_waits_for_a_late_shot_when_the_connection_ends(self) -> None:
+    def test_a_shot_written_after_the_connection_ends_goes_too(self) -> None:
         root = self.scratch / "scratch root"
-        late_seconds = 0.5
-        for shell in self.shells():
-            with self.subTest(shell=shell):
-                folder = self.hold_folder(shell, root, late_seconds)
-                _ = (Path(folder.path) / "1.png").write_bytes(b"shot")
-                start = time.monotonic()
-                cast(IO[bytes], folder.holder.stdin).close()
-                _ = folder.holder.wait(timeout=TEST_HANG_GUARD_SECS)
-                self.assertGreaterEqual(time.monotonic() - start, late_seconds)
-                self.assertEqual(list(root.iterdir()), [])
+        waits = self.scratch / "waits"
+        programs = self.scratch / "programs"
+        programs.mkdir()
+        # The late shot comes during the wait of the holder.
+        late_shot = programs / "sleep"
+        _ = late_shot.write_text(f"#!/bin/sh\ncd {shlex.quote(str(root))}/hana-shot-* && echo late > 1.png "
+                                 f"&& echo $1 >> {shlex.quote(str(waits))}\n")
+        late_shot.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{programs}:{os.environ['PATH']}"}):
+            for shell in self.shells():
+                with self.subTest(shell=shell):
+                    waits.unlink(missing_ok=True)
+                    folder = self.hold_folder(shell, root, 7.5)
+                    cast(IO[bytes], folder.holder.stdin).close()
+                    _ = folder.holder.wait(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual((waits.read_text(), list(root.iterdir())), ("7.5\n", []))
 
     def test_the_remote_folder_goes_when_nobody_reads_its_name(self) -> None:
         root = self.scratch / "scratch root"
@@ -3603,11 +3609,14 @@ class RemoteTests(HanaShotTest):
     def test_a_remote_folder_whose_holder_ended_is_not_used_again(self) -> None:
         session = hana_shot.Session(hana_shot.Brp(self.port), REMOTE_HOST)
         ended, live = (mock.Mock(poll=mock.Mock(return_value=code), returncode=code) for code in (255, None))
-        folders = [hana_shot.RemoteFolder(ended, "/first"), hana_shot.RemoteFolder(live, "/second")]
+        ended.communicate = mock.Mock(side_effect=[None, ValueError("the script ended this holder before")])
+        folders = [hana_shot.RemoteFolder(ended, "/first"), hana_shot.Failure("no folder"), hana_shot.RemoteFolder(live, "/second")]
         with mock.patch.object(hana_shot, "remote_folder", side_effect=folders), redirect_stderr(io.StringIO()) as errors:
             files = [hana_shot.remote_file(session)]
             with (mock.patch.object(session.brp, "call") as call, self.assertRaisesRegex(hana_shot.Failure, "SSH connection")):
                 _ = hana_shot.capture(session, {})
+            with self.assertRaisesRegex(hana_shot.Failure, "no folder"):
+                _ = hana_shot.remote_file(session)
             files += [hana_shot.remote_file(session) for _ in range(2)]
         call.assert_not_called()
         self.assertEqual([shot.path for shot in files if shot is not None], ["/first/1.png", "/second/2.png", "/second/3.png"])
