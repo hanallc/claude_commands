@@ -471,6 +471,7 @@ KeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "tries_stopped": NotRequired[bool],
         "director_delivery": NotRequired[DirectorDelivery],
         "worker_delivery": NotRequired[WorkerDelivery],
         "result_origin": NotRequired[str],
@@ -531,6 +532,7 @@ UnkeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "tries_stopped": NotRequired[bool],
         "director_delivery": NotRequired[DirectorDelivery],
         "worker_delivery": NotRequired[WorkerDelivery],
         "result_origin": NotRequired[str],
@@ -746,6 +748,8 @@ class KeyState(CodexBatchReceiptTarget):
     kept_receipts: NotRequired[list[RelayTranscriptReceipt]]
     kept_notice_at: NotRequired[float]
     notice_failures: NotRequired[int]
+    # The reader of a notice received the text. A queue, a pause file and a manual retirement do not set this mark.
+    notice_delivered: NotRequired[Literal[True]]
     absence_evidence: NotRequired[str]
     absence_start: NotRequired[float]
     absence_last: NotRequired[float]
@@ -1263,6 +1267,10 @@ class PaneTextDelivered(Result):
 
 class WorkerMessageUnconfirmed(Result):
     """The ordinary message may have reached the worker pane."""
+
+
+class ConfirmedKeptDelivery(Result):
+    """A receipt proves that the recipient has the message of an earlier try."""
 
 
 class RecordedDeliveryAcceptance(Result):
@@ -1919,7 +1927,7 @@ def decode_message_fields(value: object, *, protected: bool = False) -> QueuedMe
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
     flags = ("arrival_warning", "review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender",
-             "after_stop", "result_escalated", "result_director_accepted", "duty_due")
+             "after_stop", "result_escalated", "result_director_accepted", "tries_stopped", "duty_due")
     if any(field in values and not isinstance(values[field], bool) for field in flags):
         return None
     if "arrival_sources" in values:
@@ -6231,6 +6239,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             locks.close()
             print(rendered, flush=True)
             _ = locks.enter_context(locked())
+        mark_notices_delivered_locked(entries)
         for entry in entries:
             if result_transport(entry):
                 confirm_result_transport_locked(entry)
@@ -6251,7 +6260,8 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") in removed:
                         if required_kept_id(row.message) in confirmed_results:
                             continue
-                        if director_pending(row.message) or row.message.get("duty_due"):
+                        # The timer can stop the tries during the print. The director still needs the result.
+                        if row.message.get("director_delivery") == "pending" or row.message.get("duty_due"):
                             if worker_result_unread(row.message):
                                 row.message["worker_delivery"] = "consumed"
                                 _ = row.message.pop("kept_after_busy", None)
@@ -11763,6 +11773,17 @@ def is_delivery_notice(key: str) -> bool:
     return key.startswith(("group-delay:", "missing-recipient:"))
 
 
+def mark_notices_delivered_locked(received: Iterable[QueuedMessage]) -> None:
+    """Save the proof that a reader received each notice. Call this before the notice leaves the queue."""
+    keys = [key for item in received if (key := item["key"]) and not window_notice(item)
+            and key.startswith(("missing-recipient:owner:", "missing-recipient:alternate:"))]
+    if keys:
+        states = read_key_states(require_readable=True)
+        for key in keys:
+            states.setdefault(key, {"last": {}})["notice_delivered"] = True
+        write_key_states(states)
+
+
 def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     """Keep the group and use a separate receipt for each late message."""
     try:
@@ -12731,7 +12752,7 @@ def result_rows_locked(path: Path) -> list[QueueRow]:
 
 
 def director_pending(entry: QueuedMessage) -> bool:
-    return result_message(entry) and entry.get("director_delivery") == "pending"
+    return result_message(entry) and entry.get("director_delivery") == "pending" and not entry.get("tries_stopped")
 
 
 def needs_release(entry: QueuedMessage) -> bool:
@@ -12836,6 +12857,7 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             if linked and "kept_id" in entry and not entry.get("kept_receipt"):
                 unclaimed.add(entry["kept_id"])
             if not active_kept(entry):
+                _ = entry.pop("tries_stopped", None)
                 if director_pending(entry):
                     entry["result_director_accepted"] = False
                 entry["result_escalated"] = True
@@ -13643,6 +13665,16 @@ def result_handoff_turn(entry: QueuedMessage) -> AbstractContextManager[bool]:
     return delivery_turn(Message(entry["to"], "", "", "", kept_attempt_key(entry), sent_header=""))
 
 
+def missing_result_details(entry: QueuedMessage, *shown: str) -> list[str]:
+    """Return each detail line that the shown text does not have."""
+    return [line for line in entry.get("result_details", "").splitlines() if not any(line in text for text in shown)]
+
+
+def notice_body(entry: QueuedMessage) -> str:
+    """Give the reader of a notice the exit status and the log path that a custom done text can omit."""
+    return "\n".join([*missing_result_details(entry, entry["text"]), entry["text"]])
+
+
 def hand_off_result(member: KeptMember, entry: QueuedMessage, sends: int) -> DirectorHandoff:
     if "director_id" not in entry and isinstance(member, staff.StaffRow) and isinstance(member.parent, staff.ReportsTo):
         entry["director_id"] = member.parent.id
@@ -13665,10 +13697,7 @@ def hand_off_result(member: KeptMember, entry: QueuedMessage, sends: int) -> Dir
         heading = f"The worker {name} may already have this result. Check before you repeat the work."
     else:
         heading = f"The run result for {name} still awaits worker delivery."
-    if details := entry.get("result_details"):
-        heading = "\n".join([heading, *(line for line in details.splitlines()
-                                         if line not in heading and line not in entry["text"])])
-    entry["director_heading"] = heading
+    entry["director_heading"] = "\n".join([heading, *missing_result_details(entry, heading, entry["text"])])
     if not save_director_delivery(entry, accepted=False):
         return DirectorHandoff.RETRY
     if result_director_accepted(entry):
@@ -14039,7 +14068,7 @@ def result_fallback(entry: QueuedMessage, reason: str) -> None:
     if not entry.get("duty_due"):
         save_result_attempt(entry, due=True)
     try:
-        saved = keep_for_reader(entry["to"], entry["from"], entry["text"], reason,
+        saved = keep_for_reader(entry["to"], entry["from"], notice_body(entry), reason,
                                 kept_attempt_key(entry), staff.authority_snapshot(), context=required_result_context(entry))
         if isinstance(saved, ReaderNoticeRequested) or saved.outcome == "sent":
             save_result_attempt(entry, due=False)
@@ -14542,6 +14571,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if (accepted or len(entries) > 1) and not (worker_result and park or entry.get("socket_reply") and event == "parked"):
             settle_queue_waits_locked(entries, member if isinstance(member, staff.StaffRow) else None,
                                       not_arrived=not_arrived, copies_exhausted=copies >= limit)
+        # An arrival warning tells that no Codex client is known to show the text.
+        # A plain skip is no proof: a hold also accepts the receipt.
+        if result.outcome == "sent" and not result.arrival_warning or isinstance(result, ConfirmedKeptDelivery):
+            mark_notices_delivered_locked(entries)
         pending_turns: set[str] = set()
         claims = kept_claim(owner)
         for path in paths:
@@ -14559,8 +14592,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                         row.message["worker_delivery"] = "consumed"
                     park = True
                     retry_notice = True
-                if not park and director_pending(row.message) and not result_transport(row.message):
+                if not park and row.message.get("director_delivery") == "pending" and not result_transport(row.message):
                     # A concurrent finisher can require a director copy during worker delivery.
+                    # The timer can stop the tries at the same time.
                     return EXIT["failed"]
                 finished.append(row.message.copy())
                 if park:
@@ -14647,7 +14681,7 @@ def restore_session_retries(path: Path) -> list[QueueRow]:
 def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                          socket_mailboxes: set[staff.StaffId] | None = None,
                          result_mailboxes: set[staff.StaffId] | None = None,
-                         accepted_results: set[Path] | None = None) -> dict[staff.StaffId, float]:
+                         retained_results: set[Path] | None = None) -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
     notices: dict[staff.StaffId, float] = {}
     for path in (STATE / "queue").glob("*.jsonl"):
@@ -14668,8 +14702,8 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                 if not result_message(row.message):
                     continue
                 prepare_result(row.message)
-                if accepted_results is not None and accepted_and_parked(row.message):
-                    accepted_results.add(path)
+                if retained_results is not None and (accepted_and_parked(row.message) or can_end_by_notice(row.message)):
+                    retained_results.add(path)
             if not needs_release(row.message) and not parked_peer(row.message):
                 continue
             owner = _saved_mailbox_key(row.message)
@@ -14819,7 +14853,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
                 native = entry.get("sender_native_id", "")
                 address = native if native.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
             if not address:
-                notice = keep_for_reader(entry["to"], entry["from"], entry["text"], reason,
+                notice = keep_for_reader(entry["to"], entry["from"], notice_body(entry), reason,
                                          failure_notice_key(entry), membership, context=entry.get("result_context", OrdinaryMessage.ORDINARY))
                 if entry["reason"] != RUN_RESULT or isinstance(notice, ReaderNoticeRequested):
                     record_once(notice_key)
@@ -14891,7 +14925,7 @@ def send_kept(entry: QueuedMessage, receipt: str) -> Result:
         recovered = recover_relay_body(previous, StableRecipient(owner), (owner,), options.timeout,
                                        retry_kept=True, batch_key=entry["key"])
         if recovered:
-            return Result("skipped", ONCE_ACCEPTED)
+            return ConfirmedKeptDelivery("skipped", ONCE_ACCEPTED)
     if entry.get("urgent"):
         # The command line refuses --urgent with --once-per-key for a pause continuation; this is an ordinary send.
         options = options._replace(urgent=True)
@@ -18051,8 +18085,20 @@ def accepted_and_parked(entry: QueuedMessage) -> bool:
             and not entry.get("duty_due") and not active_kept(entry))
 
 
+def can_end_by_notice(entry: QueuedMessage) -> bool:
+    """The saved director did not accept this result, so a delivered notice can end it. A stopped pass gets no notice."""
+    return (entry["reason"] == RUN_RESULT and entry.get("director_delivery") == "pending" and "director_id" in entry
+            and not entry.get("after_stop"))
+
+
+def result_notice_delivered(entry: QueuedMessage, states: KeyStates) -> bool:
+    """Tell if a delivery recorded that a reader received the notice of this result."""
+    return any("notice_delivered" in states.get(f"missing-recipient:{role}:{kept_attempt_key(entry)}", {"last": {}})
+               for role in ("owner", "alternate"))
+
+
 def remove_results_without_readers(paths: set[Path]) -> None:
-    """Remove a result that its director accepted, after its worker left the staff."""
+    """Remove a result after its worker left the staff, if its director or a reader of its notice received the text."""
     if not paths:
         return
     try:
@@ -18061,35 +18107,69 @@ def remove_results_without_readers(paths: set[Path]) -> None:
         return
     if membership.completeness is not staff.StaffCompleteness.COMPLETE:
         return
-    # A worker with an open retirement can still return.
+    # A member with an open retirement can still return.
     present = {row.id for row in membership.all_rows} | {*membership.pending_retire, *membership.retirement_cleanup}
 
-    def unread(entry: QueuedMessage) -> bool:
-        owner = _saved_mailbox_key(entry)
-        return (accepted_and_parked(entry) and owner.startswith(STAFF_PREFIX)
-                and staff.StaffId(owner.removeprefix(STAFF_PREFIX)) not in present)
+    @cache
+    def notice_states() -> KeyStates:
+        """Read the keys one time for all results. Only a manual reopen removes a delivery mark."""
+        try:
+            return read_key_states(require_readable=True)
+        except (OSError, ValueError) as error:
+            report_release_error("result notices", f"The message keys are unreadable. No notice counts as delivered. {error}")
+            return {}
 
     for path in sorted(paths):
         try:
             with locked():
-                rows = result_rows_locked(path)
-                removed = [row.message for row in rows if isinstance(row, ReadableQueueRow) and unread(row.message)]
-                if not removed:
+                remaining: list[QueueRow] = []
+                removed: list[tuple[QueuedMessage, str]] = []
+                changed = False
+                for row in result_rows_locked(path):
+                    if isinstance(row, ReadableQueueRow):
+                        entry = row.message
+                        owner = _saved_mailbox_key(entry)
+                        worker_left = (owner.startswith(STAFF_PREFIX)
+                                       and staff.StaffId(owner.removeprefix(STAFF_PREFIX)) not in present)
+                        if worker_left and accepted_and_parked(entry):
+                            removed.append((entry, "The director accepted the result. The worker left the staff."))
+                            continue
+                        if can_end_by_notice(entry):
+                            no_reader = (worker_left and entry.get("director_id") not in present
+                                         and not queued_result_transport(entry))
+                            if no_reader and result_notice_delivered(entry, notice_states()):
+                                removed.append((entry, "A reader received the notice with the result. "
+                                                + "The worker and the director left the staff."))
+                                continue
+                            prior = entry.copy()
+                            _ = entry.pop("tries_stopped", None)
+                            if no_reader and "duty_due" not in entry:
+                                # The next try requests the notice.
+                                entry["duty_due"] = True
+                            elif no_reader and not entry.get("duty_due"):
+                                # The notice was requested. The result stays, but no try can find a reader.
+                                entry["tries_stopped"] = True
+                                _ = entry.pop("kept_after_busy", None)
+                            if entry != prior:
+                                row = _new_queue_row(entry)
+                                changed = True
+                    remaining.append(row)
+                if not removed and not changed:
                     continue
-                _rewrite_queue(path, [row for row in rows if not isinstance(row, ReadableQueueRow) or not unread(row.message)])
-                _forget_kept_receipts_locked([receipt for entry in removed
+                _rewrite_queue(path, remaining)
+                _forget_kept_receipts_locked([receipt for entry, _ in removed
                                               for receipt in (entry.get("kept_receipt", ""), kept_attempt_key(entry)) if receipt])
-                for entry in removed:
-                    log_kept_locked(entry, "removed", "The director accepted the result. The worker left the staff.", parked=True)
+                for entry, detail in removed:
+                    log_kept_locked(entry, "removed", detail, parked=True)
         except (OSError, ValueError) as error:
-            report_release_error(path.name, f"accepted result removal: {path}: {error}")
+            report_release_error(path.name, f"retained result removal: {path}: {error}")
 
 
 def check_result_timers() -> None:
     """Wake each unfinished result mailbox without changing its retry deadline."""
     results: set[staff.StaffId] = set()
-    accepted: set[Path] = set()
-    _ = restore_kept_notices(result_mailboxes=results, accepted_results=accepted)
+    retained: set[Path] = set()
+    _ = restore_kept_notices(result_mailboxes=results, retained_results=retained)
     for identity in sorted(results):
         try:
             if not review_hold.start_kept_delivery(identity, timer=True):
@@ -18097,7 +18177,7 @@ def check_result_timers() -> None:
         except OSError as error:
             report_release_error(identity, f"{identity}: wake failed; result remains queued. {error}")
     # The removal can wait for a lock or for the other machine. No wake waits for it.
-    remove_results_without_readers(accepted)
+    remove_results_without_readers(retained)
 
 
 def check_reply_timers() -> None:
