@@ -244,8 +244,9 @@ def linked_change_target(keeper: staff.StaffId, item: list_records.ListItem | li
     replies = item.conversation.replies() if questions and isinstance(item, list_records.ListItem) and item.conversation else {}
     authors = tuple((q.question_id, staff.StaffId(reply.sender)) for q in questions
                     if (reply := replies.get(q.question_id)) is not None and isinstance(reply.sender, str))
+    shown = the_list.shown_questions(item, questions) if isinstance(item, list_records.ListItem) else ()
     return change_page.LinkedChange(keeper, item.id, owner, item.producer, questions,
-                                    tuple(q.question_id for q in questions if q.question_id in unread), authors)
+                                    tuple(q.question_id for q in questions if q.question_id in unread), authors, shown)
 
 
 def read_linked_change_target(address: str, change: review_items.ReviewItem) -> change_page.LinkedChange:

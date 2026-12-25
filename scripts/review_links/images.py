@@ -177,6 +177,19 @@ def _with_questions(record: image_store.ImageRecord, questions: tuple[question_r
                                     *(question_record.stored(question) for question in questions)]}
 
 
+def question_picture_lines(source_key: str, question_id: str) -> tuple[str, ...]:
+    """Give the lines of the pictures that arrived after the words of a filed Mockups question."""
+    kind, _, identity = source_key.partition("/")
+    if kind != "image":
+        return ()
+    try:
+        record = image_store.read_record(images_root(review_link.review_root().resolve()) / identity)
+    except (OSError, ValueError, KeyError, TypeError):
+        # A deleted picture record has no lines.
+        return ()
+    return tuple(record.get("question_pictures", {}).get(question_id, {}).values())
+
+
 def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRecord,
                  listings: ImageListRecords | None = None) -> ImageReview:
     item = ((listings or ImageListRecords()).read(record, record["list_item"])
@@ -198,7 +211,7 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
     if pictures := record.get("question_pictures"):
         # The receipt matches the original words. Add the lines only to the question on the page.
         shown = {**shown, "questions": [
-            {**row, "words": "\n".join((row["words"], *pictures.get(row["question_id"], {}).values()))}
+            {**row, "words": question_record.shown_words(row["words"], pictures.get(row["question_id"], {}).values())}
             for row in shown.get("questions", [])]}
     if not pending:
         return ImageReview(shown)
@@ -890,7 +903,7 @@ def _wait_text(members: staff.StaffSnapshot, waits: Iterable[tuple[str, send_res
 def _saved_attempt_html(identity: str, answer: image_store.MockupsFeedbackAttempt, members: staff.StaffSnapshot) -> str:
     if "display" not in answer:
         raise ValueError(f"{identity}: missing Mockups answer words")
-    words = html.escape(answer["display"].read())
+    words = pasted_image.render_words(answer["display"].read(), html.escape)
     waits = _wait_text(members, answer.get("waits", {}).items())
     status = html.escape("\n".join(filter(None, (waits, ANSWER_PENDING))))
     return (f'<section data-saved-image-answer><p class="image-answer-words">{words}</p>'
@@ -1632,7 +1645,7 @@ def saved_question_id(root: Path, identity: str, words: str) -> str:
     raise ValueError("The image has no matching question.")
 
 
-def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> staff.StaffId:
+def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> image_store.ImageRecord:
     directory = images_root(root)
     with file_lock.exclusive(directory / LOCK):
         record = image_store.read_record(directory / identity)
@@ -1640,7 +1653,7 @@ def attach_question_picture(root: Path, identity: str, question: str, key: str, 
         if key not in lines:
             lines[key] = line
             image_store.write_record(directory / identity, record)
-        return staff.StaffId(record["owner"])
+        return record
 
 
 def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> tuple[staff.StaffId, ...]:
