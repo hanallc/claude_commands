@@ -32,7 +32,7 @@ Claude Code supplies no trusted keyboard-origin field in the hook input.
 `session_pane.type_place` uses the same producer.
 The classifier checks this envelope before it reads records.
 Enveloped prompts write no records.
-Only slash commands use records, with no time expiry.
+Slash commands, delegated words and typed keys use records, with no time expiry.
 Each submission adds one record, and each hook use consumes one record per identity.
 A failed slash-command submission retains its record because input can still arrive.
 `config/script_prompts.conf` sets `max_records=4096`, read at use.
@@ -43,7 +43,7 @@ Raw agent calls to `herdr send-text` remain outside this source-marking rule.
 `scripts/hooks/user-prompt-submit-conversation-pause.py` classifies the prompt, runs the record steps and calls `message_arrived`.
 `scripts/hooks/prompt_steps.py` holds the record steps. The Claude hook and `codex_role_prompt` in `hook_dispatch.py` both call it:
 
-- `record_arrival` records the receipt of a move's resume message and adds a typed prompt to the prompt record (`worker-holds.md`).
+- `record_arrival` records the receipt of a move's resume message and adds a typed prompt or the words of a script to the prompt record (`worker-holds.md`).
 - `record_user` calls `escalate.typed()`, releases a saved review, records the prompt time for the batch wait and sends the session activity.
 - `mac_context` gives the copy commands for Mac files.
 
