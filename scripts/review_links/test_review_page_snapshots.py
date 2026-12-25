@@ -546,6 +546,90 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertTrue(cache.check_pending(kept))
         self.assertEqual(limits, [5])
 
+    def test_a_save_releases_its_lock_while_a_new_list_view_is_built(self) -> None:
+        view = record_store.ListView()
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        key = self.question()
+        saver, released = threading.current_thread(), threading.Event()
+        views: list[record_store.ListView] = []
+
+        class SlowBuildCache(review_page.ReviewSnapshotCache):
+            @override
+            def _build_from_stores(self) -> review_page.ReviewSnapshot:
+                if view != record_store.ListView():
+                    _ = released.wait(TEST_HANG_GUARD_SECS)
+                    views.append(view)
+                return super()._build_from_stores()
+
+        class ChangingLock:
+            """Change the List view when the save first gets the lock. Hold the build back until the save releases it."""
+
+            def __init__(self) -> None:
+                self.lock: threading.Lock = threading.Lock()
+
+            def __enter__(self) -> None:
+                nonlocal view
+                _ = self.lock.acquire()
+                if threading.current_thread() is saver and not released.is_set():
+                    view = record_store.ListView(released=Path('/stop'))
+
+            def __exit__(self, *_error: object) -> None:
+                self.lock.release()
+                if threading.current_thread() is saver:
+                    released.set()
+
+        cache = SlowBuildCache(self.root, start_worker=False, interval=30)
+        self.addCleanup(cache.close)
+        body = self.card_body(cache.get(), key, 'answer', 'Use the wide layout.')
+        with patch.object(cache, '_save_lock', ChangingLock()):
+            cache.start()
+            saved = cache.save(body, self.status)
+            cache.synchronize()
+        self.assertTrue(saved.words_saved)
+        self.assertEqual(views[0], view)
+        self.assertEqual(cache.retained().list_view, view)
+
+    def test_all_snapshot_waits_of_one_save_share_one_limit(self) -> None:
+        view, now = record_store.ListView(), 0.0
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        key = self.question()
+        limits: list[float] = []
+
+        class SlowCache(review_page.ReviewSnapshotCache):
+            def expire(self, _ready: Callable[[], bool], timeout: float) -> bool:
+                """Publish the snapshot of the first wait only."""
+                nonlocal now
+                limits.append(timeout)
+                now += 10
+                if len(limits) == 1:
+                    assert isinstance(self._snapshot, review_page.ReviewSnapshot)
+                    self._snapshot: review_page.ReviewSnapshot | review_page.SnapshotUnavailable = replace(
+                        self._snapshot, list_view=view)
+                    return True
+                return False
+
+            def save_during_changes(self, body: str, status: change_page.DeliveryStatus) -> None:
+                # The present thread is alive, so the save waits as it does for the worker.
+                with (patch.object(self, '_thread', threading.current_thread()),
+                      patch.object(self._condition, 'wait_for', side_effect=self.expire),
+                      patch.object(time, 'monotonic', side_effect=lambda: now)):
+                    _ = self.save(body, status)
+
+        def change_view(body: str) -> dict[str, list[str]]:
+            nonlocal view
+            view = record_store.ListView(released=Path('/second'))
+            return read_fields(body)
+
+        cache = SlowCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = self.card_body(cache.get(), key, 'answer', 'Use the wide layout.')
+        view, read_fields = record_store.ListView(released=Path('/first')), review_page.review_fields
+        with (patch.object(review_page, 'review_fields', change_view), patch.object(review_page, 'submit_snapshot') as submit,
+              self.assertRaises(review_page.SnapshotNotReady)):
+            cache.save_during_changes(body, self.status)
+        self.assertEqual(limits, [review_page.SNAPSHOT_WAIT_SECONDS, review_page.SNAPSHOT_WAIT_SECONDS - 10])
+        submit.assert_not_called()
+
     def test_review_checks_sources_after_a_save_before_serving_the_next_read(self) -> None:
         # Establish the Question registry and List stores before the four saves.
         initial = self.question('Initial layout?')
