@@ -624,23 +624,30 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         self.assertEqual(self.current(source).home, staff.SessionHome(home))
         refused = moves.read_move_progress()[-1].members[0].state
         assert isinstance(refused, moves.MemberMoveFailed)  # The fixture record has no process start.
-        for case, started, moved in (
-                ("before the refusal", refused.ended - timedelta(seconds=1), False),
-                ("from an earlier boot", datetime.now(timezone.utc) + timedelta(days=1), False),
-                ("after the refusal", refused.ended + timedelta(microseconds=1), True)):
-            with self.subTest(case), patch.object(staff, "session_started_at", return_value=started):
+        failed = moves.read_tracked_move(moves.read_move_progress()[-1].batch_id)
+        later = refused.ended + timedelta(microseconds=1)
+        for case, started, hold, moved in (
+                ("before the refusal", refused.ended - timedelta(seconds=1), staff.Active(), False),
+                ("from an earlier boot", datetime.now(timezone.utc) + timedelta(days=1), staff.Active(), False),
+                ("after the refusal", later, staff.Active(), True),
+                *(("after the refusal, then stopped", later, hold, True) for hold in HOLDS)):
+            with self.subTest(case, hold=hold), patch.object(staff, "session_started_at", return_value=started):
+                moves.remove_move_progress(failed.progress.batch_id)
+                moves.write_move_progress(failed)
+                _ = staff.set_hold(source.id, hold)
                 entry = pane_launch.launch("w1:p1", str(source.current_session), str(self.fixture.root),
                                            {"CODEX_HOME": str(home)}, ["codex"], kind="codex")
                 entry["proc_start"] = "fixture-start"
                 pane_launch.write(pane_launch.record_directory() / f"{self.fixture.world.session}.json", entry)
                 state = moves.read_move_progress()[-1].members[0].state
                 self.assertEqual(isinstance(state, moves.MemberMoved) and state.later, moved)
+                self.assertEqual(isinstance(state, moves.MemberMoved) and state.kept_stopped, hold in HOLDS)
         # The pane record goes away when the pane of the worker closes.
         (pane_launch.record_directory() / f"{self.fixture.world.session}.json").unlink()
         with patch.object(moves, "_save_recovered_members") as save:
             state = moves.read_move_progress()[-1].members[0].state
         assert isinstance(state, moves.MemberMoved)
-        self.assertTrue(state.later)
+        self.assertTrue(state.later and state.kept_stopped)
         save.assert_not_called()
 
     def test_a_worker_whose_new_session_does_not_start_shows_where_it_runs(self) -> None:

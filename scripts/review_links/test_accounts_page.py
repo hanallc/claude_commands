@@ -1014,17 +1014,28 @@ class MovesBoardTests(unittest.TestCase):
                                       failure_kind=moves.MoveFailureKind.ROW_HELD)
         live_id = staff.native_id("c278a59b-8f28-4b73-9e28-32dbfca17648")
         target_dir = scratch / ".claude6"
-        live_member = staff.StaffRow(live_id, "unit", "live-on-target", staff.StaffRoot(),
-                                     current_session=live_id, home=staff.SessionHome(target_dir),
-                                     unit_type=staff.UnitDetails("direct"))
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        # A saved pause does not stop the count of a session that the page finds.
+        live_member = staff.StaffRow(live_id, "worker", "live-on-target", staff.StaffRoot(),
+                                     current_session=live_id, home=staff.SessionHome(target_dir), paused=pause)
+        ended_ids = [staff.native_id(f"0000000{index}-8f28-4b73-9e28-32dbfca17648") for index in range(4)]
+        ended_members = (
+            staff.StaffRow(ended_ids[0], "worker", "paused worker", staff.StaffRoot(), current_session=ended_ids[0], paused=pause),
+            staff.StaffRow(ended_ids[1], "worker", "exited worker", staff.StaffRoot(), current_session=ended_ids[1],
+                           exited=staff.Exited("now", "user", "Fixture exit.")),
+            staff.StaffRow(ended_ids[2], "worker", "other worker", staff.StaffRoot(), current_session=ended_ids[2]),
+            # A paused director holds at its prompt, so its session runs.
+            staff.StaffRow(ended_ids[3], "unit", "paused unit", staff.StaffRoot(), current_session=ended_ids[3], paused=pause))
         move = replace(move_progress_fixture(), target="claude6", members=tuple(
             moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
-            for reference in ("started-on-target", "still-elsewhere", "no-home")) + (
-                moves.MoveMemberProgress(moves.MoveMember(live_id, live_member.name), held, moves.MoveMemberKind.STAFF),))
+            for reference in ("started-on-target", "still-elsewhere", "no-home")) + tuple(
+                moves.MoveMemberProgress(moves.MoveMember(row.id, row.name), held, moves.MoveMemberKind.STAFF)
+                for row in (live_member, *ended_members)))
         moves.finish_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
         homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
         record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
-                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member])
+                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member]
+                      + [replace(row, home=staff.SessionHome(target_dir)) for row in ended_members])
         session = session_records.SessionRecord(pid=456, sessionId=live_id, procStart="generation",
                                                 name="", messagingSocketPath="", updatedAt=0, tmux="", formerNames=[])
         registry = session_records.RegistryRead((session_records.RegistryObservation(session, {}),), ())
@@ -1041,11 +1052,15 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(states[1:3], [held, held])
         self.assertEqual(states[3], moved_later)
         self.assertEqual(moves.read_tracked_move(move.batch_id).progress.members[3].state, moved_later)
+        kept_stopped = replace(moved_later, kept_stopped=True)
+        self.assertEqual(states[4:], [kept_stopped, kept_stopped, moved_later, moved_later])
         board = accounts_page.moves_dialog((saved,), timezone.utc)
-        self.assertIn('data-move-stage="running">2</b> running', board)
+        self.assertIn('data-move-stage="running">4</b> running', board)
         waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
         card = accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc)
-        self.assertIn('aria-label="1 waiting, 2 running, 2 not moved"', card)
+        self.assertIn('aria-label="1 waiting, 4 running, 2 not moved"', card)
+        for page in (board, card):
+            self.assertEqual(re.findall(r'<p class="mv-line[^>]*>([^<]+) moved\.<', page), ["paused worker", "exited worker"])
         self.assertNotIn("live-on-target", card)
         self.assertNotIn("started-on-target", card)
 

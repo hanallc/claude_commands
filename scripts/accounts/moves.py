@@ -1686,7 +1686,7 @@ class MemberMoved:
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
     # The staff record shows a later start on the target.
     later: bool = False
-    # The worker is paused or exited. The move saved its account and started nothing.
+    # The worker is paused or exited on the target, and the move did not start it.
     kept_stopped: bool = False
 
 
@@ -3421,10 +3421,12 @@ def _names_target(row: MoveMemberProgress, accounts: Mapping[str, str]) -> bool:
             and accounts.get(row.member.reference) == row.state.target)
 
 
-def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex_starts: Mapping[str, datetime]) -> MoveProgress:
-    """A member that the move did not finish shows as moved when its row started on the target later.
+def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex_starts: Mapping[str, datetime],
+                      stopped: Collection[str]) -> MoveProgress:
+    """A member that the move did not finish shows as moved when its staff row names the target.
 
     A Codex worker can have the target account before the refusal, so it needs a start after the refusal.
+    A paused or exited worker, given in `stopped`, shows as kept stopped.
     """
     if progress.stopped is not None or progress.stop_requested:
         return progress
@@ -3434,7 +3436,8 @@ def _settle_held_rows(progress: MoveProgress, accounts: Mapping[str, str], codex
         if (_names_target(row, accounts) and isinstance(state, MemberMoveFailed)
                 and (not isinstance(state.target, str) or not state.target.startswith("codex")
                      or (started := codex_starts.get(row.member.reference)) is not None and started > state.ended)):
-            row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True))
+            row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True,
+                                                 kept_stopped=row.member.reference in stopped))
         members.append(row)
     return replace(progress, members=tuple(members))
 
@@ -3733,13 +3736,14 @@ def _recover_moves(deliver: Callable[[str, str], MoveResumeMessage] | None) -> t
         starts = _codex_starts({row.member.reference for index in local_indexes for row in records[index].members
                                 if _names_target(row, homes) and homes[row.member.reference].startswith("codex")})
         proved = {member: homes[member] for member in starts}
+        stopped = {identity for identity, row in owners.items() if staff.must_stay_stopped(row)}
         for index in local_indexes:
             original, progress = tracked[index], records[index]
-            records[index] = _settle_held_rows(progress, homes, starts)
+            records[index] = _settle_held_rows(progress, homes, starts, stopped)
             if progress.active or isinstance(original.ended, MoveNotEnded) and _claim_owner_is_live(original.owner):
                 continue
             # The pane record holds the proof of a Codex start only until the pane closes.
-            recovered = _settle_held_rows(progress, proved, starts)
+            recovered = _settle_held_rows(progress, proved, starts, stopped)
             if recovered.members != progress.members:
                 _save_recovered_members(original, recovered)
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))

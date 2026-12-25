@@ -2015,7 +2015,8 @@ The attention row gives one of these details when it applies.
 - `The move ended before it reached this row.`
 
 A move whose process ended without a result shows each unfinished member as failed with the move-ended text.
-A held member counts as running when its staff row later starts on the target.
+A held member counts as running when its staff row names the target.
+A paused or exited worker does not count as running then. The card and the dialog show `<worker> moved.` for it, unless the page finds its session on the target.
 The page can recover a failed Claude result after the writer marks the batch ended.
 It can also recover the result when it proves the writer process is gone.
 The page checks that the same process generation runs the session in the full destination folder.
