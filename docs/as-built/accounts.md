@@ -1093,8 +1093,8 @@ Such a move can follow a failed move of the same worker. `moves.settle_failed_ro
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
 A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
-If another task held the row of a paused or exited worker, or the move ended before it reached that row, the worker can already have the target account. The page then shows the worker as moved and kept stopped (`moves._settle_held_rows`).
-For a Claude worker, each read of the page checks the pause and the exit again. For a Codex worker, the record keeps the first result after its later start.
+If another task held the row of a paused or exited worker, or the move ended before it reached that row, the worker can already have the target account. The page then shows the worker as moved and kept stopped (`moves._settle_held_rows`). A Codex worker also needs a start after the refusal.
+For a Claude worker, each read of the page checks the pause and the exit again, until the page finds its session on the target. For a Codex worker, the record keeps the first result after its later start.
 If the move of a paused or exited worker did not save its target, a retry with its own record shows the worker as not moved (`stop_results.NoAccountSaved`). The page gives no reason. The causes are:
 
 - An open switch that does not use the target.
