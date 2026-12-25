@@ -3568,8 +3568,8 @@ class RemoteTests(HanaShotTest):
         programs.mkdir()
         # The late shot comes during the wait of the holder.
         late_shot = programs / "sleep"
-        _ = late_shot.write_text(f"#!/bin/sh\ncd {shlex.quote(str(root))}/hana-shot-* && echo late > 1.png "
-                                 f"&& echo $1 >> {shlex.quote(str(waits))}\n")
+        write = f"cd {shlex.quote(str(root))}/hana-shot-* && echo late > 1.png"
+        _ = late_shot.write_text(f"#!/bin/sh\n{write} && echo $1 >> {shlex.quote(str(waits))}\n")
         late_shot.chmod(0o755)
         with mock.patch.dict(os.environ, {"PATH": f"{programs}:{os.environ['PATH']}"}):
             for shell in self.shells():
