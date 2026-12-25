@@ -74,7 +74,8 @@ if arguments[:2] == ["nextest", "run"]:
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         output = (self.fixture.root / "target").resolve(strict=True)
         self.assert_temp_released(Path(observed.read_text()), output / "test-runs")
-        self.assertEqual(list(output.parent.iterdir()), [output])
+        # Verify refreshes the use mark under the folder lock, and the lock file stays beside the output.
+        self.assertCountEqual(output.parent.iterdir(), [output, output.with_name(output.name + ".lock")])
         self.assertFalse((run / "tmp").exists())
         self.assertEqual(list(run.rglob("fixture-output")), [])
         self.assertEqual((run / "test-prompt.txt").read_text(), "Test the sample package.\n")
