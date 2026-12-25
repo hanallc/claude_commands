@@ -16,6 +16,7 @@ Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
 Use --dry-run to print the assessment without writing a list.
 Use rebuilds --days N to report cold rebuild costs from the recorded history.
+Use first-run <kind> to show nate one kind, approve --words after nate's typed yes, and stop <kind> to switch it off.
 Use hand-check <path> before a removal by hand: exit 0 lets the path go, exit 1 prints why it stays.
 A kept target folder also lists its parts that no later build reads; hand-check each part before its removal.
 """
@@ -6086,13 +6087,24 @@ def newest_report() -> Path | None:
     return None
 
 
+SWEEP_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py"
+
+
 @dataclass(frozen=True)
 class FirstRun:
-    """The rows of one kind in the full sweep list and their digest."""
+    """The rows of one kind in one removal list, with their list lines."""
 
     report: Path
     rows: tuple[removal_guard.ListedEntry, ...]
-    digest: str
+    lines: tuple[str, ...]
+
+    @property
+    def digest(self) -> str:
+        return removal_approval.list_digest(self.lines)
+
+    @property
+    def total(self) -> str:
+        return f"{len(self.rows)} rows, {sum(row.size for row in self.rows) / 2**30:.2f} GiB"
 
     def show(self, kind: removal_approval.RemovalKind) -> None:
         print(f"{kind.value} ({kind.words}), first-run list from {self.report}")
@@ -6101,9 +6113,22 @@ class FirstRun:
             print(f"{row.path}\t{size}\t{row.reason}")
             if kind is removal_approval.RemovalKind.FINISHED_WORKTREE:
                 print(worktree_parts_line(row.path))
-        total = sum(row.size for row in self.rows)
-        print(f"total: {len(self.rows)} rows, {total / 2**30:.2f} GiB measured")
+        print(f"total: {self.total} measured")
         print(f"first_run_sha256: {self.digest}")
+
+    def show_request(self, kind: removal_approval.RemovalKind) -> None:
+        """Print the lines for nate and the command that records the yes."""
+        if kind is removal_approval.RemovalKind.MAC:
+            print(MAC_NEEDS_SUDO)
+            return
+        print(f"after nate's yes: {SWEEP_COMMAND} approve --words \"<nate's exact words>\" "
+              + shlex.quote(f"{kind.value}={self.report}"))
+        print("Ask nate for a yes in one text, your last. It holds the next two lines, and those of each other kind:")
+        print("A yes also covers later rows of this kind.")
+        print(f"{kind.words}: {self.total} {removal_approval.list_mark(kind, self.digest)}")
+
+
+MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMAND} approve mac"
 
 
 def worktree_parts_line(path: Path) -> str:
@@ -6122,7 +6147,7 @@ def worktree_parts_line(path: Path) -> str:
 
 
 def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | None:
-    kinds = {kind.value: kind for kind in removal_approval.RemovalKind}
+    kinds = removal_approval.KINDS_BY_NAME
     if len(argv) != 1 or argv[0] not in kinds:
         print(f"usage: sweep.py {command} {{{','.join(kinds)}}}", file=sys.stderr)
         return None
@@ -6131,21 +6156,32 @@ def parse_kind(command: str, argv: list[str]) -> removal_approval.RemovalKind | 
 
 def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
     """Read one kind from the newest full sweep list."""
+    if fault := unlisted_kind(kind):
+        return fault
+    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
+    if report is None:
+        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
+    return read_first_run(kind, report)
+
+
+def unlisted_kind(kind: removal_approval.RemovalKind) -> str:
+    """Why this machine has no removal list of the kind."""
     if kind is removal_approval.RemovalKind.OUTSIDE:
         return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
-    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
-    if report is None:
-        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
+    return ""
+
+
+def read_first_run(kind: removal_approval.RemovalKind, report: Path) -> FirstRun | str:
+    """Read the rows of one kind from one removal list."""
     try:
         with open_sweep_report(report) as source:
             lines = source.read().decode("utf-8").splitlines()
         rows = [(line, row) for line in lines if line and row_kind(row := removal_guard.ListedEntry.parse(line)) is kind]
     except (OSError, ValueError) as error:
         return f"cannot read the removal list: {removal_guard.single_line(error)}"
-    digest = hashlib.sha256("".join(f"{line}\n" for line, _ in rows).encode()).hexdigest()
-    return FirstRun(report, tuple(row for _, row in rows), digest)
+    return FirstRun(report, tuple(row for _, row in rows), tuple(line for line, _ in rows))
 
 
 def first_run_main(argv: list[str]) -> int:
@@ -6157,6 +6193,7 @@ def first_run_main(argv: list[str]) -> int:
         return 1
     _ = show_proof_state(kind)
     listed.show(kind)
+    listed.show_request(kind)
     return 0
 
 
@@ -6178,7 +6215,9 @@ def show_proof_state(kind: removal_approval.RemovalKind) -> bool:
 
 
 def approve_main(argv: list[str]) -> int:
-    """nate's approval of one kind at a natedev terminal: sudo sweep.py approve <kind>. Writes the root record."""
+    """Record nate's approval: from the typed words, or as root at a terminal (sudo sweep.py approve <kind>)."""
+    if any(argument.partition("=")[0] == "--words" for argument in argv):
+        return approve_words_main(argv)
     if (kind := parse_kind("approve", argv)) is None:
         return 2
     if os.geteuid() != 0 or not (user := os.environ.get("SUDO_USER")):
@@ -6205,6 +6244,85 @@ def approve_main(argv: list[str]) -> int:
         return 1
     path = removal_approval.write_record(kind, words, listed.digest, listed.report)
     print(f"{kind.value} approved: {path}")
+    return 0
+
+
+class WordsArguments(argparse.Namespace):
+    words: str = ""
+    session: str = ""
+    lists: list[str] = []
+
+
+def approve_words_main(argv: list[str]) -> int:
+    """Record the yes that nate typed in a producer's tab for each named list. It runs as the user."""
+    from scripts.production import removal_yes
+    from scripts.review_links.public_yes import YesRefused
+
+    parser = argparse.ArgumentParser(prog="sweep.py approve", allow_abbrev=False)
+    _ = parser.add_argument("--words", required=True, help="nate's exact words")
+    _ = parser.add_argument("--session", default="", help="the session where nate typed them; the caller by default")
+    _ = parser.add_argument("lists", nargs="+", metavar="KIND=LIST", help="a kind and the list path that first-run printed")
+    arguments = parser.parse_args(argv, namespace=WordsArguments())
+    if os.geteuid() == 0:
+        print("approve: run --words without sudo", file=sys.stderr)
+        return 1
+    kinds = removal_approval.KINDS_BY_NAME
+    wanted: dict[removal_approval.RemovalKind, str] = {}
+    for item in arguments.lists:
+        name, _, listing = item.partition("=")
+        if name not in kinds or not listing or kinds[name] in wanted:
+            parser.error(f"{item!r}: give each kind one time as KIND=LIST, with KIND one of {', '.join(kinds)}")
+        wanted[kinds[name]] = listing
+    shown: list[removal_yes.ShownList] = []
+    faults: list[str] = []
+    for kind, listing in wanted.items():
+        listed = named_first_run(kind, Path(listing).expanduser())
+        if isinstance(listed, str):
+            faults.append(f"{kind.value}: {listed}")
+        elif not show_proof_state(kind):
+            faults.append(f"{kind.value} has no valid proof record")
+        else:
+            shown.append(removal_yes.ShownList(kind, str(listed.report), listed.lines))
+    if not faults:
+        try:
+            for item, path in zip(shown, removal_yes.approve(arguments.session or staff.caller_identity(),
+                                                             arguments.words, shown), strict=True):
+                print(f"{item.kind.value} approved: {path}")
+            return 0
+        except (YesRefused, staff.StaffRefused, OSError, RuntimeError, ValueError,
+                subprocess.SubprocessError) as error:
+            faults.append(removal_guard.single_line(error))
+    for fault in faults:
+        print(f"approve: {fault}", file=sys.stderr)
+    print("approve: no kind is approved", file=sys.stderr)
+    return 1
+
+
+def named_first_run(kind: removal_approval.RemovalKind, report: Path) -> FirstRun | str:
+    """Read one kind from the list that nate saw. A newer list does not replace it."""
+    if kind is removal_approval.RemovalKind.MAC:
+        return MAC_NEEDS_SUDO
+    if fault := unlisted_kind(kind):
+        return fault
+    if fault := removal_proof.list_path_fault(report):
+        return fault
+    listed = read_first_run(kind, report)
+    return listed if isinstance(listed, str) or listed.rows else f"{report} has no row of this kind"
+
+
+def stop_main(argv: list[str]) -> int:
+    """Switch off each named kind of this machine until a newer approval."""
+    kinds = removal_approval.KINDS_BY_NAME
+    if not argv or any(name not in kinds for name in argv):
+        print(f"usage: sweep.py stop {{{','.join(kinds)}}} ...", file=sys.stderr)
+        return 2
+    for name in argv:
+        # The outside kind has no list yet, but each machine can stop it.
+        if name != removal_approval.RemovalKind.OUTSIDE.value and (fault := unlisted_kind(kinds[name])):
+            print(f"stop: {fault}\nstop: no kind is stopped", file=sys.stderr)
+            return 1
+    for name in argv:
+        print(f"{name} stopped: {removal_approval.write_stop(kinds[name])}; {removal_approval.starts_again(kinds[name])}")
     return 0
 
 
@@ -6783,6 +6901,10 @@ def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListM
         for row in rows:
             if stop_requested():
                 break
+            # A stop can end the approval while the sweep runs.
+            if fault := removal_approval.approval_fault(removal_approval.RemovalKind.FINISHED_WORKTREE):
+                print(f"finished worktree sweep: report only. {fault}.")
+                break
             if row.source in hung:
                 # Each more read could wait for the full limit while this sweep holds its lock.
                 print(f"kept {str(row.path)!r}: a read of the origin of {row.source} reached the time limit in this sweep")
@@ -6797,12 +6919,23 @@ def remove_session_rows(rows: session_sweep.SessionRows, cutoff: float) -> int:
 
     status = 0
     for folder in rows.folders:
+        if session_removal_stops():
+            return status
         status |= _record_session_removal(folder, "ended session folder",
                                           lambda: session_sweep.remove_ended_folder(folder, cutoff))
     for row in rows.targets:
+        if session_removal_stops():
+            return status
         status |= _record_session_removal(row.path, "session clone target",
                                           lambda: session_sweep.remove_old_target(row, cutoff))
     return status
+
+
+def session_removal_stops() -> bool:
+    """Read the approval before each row, because a person can stop the kind during the sweep."""
+    if fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
+        print(f"session sweep: report only. {fault}.")
+    return bool(fault)
 
 
 def _record_session_removal(path: Path, cause: Literal["ended session folder", "session clone target"],
@@ -6907,6 +7040,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     A sweep does not start in a build hold. A hold that starts after the first folder read does not stop it.
     """
     from scripts.lint import tmp_sweep
+    from scripts.production import removal_yes
 
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
@@ -6939,6 +7073,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
                 status = assess_unused_folders(dry_run, now, scope, notices, judge_all=judge_all)
                 if not dry_run:
                     notices.publish()
+                    removal_yes.report_broken()
             return status
         finally:
             SWEEP_NOTICES.reset(token)
@@ -7251,6 +7386,9 @@ class RetiredBuildSweep:
         for path, step in self.rows.items():
             if stop_requested():
                 return status
+            if fault := removal_approval.approval_fault(RETIRED_BUILD_KIND):
+                print(f"{RETIRED_BUILD_KIND.words}: report only. {fault}.")
+                return status
             try:
                 status |= self.remove_one(path, step, self.guard())
             except (OSError, RuntimeError, ValueError, removal_guard.Refused, staff.StaffRefused) as error:
@@ -7554,8 +7692,6 @@ def remove_finished_kinds(finished: finished_output.FinishedBuildFolders,
         if (session_rows.folders or session_rows.targets) and not stop_requested():
             if not session_sweep.SESSION_RULE.proved():
                 print("session sweep: report only. The session proof record is missing or invalid.")
-            elif fault := removal_approval.approval_fault(removal_approval.RemovalKind.SESSION):
-                print(f"session sweep: report only. {fault}.")
             else:
                 status |= remove_session_rows(session_rows, cutoff)
     if not remove_copies:
@@ -7563,6 +7699,9 @@ def remove_finished_kinds(finished: finished_output.FinishedBuildFolders,
     with steps.step("copies"):
         for copy in finished.numbered_copies:
             if stop_requested():
+                return status
+            if fault := removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY):
+                print(f"idle copy sweep: report only. {fault}.")
                 return status
             status |= finished_output.remove_finished_numbered_copy(
                 copy, cutoff=cutoff, on_failure=notices.record_failure, on_kept=notices.kept_checkouts.__setitem__)
@@ -7669,8 +7808,10 @@ SWEEP_USAGE = f"""usage: sweep.py [options] or sweep.py <command>
   rebuilds --days N                 Report cold rebuild costs.
   hand-check PATH                   Check one absolute path for manual removal.
   prove RULE LIST LIST LIST         Record proof for a sweep rule.
-  approve KIND                      Record approval for a removal kind.
+  approve --words WORDS KIND=LIST [KIND=LIST ...]  Record the yes that nate typed for the lists of first-run.
+  approve KIND                      Record approval for a removal kind at a terminal, with sudo.
   first-run KIND                    Show one removal kind from the newest full sweep list.
+  stop KIND [KIND ...]              Switch off removal kinds until a newer approval.
   --unused-folders [--all-machines | [--dry-run] [--judge-all] [--repo PATH]]  Sweep unused folders.
   --switch-removal-list             List legacy build folders for the switch."""
 
@@ -7734,6 +7875,8 @@ def main(argv: list[str]) -> int:
         return approve_main(argv[1:])
     if argv[:1] == ["first-run"]:
         return first_run_main(argv[1:])
+    if argv[:1] == ["stop"]:
+        return stop_main(argv[1:])
     if argv[:1] == ["--unused-folders"]:
         return unused_folders_main(argv[1:])
     worker = argv[:1] == [MAC_FLOOR_WORKER_FLAG]

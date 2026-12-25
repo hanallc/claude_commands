@@ -612,6 +612,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/queue_move.py` | read | snapshot, for the rows of the owner queue |
 | `scripts/production/queue_order.py` | read | none (StaffId type for the owner queue file) |
 | `scripts/production/record_store.py` | read | `list_keeper_id` gives the List producer ID; `by_id`, `rows_by_id` and `pending_retire` find the active producer row for `list_keeper` and `list_keeper_row` (List 3016). |
+| `scripts/production/removal_yes.py` | read | `snapshot`, `active` and `PresentWorktree` find the producer of a transcript for nate's typed yes, and check that the producer of a yes record is active. `StaffRefused` stops one notice. `Duty.BUILD_FOLDER_SWEEP_ALERTS` with `duty_alert.recipient` finds the receiver when the record gives no active producer. |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
 | `scripts/production/repair_list_requesters.py` | read | `snapshot` maps each producer name to its staff ID; `caller_identity` and `by_current_session` verify the caller (List 3016). |
