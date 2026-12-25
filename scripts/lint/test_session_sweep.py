@@ -528,14 +528,16 @@ class EndedFolderTests(unittest.TestCase):
         self.assertIsInstance(self.ended(), int)
 
     def test_the_lock_of_the_direct_tests_goes_with_the_folder_after_the_test(self) -> None:
-        lock_folder = session_folder.temp_folder(self.folder) / "direct-test"
+        lock_folder = self.folder / "direct-test"
         with mock.patch.object(startup, "_agent_command", return_value=None):
             held = startup._claim_direct_test(str(lock_folder))  # pyright: ignore[reportPrivateUsage]
         try:
             uses = finished_output.user_process_uses(str(self.root) + os.sep)
             assert isinstance(uses, tmp_sweep.ProcessUsesKnown), uses
             self.uses = uses
-            self.assertIn(REASON.IN_USE.value, str(self.ended()))
+            # The cleanup is another process than the test.
+            with mock.patch.object(os, "getpid", return_value=1):
+                self.assertIn(REASON.IN_USE.value, str(self.ended()))
         finally:
             os.close(held)
         self.uses = tmp_sweep.ProcessUsesKnown([])

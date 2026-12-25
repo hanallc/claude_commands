@@ -408,25 +408,26 @@ def _record_command(descriptor: int, command: str) -> None:
 
 
 def _direct_lock_folder() -> str:
-    """The lock folder in the temporary folder of the calling session, else in the TMPDIR of the caller.
+    """The lock folder in the folder of the calling session, else in the TMPDIR of the caller.
 
     The cleanup of ended session folders removes the lock with the session folder.
     """
-    root, (_, _, session) = os.environ.get(_LIVE_SESSIONS_ENV, ""), _calling_agent().partition(":")
-    temporary = os.environ.get("TMPDIR") or "/tmp"
+    caller = _calling_agent()
+    root, session = os.environ.get(_LIVE_SESSIONS_ENV, ""), caller.partition(":")[2]
     if root and session:
         from pathlib import Path
 
         try:
-            from scripts.lib.session_folder import folder_for, temp_folder
+            from scripts.lib.session_folder import folder_for
         except ImportError:
             # A test fixture can hold only the startup files.
             pass
         else:
             folder = folder_for(Path(root), session)
             if folder is not None:
-                temporary = str(temp_folder(folder))
-    return os.path.join(temporary, _DIRECT_LOCK_FOLDER)
+                return str(folder / _DIRECT_LOCK_FOLDER)
+    name = "-".join(filter(None, (_DIRECT_LOCK_FOLDER, caller.replace(":", "-"))))
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", name)
 
 
 def _mark_lock_folder(root: str) -> None:
