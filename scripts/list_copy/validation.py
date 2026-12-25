@@ -92,6 +92,18 @@ def part_run(copy: SealedCopy, part: Part, revision: str, first: int) -> Generat
                 process.kill()
 
 
+def save_parts(folder: Path, revision: str, parts: Sequence[Part], waiting: Sequence[PartRun],
+               ended: dict[str, PartResult]) -> list[PartResult]:
+    """End the parts that still run. Save the complete operations of each part in one report."""
+    for run in waiting:
+        if run.part.name not in ended:
+            run.process.kill()
+            ended[run.part.name] = run.result()
+    results = [ended[entry.name] for entry in parts if entry.name in ended]
+    write_joined_report(folder, revision, results)
+    return results
+
+
 def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int = ALL_OPERATIONS) -> int:
     """Run the parts at the same time, each on its own copy of an unused copy, and save one report.
 
@@ -105,26 +117,27 @@ def validate(copy: SealedCopy, folder: Path, part: str = ALL_PARTS, first: int =
     with ExitStack() as cleanup:
         waiting: list[tuple[PartRun, ExitStack]] = []
         try:
-            for entry in parts:
-                resources = cleanup.enter_context(ExitStack())
-                waiting.append((resources.enter_context(part_run(copy, entry, revision, first)), resources))
-            deadline = time.monotonic() + limit
-            while waiting and time.monotonic() < deadline:
-                for run, resources in [entry for entry in waiting if entry[0].process.poll() is not None]:
-                    ended[run.part.name] = run.result()
-                    resources.close()
-                    waiting.remove((run, resources))
-                time.sleep(0.2)
+            with cancellation.deferred_stops():
+                for entry in parts:
+                    cancellation.check()
+                    resources = cleanup.enter_context(ExitStack())
+                    start = partial(resources.enter_context, part_run(copy, entry, revision, first))
+                    waiting.append((cancellation.interruptible(start), resources))
+                deadline = time.monotonic() + limit
+                while waiting and time.monotonic() < deadline:
+                    cancellation.check()
+                    for run, resources in [entry for entry in waiting if entry[0].process.poll() is not None]:
+                        cancellation.check()
+                        ended[run.part.name] = run.result()
+                        resources.close()
+                        waiting.remove((run, resources))
+                    cancellation.interruptible(partial(time.sleep, 0.2))
             if waiting:
                 print(f"The time limit of {limit:g} seconds ended the run.", file=sys.stderr)
         finally:
-            # A stop keeps the complete operations of each part.
-            for run, _ in waiting:
-                if run.part.name not in ended:
-                    run.process.kill()
-                    ended[run.part.name] = run.result()
-            results = [ended[entry.name] for entry in parts if entry.name in ended]
-            write_joined_report(folder, revision, results)
+            # A stop keeps the complete operations of each part. A stop during the save takes effect after it.
+            with cancellation.deferred_stops():
+                results = save_parts(folder, revision, parts, [run for run, _ in waiting], ended)
     for result in results:
         words = f"{result.name}: {result.count} of {result.expected_count} operations in {result.seconds:.0f}s"
         if result.exit_code or result.incomplete:
@@ -155,6 +168,9 @@ def make_roles(units: Sequence[str]) -> dict[str, ScriptedRole]:
 
 PLACEHOLDER = re.compile(r"\{\{|\}\}|\{(?P<form>\w+)(?::(?P<value>[^{}]*))?\}|[{}]")
 PERIOD = re.compile(r"(?P<sign>[+-])(?P<count>\d+)(?P<unit>[mhd])")
+# The List form and the page form of the command that answers a Question. The operation gives its own text.
+REPLY_COMMAND = re.compile(
+    r"~/\.claude/(?P<words>scripts/(?:production/the_list\.py answer|review_links/change_page\.py answer-question) .+?) --text ")
 UNITS = {"m": timedelta(minutes=1), "h": timedelta(hours=1), "d": timedelta(days=1)}
 FILES = "work/files"
 
@@ -232,7 +248,9 @@ def without_projections(changed: Records) -> Records:
 
 # The page server writes this file in the root of the state folder at each start, with a clock value.
 SERVER_START_FILE = Path("review-reply-proofs-moved.json")
+PLAN_TEXTS = "approved-plans/*.md"
 # Exclude process locks, admission leases, the count and review caches, handoff index timestamps and SERVER_START_FILE.
+# Exclude PLAN_TEXTS. A page view can write the text of a Plan at any time. The JSON file of the press holds its revision.
 # Exclude the notices of the page server about documents that the copy does not hold. Each run makes them again at another time.
 # Projections repeat the item. Keep a change marker for each projection.
 SKIP_DIRECTORIES = {"counts", "review-folders", "admission", "question-locks", "investigation-locks", ".review-save-faults", "__pycache__"}
@@ -295,7 +313,7 @@ class StoreSnapshot:
                 if name.endswith(".lock") or name == ".list-handoffs.stamps":
                     continue
                 path = Path(directory) / name
-                if path.relative_to(root) == SERVER_START_FILE:
+                if path.relative_to(root) == SERVER_START_FILE or path.match(PLAN_TEXTS):
                     continue
                 try:
                     status = path.lstat()
@@ -795,18 +813,14 @@ def unsent_answers() -> set[tuple[str, str]]:
             if image_store.answer_needs_delivery(attempt)}
 
 
-def question_route(lines: list[OutboxLine]) -> tuple[str, ...]:
-    """Read the address and reply reference from the producer's Studio message. Without the message, give no words."""
+def question_reply(lines: list[OutboxLine]) -> tuple[str, ...]:
+    """Read the program and its arguments from the reply command of a Studio message. Without the command, give no words."""
     for line in lines:
         if line["program"] != "send":
             continue
         for word in (*line["arguments"], line["text"]):
-            for message in word.splitlines():
-                command = message.partition("change_page.py answer-question ")[2]
-                if command:
-                    fields = shlex.split(command.partition(" --text ")[0])
-                    return ("--item", fields[fields.index("--item") + 1],
-                            "--question", fields[fields.index("--question") + 1])
+            if command := REPLY_COMMAND.search(word):
+                return tuple(shlex.split(command["words"]))
     return ()
 
 
@@ -900,7 +914,7 @@ class Validation:
         self.originals: dict[Path, bytes | Original] = {}
         # The files that the current operation wrote or put back.
         self.written: set[Path] = set()
-        self.reply_arguments: tuple[str, ...] = ()
+        self.reply_command: tuple[str, ...] = ()
         # The store and the outbox position that the last operation read.
         self.baseline: StoreSnapshot = StoreSnapshot(SEALED / "work/before", {})
         self.outbox_read: int = 0
@@ -912,10 +926,10 @@ class Validation:
         arguments = values.arguments(action)
         program = INSTALLED / action.program
         if isinstance(action, AnswerQuestion):
-            if not self.reply_arguments:
+            if not self.reply_command:
                 raise Failed("The producer received no Question reply command.")
-            arguments = (arguments[0], *self.reply_arguments, *arguments[1:])
-            program = INSTALLED / "scripts/review_links/change_page.py"
+            program = INSTALLED / self.reply_command[0]
+            arguments = (*self.reply_command[1:], *arguments)
         return start_tool(self.roles[action.role], arguments, program=program)
 
     def tool(self, action: Tool, values: Placeholders) -> None:
@@ -1051,7 +1065,7 @@ class Validation:
             case FileQuestion() as action:
                 filed = self.pages.file_question(self.roles[action.recipient].row.id, values.text(action.words))
                 return "", with_sends(filed, "Studio sent no reply command for the Question.",
-                                      lambda: bool(question_route(read_outbox(cursor, outbox_end()))))
+                                      lambda: bool(question_reply(read_outbox(cursor, outbox_end()))))
             case MoveUp() as action:
                 return "", self.sent_after(action, cursor, partial(
                     self.pages.move_up, self.items[operation.items[0]], self.roles[action.owner].row.id))
@@ -1188,7 +1202,7 @@ class Validation:
                 lines = read_outbox(cursor, end)
                 self.outbox_read = end
                 if isinstance(action, FileQuestion):
-                    self.reply_arguments = question_route(lines)
+                    self.reply_command = question_reply(lines)
                 sent = self.names.normalize(one_failure_each(lines) if isinstance(action, FailedSend) else lines)
         with collect("work", failures):
             work = self.names.normalize(work_read(self.items, self.roles, self.owners))

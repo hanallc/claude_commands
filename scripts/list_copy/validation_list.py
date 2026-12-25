@@ -65,7 +65,7 @@ BASE = Part("base", (FIRST, SECOND), (
     close("states.closed", "proposal"),
 
     Operation("workflow.question", ("question",), FileQuestion(PRODUCER, "Which color does the check use?")),
-    Operation("states.answered", ("question",), AnswerQuestion(PRODUCER, ("answer-question", "--text", "The check uses blue."))),
+    Operation("states.answered", ("question",), AnswerQuestion(PRODUCER, ("--text", "The check uses blue."))),
     press("mark_read", "question", "read"),
 
     Operation("states.scheduled", ("timer",), Tool(PRODUCER, (

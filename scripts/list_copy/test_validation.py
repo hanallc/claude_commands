@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,11 +18,11 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 
-from scripts.lib import conf
+from scripts.lib import cancellation, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import STATE_ROOT_ENV
 from scripts.list_copy import inside, list_copy, manifest, validation
-from scripts.list_copy.box import INSTALLED, REAL_CODE, SealedCopy
+from scripts.list_copy.box import INSTALLED, REAL_CODE, SealedCopy, same_start
 from scripts.list_copy.inside import ScriptedRole
 from scripts.list_copy.proof import Item, Page
 from scripts.list_copy.validation_actions import (
@@ -31,11 +31,11 @@ from scripts.list_copy.validation_actions import (
 )
 from scripts.list_copy.validation_list import BASE, PARTS
 from scripts.list_copy.validation_result import (
-    JoinedReport, Names, NotBuilt, OperationResult, PartResult, read_report, write_joined_report,
+    JoinedReport, Names, NotBuilt, OperationResult, PartResult, Report, read_report, write_joined_report,
     write_report,
 )
 from scripts.list_copy.wait import Failed, wait_for
-from scripts.production import list_records, list_settings, queue_order, record_store, staff, test_the_list, the_list
+from scripts.production import list_records, list_settings, plan_press, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import image_store, item_links, list_page, review_link, staff_names
 from scripts.review_links.browser_test_support import shared_firefox
@@ -92,7 +92,7 @@ class OperationTests(unittest.TestCase):
                 elif entry.name == "states.answered":
                     self.assertIsInstance(action, AnswerQuestion)
                     if isinstance(action, AnswerQuestion):
-                        self.assertEqual(action.arguments[0], "answer-question")
+                        self.assertEqual(action.arguments[0], "--text")
                 elif isinstance(action, Press):
                     self.assertTrue(action.selector.strip())
                 elif isinstance(action, Tool):
@@ -647,6 +647,63 @@ class RunTests(unittest.TestCase):
             self.assertEqual(run.with_late_changes(last).failures, ("After this operation: task changed: title.",
                                                                    "After this operation: send --to nate"))
 
+    def test_the_time_of_a_page_view_does_not_change_the_result_of_a_plan_press(self) -> None:
+        done = subprocess.CompletedProcess[str]([], 0, stdout="ok", stderr="")
+        save, approve = (Operation(name, (), Tool(OTHER.name, (name,))) for name in ("save", "approve"))
+        for view, revision in (("save", "a" * 64), ("between", "b" * 64), ("approve", "c" * 64), ("after", "d" * 64)):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            with (self.subTest(view=view), temporary_run(root) as run, patch.object(ScriptedRole, "tool") as tool,
+                  patch.object(validation, "work_read", return_value={})):
+                run.names.items[41] = "task"
+
+                def show_page(moment: str, view: str = view, revision: str = revision) -> None:
+                    if moment == view:
+                        write_text_atomic(plan_press.approved_text(RUNNER.id, revision), "The document of the Plan.\n")
+
+                def act(command: str, revision: str = revision, **_options: object) -> subprocess.CompletedProcess[str]:
+                    show_page(command)
+                    if command == "approve":
+                        write_text_atomic(plan_press.path(RUNNER.id, "L41"), json.dumps({"revision": revision}))
+                    return done
+
+                tool.side_effect = act
+                saved = run.run(save, validation.START)
+                show_page("between")
+                approved = run.run(approve, validation.START)
+                show_page("after")
+                last = run.with_late_changes(approved)
+                self.assertEqual((saved.records, saved.failures, last.failures), ({}, (), ()))
+                self.assertEqual(last.records, {"keeper/approved-plans/task.json": {"revision": "id:approve"}})
+
+    def test_the_producer_runs_the_reply_command_of_its_message(self) -> None:
+        done = subprocess.CompletedProcess[str]([], 0, stdout="answered L41", stderr="")
+        for program, words, shown in (
+            ("scripts/production/the_list.py", ("answer", "L41", "--keeper", RUNNER.id, "--question", "Q1"),
+             "answer question --keeper keeper --question Q1"),
+            ("scripts/review_links/change_page.py", ("answer-question", "--item", "L41", "--question", "c" * 32),
+             "answer-question --item question --question reply:ask"),
+        ):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            command = f"~/.claude/scripts/lib/py ~/.claude/{program} {' '.join(words)}"
+
+            def file_question(*_arguments: str, root: Path = root, command: str = command) -> dict[str, object]:
+                message = f"Which color?\nAnswer with this command: {command} --text '<your answer>'"
+                add_outbox_line(root, ("--to", OTHER.id, message), "SENT")
+                return {"immediate": "applied"}
+
+            with (self.subTest(program=program), temporary_run(root) as run,
+                  patch.object(ScriptedRole, "tool", return_value=done) as tool,
+                  patch.object(manifest, "wait_seconds", return_value=0),
+                  patch.object(validation, "work_read", return_value={})):
+                run.names.items[41] = "question"
+                run.pages = Mock(spec=validation.Pages, file_question=file_question)
+                asked = run.run(Operation("ask", (), FileQuestion(OTHER.name, "Which color?")), validation.START)
+                answered = run.run(Operation("answer", (), AnswerQuestion(OTHER.name, ("--text", "It uses blue."))),
+                                   validation.START)
+                self.assertEqual((asked.failures, answered.failures), ((), ()))
+                tool.assert_called_once_with(*words, "--text", "It uses blue.", program=INSTALLED / program)
+                self.assertIn(f"{Path(program).name} {shown} --text", json.dumps(asked.outbox))
+
     def test_a_failed_notice_goes_out_before_the_operation_ends(self) -> None:
         fixture = test_the_list.TheListTests()
         self.addCleanup(fixture.doCleanups)
@@ -687,7 +744,7 @@ class RunTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pending = list_records.PageFeedback("press", "Make it blue.", action="action-words")
         picture, attempt = "0123456789ab", "answer"
-        command = "change_page.py answer-question --item L41 --question Q1 --text 'Write the answer.'"
+        command = "~/.claude/scripts/review_links/change_page.py answer-question --item L41 --question Q1 --text 'Write the answer.'"
         applied = {"immediate": "applied", "later": "applied"}
         not_sent = "action: The page server did not send its message."
         copied = "a" * 32
@@ -1082,6 +1139,47 @@ raise SystemExit(status)
                 else:
                     self.assertIn(detail, [row["detail"] for row in report["failures"]])
                 self.assertEqual(list(copy.folder.parent.iterdir()), [copy.folder])
+
+    def test_a_stop_saves_the_complete_operations_and_removes_each_copy(self) -> None:
+        parts = tuple(Part(name, (), (Operation(f"{name}.1", (), NotBuilt("")),)) for name in ("first", "second"))
+        for moment, saved in (("copy", ["first"]), ("save", ["first", "second"])):
+            copy = self.unused_copy()
+            folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            write_report(copy.work / "report", "revision", [OperationResult("done", {}, [], {}, {})], expected=1)
+            copies: list[SealedCopy] = []
+            events: list[str] = []
+
+            def stop(events: list[str] = events) -> None:
+                cancellation.stop(SystemExit(15))
+                events.append("continued")
+
+            @contextmanager
+            def start(source: SealedCopy, moment: str = moment, copies: list[SealedCopy] = copies,
+                      stop: Callable[[], None] = stop) -> Generator[SealedCopy]:
+                with same_start(source) as own:
+                    copies.append(own)
+                    if moment == "copy" and len(copies) == 2:
+                        stop()
+                    yield own
+
+            def read(path: Path, moment: str = moment, events: list[str] = events,
+                     stop: Callable[[], None] = stop) -> Report:
+                if moment == "save" and not events:
+                    stop()
+                return read_report(path)
+
+            with (self.subTest(moment=moment), patch.object(subprocess, "check_output", return_value="revision"),
+                  patch.object(validation, "PARTS", parts), patch.object(validation, "same_start", start),
+                  patch.object(validation, "read_report", read), patch.object(conf.ConfigRead, "number", return_value=0),
+                  patch.object(SealedCopy, "validation_command",
+                               return_value=[sys.executable, "-c", "import time; time.sleep(50)"]),
+                  redirect_stderr(io.StringIO())):
+                with self.assertRaises(SystemExit):
+                    _ = validation.validate(copy, folder)
+                self.assertEqual(events, ["continued"] if moment == "save" else [])
+                rows = cast(JoinedReport, read_report(folder))["parts"]
+                self.assertEqual([(row["name"], row["count"]) for row in rows], [(name, 1) for name in saved])
+                self.assertEqual([own.folder.exists() for own in copies], [False, False])
 
     def test_saved_add_survives_tool_and_work_read_errors_and_the_next_operation_runs(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

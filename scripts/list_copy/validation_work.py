@@ -112,9 +112,7 @@ READINESS = (
 
 RESULTS = (
     Operation("result.1", ("work.question",), FileQuestion(PRODUCER, "Which size does the check use?")),
-    Operation("result.1.answer", ("work.question",), AnswerQuestion(PRODUCER, (
-        "answer-question", "--text", "The check uses the small size.",
-    ))),
+    Operation("result.1.answer", ("work.question",), AnswerQuestion(PRODUCER, ("--text", "The check uses the small size."))),
 
     add("result.4", ItemType.TASK, EAST, "--state", "Scheduled", "--start", "2031-01-01T12:00:00+00:00",
         "--do", "Check the time.", item="work.timer"),
