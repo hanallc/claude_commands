@@ -32,7 +32,7 @@ from scripts.aws_target.gate_box import (
     boot_trap as boot_trap, log_push_loop as log_push_loop,
     RUN_FIELDS as RUN_FIELDS, validate_paired_result as validate_paired_result,
 )
-from scripts.aws_target import cargo_box, cloud_gate, cloud_gate_run, gate_source, key_refusal, launch_watch, ledger
+from scripts.aws_target import cargo_box, cloud_gate, cloud_gate_run, gate_source, key_refusal, launch_watch, ledger, style_tools
 from scripts.aws_target.s3_presign import SigningKey as SigningKey, presign as presign
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable
 from scripts.aws_target.config import read_settings, account_settings_path, gate_deployment, gate_regions, trial_spot_policy
@@ -668,6 +668,11 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                 runs = list(ledger.rows(row, 'runs'))
             except (ValueError, KeyError, TypeError) as error:
                 print('paired trial: ' + str(error), file=sys.stderr)
+        elif (path / 'outcome.json').is_file():
+            outcome = cloud_gate.read(path / 'outcome.json')
+            if outcome.get('status') != 'complete':
+                print(f"paired trial: {attempt}: {outcome.get('reason', outcome.get('status'))}", file=sys.stderr)
+                failed = True
         if not runs and (path / 'gate.log').exists():
             # A stopped guest can leave complete samples before its final reply.
             for line in (path / 'gate.log').read_text().splitlines():
@@ -822,10 +827,19 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
             if not cloud_gate.cpu_trial_variants(deployment, args.cpu_box_type):
                 raise GateRefused(f'The gate stack allows no US or EU subnet for {args.cpu_box_type}')
         source = gate_source.deployment_source(deployment)
+        source_fields: dict[str, object] = {}
+        if isinstance(trial, PairedTrialRequest):
+            pins = style_tools.commits(args.repo, trial.changed.commit, '' if args.cpu_box_type else trial.base.commit)
+            if style_tools.BASE in pins and pins[style_tools.BASE] is None:
+                print(f'Base {trial.base.commit} has no {style_tools.KEY}. Its tests run without cargo-style.', flush=True)
+                source_fields['style_base_missing'] = True
+            packs = {name: pin for name, pin in pins.items() if pin is not None}
+            for pin in packs.values():
+                _ = style_tools.pack(directory, pin)
+            source_fields['style_commits'] = packs
         expires = int(time.time()) + cloud_gate.settings().whole('lifetime_minutes') * 60
         folder.mkdir(parents=True)
         folder_created = True
-        source_fields: dict[str, object] = {}
         if args.cpu_box_type:
             assert args.cpu_trial_id
             path = folder / uuid4().hex
@@ -839,6 +853,7 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
                 request[BOX_TYPE_PIN] = args.cpu_box_type
             else:
                 request = cpu_gate_request(args.repo, path, trial, args.cpu_box_type, args.cpu_trial_id, expires, source)
+                request.update(source_fields)
             cloud_gate.save(path / 'request.json', request)
             cloud_gate.save(path / 'deployment.json', deployment)
             attempts.add(path.name)
@@ -847,8 +862,8 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
             if isinstance(source, gate_source.CurrentFilesSource):
                 origin_main = checked_git(args.repo, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
                 gate_source.archive(args.repo, folder, (trial.base.commit, trial.changed.commit, origin_main))
-                source_fields = {'source_form': gate_source.SOURCE_FORM, 'origin_main': origin_main,
-                                 'origin_main_tree': gate_source.git(args.repo, 'rev-parse', origin_main + '^{tree}')}
+                source_fields.update({'source_form': gate_source.SOURCE_FORM, 'origin_main': origin_main,
+                                 'origin_main_tree': gate_source.git(args.repo, 'rev-parse', origin_main + '^{tree}')})
             else:
                 clone_url = trial.clone_url
                 prefix = cloud_gate.settings().text('trial_branch_prefix')
