@@ -4,16 +4,21 @@ Use: scripts/lib/py -B scripts/production/check_changes_view.py --backup <backup
          --moved-at <ISO time with zone> [--permit <class> ...] [--rows <file>] [--json <file>]
 
 The old view is the view that the page server uses during a stop: the item copy of the stop and the change tables.
-The new view reads the live items. The program writes only the files of --rows and --json.
-Each item gives its count line and one row for each shown change: closed mark, "On main", verdict text, pressed
-button, active buttons, state, filed date, log times and the feedback of nate. An item that a person or a program changed
-after the move is not a fault of the move: the program lists its differences apart.
-Two classes of changes that the old view did not show are always permitted. Each change must be equal in all other facts.
+The new view reads the live items. The program writes no List item and no change table. It writes the files of --rows and
+--json, and the "On main" read can write the cache of Git ranges in the state folder.
+Each item gives its count line and one row for each shown change. The named facts of a row are the closed mark, title,
+new-answer mark, verdict, check text, image, "On main", pressed button, active buttons, state, filed date, log and the
+feedback of nate. "row" is the full text of the row and "card" is the full text of the opened change, each with its links
+and images. An item that a person or a program changed after the move is not a fault of the move: the program lists its
+differences apart. A change that the old view does not have at all was filed after the move, so it and its count line are
+also listed apart. An old change that the new view lost is still a difference. --moved-at must not be earlier than the last log event that the move wrote. A later time is safe.
+Three classes of changes that the old view did not show are always permitted. Each change must be equal in all other facts.
 - "newly shown, blank number in the old table": the item named the change, but the change table had no item number.
-- "newly shown, withdrawn": the change is withdrawn, and the change table named no other item.
+- "newly shown, withdrawn": the change is withdrawn, and the change table and the old view named no other item.
+- "newly shown, answer read on the item": a blank number, and the new-answer mark is gone because the item keeps the answer as read.
 A count line that differs only because of these changes belongs to their class. The class counts only the changes.
 Exit 0: no difference, or only permitted classes. Exit 1: a difference. Exit 2: the input is not usable.
-A record that the page cannot read or show stops the program with its error.
+A record that the page cannot read or show stops the program with its error and exit 2.
 """
 from __future__ import annotations
 
@@ -22,8 +27,9 @@ import html
 import json
 import re
 import sys
+import traceback
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -32,19 +38,28 @@ from unittest.mock import patch
 
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, item_changes, list_records, record_store, staff, the_list, workflow
-from scripts.review_links import list_page, review_items, review_page
+from scripts.review_links import change_page, list_page, review_events, review_items, review_page, staff_names
 
 SAVED_TABLES = 5
 EXAMPLES = 5
 BLANK_NUMBER = "newly shown, blank number in the old table"
 WITHDRAWN = "newly shown, withdrawn"
-ALWAYS_PERMITTED = (BLANK_NUMBER, WITHDRAWN)
+ANSWER_READ = "newly shown, answer read on the item"
+ALWAYS_PERMITTED = (BLANK_NUMBER, WITHDRAWN, ANSWER_READ)
+MOVE_SOURCE = "change move"
 ROW = re.compile(r'<li data-studio-change="([^"]+)">(.*?)<form hidden', re.DOTALL)
 BUTTON = re.compile(r'<button type="button"([^>]*)>')
+TARGET = re.compile(r'\b(?:src|href)="([^"]*)"')
+FORM = re.compile(r"<form\b.*?</form>", re.DOTALL)
 
 
 class Shown(NamedTuple):
     closed: bool
+    title: str
+    answer: bool
+    verdict: str
+    check: str
+    image: str
     main: str
     text: str
     pressed: tuple[str, ...]
@@ -54,15 +69,23 @@ class Shown(NamedTuple):
     log: tuple[str, ...]
     result: str
     feedback: tuple[str, ...]
+    # The full text and the link and image targets of the row and of the opened change, so that no shown fact is left out.
+    row: str
+    card: str
 
 
 class View(NamedTuple):
     counts: dict[str, str]
     rows: dict[tuple[str, str], Shown]
-    # The changes that only the new view shows, for the two permitted classes, as the old page shows them with a full link.
+    # The changes that only the new view shows, for the permitted classes, as the old page shows them with a full link.
     dropped: dict[tuple[str, str], Shown]
+    # The same changes, as the old page shows them when the answers that the new item keeps as read are read.
+    dropped_read: dict[tuple[str, str], Shown]
+    # The answers of each shown change that the new item keeps as read, with their times.
+    read_answers: dict[str, frozenset[tuple[str, datetime]]]
     states: dict[str, list_records.ItemState]
     touched: set[str]
+    move_times: list[datetime]
     verdicts: dict[str, str]
     changes: int
 
@@ -94,7 +117,11 @@ def plain(text: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text)).split())
 
 
-def shown(body: str, change: review_items.ReviewItem) -> Shown:
+def full_text(markup: str) -> str:
+    return " ".join((plain(markup), *(html.unescape(match[1]) for match in TARGET.finditer(markup))))
+
+
+def shown(body: str, change: review_items.ReviewItem, card: str, new_answer: str) -> Shown:
     pressed: list[str] = []
     active: list[str] = []
     for match in BUTTON.finditer(body):
@@ -108,10 +135,13 @@ def shown(body: str, change: review_items.ReviewItem) -> Shown:
     main = re.search(r'<span class="link-main[^>]*>(.*?)</span>', body)
     text = re.search(r'<span class="change-verdict-text"[^>]*>(.*?)</span>', body)
     notice = body.partition("data-change-notice hidden></span>")[2]
-    return Shown("change-closed" in body, plain(main[1]) if main else "", plain(text[1]) if text else "", tuple(pressed),
+    cells = table_row(change)
+    return Shown("change-closed" in body, change.title, new_answer in body, cells.get("Verdict", ""),
+                 cells.get("How to check", ""), cells.get("Image", ""), plain(main[1]) if main else "", plain(text[1]) if text else "", tuple(pressed),
                  tuple(active), review_page.linked_change_state(change).name, change.times.filed.isoformat(),
-                 tuple(f"{event.time.isoformat()} {event.who}" for event in change.log), plain(notice),
-                 tuple(event.words for event in change.log if event.words.casefold().startswith("feedback:")))
+                 tuple(f"{event.time.isoformat()} {event.who} {event.words}" for event in change.log), plain(notice),
+                 tuple(event.words for event in change.log if event.words.casefold().startswith("feedback:")),
+                 full_text(body), card)
 
 
 def table_row(change: review_items.ReviewItem) -> dict[str, str]:
@@ -124,17 +154,17 @@ def with_link(change: review_items.ReviewItem, item: list_records.ListItem) -> r
     return replace(change, source=replace(change.source, row=change.source.row | {change_review.ITEM: item.id}))
 
 
-def lost_link(change: review_items.ReviewItem, item: list_records.ListItem) -> bool:
-    """Tell if the page drops this change of the item for a cause that a permitted class names."""
+def lost_link(change: review_items.ReviewItem, item: list_records.ListItem, name: str, linked: set[str]) -> bool:
+    """Tell if the page drops this change of the item for a cause that a permitted class names. `linked` has the items that link it."""
     number = table_row(change).get(change_review.ITEM, "")
     if table_row(change).get("Verdict") == change_review.WITHDRAWN:
-        return number in ("", item.id)
-    return not number and change.key in item.reviews
+        return number in ("", item.id) and linked <= {name}
+    return not number and name in linked
 
 
 @item_changes.session
-def read(moved_at: datetime, newer: Collection[tuple[str, str]] = ()) -> View:
-    """Read one view. Give the old view the rows of the new view, so that it can show the rows that it dropped."""
+def read(moved_at: datetime, new: View | None = None) -> View:
+    """Read one view. Give the new view to the read of the old view, so that it can show the rows that it dropped."""
     root = change_routing.review_root()
     zone = user_zone()
     members = staff.snapshot()
@@ -142,21 +172,45 @@ def read(moved_at: datetime, newer: Collection[tuple[str, str]] = ()) -> View:
     records = list_records.scan_list_records(require_root=True)
     # With a source list, a change that the reader cannot read raises its error.
     every = review_items.change_items(root, members, zone=zone, sources=[])
+    newer: Collection[tuple[str, str]] = new.rows.keys() if new is not None else ()
+    read_answers = new.read_answers if new is not None else {}
     shown_later: dict[str, list[str]] = {}
     for name, key in newer:
         shown_later.setdefault(name, []).append(key)
     keys = {key for row in records for key in row.item.reviews} | {key for _, key in newer}
     changes = review_page.read_linked_changes(root, keys, members, zone=zone)
     browser = list_page.change_card_browser(root)
-    view = View({}, {}, {}, {}, set(), {change.key: table_row(change).get("Verdict", "") for change in every}, len(every))
+    if browser is None:
+        raise FileNotFoundError(f"{root}: without the browser manifest, the page shows no active buttons")
+    linked: dict[str, set[str]] = {}
+    for row in records:
+        for key in row.item.reviews:
+            linked.setdefault(key, set()).add(f"{row.keeper}/{row.item.id}")
+    names = staff_names.StaffNames(members)
+    new_answer = list_page.new_answer_html(definition)
+    all_unread = review_page.unread_linked_change_answers
+    view = View({}, {}, {}, {}, {}, {}, set(), [], {change.key: table_row(change).get("Verdict", "") for change in every}, len(every))
+
+    def card(change: review_items.ReviewItem, target: change_page.LinkedChange) -> str:
+        """Give the text of the opened change. Omit its form, whose buttons the row has, and its age, which changes with time."""
+        assets: dict[str, str] = {}
+        review_page.retain_asset(change, assets)
+        inputs = review_page.ReviewBodyInputs(browser, members, 1, assets, zone, names, linked_change=target)
+        page = review_page.details(change, inputs, list_copy=review_page.list_review_copy(change))
+        return full_text(FORM.sub(" ", page.partition("<div data-review-body>")[2]))
+
+    def still_unread(change: review_items.ReviewItem) -> Iterator[review_events.ReviewLog]:
+        known = read_answers.get(change.key, frozenset())
+        return (answer for answer in all_unread(change) if (answer.words.removeprefix("Answer: "), answer.time) not in known)
 
     def render(item: list_records.ListItem, section: list_page.ItemChangesSection) -> tuple[str, dict[str, Shown]]:
-        page = list_page.render_item_changes(item, section, browser, frozenset(), members, definition=definition)
+        unread = frozenset(reply.change.key for reply in list_page.unread_item_replies(item, section).linked)
+        page = list_page.render_item_changes(item, section, browser, unread, members, definition=definition)
         heading = re.search(r"<h3>(.*?)</h3>", page)
         assert heading is not None
         bodies = {html.unescape(match[1]): match[2] + page[match.end():].partition("</form>")[2].partition("</li>")[0]
                   for match in ROW.finditer(page)}
-        return heading[1], {change.key: shown(bodies[change.key], change) for change, _ in section.items}
+        return heading[1], {change.key: shown(bodies[change.key], change, card(change, target), new_answer) for change, target in section.items}
 
     # The page makes one reader for each item. One reader for all items reads each repo once.
     with patch.object(change_review, "MainReader", return_value=change_review.MainReader()):
@@ -166,6 +220,7 @@ def read(moved_at: datetime, newer: Collection[tuple[str, str]] = ()) -> View:
             view.states[name] = item.state
             if any(entry.time > moved_at for entry in item.log):
                 view.touched.add(name)
+            view.move_times.extend(entry.time for entry in item.log if entry.source == MOVE_SOURCE)
             # The page shows the history of a closed import and no change rows.
             if the_list.closed_import(item):
                 continue
@@ -173,11 +228,17 @@ def read(moved_at: datetime, newer: Collection[tuple[str, str]] = ()) -> View:
             if (section := list_page.item_changes(entry, changes)).items:
                 view.counts[name], rows = render(item, section)
                 view.rows.update(((name, key), look) for key, look in rows.items())
+                if new is None:
+                    for change, _ in section.items:
+                        assert isinstance(change.source, review_items.ChangeSource)
+                        view.read_answers[change.key] = review_page.read_change_answers(change.source)
             dropped = {key: with_link(changes[key], item) for key in shown_later.get(name, ())
-                       if (name, key) not in view.rows and key in changes and lost_link(changes[key], item)}
-            linked = replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *dropped))))
-            if (section := list_page.item_changes(list_page.ListRecord(row.keeper, linked), dropped)).items:
+                       if (name, key) not in view.rows and key in changes and lost_link(changes[key], item, name, linked.get(key, set()))}
+            relinked = replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *dropped))))
+            if (section := list_page.item_changes(list_page.ListRecord(row.keeper, relinked), dropped)).items:
                 view.dropped.update(((name, key), look) for key, look in render(item, section)[1].items())
+                with patch.object(review_page, "unread_linked_change_answers", still_unread):
+                    view.dropped_read.update(((name, key), look) for key, look in render(item, section)[1].items())
     return view
 
 
@@ -205,9 +266,11 @@ def count_line(rows: Iterable[Shown]) -> str:
 def compare(old: View, new: View) -> list[Difference]:
     found: list[Difference] = []
     permitted: dict[str, dict[str, str]] = {}
+    filed_later: dict[str, set[str]] = {}
+    old_changes = old.verdicts.keys() | {key for _, key in old.rows}
 
-    def add(name: str, subject: str, label: str, detail: str, *, counted: bool = True) -> None:
-        found.append(Difference(label, f"{subject} on {name.rpartition('/')[2]}", detail, name in new.touched, counted))
+    def add(name: str, subject: str, label: str, detail: str, *, later: bool = False, counted: bool = True) -> None:
+        found.append(Difference(label, f"{subject} on {name.rpartition('/')[2]}", detail, later or name in new.touched, counted))
 
     def fields(before: Shown, after: Shown) -> str:
         return ", ".join(field for field in Shown._fields if getattr(before, field) != getattr(after, field))
@@ -218,15 +281,18 @@ def compare(old: View, new: View) -> list[Difference]:
         group = kind(verdict)
         if before is None and after is not None:
             label = f"shown now, not before: {look(after)} | {group}"
-            if (hidden := old.dropped.get((name, change))) is not None:
-                if hidden != after:
-                    label += f" | different: {fields(hidden, after)}"
-                elif old.verdicts[change] != verdict:
-                    label += " | different: verdict"
-                else:
+            if later := change not in old_changes:
+                filed_later.setdefault(name, set()).add(change)
+            elif (hidden := old.dropped.get((name, change))) is not None:
+                if hidden == after:
                     label = WITHDRAWN if group == "withdrawn" else BLANK_NUMBER
+                elif group != "withdrawn" and hidden.answer and not after.answer and old.dropped_read[name, change] == after:
+                    label = ANSWER_READ
+                else:
+                    label += f" | different: {fields(hidden, after)}"
+                if label in ALWAYS_PERMITTED:
                     permitted.setdefault(name, {})[change] = label
-            add(name, change, label, str(after))
+            add(name, change, label, str(after), later=later)
         elif after is None and before is not None:
             add(name, change, f"not shown now: was {look(before)} | {group}", str(before))
         elif before is not None and after is not None and before != after:
@@ -235,17 +301,24 @@ def compare(old: View, new: View) -> list[Difference]:
         before, after = old.counts.get(name, "Changes"), new.counts.get(name, "Changes")
         if before == after:
             continue
-        labels = permitted.get(name, {})
+        labels, later = permitted.get(name, {}), filed_later.get(name, set())
+        known = labels.keys() | later
         expected = count_line([*(row for (item, _), row in old.rows.items() if item == name),
-                               *(new.rows[name, change] for change in labels)]) if labels else before
+                               *(new.rows[name, change] for change in known)]) if known else before
         explained = after == expected
-        add(name, "count line", min(labels.values()) if explained else "count line of an item", f"{before} -> {after}",
-            counted=not explained)
+        by_class = explained and not later
+        add(name, "count line", min(labels.values()) if by_class else "count line of an item", f"{before} -> {after}",
+            later=explained and bool(later), counted=not by_class)
     for name in sorted(old.states.keys() & new.states.keys()):
         before, after = old.states[name], new.states[name]
         if before is not after and list_records.ItemState.CLOSED in (before, after):
             add(name, "item", f"item {before.value} to {after.value}", "")
-    # No item shows these changes, so the rows above do not find their loss.
+    # No item shows these changes, so the rows above do not find their loss or a different verdict.
+    for change in sorted((old.verdicts.keys() & new.verdicts.keys()) - {key for _, key in old.rows.keys() | new.rows.keys()}):
+        before, after = old.verdicts[change], new.verdicts[change]
+        if before != after:
+            found.append(Difference(f"shown on no item | {kind(before)} to {kind(after)} | different: verdict", change,
+                                    f"{before} -> {after}", False))
     for change in sorted(old.verdicts.keys() - new.verdicts.keys() - {key for _, key in old.rows}):
         verdict = old.verdicts[change]
         found.append(Difference(f"not read now | {kind(verdict)}", change, verdict, False))
@@ -282,6 +355,16 @@ def summarize(time: str, old: View, new: View, found: list[Difference], permits:
 
 
 def main(arguments: list[str] | None = None) -> int:
+    options = read_options(arguments)
+    try:
+        return check(options)
+    # Without this, Python ends with exit 1, which means a difference.
+    except Exception:
+        traceback.print_exc()
+        return 2
+
+
+def read_options(arguments: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("--backup", type=Path, required=True)
     _ = parser.add_argument("--tables", type=Path, required=True)
@@ -289,11 +372,17 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("--permit", action="append", default=[])
     _ = parser.add_argument("--rows", type=Path)
     _ = parser.add_argument("--json", type=Path)
-    options = parser.parse_args(arguments)
+    return parser.parse_args(arguments)
+
+
+def check(options: argparse.Namespace) -> int:
     backup = cast(Path, options.backup)
     moved_at = cast(datetime, options.moved_at)
     rows_file = cast(Path | None, options.rows)
     json_file = cast(Path | None, options.json)
+    if moved_at.utcoffset() is None:
+        print("--moved-at has no zone")
+        return 2
     saved = sorted(cast(Path, options.tables).glob("*/change-review - *.md"))
     if len(saved) != SAVED_TABLES or not (backup / "list").is_dir():
         print("the saved tables or the backup are not complete")
@@ -307,12 +396,15 @@ def main(arguments: list[str] | None = None) -> int:
         return 2
     time = datetime.now(user_zone()).isoformat()
     new = read(moved_at)
+    if new.move_times and (last := max(new.move_times)) > moved_at:
+        print(f"--moved-at is earlier than the move, which wrote a log event at {last.isoformat()}")
+        return 2
     remove = record_store.show_lists_from(lambda: record_store.ListView(backup=backup / "list"))
     try:
         if item_changes.moved():
             print("the backup does not show the old view")
             return 2
-        old = read(moved_at, new.rows.keys())
+        old = read(moved_at, new)
     finally:
         remove()
     found = compare(old, new)
