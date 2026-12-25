@@ -43,6 +43,7 @@ from scripts.message import repeat_guard
 from scripts.lib import process_start, models_registry
 from scripts.production import list_records, staff, the_list, unit_lookup
 from scripts.message import send_result
+from scripts.message.courier_result_test_support import RESULT_TABLE
 from scripts.notify import review
 from scripts.notify import push_reference
 from scripts.message import postmaster
@@ -253,7 +254,7 @@ class SendTests(SendFixture):
             "kept", "saved", "body", None, "", "", send_result.NoSendState(), ""))
 
     def test_each_header_permits_only_its_courier_states(self) -> None:
-        permitted = {("SENT", 0, "confirmed"), ("KEPT", 0, "saved"), ("KEPT", 0, "submitted"),
+        permitted = {("SENT", 0, "submitted"), ("SENT", 0, "confirmed"), ("KEPT", 0, "saved"), ("KEPT", 0, "submitted"),
                      ("PENDING", 5, "uncertain"), ("PENDING", 5, "unknown"), ("PENDING", 5, "a-later-word"),
                      ("FAILED", 3, "failed")}
         for header, code in (("SENT", 0), ("KEPT", 0), ("PENDING", 5), ("FAILED", 3), ("REFUSED", 2), ("HELD", 4), ("SKIPPED", 0)):
@@ -266,13 +267,23 @@ class SendTests(SendFixture):
                     self.assertEqual(send_result.received(code, output), confirmed and state == "confirmed")
 
     def test_a_kept_result_waits_unless_the_recipient_program_has_it(self) -> None:
-        for lines, wait in (("", send_result.HandoffWait.HELD), ("SEND_STATE: saved\n", send_result.HandoffWait.HELD),
+        for lines, wait in (("", send_result.HandoffWait.HELD), ("SEND_STATE: saved\n", None),
                             ("SEND_HANDOFF: resume\nSEND_STATE: saved\n", send_result.HandoffWait.RESUME),
                             ("SEND_ID: 0199\nSEND_STATE: submitted\n", None)):
             with self.subTest(lines=lines):
                 parsed = send_result.parse_outcome(f"KEPT: fixture\n{lines}")
                 assert isinstance(parsed, send_result.OutcomeHeader)
                 self.assertIs(send_result.handoff_wait(parsed), wait)
+
+    def test_each_courier_result_gives_its_meaning(self) -> None:
+        for row in RESULT_TABLE:
+            with self.subTest(text=row.text):
+                outcome = send_result.send_outcome(row.exit_code, row.text)
+                assert isinstance(outcome, send_result.ConfirmedSendOutcome)
+                self.assertEqual(send_result.handoff_wait(outcome.header) or "", row.wait)
+                self.assertEqual(send_result.handed_over(row.exit_code, row.text), row.accepted)
+                self.assertEqual(send_result.received(row.exit_code, row.text), row.proved)
+                self.assertEqual(send_result.accepted_without_proof(outcome.header), row.accepted and not row.proved)
 
     def test_send_outcome_does_not_confirm_an_interrupted_process(self) -> None:
         for code in (None, -9, -15):

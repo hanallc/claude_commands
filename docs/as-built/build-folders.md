@@ -498,15 +498,20 @@ The sweep updates and reads the index only when a folder has no stamp. Code that
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
 After a successful push to `main` through `land_main.push_to_origin`, the helper checks the effective push URLs of `origin`.
 It uses the repository name in each push URL to find the configured main checkout.
-It submits one sweep with `--repo <main checkout>` if that checkout's effective origin URL names the same destination.
+It submits one sweep of the merged branches if that checkout's effective origin URL names the same destination.
+The command is `sweep.py --unused-folders --repo <main checkout> --branch=<name>`, with one `--branch` for each merged branch. One sweep covers all branches of the push.
+Git gives the merged branches (`output_sweep_request.merged_worktree_branches`). A branch is merged when the new main contains its tip and the old `origin/main` does not. The branch must also have a linked worktree.
+The push reads the old `origin/main` before it starts. If the main checkout does not have both commits, the merged branches are not known.
+With no known merged branch, the helper submits no sweep. It prints `lint sweep: <main checkout>: <reason>; the timer sweep covers all folders`.
 Local paths and file URLs without a host must resolve to the same path.
 All other URLs must match exactly.
 The helper also checks pushes from standalone clones and pushes to `main` when the default branch has another name.
-Retirement submits the same repository sweep after it confirms the primary checkout is gone.
+Retirement submits a sweep of the whole repository (`--repo <main checkout>` without `--branch`) after it confirms the primary checkout is gone.
 Low build disk is one more trigger. After each measurement, `buildlog disk` calls `sweep.start_low_disk_sweep`. When the free space of the build root is under `sweep_build_floor_gib.<host>`, it starts the sweep of all managed repositories (`output_sweep_request.submit_low_disk_sweep`). The sweep lock keeps a second sweep from running. `LowDiskTriggerProofTests` proves in bubblewrap that the trigger runs the same sweep and that the sweep removes only what its list names.
-Both triggers assess the repository's registered worktrees and build folders.
+The sweep after a push judges only the worktrees of the merged branches. It ends each finished one with its build folder and its branches. It judges no build folder. It leaves all other folders to the timer sweep.
+The sweep after a retirement judges the repository's registered worktrees and build folders.
 Each sweep judges and ends the finished worktrees first, before it judges a build folder. So a push to main ends its finished worktrees at once.
-A sweep of one repository that finds the sweep lock held stops. The worktrees of that push then wait for the next sweep.
+A sweep after a push or a retirement that finds the sweep lock held stops. The merged worktrees of that push then wait for the next timer sweep, which covers all folders. The printed line says this.
 The borrower check can read Git metadata outside the repository.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
 Only one unused-folder sweep runs at a time. Each run that reads build folders, except `--dry-run`, holds `unused-folders.lock` in the lint sweep state folder. A second sweep of one repository prints one line and stops before its first check. A second whole-disk sweep waits up to `disk_cleanup.lock_wait_seconds` (`lint.conf`) for the lock. It stops if the lock stays held.
@@ -515,7 +520,7 @@ A whole-disk sweep checks the hold again when it gets the lock. A sweep that alr
 The sweep saves no request. The timer starts a sweep of all managed repositories each two hours. The first timer sweep after the hold covers the folders of each sweep that did not start. It does not do the full judgment of the daily sweep (`--judge-all`). That judgment waits for the next daily sweep outside a hold.
 A hold of only the Mac does not stop the sweep.
 A run started from the command line reads each later module from the commit that was installed at its start. So a new version of the code does not change the checks of a run.
-A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
+A push to main starts `tips.py landed` by `systemd-run --user`. When a merged branch has a worktree, it also starts the sweep the same way. In a test run, each start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
 The nightly sweep (`--all-machines`) sweeps only natedev, with all managed repositories.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 Each sweep, including a report run, sends at most one message to the `build-folder-sweep-alerts` duty holder.
@@ -538,7 +543,7 @@ A guard refusal or an incomplete removal needs a person when the next sweep find
 For a finished worktree, an origin that gives no answer, a refused deletion on origin and other commits on the origin branch are such failures.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 These checks (`build_copies.assess_unused_build_folder`) leave out the borrower check. Each removal of a numbered copy does the borrower check.
-For a copy that holds Git objects, the borrower check reads each folder below `/session` (`scratch.temporary_repositories`). One process keeps the answer for `git_timeout_seconds` (`copies.conf`). While the kind `idle-copy` has no approval, the last step does not do this search. With the approval, the sweep removes the copies, and the removal does the search.
+For a copy that holds Git objects, the borrower check reads each folder below `/session` (`scratch.temporary_repositories`). One process keeps the answer for `git_timeout_seconds` (`copies.conf`). The sweep judges the session folders directly before their removal and removes the copies directly after it, so one search serves all three. If these steps take longer than this limit, the sweep searches again. While the kind `idle-copy` has no approval, the last step does not do this search. With the approval, the sweep removes the copies, and the removal does the search.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
@@ -619,11 +624,11 @@ The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner use
 A held publication name or a `PermissionError` holds for each part of the output (`sweep.ends_output`).
 The first one ends the removal of the output, and the line ends with `stopped at row k of N: <cause>`.
 No line is printed for each row, and the output gets one failure notice.
-The worktrees step runs first. The parts step runs after whole outputs, ended sessions and idle copies, because its backlog has no fixed end. Only the unused outputs of open worktrees and of Verify come after it.
+The worktrees step runs first. The sweep judges the session folders after the removal of whole outputs, and publishes the list again before the first session removal. Then this list becomes the one that `first-run` reads (`newest-full-sweep`). A sweep that stops before this point leaves the earlier list in place. The parts step runs after whole outputs, ended sessions and idle copies, because its backlog has no fixed end. Only the unused outputs of open worktrees and of Verify come after it.
 SIGTERM (`sweep.stop_on_signal`) asks the sweep to stop. The part in work finishes and gets its build-log record.
 No further row, worktree or copy starts. The sweep prints `stopped by a signal after N outputs`, publishes the list and its notices, and returns.
 The sweep prints each line when it is made, so the journal time of each line is its real time.
-The last line gives the seconds of each step: `sweep steps: judge X s, worktrees X s, first marks X s, outputs X s, retired units X s, stages X s, sessions X s, copies X s, parts X s, unused outputs X s`. The judge time is for the build folders. A step that does not run has no entry.
+The last line gives the seconds of each step: `sweep steps: judge X s, worktrees X s, first marks X s, outputs X s, retired units X s, stages X s, sessions X s, copies X s, parts X s, unused outputs X s`. The judge time is for the build folders. The sessions time includes the judgment of the session folders. A step that does not run has no entry.
 `OldUnitProofTests` proves the held name, the refused write and the stop signal in bubblewrap.
 In `remove` mode, `sweep.remove_listed_part` takes the output lease and its Cargo locks, and checks the use of the whole output.
 Before the locks one walk checks the fingerprint and gives the part rule its newest mtime, because these reads can take many seconds on a slow disk. An output in use gets no such read.
@@ -748,6 +753,12 @@ A worktree is finished when all of these are true:
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 5. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
+   An open phase can have no phase folder, or no `worktree` file in it. Then the sweep compares the phase name with each worktree of the unit that owns the run.
+   The names of a worktree are its short name, its recorded branch and its HEAD branch. The prefix `<unit>-` of a branch does not count.
+   The sweep keeps a worktree if one of its names is equal to the folder form of the phase name, if one name contains the other, or if both have the same number of 3 or more digits.
+   Upper and lower case are equal. An equal name gives the reason before a near name. Of several near names, the longest phase name gives the reason. The unit home always stays (point 1).
+   The printed reason is `open phase <phase>`.
+   The run of a worker counts for its unit. For the run of a showrunner or a producer, only the `worktree` file and the worker tasks count.
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
@@ -995,12 +1006,24 @@ The sweep reads the approval again before each row.
 The worktree, session and Mac sweeps print `... sweep: report only. <that text>.` and remove nothing of the kind.
 Inside a user namespace root cannot be checked. There the root record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and does not read them.
-`sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
+`sweep.py first-run <kind>` prints the rows of one kind from the removal list of the newest full sweep that judged the session folders: path, size and reason, the total, and `first_run_sha256`.
+The sweep does not measure each row. Such a row has size 0 in the list, and `first-run` prints `not measured`.
+`sweep.UNMEASURED_ZERO_REASONS` holds the reasons of these rows. For each other reason, 0 is a measured size, for example of an empty scratch folder.
 For `finished-worktree`, it also prints the build folder with its size and the branch below each checkout, or the reason that the worktree stays.
+Only this kind measures at `first-run`: it measures the build folder of each worktree that goes. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
+The sweep checks each worktree again before the removal and can keep it.
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
-`A yes also covers later rows of this kind.` and `<kind words>: <n> rows, <x.xx> GiB (<kind> <first 12 characters of the digest>)`.
-The text in brackets is the list mark. `outside` has no report yet.
+`A yes also covers later rows of this kind.` and `<kind words>: <total> (<kind> <first 12 characters of the digest>)`.
+The text in brackets is the list mark. The `total:` line has the same `<total>`, in one of these forms:
+
+- Each row is measured: `<n> rows, <x.xx> GiB`.
+- Some rows are measured: `<n> rows, <x.xx> GiB, <m> rows not measured`.
+- No row is measured: `<n> rows, size not measured`.
+- `finished-worktree`: `<n> rows, <g> go now and <s> stay, <x.xx> GiB of build folders`. It counts only the build folders of the rows that go. `, <m> rows not measured` can follow. Without a measured size, the end is `size not measured`. If no row that goes has a build folder, it is `no build folders to remove`.
+
+`outside` has no report yet.
+The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.

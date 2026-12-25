@@ -27,6 +27,7 @@ from scripts.lib.process_start import Gone, Started, Unreadable, proc_table_star
 from scripts.lib.removal_bwrap_test_support import (
     BuildMount, LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory, mac_profile,
 )
+from scripts.lint import sweep
 from scripts.lint.test_removal_bwrap import CANARY, PROBE_OUTSIDE
 
 
@@ -603,7 +604,7 @@ def stop(event, args):
     if event != "os.rmdir" or args[0] != stage.name:
         return
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    listing = folder / (folder / sweep.FULL_SWEEP_REPORT).read_text().strip()
+    listing = max(folder.glob("*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
     rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
     assert any(row.path == stage and sweep.row_kind(row) is None for row in rows), rows
     signal.raise_signal(signal.SIGTERM)
@@ -948,9 +949,9 @@ class RemoveStageTests(ToolFolderRemovalFixture):
 
         before = inventory(root)
         reason = "a removal of this folder started and did not end"
-        sweep = "scripts/lint/sweep.py"
+        command = "scripts/lint/sweep.py"
         for args, expected in ((("scripts/lib/build_folders.py", "unfinished-removals"), "ready"),
-                               ((sweep, "--unused-folders", "--dry-run"), reason)):
+                               ((command, "--unused-folders", "--dry-run"), reason)):
             with self.subTest(command=args):
                 result = sandbox.script(*args)
                 self.assert_child_ok(result)
@@ -963,12 +964,17 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         stopped = sandbox.python("-c", STOP_AFTER_STAGE, str(LINUX_CHECKOUT), str(stages["first"]))
         self.assert_child_ok(stopped)
         self.assertIn("1 removed", stopped.stdout)
+        # A stopped sweep does not name its list as the newest full list.
+        newest = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY / sweep.FULL_SWEEP_REPORT)
+        self.assertFalse(newest.exists(), stopped.stdout)
         remaining = inventory(root)
         self.assertEqual(remaining, {name: value for name, value in before.items()
                                      if not str(name).startswith(stages["first"].name)})
-        resumed = sandbox.script(sweep, "--unused-folders")
+        resumed = sandbox.script(command, "--unused-folders")
         self.assert_child_ok(resumed)
         self.assertIn("2 removed", resumed.stdout)
+        [listing] = [line for line in resumed.stdout.splitlines() if line.startswith("removal list: ")]
+        self.assertEqual(newest.read_text(), f"{Path(listing).name}\n")
         for case, why in cases.items():
             self.assertIn(why, next(line for line in resumed.stdout.splitlines() if str(stages[case]) in line))
         self.assertEqual(inventory(root), {name: value for name, value in remaining.items()
