@@ -19,6 +19,7 @@ from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
 from scripts.production import production_doc, staff
+from scripts.production.development_roles import base_kind
 from scripts.worktree import settings_template, worktree_records, worktrees
 
 
@@ -182,7 +183,12 @@ def run_work(run: Path) -> tuple[set[Path], set[str]]:
 
 
 def units_below(owner: staff.StaffRow | None, snapshot: staff.StaffSnapshot) -> frozenset[str]:
-    """Name the owner if it is a unit, and each unit that reports to it at any depth. An unknown owner gives every unit."""
+    """Name the owner if it is a unit, and each unit that reports to it at any depth.
+
+    An unknown owner gives every unit. A producer does too, because no staff row names the producer of a showrunner.
+    """
+    if owner is not None and base_kind(owner.kind) == "producer":
+        owner = None
     names: set[str] = set()
     for unit in snapshot.all_rows:
         if unit.kind != "unit":
@@ -518,6 +524,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, accept_
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
     if copy := worktree_lint_copy_keep(path):
         return worktrees.Kept(path, copy)
+    if output is not None and (reason := finished_output.unknown_names_keep(output)):
+        return worktrees.Kept(path, output_next_step(f"the build output {output} stays: {reason}", path))
     if discard:
         return CheckedFinish(snapshot, worktrees.save_discard(record, found[1]))
     return CheckedFinish(snapshot)
@@ -625,11 +633,14 @@ def remove_output(output: Path, approval: finished_output.UnitNameApproval = fin
         result = finished_output.remove_finished_output(output, parent=parent, approval=approval)
     if isinstance(result, finished_output.OutputWaitingForMove):
         return CheckoutOutputWaitingForMove(output, f"the checkout is removed; its build output stays: {result.reason}")
-    if not isinstance(result, removal_guard.Kept):
-        return ""
-    if result.reason.startswith(finished_output.UNKNOWN_NAMES_REASON):
-        return f"{result.reason}. Move them out of this folder, then run finish again."
-    return result.reason
+    return result.reason if isinstance(result, removal_guard.Kept) else ""
+
+
+def output_next_step(reason: str, path: Path) -> str:
+    """Tell a person what to do about files that keep a build output. The path is the one that finish got."""
+    if finished_output.UNKNOWN_NAMES_REASON not in reason:
+        return reason
+    return f"{reason}. Move them out of the build output, then run worktrees.py finish {path} again."
 
 
 @dataclass(frozen=True)
@@ -663,7 +674,8 @@ def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
                 if reason := remove_output(path):
                     if isinstance(reason, CheckoutOutputWaitingForMove):
                         return reason
-                    return worktrees.Kept(path, f"the checkout is removed; its build output stays: {reason}")
+                    return worktrees.Kept(
+                        path, output_next_step(f"the checkout is removed; its build output stays: {reason}", path))
                 return RemovedOutput(path)
         return worktrees.Kept(path, "the worktree has no record from worktrees.py make")
     if Path(record.path).resolve() != path:
@@ -713,7 +725,8 @@ def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
         if reason:
-            return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
+            return worktrees.Kept(
+                output, output_next_step(f"the checkout is removed; its build output stays: {reason}", path))
     pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes)
     return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)

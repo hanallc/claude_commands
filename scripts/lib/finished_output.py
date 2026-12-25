@@ -67,6 +67,8 @@ FINISHED_REASONS = (FINISHED_REASON, FINISHED_BERTH_REASON)
 BERTH_REASONS = {FINISHED_REASON: FINISHED_BERTH_REASON, IDLE_WORKTREE_OUTPUT_REASON: IDLE_BERTH_REASON}
 LINT_COPY_REASON = "the folder holds a lint copy"
 UNKNOWN_NAMES_REASON = "no build tool makes these names"
+# The hang recorder of the Hana repository makes this folder.
+HANG_RECORDS_NAME = "hang-records"
 TEST_RUN_NAME = re.compile(rf"r{build_folders.MKDTEMP_SUFFIX_PATTERN}(?:\.lock|\.lease\.json)?")
 # The first bytes of an ELF, Mach-O, Windows or WebAssembly program, of an archive and of Rust metadata.
 COMPILED_FILE_STARTS = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"MZ", b"\0asm", b"!<arch>\n", b"rust\0")
@@ -1254,7 +1256,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if before_stage is not None:
                 before_stage(tree)
             if reason := (lint_copy_keep(row.path)
-                          or (unknown_names_keep(row.path) if idle or row.reason in FINISHED_REASONS else "")
+                          or (unknown_names_keep(row.path, idle=idle) if idle or row.reason in FINISHED_REASONS else "")
                           or (_use_mark_keep(row.path, unused_cutoff(time.time())) if idle else "")):
                 raise OutputKeptLate(reason)
 
@@ -1957,8 +1959,11 @@ def _is_target_triple(folder: os.DirEntry[str]) -> bool:
 
 def _is_profile_entry(entry: os.DirEntry[str]) -> bool:
     """Recognize an entry that Cargo makes directly in a profile folder. The first bytes show a compiled file."""
+    if entry.name.endswith(".dSYM"):
+        # On the Mac, Cargo can link this folder to the one in deps.
+        return entry.is_symlink() or entry.is_dir(follow_symlinks=False)
     if entry.is_dir(follow_symlinks=False):
-        return entry.name in (*HASHED_DIRS, INCREMENTAL_DIR) or entry.name.endswith(".dSYM")
+        return entry.name in (*HASHED_DIRS, INCREMENTAL_DIR)
     if not entry.is_file(follow_symlinks=False):
         return False
     if entry.name in LOCK_NAMES or entry.name.endswith(".d"):
@@ -1990,8 +1995,17 @@ def _is_test_run(entry: os.DirEntry[str]) -> bool:
     return TEST_RUN_NAME.fullmatch(entry.name) is not None or _is_tool_run(entry)
 
 
-def unknown_output_names(path: Path) -> tuple[str, ...]:
+def _is_test_build(entry: os.DirEntry[str]) -> bool:
+    """Recognize the Cargo output that a test makes in tmp. It has the tag of Cargo and only names of build tools."""
+    return (entry.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(entry.path, "CACHEDIR.TAG"))
+            and not unknown_output_names(Path(entry.path)))
+
+
+def unknown_output_names(path: Path, *, idle: bool = False) -> tuple[str, ...]:
     """Name each entry that no build tool here makes. A person can need such an entry.
+
+    For an unused output of an open worktree (idle), a tool run, gate-test-runs and hang-records count as unknown too.
+    nate approved that removal when it kept them.
 
     This reads the top folder, and one level of tmp, test-runs and each Cargo profile. The other folders hold only
     results of tools, and a read of them would walk the full output.
@@ -2001,7 +2015,7 @@ def unknown_output_names(path: Path) -> tuple[str, ...]:
         for entry in entries:
             inner: Iterable[str] = ()
             if _is_tool_run(entry):
-                known = True
+                known = not idle
             elif entry.is_file(follow_symlinks=False):
                 known = entry.name in CARGO_TARGET_FILES or entry.name == NEXTEST_HANG_WRAPPER
             elif not entry.is_dir(follow_symlinks=False):
@@ -2013,26 +2027,27 @@ def unknown_output_names(path: Path) -> tuple[str, ...]:
             elif entry.name == removal_guard.TEST_REPOSITORIES.parent.name:
                 known = True
                 inner = _unknown_names(entry.path, lambda child: (
-                    child.name == removal_guard.TEST_REPOSITORIES.name and child.is_dir(follow_symlinks=False)))
+                    child.name == removal_guard.TEST_REPOSITORIES.name and child.is_dir(follow_symlinks=False)
+                    or _is_test_build(child)))
             elif entry.name in (build_folders.TEST_RUNS_NAME, build_folders.GATE_TEST_RUNS_NAME):
-                known = True
+                known = entry.name == build_folders.TEST_RUNS_NAME or not idle
                 inner = _unknown_names(entry.path, _is_test_run)
             elif _is_target_triple(entry):
                 known = True
-                inner = unknown_output_names(Path(entry.path))
+                inner = unknown_output_names(Path(entry.path), idle=idle)
             elif entry.name in CARGO_PROFILES or os.path.isfile(os.path.join(entry.path, LOCK_NAMES[0])):
                 known = True
                 inner = _unknown_names(entry.path, _is_profile_entry)
             else:
-                known = entry.name in CARGO_TARGET_DIRS
+                known = entry.name in CARGO_TARGET_DIRS or (entry.name == HANG_RECORDS_NAME and not idle)
             unknown += [f"{entry.name}/{name}" for name in inner] if known else [entry.name]
     return tuple(sorted(unknown))
 
 
-def unknown_names_keep(path: Path) -> str:
+def unknown_names_keep(path: Path, *, idle: bool = False) -> str:
     """Give the reason that an output with a file or folder of a person stays."""
     try:
-        names = unknown_output_names(path)
+        names = unknown_output_names(path, idle=idle)
     except OSError as error:
         return f"cannot read the output: {removal_guard.single_line(error)}"
     if any(name.rpartition("/")[2] == ".git" for name in names):
@@ -2062,7 +2077,7 @@ def unused_output_first_keep(path: Path, root: Path, cutoff: float, programs: Bu
         return reason
     if os.path.lexists(build_folders.copy_keep_file(path)):
         return "a keep file protects the output"
-    if reason := unknown_names_keep(path):
+    if reason := unknown_names_keep(path, idle=True):
         return reason
     return next(filter(None, (_building_program_use(worktree, programs) for worktree in worktrees)), "")
 
@@ -2080,7 +2095,7 @@ def _person_must_judge(path: Path) -> bool:
     """Tell whether only a person can decide on this output: it has an unknown name or a lint copy, and no keep file."""
     try:
         return not os.path.lexists(build_folders.copy_keep_file(path)) and bool(
-            unknown_output_names(path) or lint_copy_keep(path))
+            unknown_output_names(path, idle=True) or lint_copy_keep(path))
     except OSError:
         return False
 

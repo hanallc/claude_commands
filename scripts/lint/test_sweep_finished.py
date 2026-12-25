@@ -414,7 +414,11 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(
             finished_worktrees.remove_output(folder),
             "no build tool makes these names: debug/notes.md, shots, test-runs/times.txt, tmp/times.wN8te6wh, "
-            + "x86_64-unknown-linux-gnu/debug/notes.md. Move them out of this folder, then run finish again.")
+            + "x86_64-unknown-linux-gnu/debug/notes.md")
+        kept = finished_worktrees.finish(folder, accept_equal_changes=True)
+        assert isinstance(kept, worktrees.Kept)
+        self.assertTrue(kept.reason.endswith(
+            f"/notes.md. Move them out of the build output, then run worktrees.py finish {folder.resolve()} again."), kept.reason)
         for name in PERSON_FILES.values():
             self.assertEqual((folder / name).read_text(), CANARY)
             (place / name).parent.mkdir(parents=True)
@@ -442,17 +446,28 @@ class FinishedFolderTests(unittest.TestCase):
         run, tool = folder / "test-runs/rz1z52wpg", folder / "queue-place"
         for path in (run, tool, folder / "gate-test-runs/r0123_abc", folder / "tmp/cargo-berth-templates/suite",
                      folder / "tmp/tmp.wN8te6whAb", folder / "debug/proof.dSYM/Contents", folder / "debug/deps",
-                     folder / "x86_64-unknown-linux-gnu/release/incremental", folder / "mend-analyzing"):
+                     folder / "x86_64-unknown-linux-gnu/release/incremental", folder / "mend-analyzing",
+                     folder / "tmp/ticket-extension/debug/deps", folder / "hang-records"):
             path.mkdir(parents=True)
         for path in (run.with_name("rz1z52wpg.lock"), run / "merge.log", tool / "admit-wait.request",
-                     folder / "queue-place.lock", folder / "queue-place.lease.json"):
+                     folder / "queue-place.lock", folder / "queue-place.lease.json", folder / "hang-records/1.txt",
+                     folder / "tmp/ticket-extension/CACHEDIR.TAG"):
             _ = path.write_text(CANARY)
         for name in ("tmp/tmp.wN8te6whAc", "debug/.cargo-lock"):
             (folder / name).touch()
         for name, start in (("proof", b"\x7fELF\2\1"), ("libproof.a", b"!<arch>\n"), ("libproof.rmeta", b"rust\0\0\0"),
                             ("proof-mac", b"\xcf\xfa\xed\xfe")):
             _ = (folder / "debug" / name).write_bytes(start + b"more")
+        (folder / "debug/linked.dSYM").symlink_to("deps/linked.dSYM")
         self.assertEqual(finished_output.unknown_output_names(folder), ())
+        # The removal of an unused output of an open worktree never took these names.
+        self.assertEqual(finished_output.unknown_output_names(folder, idle=True), (
+            "gate-test-runs", "hang-records", "queue-place", "queue-place.lease.json", "queue-place.lock"))
+        # A file of a person in the output of a test is seen too.
+        notes = folder / "tmp/ticket-extension/notes.md"
+        _ = notes.write_text(CANARY)
+        self.assertEqual(finished_output.unknown_output_names(folder), ("tmp/ticket-extension",))
+        notes.unlink()
         # A lock with no lease beside it is not a lock of a tool run.
         _ = (folder / "uv.lock").write_text(CANARY)
         self.assertEqual(finished_output.unknown_output_names(folder), ("uv.lock",))
@@ -2335,6 +2350,35 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.parts(), (True, True, True, True))
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_file_of_a_person_in_the_output_keeps_all_four_parts_and_does_not_count(self) -> None:
+        landed = self.push_landed(built=True)
+        _ = (self.output / "times.txt").write_text(CANARY)
+        reason = (f"the build output {self.output} stays: no build tool makes these names: times.txt. "
+                  + f"Move them out of the build output, then run worktrees.py finish {landed} again.")
+        lines, measured = self.first_run_of("landed")
+        self.assertIn(f"\tstays: {reason}", lines)
+        self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
+        self.assertEqual(measured, [])
+        self.assertIn(f"kept {str(landed)!r}: {reason}\n", self.sweep("remove"))
+        self.assertEqual(finished_worktrees.finish(landed, accept_equal_changes=True), worktrees.Kept(landed, reason))
+        self.assertEqual(self.parts(), (True, True, True, True))
+        self.assertEqual((self.output / "times.txt").read_text(), CANARY)
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_first_run_reads_an_origin_that_hangs_one_time(self) -> None:
+        landed, synced = self.push_landed(), self.land_synced()
+        reads, ssh = self.base / "reads", self.base / "hanging-ssh"
+        _ = ssh.write_text(f"#!/bin/sh\necho read >> '{reads}'\nsleep 60\n")
+        ssh.chmod(0o755)
+        self.git(self.source, "remote", "set-url", "origin", "ssh://fixture.invalid/proof.git")
+        with (mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": str(ssh), "GIT_SSH_VARIANT": "simple"}),
+              mock.patch.object(build_folders, "repository_git_timeout", return_value=2)):
+            lines, _measured = self.first_run_of(landed.name, synced.name)
+        self.assertEqual(reads.read_text(), "read\n", lines)
+        self.assertIn(f"\tstays: a read of the origin of {self.source} reached the time limit in this sweep", lines)
+        self.assertIn("total: 2 rows, 0 go now and 2 stay, no build folders to remove", lines)
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_a_listed_worktree_without_its_checkout_goes_only_with_a_started_end_of_its_kind(self) -> None:
         plain, equal = removal_approval.RemovalKind.FINISHED_WORKTREE, removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL
         landed = self.push_landed()
@@ -2362,6 +2406,15 @@ class FinishedWorktreeTests(unittest.TestCase):
                 else:
                     self.assertIn("total: 1 rows, 1 go now and 0 stay, 1.50 GiB of build folders", lines)
                 self.assertEqual(measured, [] if reason else [str(self.output)])
+        _ = marker.write_text(f"{landed}\n{plain.value}")
+        closed = self.output / "debug/deps"
+        closed.mkdir(mode=0)
+        _ = self.addCleanup(closed.chmod, 0o755)
+        if os.geteuid():
+            self.assertIn("total: 1 rows, 1 go now and 0 stay, size not measured", self.first_run_of("landed")[0])
+        _ = (self.output / "times.txt").write_text(CANARY)
+        self.assertIn("\tstays: no build tool makes these names: times.txt. Move them out of the build output, "
+                      + f"then run worktrees.py finish {landed} again.", self.first_run_of("landed")[0])
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_first_run_names_an_unreadable_work_record_one_time_before_the_rows(self) -> None:
@@ -2377,7 +2430,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     @unittest.skipIf(os.geteuid() == 0, "root can read each folder")
-    def test_a_build_folder_that_cannot_be_read_has_no_measured_size(self) -> None:
+    def test_a_build_folder_that_cannot_be_read_keeps_the_worktree_and_has_no_measured_size(self) -> None:
         _ = self.push_landed(built=True)
         _ = self.land_synced()
         closed = output(build_folders.build_root(), "synced")
@@ -2385,10 +2438,10 @@ class FinishedWorktreeTests(unittest.TestCase):
         part.chmod(0)
         _ = self.addCleanup(lambda: part.chmod(0o755) if part.exists() else None)
         lines, measured = self.first_run_of("landed", "synced")
-        self.assertIn("total: 2 rows, 2 go now and 0 stay, 1.50 GiB of build folders, 1 rows not measured", lines)
-        self.assertIn(f"\tbuild folder: {closed}\tnot measured", lines)
-        self.assertEqual(measured, [str(self.output), str(closed)])
-        self.assertIn("total: 1 rows, 1 go now and 0 stay, size not measured", self.first_run_of("synced")[0])
+        self.assertIn("total: 2 rows, 1 go now and 1 stay, 1.50 GiB of build folders", lines)
+        self.assertIn(f"\tstays: the build output {closed} is in use: the folder or a child holds a lease", lines)
+        self.assertEqual(measured, [str(self.output)])
+        self.assertIs(sweep.build_folder_size(closed), sweep.UnknownSize.NOT_MEASURED)
         # A part that disappears during the walk leaves the other parts measured. An absent folder has size 0.
         part.chmod(0o755)
         kept = closed / "kept"
@@ -2502,7 +2555,8 @@ class FinishedWorktreeTests(unittest.TestCase):
                 "status": "completed", "launcher_command": command}}}), listed),
             ("broken", "{", unreadable),
             ("wrong shape", '{"open_phases":{}}', unreadable),
-            ("missing phase", '{"open_phases":[{"id":"missing"}]}', listed),
+            ("missing phase", '{"open_phases":[{"id":"missing"}]}',
+             f"kept {path}: open phase missing of proof names no worktree"),
             ("invalid checkout", '{"open_phases":[{"id":"invalid"}]}', unreadable),
         ):
             with self.subTest(case=case):
@@ -2598,24 +2652,27 @@ class FinishedWorktreeTests(unittest.TestCase):
     def test_work_of_a_staff_member_covers_the_units_below_it(self) -> None:
         with isolated_staff_file(self.base / "deep-staff.json", {}):
             producer = fixture_member("producer", name="bob")
-            upper = fixture_member("showrunner", name="upper", parent=producer.id)
+            upper = fixture_member("showrunner", name="upper")
+            _ = fixture_member("unit", name="aside", parent=fixture_member("showrunner", name="beside").id)
             lower = fixture_member("showrunner", name="lower", parent=upper.id)
             near = fixture_member("unit", name="near", parent=upper.id)
             deep = fixture_member("unit", name="deep", parent=lower.id)
             snapshot = staff.snapshot()
-            for owner, units in ((producer, {"near", "deep"}), (upper, {"near", "deep"}), (lower, {"deep"}),
-                                 (near, {"near"}), (deep, {"deep"}), (None, {"near", "deep"})):
+            # No staff row names the producer of a showrunner, so work of a producer can use each worktree.
+            every = {"near", "deep", "aside"}
+            for owner, units in ((producer, every), (upper, {"near", "deep"}), (lower, {"deep"}),
+                                 (near, {"near"}), (deep, {"deep"}), (None, every)):
                 with self.subTest(owner=owner.name if owner is not None else "unknown"):
                     self.assertEqual(finished_worktrees.units_below(owner, snapshot), units)
 
-    def test_a_phase_that_opens_after_the_list_keeps_the_worktree_with_its_name(self) -> None:
+    def test_a_phase_that_opens_after_the_list_keeps_the_worktree(self) -> None:
         state = self.unit_run()
         landed = self.workspace / "proof/unit/landed"
         listed = sweep.finished_worktree_rows
         hold = finished_worktrees.hold_checkout_lock
 
         def open_phase() -> None:
-            _ = state.write_text('{"open_phases":[{"id":"landed"}]}')
+            _ = state.write_text('{"open_phases":[{"id":"l6307"}]}')
 
         def list_then_open(
                 plan: removal_guard.RemovalList | removal_guard.ListMode, *,
@@ -2630,9 +2687,9 @@ class FinishedWorktreeTests(unittest.TestCase):
 
         for target, name, replacement, reason in (
             (sweep, "finished_worktree_rows", list_then_open,
-             "it is no longer a finished worktree (open phase landed of unit names no worktree)"),
+             "it is no longer a finished worktree (open phase l6307 of unit names no worktree)"),
             (finished_worktrees, "hold_checkout_lock", open_then_hold,
-             "open phase landed of unit names no worktree"),
+             "open phase l6307 of unit names no worktree"),
         ):
             _ = state.write_text("{}")
             with self.subTest(name=name), mock.patch.object(target, name, replacement):
