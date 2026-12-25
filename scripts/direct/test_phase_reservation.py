@@ -39,6 +39,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.python_startup.message_guard_test_support import private_report
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.worktree import worktree_records, worktrees
@@ -535,6 +536,28 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0][2:4], ["--target", "fixture-integration"])
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
+    def test_the_target_is_the_branch_of_the_merge_checkout_of_another_production(self) -> None:
+        # List 6314: production A merges into the integration worktree of production B.
+        from scripts.lib import berth_board
+
+        for branch in ("production-a", "production-b"):
+            _ = self.git(self.main, "worktree", "add", "-q", "-b", branch, str(self.case / f"{branch}-folder"))
+        doc = self.main / "reservation-production.md"
+        _ = doc.write_text(f"- **{MERGE_CHECKOUT_FIELD}:** `{self.case / 'production-b-folder'}`\n")
+        _ = fixture_member("showrunner", name="reservation", doc=staff.LiveDoc("natedev", doc))
+        phase, = phase_reservation.open_phases(self.session)
+        _ = phase_reservation.enroll(phase.directory, "1", "board_ready")
+        _ = (phase.directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", phase_reservation.Acquisition(
+            "r1", "c1", phase_reservation.commit_id(self.first, "HEAD")))
+        with (mock.patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+              mock.patch.object(phase_reservation, "_run_claim", return_value=(answer, {})) as request):
+            target = phase_reservation._phase_target(self.first, phase, "")  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(self.claim("1", self.first), (0, ""))
+        command = cast(list[str], request.call_args.args[-1])
+        self.assertEqual(command[2:4], ["--target", "production-b"])
+        self.assertEqual(target, "production-b")
 
     def claim_after_default_answer(self, holders: list[str], response: dict[str, object], *,
                                    exit_code: int, held: str = "", order: tuple[str, ...] = (),
