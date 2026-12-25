@@ -33,6 +33,7 @@ Do the rows in this order on Dec 26. All times are +07.
 | 13:00 | 1B, prove the release | must not change |
 | 14:00, or later if row 1B is not complete | 2 through 7, the stop | must not change |
 | after row 7 | 8 and 9 | can change |
+| after row 9, when nate is here and workqueue says so | 10, move the owners sleepy and cables | can change |
 
 ## 1A. Validate the release
 
@@ -583,3 +584,64 @@ scripts/lib/py scripts/production/change_review.py edit --production workqueue -
 ```
 
 This command also prints a new image ID, for a copy of `after.png` of picture d8f5d799569a.
+
+## 10. Move the owners sleepy and cables to the List
+
+This is step 32. Do it on Dec 26 after rows 8 and 9. Main can change in this row.
+A List stop starts only when nate is here and workqueue says so.
+Before the first command, workqueue confirms the answer to point 6 of simone.
+If a program acts wrongly on the saved state of a Plan, its repair must be on main first.
+
+The commands are the commands of the proof of Dec 25, in the same order. The proof ran on a sealed copy at 392eb0f493.
+The session that a heading names runs the commands. Run each command alone.
+If a command does not end with exit 0, do not run the next command. Tell workqueue.
+
+Before each `owner_transfer.py run`, look for a saved answer that did not finish. Use the command and the rule at the start of row 2.
+After each `owner_transfer.py run`, the List is stopped. Read the report of the move before the `release` command.
+If the report shows a fault, do not release. Run `scripts/lib/py scripts/production/owner_transfer.py restore <owner ID>` and tell workqueue.
+If the tool dies, run `scripts/lib/py scripts/list_stop/list_stop.py recover` and tell workqueue.
+After a release, do not restore. Repair a later fault on the moved owner.
+
+### sleepy runs commands 1 to 4
+
+```sh
+cd ~/.claude
+scripts/lib/py scripts/production/owner_mapping.py read 9e8f17ca-5b53-41f3-b9b2-79d1a806d641
+```
+
+Expect a mark on each old entry. The key of the plan entry must be `plan-624d3f7d`. With a different key, stop and tell workqueue.
+
+```sh
+scripts/lib/py scripts/production/owner_mapping.py mark 9e8f17ca-5b53-41f3-b9b2-79d1a806d641 plan-624d3f7d keep --item 1103 --approved "Yes. I approve." --approved-at 2026-12-25T11:54:00+07:00
+scripts/lib/py scripts/production/owner_transfer.py run 9e8f17ca-5b53-41f3-b9b2-79d1a806d641
+scripts/lib/py scripts/production/owner_transfer.py release 9e8f17ca-5b53-41f3-b9b2-79d1a806d641
+```
+
+### cables runs commands 5 to 8
+
+First check that line 3 and line 4 of cables are not on main. If one of them is on main, stop this part and tell workqueue.
+
+```sh
+cd ~/.claude
+scripts/lib/py scripts/production/owner_mapping.py read 450ac99b-caed-49ba-8c6f-29016df421ab
+```
+
+Expect a mark on each old entry. The key of the plan entry must be `plan-4b508888`. With a different key, stop and tell workqueue.
+
+```sh
+scripts/lib/py scripts/production/owner_mapping.py mark 450ac99b-caed-49ba-8c6f-29016df421ab plan-4b508888 keep --item 65 --approved "Yes" --approved-at 2026-12-25T15:27:39+07:00
+scripts/lib/py scripts/production/owner_transfer.py run 450ac99b-caed-49ba-8c6f-29016df421ab
+scripts/lib/py scripts/production/owner_transfer.py release 450ac99b-caed-49ba-8c6f-29016df421ab
+```
+
+### The producer of item 3012 runs command 9
+
+Run it immediately after command 8. `<number>` is the item number that the move of cables prints for the line “A cable never shows a sharp or pinched corner”.
+The number was 6414 in the proof. The live number can be different.
+
+```sh
+cd ~/.claude
+scripts/lib/py scripts/production/the_list.py update --id L3012 --blocked-by <number>:Delivered
+```
+
+Then tell dwight and simone.
