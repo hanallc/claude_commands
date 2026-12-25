@@ -53,6 +53,7 @@ from scripts.lib import (atomic_file, cancellation, conf, process_group, process
                          verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_stop import run_file_lock
+from scripts.lib.run_number import RUN_ID
 from scripts.lib.cancellation import CANCELLATION_SIGNALS, defer_cleanup_signals
 from scripts.production import staff
 
@@ -116,7 +117,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.lib.process_start", "scripts.lib.process_stop", "scripts.lib.python_startup",
     "scripts.lib.python_startup.runtime_test_proof", "scripts.lib.python_startup.sitecustomize",
     "scripts.lib.recorder_snapshot", "scripts.lib.registry_rows", "scripts.lib.removal_guard",
-    "scripts.lib.resume_message", "scripts.lib.scratch", "scripts.lib.script_envelope",
+    "scripts.lib.resume_message", "scripts.lib.run_number", "scripts.lib.scratch", "scripts.lib.script_envelope",
     "scripts.lib.script_prompts", "scripts.lib.session_folder", "scripts.lib.session_footer",
     "scripts.lib.session_paths", "scripts.lib.showrunner_state", "scripts.lib.ssh_command", "scripts.lib.ssh_text",
     "scripts.lib.terminal_cells", "scripts.lib.testing_marker", "scripts.lib.time_limit",
@@ -2016,7 +2017,7 @@ def _start_ended_before_its_run(path: Path) -> bool:
     The proof has three parts. No live supervisor names the record. No process holds the record lock.
     The start process in the file name is gone, or its number belongs to a process that started after the record.
     """
-    name = _RUN_ID.fullmatch(path.stem)
+    name = RUN_ID.fullmatch(path.stem)
     supervisors = detached_run_process.supervisor_records()
     if (name is None or isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
             or path.resolve() in supervisors):
@@ -2556,12 +2557,11 @@ def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, ru
     return copies.resolve_item(value, command, run=run)
 
 
-# The run ID that _new_supervisor_log makes.
-_RUN_ID = re.compile(r"\d{8}T\d{6}-(?P<pid>\d+)-[0-9a-f]{4}(@.*)?")
-
-
 def _new_supervisor_log(runs: Path, owner: str) -> IO[str]:
-    """Create the supervisor log of a new run ID. The ID of an earlier run would replace the record of that run."""
+    """Create the supervisor log of a new run ID in the form of RUN_ID.
+
+    The ID of an earlier run would replace the record of that run.
+    """
     while True:
         run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{secrets.token_hex(2)}{owner}"
         with contextlib.suppress(FileExistsError):

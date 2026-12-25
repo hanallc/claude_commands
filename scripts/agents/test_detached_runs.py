@@ -44,6 +44,9 @@ from scripts.agents import detached_run_process, detached_run_record, detached_r
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents.detached_wait_test_support import finish, run_and_finish
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
+from scripts.build_queue import admission_client, admission_protocol as wire
+from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.test_place_take import place_rules, run_since, unit_place, unit_request, wait_in_line
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, process_supervisor
@@ -939,6 +942,31 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertIn(f"run {record.stem} started detached for {WORKER} (pid 4321,", output.getvalue())
         self.assertEqual(errors.getvalue().splitlines(),
                          [f"detached_runs: could not finish old run results in {runs}: {error}"])
+
+    def test_replace_takes_the_number_that_the_start_message_shows(self) -> None:
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": THREAD_ONE}), self.supervisor_spawns() as spawn,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(detached_runs.main(["start", "--", "fixture-command"]), 0)
+        # The person copies the word after "run" in the start message.
+        said, number, *_ = output.getvalue().split()
+        self.assertEqual(said, "run")
+        record = Path(cast(list[str], spawn.call_args.args[0])[1])
+        scope = detached_runs._command_scope_unit("other", record.stem)  # pyright: ignore[reportPrivateUsage]
+
+        with AdmissionFixture() as fixture:
+            place_rules(fixture)
+            old_run, new_run = fixture.run_owner(), fixture.run_owner()
+            old = unit_request(fixture, old_run)
+            _ = (fixture.proc.path / str(old_run.pid) / "cgroup").write_text(
+                f"0::/builds.slice/builds-detached.slice/{scope.slice}/{scope.unit}\n")
+            wait_in_line(fixture, old)
+            fixture.clock.advance(10)
+            new = unit_request(fixture, new_run)
+            named = admission_client.replacement_run(number)
+            wait_in_line(fixture, replace(new, identity=replace(new.identity, replaces=(named,))))
+            self.assertEqual(run_since(fixture, new_run), old.since)
+            self.assertEqual(unit_place(fixture, old_run).replaced_by, new_run)
+            self.assertIsInstance(fixture.server.handle_request(old)[0], wire.Refused)
 
     def assert_start_reports_the_run_when_prune_fails(self, error: Exception) -> None:
         def fail_prune(runs: Path) -> list[str]:

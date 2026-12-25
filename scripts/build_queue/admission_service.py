@@ -65,6 +65,7 @@ from scripts.lib import cargo_target_config, conf, inotify, process_lineage
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.path_within import path_within
+from scripts.lib.run_number import NoRunNumber, RunNumber, process_run_number
 from scripts.lib.session_paths import sessions_directory
 from scripts.lib.user_zone import user_zone
 from scripts.build_queue import admission_code
@@ -2669,6 +2670,19 @@ class NoRequest:
 
 
 @dataclass(frozen=True)
+class UnitRun:
+    """A live run in the line of its unit."""
+    place: wire.RunPlace
+    line: status_wire.UnitPlace
+    has_grant: bool
+
+
+@dataclass(frozen=True)
+class NamedRunHasGrant:
+    """A run that has the typed name has a grant, so the name takes no waiting run."""
+
+
+@dataclass(frozen=True)
 class NoSubmittedPlacementRequest:
     """No submitted request remains for the assignment's provider evidence."""
 
@@ -3700,7 +3714,11 @@ class AdmissionServer:
             self.spacing = state.spacing
             self.moves = state.moves
             self.build_history_generation = state.build_history_generation
-            self.run_places = state.run_places
+            # A state from before the run numbers has none, so read each live run again.
+            self.run_places = {
+                key: replace(place, number=process_run_number(place.run.pid, self.proc.path))
+                if isinstance(place.number, NoRunNumber) and self._run_alive(place.run) else place
+                for key, place in state.run_places.items()}
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
             # An older state keyed a permission by the unit alone (L2602 part b), or left out the worker that it names.
@@ -4753,13 +4771,13 @@ class AdmissionServer:
         elif self._run_alive(run):
             new = wire.RunPlace(run, row["since"], request.owner, request.identity.unit,
                                 session_id=request.identity.session_id, folder=request.identity.folder,
-                                item=row.get("item"))
+                                item=row.get("item"), number=process_run_number(run.pid, self.proc.path))
             job = records.run_job_name(request.identity.job, request.identity.verify)
             self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines,
                                                     request.identity.replaces)
 
     def _take_place(self, new: wire.RunPlace, row: records.Waiter, repository: str, job: str,
-                    machines: tuple[str, ...], replaces: tuple[wire.RunIdentity, ...]) -> wire.RunPlace:
+                    machines: tuple[str, ...], replaces: tuple[status_wire.NamedRun, ...]) -> wire.RunPlace:
         """Rules 13 and 20: a new run takes the oldest place of the runs it replaces and the held place of its key.
 
         A new run with no --replace waits beside the other runs of its unit (List 590).
@@ -4769,7 +4787,8 @@ class AdmissionServer:
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
         if not new.unit or not repository or not (job or replaces) or new.unit == exempt:
             return new
-        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in replaces]
+        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository)
+                   if place.run in replaces or place.number in replaces]
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
@@ -4821,13 +4840,26 @@ class AdmissionServer:
 
     def _unit_waiting_runs(self, unit: str, repository: str) -> list[tuple[wire.RunPlace, status_wire.UnitPlace]]:
         """Each live run of the unit and repository, of any job, that has no grant and no newer run in its place."""
+        return [(run.place, run.line) for run in self._unit_runs(unit)
+                if run.line.repository == repository and not run.has_grant]
+
+    def _unit_runs(self, unit: str) -> list[UnitRun]:
+        """Each live run of the unit that has no newer run in its place."""
         assigned = {request.run for request in self.placement_requests.values()
                     if request.episode in self.current_assignments}
-        return [(place, line) for place in self.run_places.values()
+        return [UnitRun(place, line, line.reservations > 0 or place.run in assigned) for place in self.run_places.values()
                 if place.unit == unit and isinstance(line := place.unit_place, status_wire.UnitPlace)
-                and line.repository == repository and line.reservations == 0
-                and isinstance(line.replaced_by, status_wire.NotReplaced) and place.run not in assigned
+                and isinstance(line.replaced_by, status_wire.NotReplaced)
                 and self._live(wire.Owner(place.run.pid, place.run.start_time))]
+
+    @staticmethod
+    def _named_waiting_runs(named: status_wire.NamedRun, runs: list[UnitRun]) -> list[UnitRun] | NamedRunHasGrant:
+        """The waiting runs that --replace or withdraw names.
+
+        The runs of one detached command share its number. When one of them has a grant, the number names a started command.
+        """
+        matches = [run for run in runs if named in (run.place.run, run.place.number)]
+        return NamedRunHasGrant() if any(run.has_grant for run in matches) else matches
 
     def _replace_option_refusal(self, run: wire.RunIdentity | wire.NoRun, identity: wire.Identity,
                       repository: str) -> wire.Refused | None:
@@ -4838,14 +4870,18 @@ class AdmissionServer:
             return wire.Refused("--replace needs a build run; this step names none, so it did not enter the line")
         if records.run_owner(run.pid, run.start_time) in self.run_places:
             return None
-        replaceable: set[wire.RunIdentity] = ({place.run for place, _ in self._unit_waiting_runs(identity.unit, repository)}
-                                           if identity.unit else set())
-        missing = [named for named in identity.replaces if named not in replaceable]
-        if not missing:
-            return None
-        names = ", ".join(f"{named.pid}:{named.start_time}" for named in missing)
-        unit = identity.unit or "(none)"
-        return wire.Refused(f"--replace {names} names no waiting run of unit {unit} in {repository}; this run did not enter the line")
+        runs = self._unit_runs(identity.unit)
+        matches = {named: self._named_waiting_runs(named, runs) for named in identity.replaces}
+        counts = {named: sum(other.line.repository == repository for other in found)
+                  for named, found in matches.items() if not isinstance(found, NamedRunHasGrant)}
+        line = f"of unit {identity.unit or '(none)'} in {repository}"
+        for wrong, what in (([named for named in matches if named not in counts], "a command that has a grant"),
+                            ([named for named in counts if counts[named] == 0], f"no waiting run {line}"),
+                            ([named for named in counts if counts[named] > 1], f"more than one waiting run {line}")):
+            if wrong:
+                names = ", ".join(status_wire.named_run_text(named) for named in wrong)
+                return wire.Refused(f"--replace {names} names {what}; this run did not enter the line")
+        return None
 
     def _replaced_refusal(self, run: wire.RunIdentity) -> wire.Refused:
         """A withdrawn run names itself as the run that took its place (List 590)."""
@@ -4860,22 +4896,29 @@ class AdmissionServer:
         previous = self.ledger.get(key)
         if previous is not None:
             return [previous.reply]
-        run = request.run
-        name = f"{run.pid}:{run.start_time}"
-        owner = records.run_owner(run.pid, run.start_time)
-        held = next((place for place in self.held_places if place.failed_run == owner), None)
-        if held is not None and request.unit and held.unit == request.unit:
-            return self._remove_kept_place(key, held, request.unit, f"queue_place.py withdraw {name}")
-        place = self.run_places.get(owner)
-        if place is None or not request.unit or place.unit != request.unit:
+        named, unit = request.run, request.unit
+        name = status_wire.named_run_text(named)
+        kept = [place for place in self.held_places if unit and place.unit == unit
+                and (place.number == named if isinstance(named, RunNumber)
+                     else place.failed_run == records.run_owner(named.pid, named.start_time))]
+        waiting = self._named_waiting_runs(named, self._unit_runs(unit))
+        started = wire.Refused(f"run {name} has a grant or has ended; withdraw takes only a waiting run")
+        if isinstance(waiting, NamedRunHasGrant):
+            return self._mutation_reply(key, started)
+        if len(kept) + len(waiting) > 1:
             return self._mutation_reply(key, wire.Refused(
-                f"run {name} is not a run of unit {request.unit or '(none)'} in the line"))
-        line = place.unit_place
-        if not isinstance(line, status_wire.UnitPlace) or all(
-                waiting.run != run for waiting, _ in self._unit_waiting_runs(place.unit, line.repository)):
-            return self._mutation_reply(key, wire.Refused(
-                f"run {name} has a grant or has ended; withdraw takes only a waiting run"))
-        self.run_places[owner] = replace(place, unit_place=replace(line, replaced_by=run))
+                f"run {name} names more than one waiting run or kept place of unit {unit}; no run left the line"))
+        if kept:
+            return self._remove_kept_place(key, kept[0], unit, f"queue_place.py withdraw {name}")
+        if not waiting:
+            known = any(unit and place.unit == unit and named in (place.run, place.number)
+                        for place in self.run_places.values())
+            return self._mutation_reply(key, started if known else wire.Refused(
+                f"run {name} is not a run of unit {unit or '(none)'} in the line"))
+        (withdrawn,) = waiting
+        run = withdrawn.place.run
+        self.run_places[records.run_owner(run.pid, run.start_time)] = replace(
+            withdrawn.place, unit_place=replace(withdrawn.line, replaced_by=run))
         self._end_replaced_run(run)
         print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
         self.pass_stale = True
@@ -5034,7 +5077,7 @@ class AdmissionServer:
             min((ended.since, *(kept.since for kept in same))), now, now + limits.time_limit_seconds,
             records.run_owner(ended.run.pid, ended.run.start_time),
             line.machines, max((replaces, *(kept.replaces for kept in same))), end, failed_step=failed_step,
-            move_id=move_id, session_id=ended.session_id, folder=ended.folder)
+            move_id=move_id, session_id=ended.session_id, folder=ended.folder, number=ended.number)
         self.held_places = (*(kept for kept in self.held_places if kept not in same), held)
 
     def _end_held_places(self, now: float) -> None:

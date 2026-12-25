@@ -104,6 +104,7 @@ from scripts.lib.free_memory import release_free_memory
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.relaunch_command import relaunch_command
 from scripts.lib.release_waiter import local_release_waiter
+from scripts.lib.run_number import COMMAND_SCOPE
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state, eligibility
 from scripts.review_links import console_theme, item_links, page_frame, review_link
@@ -5178,9 +5179,8 @@ def outside_detached_row(scope: Path, scan: OutsideQueueScan, limit: float) -> O
 
 def detached_command_scope(scope: Path) -> bool:
     """Match the launcher's command scope to its run slice."""
-    match = re.fullmatch(r"detached-(?:detect|python-tests|other)-([0-9]{8}T[0-9]{6}-[0-9]+-[0-9a-f]{4})\.scope",
-                         scope.name)
-    return match is not None and scope.parent.name == f"builds-detached-{match[1].replace('-', '')}.slice"
+    match = COMMAND_SCOPE.fullmatch(scope.name)
+    return match is not None and scope.parent.name == f"builds-detached-{match['number'].replace('-', '')}.slice"
 
 
 def outside_commands(inputs: admission_records.QueueInputs, staff_members: FeedStaff, limit: float, *,

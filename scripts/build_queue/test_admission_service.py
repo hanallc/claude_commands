@@ -65,6 +65,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib import process_start as process_identity
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
+from scripts.lib.run_number import RunNumber
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
@@ -17667,9 +17668,10 @@ class RunPlaceTests(unittest.TestCase):
 
     def test_replacement_keeps_the_head_move_and_its_follower(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+        from scripts.build_queue.test_place_take import run_number, show_number
 
         def unit_step(fixture: PlacementFixture, routed: bool,
-                      replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.AdmitRequest | wire.PlacementRequest:
+                      replaces: tuple[RunNumber, ...] = ()) -> wire.AdmitRequest | wire.PlacementRequest:
             if routed:
                 request = placement_request(fixture)
                 return replace(request, identity=replace(request.identity, unit="unit-board", job=StepJob("test-affected"),
@@ -17687,6 +17689,8 @@ class RunPlaceTests(unittest.TestCase):
                 for request in before:
                     self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
                 old = unit_step(fixture, routed)
+                assert isinstance(old.run, wire.RunIdentity)
+                show_number(fixture, old.run, run_number(old.run))
                 wait_type = wire.PlacementWait if routed else wire.Wait
                 self.assertIsInstance(fixture.server.handle_request(old)[0], wait_type)
                 fixture.clock.advance(1)
@@ -17716,8 +17720,7 @@ class RunPlaceTests(unittest.TestCase):
                         "unit-board", "another-actor", "", fixture.clock.now(), "keep first"))
 
                 fixture.clock.advance(1)
-                assert isinstance(old.run, wire.RunIdentity)
-                new = unit_step(fixture, routed, (old.run,))
+                new = unit_step(fixture, routed, (run_number(old.run),))
                 self.assertIsInstance(fixture.server.handle_request(new)[0], wait_type)
                 self.assertEqual(fixture.queue_pids(), [new.owner.pid, follower.owner.pid,
                                                         *(request.owner.pid for request in before)])
@@ -17731,17 +17734,20 @@ class RunPlaceTests(unittest.TestCase):
                     self.assertEqual(saved.moves[old_row.row_id], note)
 
     def test_replacement_gate_saves_its_move_id_with_the_inherited_arrival(self) -> None:
+        from scripts.build_queue.test_place_take import run_number, show_number
+
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
             old = fixture.request(run=fixture.run_owner(), step="gate")
             old = replace(old, identity=replace(old.identity, unit="queue", job=StepJob("test-affected")))
+            assert isinstance(old.run, wire.RunIdentity)
+            show_number(fixture, old.run, run_number(old.run))
             self.assertIsInstance(fixture.server.handle_request(old)[0], wire.Wait)
             fixture.clock.advance(10)
             run = fixture.run_owner()
             new = fixture.request(run=run, step="gate")
-            assert isinstance(old.run, wire.RunIdentity)
-            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job, replaces=(old.run,)))
+            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job, replaces=(run_number(old.run),)))
             peer = fixture.connect(new)
             self.assertIsInstance(peer.replies()[0], wire.Wait)
             row = fixture.server.waiters[new.episode].row
