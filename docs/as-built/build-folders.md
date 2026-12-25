@@ -880,6 +880,20 @@ Its name must match a full session id under a project folder or the session temp
 The folder must stay idle for `tmp_sweep.task_idle_seconds` (seven days by default).
 A running session or a staff row with that `current_session` keeps it, even if the staff member paused or exited.
 Unreadable records, worker use, process use, a top-level `KEEP`, unsaved Git work and separate bare repositories also keep it.
+A path into the folder in an issue, a note or a List record keeps it. The reason names the file: `a note names a path in this folder: <file>`.
+A path has the session id as one component, also when the path is cut to `<id>/scratchpad/...`. The id alone keeps nothing.
+Quotes, `*`, a backslash or a brace list can be between the id and the slash. The id can have upper case letters.
+`scripts/lint/scratch_references.py` reads each file under `vault_root` (`issue_score.conf`) except `.git`, and the records of the List.
+In the vault, it reads a linked file and skips a linked folder and a broken link. A link in a List folder keeps every session folder.
+A missing root, an unreadable file or folder, or a damaged List item keeps every session folder. The reason names the file.
+A sweep reads the files once, when the first folder qualifies. Before each removal, it reads the changed files again.
+A name that the sweep read one time stays for that run, also when the note moves or changes.
+The sweep does not see a path that a file gets after that check, an id that is cut short, a path to a parent folder, or text in a compressed file.
+It also does not find UTF-16 text, a double percent code (`%252F`), an HTML or JSON character code of the slash, or an id across two lines.
+A brace list hides an id more than 256 bytes from its slash. Backticks or brackets between the id and both slashes also hide it.
+It can miss a note that moves during the first read.
+The List folder of one owner that is missing from the start of the sweep is no fault, if another owner has a List folder.
+The Mac has no List records, so a sweep there keeps every session folder.
 Use three clean tmp sweep lists for `sweep.py prove scratch`.
 Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
 The sweep checks the folder and permission again under the locks. It records the size and cause `ended session scratch` in the build log.
