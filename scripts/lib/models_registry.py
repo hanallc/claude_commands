@@ -2099,7 +2099,6 @@ def _shell_rows(rows: tuple[registry_rows.RegistryRow, ...]) -> str:
 
 def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBase, *,
                         project_roles: bool = True) -> str:
-    frozen_catalog = configuration.frozen_catalog
     rows = list(configuration.rows)
     invalid_role_tasks: list[str] = []
     if project_roles:
@@ -2129,7 +2128,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
     return (f"MODELS_REGISTRY_PATH={shlex.quote(str(configuration.path))}\n"
             + f"MODELS_REGISTRY_BASE={shlex.quote(configuration.text)}\n"
             + f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(configuration))}\n"
-            + f"_models_frozen_catalog={int(frozen_catalog)}\n"
+            + f"_models_frozen_catalog={int(configuration.frozen_catalog)}\n"
             + f"_models_message_review_task={shlex.quote(message_review_task)}\n"
             + "_models_launch_tasks=(" + " ".join(ROLE_LAUNCH_TASKS.values()) + ")\n"
             + "_models_role_keys=(" + " ".join(ROLE_LAUNCH_TASKS) + ")\n"
