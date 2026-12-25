@@ -306,6 +306,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/message/send.py", "POSITION_TAIL_BYTES",
         "Bound the end of a line that identifies a saved transcript position.",
     ),
+    InternalLiteral(
+        "scripts/message/send.py", "RELAY_TIME_MARGIN_SECONDS",
+        "Start a receipt scan this long before the attempt, because record times are not exactly in order.",
+    ),
     ExternalLiteral(
         "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
         "Claude Code measures the SendMessage summary limit in UTF-16 code units.",

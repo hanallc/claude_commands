@@ -5443,6 +5443,37 @@ class SendTests(SendFixture):
         # The first attempt and the worker after the last attempt report.
         self.assertEqual(report.call_args_list, [mock.call(key), mock.call(key)])
 
+    def test_a_repeat_that_ends_at_its_deadline_reports_late_messages_and_renews_the_timer(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        # A connection error before the deadline ends the release with a kept result.
+        for end, renewed in (("deadline", True), ("connection", False)):
+            elapsed = 0.0
+            with (self.subTest(end=end),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=[key]),
+                  mock.patch.object(review_hold, "renew_release_timer") as renew,
+                  mock.patch.object(send, "report_overdue_messages") as report,
+                  mock.patch.object(review_hold, "record_resumed_producer_batches") as attempts):
+                def attempt(*_args: object, **_options: object) -> None:
+                    nonlocal elapsed
+                    if attempts.call_count == 1:
+                        raise review_hold.MessageStateBusy("the lock .lock is busy")
+                    if end == "connection":
+                        raise ConnectionError("fixture connection error")
+                    elapsed += operation_deadline.remaining()
+
+                attempts.side_effect = attempt
+                _ = send.release_waiting_batches()
+                self.assertEqual(attempts.call_count, 2)
+                self.assertEqual(report.call_args_list, [mock.call(key)] * (2 if renewed else 1))
+                self.assertEqual(renew.call_args_list, [mock.call(key)] if renewed else [])
+                self.assertEqual(self.relayed, [])
+
     def test_each_caller_reports_late_messages_after_the_repeats_use_their_time(self) -> None:
         at = self.director_batch()
         self.assertEqual(self.send_director("Late report.").outcome, "kept")

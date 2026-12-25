@@ -9,8 +9,9 @@ import os
 import subprocess
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
-from datetime import timedelta
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO, cast, override
 from unittest import mock
@@ -81,6 +82,133 @@ class SendTests(SendFixture):
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertFalse(review_hold.has_producer_batch(key))
         self.assertEqual(self.relayed, [])
+
+    @contextmanager
+    def transcript_reads(self, source: Path) -> Generator[list[int]]:
+        """Record the byte count of each line that the reader gives."""
+        sizes: list[int] = []
+
+        class CountedTranscript(io.BufferedReader):
+            @override
+            def readline(self, size: int | None = -1, /) -> bytes:
+                line = super().readline(-1 if size is None else size)
+                sizes.append(len(line))
+                return line
+
+        open_file = Path.open
+
+        def counted_open(path: Path, mode: str = "r", *args: object, **options: object) -> object:
+            if path == source.resolve() and mode == "rb":
+                return CountedTranscript(io.FileIO(path))
+            return cast(Callable[..., object], open_file)(path, mode, *args, **options)
+
+        with mock.patch.object(Path, "open", autospec=True, side_effect=counted_open):
+            yield sizes
+
+    @staticmethod
+    def peer_record(text: str, at: datetime | None) -> dict[str, object]:
+        record: dict[str, object] = {"type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": text}}
+        return record if at is None else {**record, "timestamp": at.isoformat()}
+
+    @staticmethod
+    def older_records(at: datetime, count: int = 4000) -> list[dict[str, object]]:
+        """Give one record of about 1 KB for each minute before the attempt."""
+        return [{"type": "assistant", "timestamp": (at - timedelta(minutes=count - index)).isoformat(), "text": "x" * 1000}
+                for index in range(count)]
+
+    def test_ready_attempt_at_its_limit_reads_only_the_end_of_a_large_transcript(self) -> None:
+        at = self.director_batch()
+        key, batch, text = self.pending_director_group(at, ready=True)
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        older = self.older_records(at)
+        saved_batch = key.state_path.read_bytes()
+        saved_keys = (send.STATE / "keys.json").read_bytes()
+        # The attempt cannot write a receipt before its start time.
+        for name, records, result in (
+            ("before", [self.peer_record(text, at - timedelta(days=3)), *older], "sent"),
+            ("after", [*older, self.peer_record(text, at + timedelta(seconds=1))], "skipped"),
+        ):
+            with self.subTest(receipt=name):
+                _ = key.state_path.write_bytes(saved_batch)
+                _ = (send.STATE / "keys.json").write_bytes(saved_keys)
+                self.relayed.clear()
+                size = source.write_text(stream(*records))
+                with (self.transcript_reads(source) as reads,
+                      mock.patch.object(send, "now", return_value=at + timedelta(seconds=40))):
+                    self.assertEqual(send.release_director_batch("recipient", force=True).outcome, result)
+                self.assertEqual(send.once_accepted(batch.receipt), True)
+                self.assertEqual(len(self.relayed), 1 if name == "before" else 0)
+                self.assertGreater(sum(reads), 0)
+                self.assertLess(sum(reads), size / 10)
+
+    def test_receipt_scan_finds_a_receipt_after_the_start_of_the_attempt(self) -> None:
+        at = send.now()
+        text = "Batch receipt: current"
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        older = self.older_records(at)
+        receipt = self.peer_record(text, at + timedelta(seconds=1))
+        without_time: list[dict[str, object]] = [{"type": "mode", "text": "x" * 1000} for _ in range(100)]
+        long_line: dict[str, object] = {"type": "assistant", "text": "x" * 3_000_000}
+        late_time: dict[str, object] = {"type": "assistant", "timestamp": (at + timedelta(minutes=2)).isoformat(), "text": "x" * 1000}
+        early_time: dict[str, object] = {"type": "assistant", "timestamp": (at - timedelta(minutes=2)).isoformat(), "text": "x" * 1000}
+        cases: dict[str, list[dict[str, object]]] = {
+            "receipt without a time": [*older, *without_time, self.peer_record(text, None), *without_time],
+            "long line before": [*older, long_line, receipt],
+            "long line with a time after": [*older, receipt, {**long_line, **receipt, "origin": {"kind": "human"}}],
+            "records out of order": [*older, late_time, *[early_time] * 100, receipt, *[early_time, late_time] * 200],
+        }
+        for name, records in cases.items():
+            with self.subTest(case=name):
+                size = source.write_text(stream(*records))
+                saved = send.RelayTranscriptReceipt(session="recipient", text=text, sent_at=at.isoformat())
+                with source.open("rb") as transcript:
+                    self.assertGreater(send.relay_scan_offset(None, transcript, at.isoformat()), size / 10)
+                self.assertIs(send.director_relay_transcript_received(saved), True)
+                with mock.patch.object(sessions, "transcript_locations", return_value=[source]):
+                    self.assertIs(send.relay_transcript_received(saved), True)
+                saved["text"] = "Batch receipt: missing"
+                self.assertIs(send.director_relay_transcript_received(saved), False)
+
+    def test_receipt_scan_selects_its_start(self) -> None:
+        at = send.now()
+        text = "Batch receipt: current"
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        older = self.older_records(at)
+        receipt = send.RelayTranscriptReceipt(session="recipient", text=text, sent_at=at.isoformat())
+
+        def scan_offset() -> int:
+            with source.open("rb") as transcript:
+                return send.relay_scan_offset(receipt.get("offsets"), transcript, receipt.get("sent_at", ""))
+
+        with self.subTest(case="no record times"):
+            without_time: list[dict[str, object]] = [{"text": "x" * 1000} for _ in range(400)]
+            _ = source.write_text(stream(self.peer_record(text, None), *without_time))
+            self.assertEqual(scan_offset(), 0)
+            self.assertIs(send.director_relay_transcript_received(receipt), True)
+        _ = source.write_text(stream(self.peer_record(text, at - timedelta(days=3)), *older))
+        with self.subTest(case="read error"), source.open("rb") as transcript:
+            with mock.patch.object(send, "transcript_record_time", side_effect=OSError("fixture read error")):
+                self.assertEqual(send.relay_scan_offset(None, transcript, at.isoformat()), 0)
+        with self.subTest(case="deadline"), operation_deadline.within(time.monotonic()):
+            with source.open("rb") as transcript, self.assertRaises(TimeoutError):
+                _ = send.relay_scan_offset(None, transcript, at.isoformat())
+        with self.subTest(case="compressed"):
+            compressed = source.with_suffix(".jsonl.zst")
+            _ = subprocess.run(["zstd", "-q", "--rm", str(source), "-o", str(compressed)], check=True,
+                               capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertIs(send.director_relay_transcript_received(receipt), True)
+            compressed.unlink()
+        with self.subTest(case="saved offset"):
+            size = source.write_text(stream(*older))
+            status = source.stat()
+            file = f"{status.st_dev}:{status.st_ino}"
+            receipt["offsets"] = {file: size - 7}
+            self.assertEqual(scan_offset(), size - 7)
+            receipt["offsets"] = {file: 0}
+            self.assertEqual(scan_offset(), 0)
 
     def test_director_group_reads_a_receipt_after_invalid_utf8(self) -> None:
         at = self.director_batch()
