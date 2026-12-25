@@ -562,7 +562,8 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (12, "copy", 0), (12, "same", 0), (12, "title", 1),
+            (13, "copy", 0), (13, "same", 0), (13, "held", 0), (13, "title", 1),
+            (12, "copy", 0), (12, "same", 0), (12, "keyless", 0), (12, "held", 1), (12, "title", 1),
             (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 0), (11, "parked", 0),
             (11, "title", 1),
             (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
@@ -599,6 +600,12 @@ class TheListTests(unittest.TestCase):
                     with store.locked():
                         the_list.save_item(store, replace(item, state=ItemState.CLOSED, closed=START, closed_by="nate",
                                                           closing_words="Done.", log=(*item.log, queued)))
+                if change == "held":
+                    item = replace(item, report=list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C15", "Check this."),
+                                   record_details=new_records.decode('{"runner/C15": {"merge": "abcdef12"}}'))
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
                 if change == "part_of":
                     store = list_records.item_store(MORTY.id)
                     with store.locked():
@@ -628,9 +635,10 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 12:
+                if version < 13:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
+                    _ = cast(dict[str, str], data["studio_fields"]).pop("record_details", None)
                     if version < 11 and change in ("feedback", "legacy"):
                         lines = path.read_text().splitlines()
                         last = cast(dict[str, object], json.loads(lines[-1].removeprefix("- ")))
@@ -674,12 +682,14 @@ class TheListTests(unittest.TestCase):
                         if change == "later_reports":
                             later, = row.studio.display.later_reports
                             self.assertEqual(later.evidence_key, "runner/C13")
+                        self.assertEqual(list_records.held_change_keys(row.studio.display),
+                                         ("runner/C15",) if change == "held" else ())
                         self.assertEqual(scan.unindexed, bool(decodes))
                     self.assertEqual(decode.call_count, decodes)
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 12)
+                self.assertEqual(repaired["version"], 13)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -1368,6 +1378,7 @@ class TheListTests(unittest.TestCase):
         """Add three items with each kind of link.
 
         The second item is in a Plan and is Working. The answers name the new item in each form of an answerer and a time.
+        The first item holds a change. It also names a change that it does not hold.
         """
         first, second, third = self.add("First"), self.add("Second"), self.add("Third")
         _ = the_list.update(MORTY.id, second.id, {
@@ -1382,7 +1393,11 @@ class TheListTests(unittest.TestCase):
                 (1, OWNER.id, START), (2, list_exchange.RecordedAnswerer("astra"), list_exchange.TimeNotRecorded.ABSENT)))
         store = list_records.item_store(MORTY.id)
         with store.locked():
-            the_list.save_item(store, replace(list_records.load(MORTY.id, first.id), filed_exchanges=exchanges))
+            the_list.save_item(store, replace(
+                list_records.load(MORTY.id, first.id), filed_exchanges=exchanges,
+                report=list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C13", "Check this."),
+                later_reports=(list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C14", "Check that."),),
+                record_details=new_records.decode('{"runner/C13": {"merge": "abcdef12"}}')))
             the_list.save_item(store, replace(list_records.load(MORTY.id, second.id),
                                               part_of=third.number, state=list_records.ItemState.WORKING))
         return first, second, third
@@ -1393,7 +1408,12 @@ class TheListTests(unittest.TestCase):
         self.assertEqual([(cast(object, getattr(row, "part_of")), cast(object, getattr(row, "state"))) for row in full], [
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW), (third.number, list_records.ItemState.WORKING),
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW)])
+        self.assertEqual([cast(object, getattr(row, "changes")) for row in full], [("runner/C13",), (), ()])
         self.assertEqual(len(the_list.folder_links(MORTY.id)[1]), 1)
+        with patch.object(the_list, "_read_list_projection", return_value=(the_list.UnindexedListRevision.MISSING, True)):
+            with patch.object(the_list, "_projection_path", return_value=self.root / "missing"):
+                self.assertEqual(self.link_rows_after_restart()[0], full, "The item files give the same rows.")
+        self.assertEqual(self.link_rows_after_restart()[0], full)
         the_list.save_link_rows()
         saved = self.root / "state/counts/list-links.json"
         stamp = record_store.file_stamp(saved)
@@ -1423,6 +1443,8 @@ class TheListTests(unittest.TestCase):
                                     json.dumps([damaged[0], [float("inf"), *values[1:]]]))
         damaged[1] = [*values[:-2], True, values[-1]]
         boolean = json.dumps(row)
+        damaged[1] = [*values[:-3], [True], *values[-2:]]
+        changes = json.dumps(row)
         damaged[1] = [*values[:-1], "No such state"]
         unknown = json.dumps(row)
         damaged[1] = ["bad"]
@@ -1430,6 +1452,7 @@ class TheListTests(unittest.TestCase):
                                        ("zeros", "\0" * len(complete), everything), ("no head", "{}", everything),
                                        ("one bad row", json.dumps(row), {second.id}),
                                        ("a bool as the Plan", boolean, {second.id}),
+                                       ("a bool as a change key", changes, {second.id}),
                                        ("unknown state", unknown, {second.id}),
                                        ("infinite number", infinite, {second.id})):
             with self.subTest(damage=damage):

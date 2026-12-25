@@ -32,6 +32,9 @@ from scripts.review_links import change_page, image_store, review_actions, revie
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, ListPageFixture
 
 
+type HeldChange = tuple[str, dict[str, str]] | item_changes.NoChangeHolder
+
+
 class ItemWrites(ListPageFixture):
     path: Path = Path()
     identity: str = ""
@@ -100,6 +103,116 @@ class ItemWrites(ListPageFixture):
             self.assertEqual(third.entries[self.path.name][KEY]["Change"], "Words of another process.")
             store.path(other.id).unlink()
             self.assertEqual(item_changes.index().items.keys(), third.items.keys() - {other.id})
+
+    def held_change(self, key: str) -> HeldChange:
+        holder = item_changes.holder(key)
+        return holder if isinstance(holder, item_changes.NoChangeHolder) else (
+            holder.item.id, item_changes.cells(holder.item, key))
+
+    def named_changes(self, *keys: str) -> tuple[list[HeldChange], set[str]]:
+        """Give the changes that a page reads after a restart, and the items that it decodes. The full read must agree."""
+        self.clear_list_memory()
+        with patch.object(records, "read_item", wraps=records.read_item) as reads, item_changes.named(keys):
+            found = [self.held_change(key) for key in keys]
+            decoded = {cast(str, call.args[1]) for call in reads.call_args_list}
+            rows = item_changes.selected_rows(self.path, [key if item_changes.native(key) else key.partition("/")[2] for key in keys])
+        self.assertEqual(found, [self.held_change(key) for key in keys])
+        self.assertEqual(rows, [row for row in item_changes.rows(self.path) if item_changes.row_key(self.path, row["#"]) in keys])
+        return found, decoded
+
+    def other_change(self, key: str) -> str:
+        """Add an item that holds one more change."""
+        other = self.add("Check the other switch")
+        _ = item_changes.save(self.path, other.id, "Other switch.", {
+            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "", "listing": self.path.name,
+            "live": "2026-11-14", "image": "", "production": "Studio", "from_record": False, "urgency": "", "request": ""},
+            False, key=key)
+        return other.id
+
+    def test_a_named_read_decodes_only_the_holders(self) -> None:
+        native, other = self.native(), self.other_change("sdlc/C7")
+        _ = self.add("Check no switch")
+        for keys, holders in (((KEY, native), {self.identity}), ((KEY, "sdlc/C7"), {self.identity, other}),
+                              ((KEY, "sdlc/C9"), {self.identity}), (("sdlc/C9",), set[str]())):
+            with self.subTest(keys=keys):
+                found, decoded = self.named_changes(*keys)
+                self.assertEqual(decoded, holders)
+                self.assertEqual(found.count(item_changes.NoChangeHolder.ABSENT), keys.count("sdlc/C9"))
+        self.clear_list_memory()
+        with item_changes.named((KEY,)):
+            self.assertEqual(self.held_change("sdlc/C7"), (other, item_changes.cells(records.load(MORTY.id, other), "sdlc/C7")),
+                             "A key without a name in the request is on another item.")
+
+    def test_a_named_read_after_a_restart_shows_each_change_of_the_list(self) -> None:
+        other = self.other_change("sdlc/C7")
+        store = records.item_store(MORTY.id)
+        path = store.path(self.identity)
+        before = item_changes.cells(self.saved(), KEY)
+
+        def edit() -> None:
+            _ = path.write_text(path.read_text().replace(before["Change"], "Words of another process."))
+
+        def move() -> None:
+            review.save_item_link(self.path, "C1", other, self.root)
+
+        def remove() -> None:
+            store.path(other).unlink()
+
+        def add() -> None:
+            self.assertEqual(self.other_change("sdlc/C8"), added)
+
+        words = "Words of another process."
+        added = f"L{records.load(MORTY.id, other).number + 1}"
+        for write, keys, expected in ((edit, (KEY,), [(self.identity, words)]), (move, (KEY,), [(other, words)]),
+                                      (remove, (KEY, "sdlc/C7"), []), (add, ("sdlc/C8",), [(added, "Other switch.")])):
+            with self.subTest(write=write.__name__):
+                _ = the_list.after_links(MORTY.id)
+                the_list.save_link_rows()
+                write()
+                found, decoded = self.named_changes(*keys)
+                shown = [(change[0], change[1]["Change"]) for change in found if not isinstance(change, item_changes.NoChangeHolder)]
+                self.assertEqual(shown, expected)
+                self.assertEqual(decoded, {identity for identity, _ in expected})
+
+    def test_a_named_read_without_good_saved_rows_gives_the_full_read(self) -> None:
+        _ = self.other_change("sdlc/C7")
+        _ = the_list.after_links(MORTY.id)
+        the_list.save_link_rows()
+        saved = self.root / "state/counts/list-links.json"
+        complete = saved.read_text()
+        expected, _ = self.named_changes(KEY, "sdlc/C7", "sdlc/C9")
+        for damage, content in (("empty", ""), ("cut", complete[:len(complete) // 2]),
+                                ("wrong keys", complete.replace(KEY, "sdlc/C9")), ("missing", None)):
+            with self.subTest(damage=damage):
+                if content is None:
+                    saved.unlink()
+                else:
+                    _ = saved.write_text(content)
+                self.assertEqual(self.named_changes(KEY, "sdlc/C7", "sdlc/C9")[0], expected)
+
+    def test_a_named_read_gives_the_error_of_the_full_read(self) -> None:
+        other = self.add("Check the other switch")
+        path = records.item_store(MORTY.id).path(other.id)
+        copy = records.item_store(OWNER.id).path(other.id)
+
+        def damage() -> None:
+            _ = path.write_text("---\nbad\n")
+
+        def duplicate() -> None:
+            copy.parent.mkdir(parents=True)
+            _ = shutil.copyfile(path, copy)
+
+        for write, words in ((duplicate, "exists in two List folders"), (damage, other.id)):
+            with self.subTest(write=write.__name__):
+                write()
+                self.clear_list_memory()
+                errors = records.ListError, records.IncompleteListScan
+                with self.assertRaisesRegex(errors, words) as full:
+                    _ = item_changes.index()
+                self.clear_list_memory()
+                with item_changes.named((KEY,)), self.assertRaisesRegex(errors, words) as named:
+                    _ = item_changes.holder(KEY)
+                self.assertEqual(str(named.exception), str(full.exception))
 
     def words(self) -> str:
         return item_changes.index().entries[self.path.name][KEY]["Change"]

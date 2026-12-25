@@ -1810,7 +1810,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 12
+_LIST_PROJECTION_VERSION = 13
 _TEAM_TURN = "nate_waits_for_team"
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
@@ -1864,7 +1864,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, 8, 9, 10, 11, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, 9, 10, 11, 12, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1913,10 +1913,13 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
 
 def _compatible_older_row(version: int, kind: str, content: bytes) -> bool:
     """Reuse a row only when the record rules out each field missing from that version."""
-    # Version 12 names the waiting questions of nate. Only a question item has them.
-    if b"\nquestion_registration:" in content:
+    # Version 13 names the changes that the item holds. Only an item with record details holds a change.
+    if b"\nrecord_details:" in content:
         return False
-    return version == 11 or (_no_work_facts(version, kind, content) and _compatible_delivery_fields(content))
+    # Version 12 names the waiting questions of nate. Only a question item has them.
+    if version < 12 and b"\nquestion_registration:" in content:
+        return False
+    return version >= 11 or (_no_work_facts(version, kind, content) and _compatible_delivery_fields(content))
 
 
 def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
@@ -2171,8 +2174,8 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
         "unit": "", "requested_by": item.requested_by, "opened": time_text(item.opened), "updated": time_text(item.updated),
         "closed": time_text(item.closed), "closing_words": "", "needs_me_sentence": item.needs_me_sentence,
     }
-    # Studio needs only the old keys for search. The detail reads the history from the item.
-    if item.record_details and (keys := tuple(investigation.moved_keys(item))):
+    # Studio needs only the old keys for search. The link rows need the keys of the held changes. The item has the details.
+    if item.record_details and (keys := (*investigation.moved_keys(item), *list_records.held_change_keys(item))):
         fields["record_details"] = json.dumps({key: {} for key in keys})
     if isinstance(item.design, list_records.Design):
         fields["design"] = json.dumps(list_records.design_fields(item.design), ensure_ascii=False)
@@ -8907,6 +8910,7 @@ class _FolderRow:
     sources: tuple[tuple[int, NewItemSource], ...]
     tags: tuple[str, ...]
     dependencies: tuple[int, ...]
+    changes: tuple[str, ...]
     part_of: int | list_records.NoPlan
     state: ItemState
 
@@ -8920,7 +8924,7 @@ class _FolderIndex:
 
 
 # Increase this number when the fields of a saved row or their meaning change.
-_LINK_ROWS_VERSION = 2
+_LINK_ROWS_VERSION = 3
 # These settings match no others, so such an index is not saved.
 _MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
@@ -8938,7 +8942,7 @@ def _link_rows_file() -> Path:
 
 def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
     return stamped_rows.StampedRow(row.stamp, [row.number, row.befores, row.related, _stored_sources(row.sources),
-                                               row.tags, row.dependencies,
+                                               row.tags, row.dependencies, row.changes,
                                                row.part_of if isinstance(row.part_of, int) else None, row.state.value])
 
 
@@ -8947,14 +8951,14 @@ def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path
     rows: dict[Path, _FolderRow] = {}
     for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
         try:
-            number, befores, related, sources, tags, dependencies, plan, state = cast(
-                tuple[object, object, object, list[_StoredSource], object, object, object, object], saved.value)
+            number, befores, related, sources, tags, dependencies, changes, plan, state = cast(
+                tuple[object, object, object, list[_StoredSource], object, object, object, object, object], saved.value)
             if type(number) is not int or not (plan is None or type(plan) is int):
                 raise ListError("invalid item or Plan number")
             rows[folder / name] = _FolderRow(
                 saved.stamp, number, read_related_items(befores), read_related_items(related),
                 _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies),
-                list_records.NoPlan.ABSENT if plan is None else plan, ItemState(state))
+                read_review_keys(changes), list_records.NoPlan.ABSENT if plan is None else plan, ItemState(state))
         except (TypeError, ValueError):
             continue
     return rows
@@ -8979,7 +8983,7 @@ def save_link_rows() -> None:
 
 def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: record_store.FileStamp,
                       zone: str) -> _FolderRow | None:
-    """Read only the links and Plan facts of a current index entry. The complete row costs several times as much."""
+    """Read only the links, change keys and Plan facts of a current index entry. The complete row costs several times as much."""
     try:
         data = cast(_SavedListProjection, json.loads(zlib.decompress(_projection_path(path.parent, path.stem).read_bytes())))
         if (data["version"] != _LIST_PROJECTION_VERSION or data["zone"] != zone or tuple(data["stamp"]) != stamp
@@ -8988,18 +8992,26 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
         fields = data["fields"]
         links = read_dependencies(cast(object, json.loads(fields["blocked_by"])))
         plan = data["work"]["part_of"]
+        # The entry names the old investigations and the held changes. See _studio_display_fields.
+        record_keys = new_records.decode(data["studio_fields"].get("record_details", ""))
         return _FolderRow(stamp, int(fields["number"]),
                           tuple(link.number for link in links if link.condition == AFTER_CONDITION),
                           read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data["sources"]),
                           tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
-                          tuple(link.number for link in links), list_records.NoPlan.ABSENT if plan is None else plan,
+                          tuple(link.number for link in links),
+                          tuple(key for key in record_keys if not key.startswith("investigation/")),
+                          list_records.NoPlan.ABSENT if plan is None else plan,
                           ItemState(fields["state"]))
     except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
         return None
 
 
 def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
-    """Index the links of each item. A call reads again only the rows that changed."""
+    return _folder_index(keeper).rows.values()
+
+
+def _folder_index(keeper: staff.StaffId) -> _FolderIndex:
+    """Index the links of each item. A call reads again only the rows that changed. An unreadable file has no row."""
     store = item_store(keeper)
     folder = store.folder()
     physical = record_store.folder_identity(folder)
@@ -9026,17 +9038,19 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
                         row = _FolderRow(stamp, projected.number, projected.befores, projected.related,
                                          projected.sources, projected.tags,
                                          tuple(link.number for link in projected.summary.blocked_by),
+                                         list_records.held_change_keys(projected.studio.display),
                                          projected.summary.part_of, projected.summary.state)
                     else:
                         item = _load(store, path.stem, zone, retain=False)
                         row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
                                          tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags),
-                                         tuple(link.number for link in item.blocked_by), item.part_of, item.state)
+                                         tuple(link.number for link in item.blocked_by),
+                                         list_records.held_change_keys(item), item.part_of, item.state)
                 except (OSError, ListError, UnicodeError):
                     continue
             rows[path] = row
-        _after_indexes[folder] = _FolderIndex(settings if index.settings == settings else _MIXED_SETTINGS, rows)
-    return rows.values()
+        index = _after_indexes[folder] = _FolderIndex(settings if index.settings == settings else _MIXED_SETTINGS, rows)
+    return index
 
 
 def folder_tags(keeper: staff.StaffId) -> frozenset[str]:
@@ -10289,6 +10303,47 @@ def change_item_records() -> dict[str, ScannedListRow]:
             raise ListError(f"{identity}: this List number exists in two List folders.")
         result[identity] = row
     return result
+
+
+def change_items_holding(keys: frozenset[str]) -> dict[str, ScannedListRow]:
+    """Read the items that hold these changes. Read all items when the link rows do not prove the holders.
+
+    The full read gives its own error for an unreadable item or for a List number in two folders.
+    """
+    if not list_records.full_list_kept():
+        with suppress(OSError, ValueError, RecursionError):
+            # A change can move to a different item during the first look.
+            for _ in range(2):
+                if isinstance(items := _holders_by_link_rows(keys), dict):
+                    return items
+    return list_records.read_kept_items(change_item_records)
+
+
+class _UnprovedHolders(Enum):
+    CHANGED = "the List changed during the read, or a file has no link row"
+
+
+def _holders_by_link_rows(keys: frozenset[str]) -> dict[str, ScannedListRow] | _UnprovedHolders:
+    unread: list[Path] = []
+    keepers = _display_list_folders(lambda keeper: [keeper], on_read_error=lambda path, _: unread.append(path))
+    folders = {keeper: path for keeper in keepers if record_store.saved_path_exists(path := item_store(keeper).folder())}
+    stamps = [record_store.file_stamp(path) for path in folders.values()]
+    listed: set[str] = set()
+    claims: dict[str, frozenset[str]] = {}
+    for keeper, path in folders.items():
+        store = item_store(keeper)
+        names = {stem for stem, suffix in map(os.path.splitext, os.listdir(path)) if suffix == ".md" and store.valid_id(stem)}
+        rows = {file.stem: row for file, row in _folder_index(keeper).rows.items()}
+        if unread or not names <= rows.keys() or not names.isdisjoint(listed):
+            return _UnprovedHolders.CHANGED
+        listed |= names
+        claims.update((name, held) for name, row in rows.items() if (held := keys.intersection(row.changes)))
+    items = {row.item.id: row for row in list_records.scan_list_records(only_items=frozenset(claims))}
+    held = {name: keys.intersection(list_records.held_change_keys(row.item)) for name, row in items.items()}
+    # Each write of an item replaces its file, which changes the stamp of the folder.
+    proved = (keys == frozenset().union(*held.values())
+              or stamps == [record_store.file_stamp(path) for path in folders.values()])
+    return items if proved and all(claim <= held.get(name, frozenset()) for name, claim in claims.items()) else _UnprovedHolders.CHANGED
 
 
 def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:

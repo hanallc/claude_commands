@@ -2475,6 +2475,15 @@ def item_reports(item: ListItem) -> tuple[ListReport, ...]:
     return (item.report, *item.later_reports) if isinstance(item.report, ListReport) else ()
 
 
+def change_reports(reports: Iterable[ListReport], details: new_records.RecordDetails) -> Iterator[ListReport]:
+    """Give the report of each change that an item holds. An item can also name a change that it does not hold."""
+    return (report for report in reports if report.kind is ReportKind.CHANGE and report.evidence_key in details)
+
+
+def held_change_keys(item: ListItem) -> tuple[str, ...]:
+    return tuple(report.evidence_key for report in change_reports(item_reports(item), item.record_details))
+
+
 def report_with_key(item: ListItem, key: str, scope: str = "") -> ListReport | NoListReport:
     match: ListReport | NoListReport = NoListReport.ABSENT
     for report in item_reports(item):
@@ -3138,6 +3147,12 @@ def held_list_items() -> Generator[None]:
 
 _kept_items: dict[str, _HeldItem] = {}
 _kept_items_lock = threading.Lock()
+_kept_items_complete = False
+
+
+def full_list_kept() -> bool:
+    """Say if this process keeps the items of a complete read. The first read fills the items one by one."""
+    return _kept_items_complete and bool(_kept_items)
 
 
 def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
@@ -3147,6 +3162,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
     read at the same time wait for one read of the files. Each read still looks at each file, and a read of one
     item uses the kept item too.
     """
+    global _kept_items_complete
     if _held_items.get() is not None:
         return read()
     with _kept_items_lock:
@@ -3159,6 +3175,7 @@ def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, 
             present = {id(row.item) for row in rows.values()}
             for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
                 del _kept_items[path]
+        _kept_items_complete = True
         return rows
 
 
