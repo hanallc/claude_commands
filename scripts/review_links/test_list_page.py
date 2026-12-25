@@ -5071,17 +5071,18 @@ addEventListener('load',async()=>{
 """)
             self.studio_wait("window.scheduleIsSaved")
             self.studio_review_check(r"""
- if(recordIsOpen(row(1))) row(1).querySelector('.list-toggle').click();
- await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
+ await until(()=>row(1).hidden,limit(()=>'The row does not leave at the press.'));
+ check(!uploadSignal.aborted,'The upload stopped when the row left.');
  answerSchedule();
+ await until(()=>!recordIsOpen(row(1)),limit(()=>'The card does not close.'));
 """)
             self.studio_wait("!document.sendActive()")
-            self.studio_review_check("await savePicture();")
+            self.studio_review_check("await savePicture();window.earlierRow=row(1);")
             _ = the_list.update(MORTY.id, item.id, {"title": "Check the new window"}, source="morty")
             self.studio_review_check(r"""
- const left=row(1),title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
+ const title=()=>row(1)?.querySelector('[data-label="Item"] strong').textContent;
  window.postMessage('console-shown',location.origin);
- await until(()=>title()==='Check the new window' && row(1)!==left,limit(()=>'The row does not change. Its title is '+title()+'.'));
+ await until(()=>title()==='Check the new window' && row(1)!==earlierRow,limit(()=>'The row does not change. Its title is '+title()+'.'));
 """ + NEXT_CARD_OPENS + r"""
  check(box().value==='Keep the delivery note.\nImage: /pictures/0123456789abcdef0123.png\n',
   'The card lost the picture after Schedule. It has '+JSON.stringify(box().value)+'.');

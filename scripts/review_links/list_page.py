@@ -13151,9 +13151,10 @@ function bindFeedbackForm(form,view=tableView){
     catch(error){
      if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone) throw error;
      if(parkingReceipt) await new Promise(resolve=>setTimeout(resolve,Number(content.dataset.parkRetrySeconds)*1000));
+     applied=false;
      // After a later action, this action is not sent again. Its reason shows.
      if(!latestRequest()) throw error;
-     retried=true;applied=false;
+     retried=true;
      result=await post();
     }
     const showOlderResult=()=>{if(result?.applied===false && result.reason) showUnsaved(result.reason);};
