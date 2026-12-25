@@ -460,7 +460,7 @@ A new Ask lets the command accept the same words again.
 For old Q numbers, the command checks the legacy record and files a missing List item when it can verify the link.
 List and Review reuse a saved send intent when the request has a stable ID.
 Without a request ID, Review assigns a new ID and sends the List reply command.
-When the turn is Nate's, the first question's direction selects Questions or Answered.
+When the turn is Nate's, the first question's direction selects Questions or Answered. Answered needs an unread reply.
 When the turn is the owner's, the item shows who is answering.
 Records with an unresolved source binding still use the previous flow.
 If a follow-up is pending, the command gives its words and who can answer it.

@@ -38,7 +38,7 @@ from scripts.production import (
     unrouted_alert,
 )
 from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
-from scripts.review_links import answer_sources, change_page, decision_items, question_answers, question_record
+from scripts.review_links import answer_sources, change_browser, change_page, decision_items, question_answers, question_record
 from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold, serve
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (
@@ -3060,12 +3060,18 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             chip = re.findall(r'data-reply-chip="([^"]*)"', body)
             return chip[0], body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
 
+        def published_chip() -> str:
+            body = list_page.render(self.root / "reviews", include_counts=False,
+                                    rows_from=list_page.StudioRows.PUBLISHED).decode()
+            return body.split('data-reply-chip="', 1)[1].split('"', 1)[0]
+
         _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
             "tell-680", "Start the work.", recipient=DWIGHT.id))
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "Words that wait for delivery show no note.")
-        self.assertNotEqual(chip, "answering")
-        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
+        self.assertEqual(chip, "answering", "The save starts Answering.")
+        self.assertEqual(published_chip(), "answering", "The published row agrees with the record.")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERING)
         the_list.deliver_feedback(MORTY.id, item.id, "tell-680", lambda _, feedback: replace(feedback, state="sent"))
         chip, cell = row()
         self.assertEqual(chip, "answering")
@@ -3079,7 +3085,51 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "The note ends when the producer writes.")
         self.assertNotEqual(chip, "answering")
-        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
+        self.assertNotEqual(published_chip(), "answering")
+        self.assertIs(moved_chip(), the_list.OrdinaryStateChip.FROM_ITEM_STATE, "A read answer leaves Answered.")
+
+    def test_each_saved_action_reads_the_answer_that_the_page_showed(self) -> None:
+        root = self.root / "reviews"
+        for action, fields in (("top", {}), ("add-tag", {"words": "menu"}), ("tell", {"words": "Use the short menu."})):
+            with self.subTest(action), patch.object(change_page, "send_to_staff", return_value=None):
+                item = self.answered_item(f"Check {action}")
+                _ = list_page.save_action(root, urlencode(self.fields(item, action, **fields)),
+                                          top_priority=list_page.TopPriority.SHOWN)
+                self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+        for reply in ("shown", "newer"):
+            with self.subTest("Go", reply=reply):
+                item = self.answered_item(f"Check the {reply} Go")
+                ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                       what="Check approval.", why="The change needs approval.", config=False,
+                                       requester=MORTY.id, source="morty")
+                item = list_records.load(MORTY.id, item.id)
+                secret = change_browser.browser_manifest(change_page.console_folder(root))[0]
+                form = list_page.approval_form(list_page.ListRecord(MORTY.id, item), ask, secret)
+                go = {match[1]: html.unescape(match[2]) for match in
+                      re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                if reply == "newer":
+                    go["seen_update"] = "0" * 64
+                _ = list_page.save_go(root, root, urlencode({**go, "page": "/console/studio.html"}), "192.0.2.2")
+                unread = bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+                self.assertEqual(unread, reply == "newer", "A Go reads only the reply that the page showed.")
+
+    def test_an_answer_line_after_the_close_counts_by_its_time(self) -> None:
+        item = self.answered_item("Check the menu")
+        self.assertTrue(list_records.unread_answer_ids(item))
+        last, = (index for index, entry in enumerate(item.log) if isinstance(entry.what, list_records.QuestionAnswered))
+        answer, before = item.log[last], item.log[:last]
+        close = list_records.FieldChange("Closed", {})
+        minute = timedelta(minutes=1)
+        for read, what, unread in (("close after the answer", close, False), ("read after the answer", list_records.MarkedRead(), False),
+                                   ("close before the answer", close, True), ("close at the answer time", close, True)):
+            with self.subTest(read):
+                moment = answer.time + (minute if "after" in read else -minute if "before" in read else timedelta())
+                state = list_records.ItemState.CLOSED if what is close else item.state
+                saved = replace(item, state=state, log=(*before, list_records.ItemChange(moment, what, "nate"), answer))
+                self.assertEqual(bool(list_records.unread_answer_ids(saved)), unread)
+                chip = list_page.item_reply(saved, parked=False, unread_reply=unread, open_question=False,
+                                            open_ask=False, agent_question=False).chip
+                self.assertEqual(chip is list_page.ListChip.ANSWERED, unread)
 
     def test_list_question_delivery_accepts_a_keeper_folder_symlink(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")

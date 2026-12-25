@@ -562,8 +562,9 @@ class TheListTests(unittest.TestCase):
         list_settings.write_model(folder, list_settings.Model.NEW)
         plan = self.add("Prepare the release", changes={"item_type": ItemType.PLAN, "state": ItemState.NEW})
         for version, change, decodes in (
-            (12, "copy", 0), (12, "same", 0), (12, "title", 1),
-            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 0), (11, "parked", 0),
+            (13, "copy", 0), (13, "same", 0), (13, "title", 1),
+            (12, "copy", 0), (12, "same", 0), (12, "feedback", 1), (12, "keyless", 0), (12, "title", 1),
+            (11, "copy", 0), (11, "same", 0), (11, "step", 0), (11, "keyless", 0), (11, "feedback", 1), (11, "parked", 0),
             (11, "title", 1),
             (10, "copy", 0), (10, "same", 0), (10, "step", 0), (10, "part_of", 0), (10, "not_before", 0), (10, "keyless", 0),
             (10, "feedback", 1), (10, "legacy", 1), (10, "parked", 1), (10, "old alert", 1), (10, "title", 1),
@@ -628,7 +629,7 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 12:
+                if version < 13:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if version < 11 and change in ("feedback", "legacy"):
@@ -679,7 +680,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 12)
+                self.assertEqual(repaired["version"], 13)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":

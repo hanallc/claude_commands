@@ -57,6 +57,28 @@ class PlanPanelTests(ListPageFixture):
         _ = plan_document.save_document(MORTY.id, plan.id, path, "draft")
         return path
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_approval_takes_an_answered_plan_out_at_the_press(self) -> None:
+        plan = self.add("Prepare the build", ItemState.NEW, item_type=ItemType.PLAN)
+        _ = self.document(plan, "### Item 3 — Draft\n**After:** none\n")
+        plan = self.answer_question_on(plan)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.studio_review_check(f"const item=row({plan.number});" + r"""
+ const send=window.fetch.bind(window);
+ let refuse;
+ window.fetch=(path,options={})=>options.method!=='POST' ? send(path,options) : new Promise(resolve=>{
+  refuse=()=>resolve(Response.json({reason:'Disk full.'},{status:400}));
+ });
+ const detail=await openRow(item);
+ check(item.getClientRects().length,'The plan starts in Answered.');
+ detail.querySelector('button[value="approve-plan"]').click();
+ check(!item.getClientRects().length,'Approval takes the plan out at the press.');
+ await until(()=>refuse);
+ refuse();
+ await until(()=>item.getClientRects().length && item.textContent.includes('Disk full.'));
+""")
+
     def test_counted_pill_filter_and_member_table(self) -> None:
         cases: tuple[tuple[str, tuple[ItemState, ...], str, str, str], ...] = (
             ("Active", (ItemState.QUEUED, ItemState.WORKING), "Working", "working", "0 of 2 closed"),

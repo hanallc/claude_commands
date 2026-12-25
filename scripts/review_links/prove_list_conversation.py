@@ -88,12 +88,17 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
         label = names.html(owner, list_page.owner_name(members, owner))
         assert f"{label} answering" in note, item.id
     assert bool(note) == (expected == "answering"), item.id
-    reply = list_page.item_reply(item, parked=False, unread_reply=bool(list_records.unread_answer_ids(item)),
+    unread = bool(list_records.unread_answer_ids(item))
+    reply = list_page.item_reply(item, parked=False, unread_reply=unread,
                                  open_question=waiting, open_ask=approval, agent_question=agent)
     chip = reply.chip
+    read = expected == "answered" and not unread
     if not isinstance(chip, the_list.ListChip):
-        assert expected == "closed" and item.question_kind is list_records.NoQuestionItem.ORDINARY, item.id
+        assert read or expected == "closed" and item.question_kind is list_records.NoQuestionItem.ORDINARY, item.id
         chip = list_page.list_chip(item.state, parked=False, marks=item.marks)
+        expected = chip.value
+    elif read:
+        # nate read the answer, so the row shows the state of the item or a saved Tell.
         expected = chip.value
     counts: dict[str, Counter[str]] = {facet.name: Counter() for facet in list_page.FILTER_FACETS}
     followup = the_list.has_open_followup(item)

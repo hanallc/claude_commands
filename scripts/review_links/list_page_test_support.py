@@ -2845,11 +2845,16 @@ window.fixtureRefreshList=async()=>{
                                             "--text", "The check passed."]), 0)
 
     def answered_item(self, title: str) -> list_records.ListItem:
-        item = self.add(title)
+        return self.answer_question_on(self.add(title))
+
+    def ask_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(list_page.submit(self.root / "reviews", urlencode(self.fields(item, "question", words="Is it ready?"))))
-        self.answer_studio_question(item)
+        return list_records.load(MORTY.id, item.id)
+
+    def answer_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
+        self.answer_studio_question(self.ask_question_on(item))
         return list_records.load(MORTY.id, item.id)
 
     def held_action_steps(self, item: list_records.ListItem, action: str, words: str, before: str, show: str) -> list[str]:

@@ -2797,9 +2797,12 @@ A question item has the type Question or comes from a saved question exchange (i
 The question and reply chips use the saved exchanges, asks, and answers (List 2235).
 
 1. Question holds items with an open question from an agent to nate, unless he waits for the answer to a later question.
-2. Answering holds items that wait for the producer's answer.
+2. Answering holds items that wait for the producer's answer. A saved Tell puts an item there before its delivery.
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
+A read answer does not keep an item in Answered. The item then shows under its state (List 6338).
+A read or a close reads each answer with an earlier time, also when the log gets the answer line later.
+At equal times the log order decides. A later answer is unread.
 The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its sort value unchanged.
 A search for New answer finds each row that shows it, also beside a reply pill.
@@ -3326,7 +3329,7 @@ Close the linked item or change a filter to dismiss the section.
 An open question adds a Producer answering note below the saved state.
 After Tell words reach their recipient, the row shows `<recipient> has your words since <time>` below the saved state.
 When the recipient left the staff, the row names the producer who has the words.
-The item is in the Answering chip, also when it is Blocked or Paused, and the Answering chip counts it.
+From the save of the words, the item is in the Answering chip, also when it is Blocked or Paused.
 The note and the chip end when a writer other than the Studio adds a log entry, or when the item closes.
 The saved recipient, the record keeper, or morty can answer an open question.
 The message supplies the command `the_list.py answer L<N> --keeper <keeper> --question <id> --text "<answer>"`.
@@ -3946,8 +3949,12 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
+- In Answered, each form action, tag change, Go and question card takes its row out at the press (List 6338).
+  The save reads the answers that the page showed. A later answer stays unread.
+  Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
+  A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
-  The item stays in its place under each filter until the save result arrives. The priority button stays available.
+  The item stays in its place under each other filter until the save result arrives. The priority button stays available.
   Undo or a refused send restores the previous state and the words (List 5921).
 - Words for an item in Needs me hide the item.
 - Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
@@ -6053,7 +6060,7 @@ The toast stays clear for the first half of the time and then fades out. The bar
 Mockups, Review, and List usually hide the item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row stays in its place during the Tell Undo time.
+A Studio row stays in its place during the Tell Undo time, except in Answered.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.
