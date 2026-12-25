@@ -787,7 +787,7 @@ A worktree is finished when all of these are true:
 5. No lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). `finish` makes the same check before its first removal.
 6. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
    An open phase can have no phase folder, or no `worktree` file in it. Then nothing proves which worktree it uses, so each worktree that it can use stays.
-   A phase of a unit or of its worker can use each worktree of that unit. A phase of a showrunner or a producer can use the worktrees of each unit below it, at any depth (`finished_worktrees.units_below`).
+   A phase of a unit or of its worker can use each worktree of that unit. A phase of a showrunner can use the worktrees of each unit below it, at any depth (`finished_worktrees.units_below`). No staff row names the producer of a showrunner, so a phase of a producer keeps the worktrees of every unit.
    With an owner that the staff record does not know, every worktree stays. The unit home always stays (point 1).
    The printed reason is `open phase <phase> of <owner> names no worktree`. End the phase, or write its `worktree` file, and the worktree gets its check again.
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
