@@ -2363,6 +2363,7 @@ run_step() {
                         step_state local_noncompiling
                         PLACEMENT_EPISODE="" PLACEMENT_OUTCOME=""
                         status=0
+                        printf 'verify.sh: %s passed on the Mac; natedev now runs it for the Linux-only code.\n' "${command[cargo_index]}" >&2
                         judge_coverage_tree "$MAC_COVERAGE_SOURCE_KEY" run_natedev_followup run_step "$@" || status=$?
                         record_coverage_result "$status"
                         return "$status"

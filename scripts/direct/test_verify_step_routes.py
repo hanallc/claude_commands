@@ -165,6 +165,8 @@ class VerifyStepRoutesTests(StepSequenceFixture):
         with mock.patch.object(admission.server, "handle_request", side_effect=handle):
             result = self.run_verify("check", "cargo-tonnage")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.count(
+            "verify.sh: check passed on the Mac; natedev now runs it for the Linux-only code.\n"), 1, result.stderr)
         self.assertEqual(len(self.mac_rows()), 1)
         self.assertEqual(len(requests), 2, list(requests.values()))
         self.assertEqual(len([event for event in self.fixture.cargo_events() if event["args"][:1] == ["check"]]), 1)
