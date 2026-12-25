@@ -8,7 +8,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,10 +67,49 @@ class ScriptedRole:
         """Run one agent tool as this role. A refused command raises its message."""
         result = subprocess.run([str(PY), str(program), *arguments], stdin=subprocess.DEVNULL, capture_output=True,
                                 env={**os.environ, "CLAUDE_CODE_SESSION_ID": self.row.current_session},
-                                text=True, timeout=120, check=False)
+                                text=True, timeout=conf.read(manifest.CONFIG).number("tool_limit_seconds"), check=False)
         if result.returncode:
             raise RuntimeError(f"{program.name} {arguments[0]} ended with {result.returncode}: {failure_detail(result)}")
         return result
+
+
+@contextmanager
+def sends_with(outcome: str) -> Generator[None]:
+    """Give each send in this block the outcome. The sends always succeed again after it."""
+    answer_sends(outcome)
+    try:
+        yield
+    finally:
+        answer_sends("")
+
+
+@dataclass(frozen=True)
+class ToolStart:
+    """One start of a tool. A refused start keeps the words of the tool. `errors` is the stderr of a start that ended with 0."""
+    output: str
+    refusal: str
+    errors: str = ""
+
+
+def start_tool(role: ScriptedRole, arguments: Sequence[str], *, program: Path) -> ToolStart:
+    try:
+        done = role.tool(*arguments, program=program)
+        return ToolStart(done.stdout.strip(), "", done.stderr.strip())
+    except RuntimeError as error:
+        return ToolStart("", str(error))
+
+
+def start_together(role: ScriptedRole, starts: Sequence[Sequence[str]], *, program: Path = LIST_TOOL
+                   ) -> tuple[ToolStart, ...]:
+    """Start each command at one time and wait for all of them."""
+    ready = threading.Barrier(len(starts))
+
+    def run(arguments: Sequence[str]) -> ToolStart:
+        _ = ready.wait()
+        return start_tool(role, arguments, program=program)
+
+    with ThreadPoolExecutor(len(starts)) as workers:
+        return tuple(workers.map(run, starts))
 
 
 def proof_roles() -> tuple[ScriptedRole, ScriptedRole]:

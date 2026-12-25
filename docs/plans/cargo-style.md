@@ -45,9 +45,26 @@ The reader phases 1 to 5 ran verify.sh directly in scratch clones, so they built
 
 ## Test environment
 
-Production refill selection uses `cargo style next`. The Python adapter applies its effects and writes phases.
+Production refill selection uses `cargo style next`. Python owns the SQLite transaction and publishes the phase.
+The Rust extension applies every ledger change on the same connection.
+The adapter refuses a missing or incompatible extension before it changes the ledger.
 
-Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The refill tests run only where `cargo-style` is installed.
+Ticket tests use the installed extension. They check replies, refusal text, write order, revisions and row changes against the files in `scripts/style/ticket_results/`.
+A missing answer fails the test.
+
+To add or change one recorded answer:
+
+1. Call `check_recorded_tickets` in the test. The key of the answer is `<class>.<test method>.<n>`. `n` is the number of the call in that test, and it starts at 1.
+2. In `_check_ticket_result` (`scripts/style/ledger_test_support.py`), add `print(json.dumps({key: lines}, indent=2, ensure_ascii=False))` as the first line. Do not commit this line.
+3. Run only that test. It prints one answer for each call, and then it fails at the first different answer.
+4. Read the printed reply, writes and row changes. Make sure that each line is the correct result of the operation.
+5. Copy the key and its lines into `scripts/style/ticket_results/<test module>.json`. Keep the keys sorted, with two spaces for each indent.
+6. If the test has more new answers, do steps 3 to 5 again for each one.
+7. Remove the added line. Run the test again.
+
+A new call before another call in the same test changes the number of each later call. Change the later keys too.
+
+Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The refill tests fail when `cargo-style` is absent.
 Use Rust commit `9ef289049b2b164fe3532cdfd9eb27fa85b9b900` or later for the AWS pack.
 The older reader fails five tests.
 
@@ -66,7 +83,7 @@ Both paths release the queued ticket. After a refusal, refill selects again.
 3. `cargo style` works: cargo passes `style` as the first argument; the binary accepts both forms.
 4. `cargo-style --version` prints the crate version and the request protocol version (an integer). The Python client checks both (M2).
 5. Git fixtures use `cargo-berth-test-support`.
-6. The install command is `scripts/install-cargo-style.sh <cargo-liner repo path>`. The script is in cargo-liner. It builds two release files with `--locked` in a staging folder: the `cargo-style` binary, and the ticket extension from `crates/cargo-style/src/ticket/extension`. It puts both files in `$CARGO_HOME/bin` (default `~/.cargo/bin`). The extension is `libcargo_style_ticket.so`, or `libcargo_style_ticket.dylib` on the Mac. If a step fails, the script restores the two earlier files. Do not use `cargo install --path crates/cargo-style`: it installs only the binary, and then the Python client cannot write tickets. No script on cargo-liner main runs the install after a merge. Install on natedev under the memory admission of the build queue, and only when a merge changed `crates/cargo-style` or `Cargo.lock`. The Mac installs only through `mac_queue_run.py --kind install`, on the same condition.
+6. The install command is `scripts/install-cargo-style.sh <cargo-liner repo path>`. The script is in cargo-liner. It builds two release files with `--locked` in a staging folder: the `cargo-style` binary, and the ticket extension from `crates/cargo-style/src/ticket/extension`. It puts both files in `$CARGO_HOME/bin` (default `~/.cargo/bin`). The extension is `libcargo_style_ticket.so`, or `libcargo_style_ticket.dylib` on the Mac. If a step fails, the script restores the two earlier files. Do not use `cargo install --path crates/cargo-style`: it installs only the binary. Ticket changes require the matching extension. No script on cargo-liner main runs the install after a merge. Install on natedev under the memory admission of the build queue, and only when a merge changed `crates/cargo-style` or `Cargo.lock`. The Mac installs only through `mac_queue_run.py --kind install`, on the same condition.
 7. The crate joins the existing workspace CI job. No new job.
 
 **Gates (every checkpoint, through verify.sh):** `cargo +nightly fmt`, `cargo mend` clean, clippy with the workspace lints, the style guide, nextest with each test under 1 s (natedev load under 32, Mac under 12). Change-Review line with an image on each checkpoint message.
@@ -79,8 +96,8 @@ Both paths release the queued ticket. After a refusal, refill selects again.
 
 **Repo:** `~/.claude`. **Depends on:** M1 installed on natedev and the Mac.
 
-1. `scripts/style/style_reader.py` finds `cargo-style` on PATH. It runs `cargo-style --version` once per process. Two new keys in `config/style_reader.conf` (new keys need no go): `protocol` and `minimum_version`.
-2. The check passes when the protocol is equal and the crate version is at least `minimum_version`. A newer install with the same protocol always works, so a cargo-liner merge never stops a refill.
+1. `scripts/style/style_reader.py` finds `cargo-style` on PATH. It checks `protocol` and `minimum_version` in `config/style_reader.conf`.
+2. The reader protocol must match. The crate version must meet `minimum_version`. The executable and extension must have the same build ID.
 3. A missing binary, an older version or a different protocol gives one clear error that names the install command. No build.
 4. A protocol change runs in this order, so no refill stops:
    1. `cargo-style` learns the new protocol and keeps the old one; it answers the protocol the request names. cargo-liner merges and installs it on both hosts.
@@ -88,7 +105,7 @@ Both paths release the queued ticket. After a refusal, refill selects again.
    3. A later `cargo-style` release drops the old protocol.
 5. Remove the build on use: `VERIFY_SCRIPT` (`:31`), `_build` (`:425`), the build in `reader_binary` (`:451`), and the Git-tree stamp.
 6. `STYLE_READER_BINARY` selects the reader executable. The installation test uses it to select a fixed reply.
-7. `reader=rust` stays. The refill now uses the installed binary. Rollback is `reader=python` (needs nate's go).
+7. Refill uses the installed executable. The executable and the extension must support ticket protocol 5.
 
 **Proof:** the refill runs on natedev and the Mac with the installed binary and the same result digest as before. The full style module set passes with tripwire cargo on PATH.
 
@@ -193,7 +210,7 @@ S3 has nine phases, re-cut from the declaration scope read (style-unit, 2026-11-
 
 Group A (branch `style-s3`, checkpoints done 2026-11-20; on main 2026-11-22, merge run 6, main a9dea4906):
 
-3. `s3-site`: `original_site`, whether the original judgment still covers a site at the synced tip (`_site_proof`).
+3. `s3-site`: `original_site`, whether the original judgment still covers a site at the synced tip.
 4. `s3-relocation`: `same_declaration`, the declaration in place, a gained same-name destination, or the exact blocker.
 5. `s3-outside`: `outside_rename`, the source-based outside rename proof or its candidates and reasons.
 
@@ -223,21 +240,32 @@ A fix phase runs before phase 4 (cargo-liner showrunner, 2026-11-26): `style-spl
 
 A follow-up phase closes S4: `s4-shared-followup` (checkpoint 2ecec98ad on `style-s4-shared-followup`, 2026-11-28). Each S4 copy of shared code is gone: the ledger read, JSON escape, glob, ignore and workspace readers, site text trim and rename pair check. The shared readers give the Python answer for `[z-a-c]` glob classes, strict ignore decoding (coverage and sites) and git replace objects. One stated exception: with a replace ref and a warm ledger, Python reuses stale saved candidate cells; Rust gives the cold Python answer.
 
-S5 has seven phases, from the S5 to S8 scope read (style-unit, 2026-11-22, `phases/s5-s8-scope/scope_reply.md`) and its check against the S4 tree (2026-11-29). The Python selection under `next_phase` is about 2,300 lines in `style_plan.py`, with 60 ledger calls; `_select_observed_phase` alone is 542 lines. The estimate is 4.5 to 6.5 work days. Phases 1 to 5 are in cargo-liner on one branch, `style-s5`, made from `style-s4-shared-followup` (a9ea9670c), because S4 is not on main yet. They run in series: the unit has one writer and one tester. The full suite and Python parity run once, on the final tree of phase 5. The five phases merge as one, after `s4-shared-followup`. Phases 6 and 7 are in `~/.claude` on `natedev-style` and merge through sdlc. Phase 6 starts when S4 is on main and installed, and can run beside phases 1 to 5 with its own writer. Phase 7 starts when phases 1 to 5 are on main and installed.
+S5 has seven phases, from the S5 to S8 scope read (style-unit, 2026-11-22, `phases/s5-s8-scope/scope_reply.md`) and its check against the S4 tree (2026-11-29). At the time, Python selection under `next_phase` took about 2,300 lines in `style_plan.py`, with 60 ledger calls. `_select_observed_phase` alone took 542 lines. The estimate is 4.5 to 6.5 work days. Phases 1 to 5 are in cargo-liner on one branch, `style-s5`, made from `style-s4-shared-followup` (a9ea9670c), because S4 is not on main yet. They run in series: the unit has one writer and one tester. The full suite and Python parity run once, on the final tree of phase 5. The five phases merge as one, after `s4-shared-followup`. Phases 6 and 7 are in `~/.claude` on `natedev-style` and merge through sdlc. Phase 6 starts when S4 is on main and installed, and can run beside phases 1 to 5 with its own writer. Phase 7 starts when phases 1 to 5 are on main and installed.
 
-Each Rust phase gives one complete answer and compares it with the Python answer of the same state. `next` stays read-only: Python stays the only ledger writer until S8. Selection writes the ledger today (ticket drop, waive of gone findings, decision close, followed sites, sync wait). So the reply carries those writes as an ordered list of ledger effects, and the publication adapter applies them under the `observed` check. Python reads the board a second time after it records a sync wait. `next` runs both passes in one call: the adapter reads the board once, and the second pass uses the same board (style-unit, 2026-11-30; this replaces the 2026-11-29 plan to call `next` twice). `split` (`classify_split`) is a separate command and stays in Python.
+The S5 checkpoints below describe the settings and tests at the time of each checkpoint.
+The S5 tests compared each Rust reply with the Python reply for the same state.
+`next` reads the ledger and returns ordered effects for ticket drops, waivers, decision closure, site changes and sync waits.
+The adapter checks `observed` before it sends ledger changes to the Rust extension.
+Both selection passes use one board read and one call to `next`.
+The style unit chose this on 2026-11-30 to replace the two calls in the 2026-11-29 plan.
+`split` is a separate command and stays in Python. Its function is `classify_split`.
 
-1. `s5-queue` (checkpoint 1084cc16e on `style-s5`, 2026-11-29): `queue` with `observed` and the `--state` input. Ordered candidate tickets with a reason for each exclusion: queued tickets in take order, candidate tickets from cells (`_tickets_from`, `ranked_candidates`, `eligible_cells`, `held_site_cells`, family rank, blocked cell counts) and busy files. Empty results and the unavailable board. The state file carries the branch point; the observed main tip is `origin/<branch point>`.
-2. `s5-next` (checkpoint b455bd07c on `style-s5`, 2026-11-29): first, three items from the `s5-queue` review: a missing `origin/<branch point>` refuses with "fetch origin first", as Python `pushed_branch_point_tip` does; the `queue` root holds no observation code; `SCHEMA` moves to `queue/constants.rs`. Then `next` without approved decisions: the outcomes before selection in `_next_phase` (`Resume`, `MergeWait`, `SyncWait`, `Unavailable` and the `changed` field), queued tickets, the capacity loop, disjoint footprints against open tickets, family idle reasons, `StructureWait`, the style branch merge outcomes, the ledger effects, and `Selected` with each ticket's kind, family, crate, files, rules, base and the ledger row fields Python writes.
+1. `s5-queue` (checkpoint 1084cc16e on `style-s5`, 2026-11-29): `queue` with `observed` and the `--state` input. Ordered candidate tickets with a reason for each exclusion: queued tickets in take order, candidate tickets from cells (family rank, blocked cell counts) and busy files. Empty results and the unavailable board. The state file carries the branch point; the observed main tip is `origin/<branch point>`.
+2. `s5-next` (checkpoint b455bd07c on `style-s5`, 2026-11-29): first, three items from the `s5-queue` review: a missing `origin/<branch point>` refuses with "fetch origin first", as Python `pushed_branch_point_tip` does; the `queue` root holds no observation code; `SCHEMA` moves to `queue/constants.rs`. Then `next` without approved decisions: the outcomes before selection in `_next_phase` (`Resume`, `MergeWait`, `SyncWait`, `Unavailable` and the `changed` field), queued tickets, the capacity loop, disjoint footprints against open tickets, family idle reasons, `StructureWait`, the style branch merge outcomes, the ledger effects, and `Selected` with each ticket's kind, family, crate, files, rules, base and the ledger row fields that the adapter sends to Rust.
 3. `s5-decisions` (checkpoint 85beabe5c on `style-s5`, 2026-11-30): approved decisions up to the buildable list: decision eligibility (approved decisions in the current and former stores, unbuilt and stale findings, build tickets), followed declarations (the S3 `finding` answers, `run_follow`), the filters for each decision (gone files, moved sites, rank, structure, scope, busy, sync, merge), the decision waits, and the decision effects (follow writes, waive, refresh, close, renumber). A buildable decision, the build turn or a queued `proposal` ticket still replies `DecisionsNotPorted`.
 4. `s5-build` (checkpoint 0b0055dcb on `style-s5`, 2026-11-30): the build part of `next`: the build turn, decision limits and batches, queued `proposal` tickets, the proposal ticket and its `start` effects. It removes `DecisionsNotPorted`.
 5. `s5-ticket-data` (checkpoint 24f054d76 on `style-s5`, 2026-11-30): the phase-writing data in `SelectedTicket`: pinned rule bytes, required paths, read windows, crate target kind, waived findings, review scope, sites, cells, findings and proposals. Python keeps the phase text format (`phase_text`).
-6. `s5-membership-adapter` (checkpoint 765d46356d on `natedev-style` and 90db577ad on `style-s5`, 2026-12-01; on `~/.claude` main 93aecb92d4 and cargo-liner main 24e075735): with `membership=rust` in `config/style_reader.conf`, `_refresh_candidate_sites` keeps its in-process skips, then takes every listing rule from one `cargo style sites --all --tip <commit>` call and writes the same `listed_rules` and `listed_sites` rows. It refuses a reply whose tip or rule pins differ from the Python definitions. `sites` gains `--tip`, `--all` and the stored site `text` (reply schema 2). One `--all` call replaces one call per rule (Fast). `coverage` keeps its Python body; `cargo style coverage --cells` is the parity check. `ReaderSource` serves reader, selection and membership; `SelectionSource` is gone (style-unit, 2026-12-01). The Python membership stays the default until nate's go. nate gave the go for `membership=rust` on 2026-12-01 ("I am fine with a config switch as long as we only use it for what is rust enabled obviously and we should definitely measure and compare as we go"). Under `membership=rust` each refill that lists sites stores the Rust sites, then enumerates the same tip in Python. It appends one line to `membership_compare.log` beside the ledger (`~/.local/state/style/<repo>/`): the Python site count and time, the Rust site count and time, and `same` or `differ`. A difference also writes each differing site to `membership_compare_differences.log`.
-7. `s5-publication-adapter` (checkpoint caf63fc1bb on `natedev-style`, 2026-12-01; on `~/.claude` main 93aecb92d4): with `selection=rust` in `config/style_reader.conf`, `next_phase` calls `cargo style next`, and `style_plan.py queue` calls `cargo style queue`. `candidate_tickets` keeps its Python body (cargo-liner showrunner, 2026-11-30). The adapter writes the state file, applies the ledger effects, then `ticket_add`, `ticket_assign` and `write_phase` from each `SelectedTicket`, and refuses a stale write by `observed`. The Python selection stays the default until S8.
+6. `s5-membership-adapter` (checkpoint 765d46356d on `natedev-style` and 90db577ad on `style-s5`, 2026-12-01; on `~/.claude` main 93aecb92d4 and cargo-liner main 24e075735): `_refresh_candidate_sites` reads all listing rules in one Rust request and writes the `listed_rules` and `listed_sites` rows. The Rust operation `refresh_candidate_sites` gives the sites, or tells that the inputs match the stored listing. An open transaction uses `cargo style sites --all --tip <commit>`. The ledger refuses a reply whose tip or rule pins differ from the current definitions. `sites` takes `--tip` and `--all` and returns the stored site `text` (reply schema 2). `cargo style coverage --cells` lists the coverage cells.
+7. The `s5-publication-adapter` checkpoint was caf63fc1bb on `natedev-style` on 2026-12-01.
+   The corresponding commit on `~/.claude` main was 93aecb92d4.
+   `next_phase` calls `cargo style next`. The queue command calls `cargo style queue`.
+   The cargo-liner showrunner kept `candidate_tickets` in Python on 2026-11-30.
+   The adapter writes the state file and checks `observed` before publication.
+   The Rust extension records ticket creation and assignment for each `SelectedTicket`. Python calls `write_phase`.
 
-S5 closes with two checks (2026-12-01). On a copy of the live ledger, the Python and Rust memberships give the same 23 rules and 3625 sites (Python 33.45 s, Rust 12.66 s). `test_style_next_adapter.InstalledBinaryTests` (d0c8e78b3f, on `~/.claude` main e9ca70c082) runs the Python selection and the installed `cargo style next` on one fixture: the output, the plan text and every ledger table match, except the four Python refill memo tables.
+`test_style_next_adapter.InstalledBinaryTests` runs the installed `cargo style next` on a fixture and checks its result.
 
-S6 has three phases, from the S6 section of the S5 to S8 scope read (3.0 to 4.25 work days). They are in cargo-liner on one branch, `style-s6`, made from cargo-liner main 24e075735, and run in series. Python stays the default (`selection=python`, `membership=python`) until nate's go. The scope read names a `next --count` consumer; it is gone, because the Python COUNT path is removed (31b92af5be) and Rust `next` has no `--count`.
+S6 has three phases, from the S6 section of the S5 to S8 scope read (3.0 to 4.25 work days). They are in cargo-liner on one branch, `style-s6`, made from cargo-liner main 24e075735, and run in series. The S6 plan kept the Python defaults until nate approved a switch. The scope read names a `next --count` consumer; it is gone, because the Python COUNT path is removed (31b92af5be) and Rust `next` has no `--count`.
 
 Order after `s6-summaries` (cargo-liner showrunner, 2026-12-01, item 113):
 1. Run `s6-answers` before `s6-partitions`.
@@ -251,7 +279,7 @@ Order after `s6-summaries` (cargo-liner showrunner, 2026-12-01, item 113):
 
 All phases reuse `selection.sqlite`; there is no second blob store. Since `s6-facts`, no request stores blob readings; the `facts` request parses each blob again. Each process writes its new rows with `INSERT OR IGNORE` in one short WAL transaction at the end of its request. A busy, invalid or missing row costs time and never changes the answer.
 
-S7 and S8 have seven phases, from the S7 and S8 sections of the S5 to S8 scope read (style-unit, 2026-12-02). S7 runs in cargo-liner and `~/.claude` beside the S8 shadow replay. No production caller changes its route in S7. Python stays the default until nate's go.
+S7 and S8 have seven phases, from the S7 and S8 sections of the S5 to S8 scope read (style-unit, 2026-12-02). S7 runs in cargo-liner and `~/.claude` beside the S8 shadow replay. No production caller changes its route in S7. The S7 plan required nate's approval before the switch.
 
 1. `s7-replay` (both repos, completed 2026-12-02). Time the full `next-phase` on private copies with the same inputs.
    Verify that the final rows and bytes match.
@@ -260,7 +288,7 @@ S7 and S8 have seven phases, from the S7 and S8 sections of the S5 to S8 scope r
    Rust recorded the report on `style-s6` at 9a0dc5949 with `STYLE_STAGE_TIMES`. The Python adapter recorded its stages with `style_stage_times.py`.
 2. `s7-preselect` (`~/.claude`, Rust if necessary). Reduce the time that Python takes before selection.
    On a private copy of `cargo-liner-style`, refill took 17.6 s cold and 18.6 s warm. Rust `next` took 0.09 s.
-   Withdrawing superseded tickets took 17.0 s. Reading five tip facts from each of 1,528 blobs took 15.9 s through `withdraw_superseded`, `_superseded` and `_synced_tip`.
+   Withdrawing superseded tickets took 17.0 s. Reading five tip facts from each of 1,528 blobs took 15.9 s through `withdraw_superseded`.
    Proposal completion took 4.2 s. Start took 1.3 to 1.7 s. The Berth board took 1.8 s.
    Reading dirty paths took 0.8 s. On resume, `write_phase` took 1.1 s.
    Read tip facts only for tickets that need them. Skip proposal completion when no proposal changed. Skip a repeated renumber.
@@ -273,8 +301,10 @@ S7 and S8 have seven phases, from the S7 and S8 sections of the S5 to S8 scope r
 5. `s8-shadow`. On 2026-12-02, the first replay used `cargo-liner-style` at tip 8d155ad6b.
    Python and Rust returned the same reply. Python took 26.19 s. Rust took 22.39 s.
    The two-day shadow period starts after S7. Check the planned outcomes on both hosts and resolve each difference.
-6. `s8-switch`: needs `s8-shadow` and nate's go. `next-phase` and `queue` default to the Rust selection, with a config route back to Python for the rollback window (one day unless nate sets another). Proof: normal writes and recovery on both hosts, and a rollback after a published assignment that resumes the same ticket with no duplicate.
-7. `s8-remove` (item 1687). Refill and queue use Rust. Both commands refuse `selection=python`.
+6. The `s8-switch` plan required `s8-shadow` and nate's approval.
+   It allowed one day for rollback unless nate chose another period.
+   The proof covered writes and recovery on both hosts, including resumption of a published assignment without a duplicate.
+7. `s8-remove` (item 1687). Refill and queue use Rust.
    Item 1687 also removes the tool that compared Python and Rust selection.
 
 ### `syn` and reuse
@@ -286,15 +316,17 @@ S7 and S8 have seven phases, from the S7 and S8 sections of the S5 to S8 scope r
 
 ## The end state after S8
 
-Source: nate, 2026-11-17, through dwight: "At some point can we retire the python code around style mgmt?" Answer: yes. No plan holds this work yet. These rules keep S3 to S8 from making it harder.
+Source: nate, 2026-11-17, through dwight: "At some point can we retire the python code around style mgmt?"
+
+The following rules describe the target for item 113.
 
 1. All style management runs in `cargo style`: selection, the ledger, the rule catalog, setup, gate, verify, checkpoint, sync, lint, bulk runs, crate runs and proposals.
-2. Python keeps only the thin adapter to the production: the reservation board, the units and the workers.
-3. The ledger after S8. Today `cargo style` reads `ledger.sqlite` read-only, and Python is its only writer (`cargo-style-api.md`, "The request").
-   1. The ledger keeps its path and its schema. No migration step.
-   2. Each Python command that writes the ledger moves to `cargo style` as one unit: its reads, its writes and its tests. After a move, `cargo style` is the only writer of those tables.
-   3. The `ledger_revision` triggers are in the schema, so the stored-answer key stays correct while both languages write.
-   4. When the last Python writer moves, `cargo-style` owns the schema and its changes.
+2. Python coordinates the reservation board, the units, the phase documents and the workers.
+3. Python owns the transaction. Rust applies every ledger change through the SQLite extension.
+   1. The ledger keeps its path and schema.
+   2. Python manages the connection, locks, savepoints, commit and rollback.
+   3. The `ledger_revision` triggers invalidate stored answers when the relevant rows change.
+   4. Item 1693 covers schema ownership and migrations.
 4. In S3 to S8, no choice puts new style logic in Python. A new answer goes into `cargo style`, and the adapter only passes it on.
 5. Tests: a check moves to Rust with its command, or it stays in Python. A check is removed only with nate's go.
 6. S7 gives an inventory: each Python file in `scripts/style` that remains after S8, with its line count and its test count. On 2026-11-17 the folder has about 41,300 lines of code and 45,500 lines of tests.
@@ -303,6 +335,9 @@ Source: nate, 2026-11-17, through dwight: "At some point can we retire the pytho
 ## Removal of the Python style code (items 1682 to 1697 and 1703)
 
 Source: nate, 2026-12-02 18:49 EST (Studio page, item 113): split the item into work items, sequence them, and run in parallel what the links allow. Sizes: the removal study of 2026-12-01 (`python_removal_scope.md`). Parallel sets: cargo-liner showrunner ruling, 2026-12-02 18:59 EST. A second Codex writer and tester join from R1 on.
+
+The table records the schedule and dependencies. It does not certify acceptance.
+Nate requires complete removal after 24 hours of Rust operation without a fault. Dwight must authorize the merge.
 
 | Item | Work | After | End (EST) |
 | --- | --- | --- | --- |
@@ -322,12 +357,19 @@ Source: nate, 2026-12-02 18:49 EST (Studio page, item 113): split the item into 
 | 1695 | R7. Move the proposal logic to Rust. Use the `cargo style finding --withdraw` reply in the standalone `withdraw` command. | 1692 | Jan 2 |
 | 1696 | R8: rule catalog and setup in Rust | 1693 | Jan 5 |
 | 1697 | R9: lint records and bulk runs in Rust | 1693 (R5d) | Jan 1 |
-| 2432 | Style migration: the python or rust settings are removed when all parts run in Rust. Done when `reader`, `selection`, `membership`, `finding` and `ticket` are gone from `config/style_reader.conf`, no code reads them, and no Python path that a setting selected is left | 1688, 1690, 1694, 1695, 1696, 1697, 1703 | Jan 5 |
+| 2432 | Rust handles reading, selection, membership, findings and tickets. The configuration checks compatibility. | 1688, 1690, 1694, 1695, 1696, 1697, 1703 | Jan 5 |
 | 113 | The goal: style management runs in `cargo style` | 2432 | Jan 5 |
 
 Parallel sets: 1683 with 1684; 1689 with 1683 to 1687; 1688 and 1690; 1694 with 1692 and 1693; 1695 with 1693; 1696 with 1697. 1703 runs after 1691 to 1695, because their callers use the three proof files until they move (dwight, 2026-12-20).
 
-Early build (proposed to the showrunner, 2026-12-02): R3 and R5a can be built before R1 behind a setting, the `membership=rust` way (nate, 2026-12-01: a setting moves only a part that Rust does completely, and each moved part is measured and compared). R3 uses `cargo style finding`, which already gives all four proofs. R5a follows R3, because ticket withdrawal uses the finding checks. R4 follows the removal of Python selection. The Python ledger still uses the cache. The critical path is 1691, 1692, 1693, 1696, 2432, then 113. A Python check is removed only with nate's go. The `finding` and `ticket` settings are new keys in `config/style_reader.conf`, each `python` or `rust`, default `python`. nate approved both on 2026-12-05 14:39 EST (via dwight). That is not a go to set either one to `rust`. Item 2432 removes every python or rust setting when all parts run in Rust (nate, 2026-12-05 14:39 EST). The Rust selection runs live for at least 3 days before R1 merges.
+Early build (proposed to the showrunner, 2026-12-02): R3 and R5a can be built before R1 behind a setting, the `membership=rust` way (nate, 2026-12-01: a setting moves only a part that Rust does completely, and each moved part is measured and compared). R3 uses `cargo style finding` for all four proofs.
+R5a depends on R3 because ticket withdrawal uses the finding checks. R4 follows R1.
+The proposed critical path was 1691, 1692, 1693, 1696, 2432, then 113.
+Only nate can approve removal of a Python check.
+On 2026-12-05 at 14:39 EST, nate approved the `finding` and `ticket` settings through dwight.
+That approval covered the keys with Python defaults. It did not authorize a switch to Rust.
+Nate also required item 2432 to remove all five source settings once Rust handled all parts.
+R1 requires at least three days of live Rust selection before merge.
 
 ## Milestones (messages to dwight)
 

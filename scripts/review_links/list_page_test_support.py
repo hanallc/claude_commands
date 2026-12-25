@@ -37,7 +37,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.question_test_support import legacy_question_store
 from scripts.review_links.test_page_question import question_outcome
-from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
+from scripts.production import (change_review, delivery_state, investigation, item_changes, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
@@ -1771,6 +1771,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
 
+    @staticmethod
+    def clear_list_memory() -> None:
+        """Clear the List items, the rows and the changes that the process keeps, as a restart does."""
+        for module, name in ((the_list, "_after_indexes"), (the_list, "_decoded_projections"), (list_records, "_kept_items"),
+                             (list_records, "_decoded_items"), (item_changes, "_kept_changes")):
+            cast(dict[object, object], getattr(module, name)).clear()
+
     def linked_change_records(self, item: list_records.ListItem | None = None) -> tuple[
             list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
         if item is None:
@@ -2868,20 +2875,25 @@ window.fixtureRefreshList=async()=>{
 })()""".replace("NUMBERS", json.dumps(numbers)))
 
     def answer_studio_question(self, item: list_records.ListItem) -> None:
-        question, = list_records.load(MORTY.id, item.id).questions
+        question = list_records.load(MORTY.id, item.id).questions[-1]
         recipient = staff.snapshot().by_id(question.recipient_id(MORTY.id))
         assert recipient is not None
         with (patch.object(staff, "caller_identity", return_value=recipient.current_session),
               redirect_stdout(io.StringIO())):
-            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--keeper", MORTY.id,
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id, "--keeper", MORTY.id,
                                             "--text", "The check passed."]), 0)
 
     def answered_item(self, title: str) -> list_records.ListItem:
-        item = self.add(title)
+        return self.answer_question_on(self.add(title))
+
+    def ask_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(list_page.submit(self.root / "reviews", urlencode(self.fields(item, "question", words="Is it ready?"))))
-        self.answer_studio_question(item)
+        return list_records.load(MORTY.id, item.id)
+
+    def answer_question_on(self, item: list_records.ListItem) -> list_records.ListItem:
+        self.answer_studio_question(self.ask_question_on(item))
         return list_records.load(MORTY.id, item.id)
 
     def held_action_steps(self, item: list_records.ListItem, action: str, words: str, before: str, show: str) -> list[str]:

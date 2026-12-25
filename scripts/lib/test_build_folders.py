@@ -37,6 +37,7 @@ from scripts.lib import process_supervisor
 from scripts.worktree import worktrees
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_fixture, conf_reads, copy_record, folder_publication, git_files,
                          process_group, removal_guard, scratch, testing_folders, testing_marker, unit_runs)
@@ -500,8 +501,11 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             lookup.assert_not_called()
 
     def test_marked_fixtures_cannot_lock_the_same_outside_root(self) -> None:
-        other = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        other = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # The outside root must not share the private tree of the test run, which can hold the whole TMPDIR.
+        with mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            root = Path(self.enterContext(shared_socket_directory())).resolve()
         names = (folders.PublicationName(root, root / "repo"),)
         for fixture in (self.root, other):
             config = fixture / "configuration"
@@ -6989,6 +6993,40 @@ os._exit(0)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
             _ = (path / "output").write_text("x")
         self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+        open_lock, sleep, mark_lock = build_folder_lock.open_lock, time.sleep, build_folder_lock.mark_lock
+        probes: list[int] = []
+
+        def open_probed_stage(path: Path, directory: int, *, create: bool) -> int:
+            descriptor = open_lock(path, directory, create=create)
+            if create and path.name.startswith(".removing-"):
+                probes.append(open_lock(path, directory, create=False))
+                fcntl.flock(probes[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+
+        def end_probe(seconds: float) -> None:
+            while probes:
+                os.close(probes.pop())
+            sleep(seconds)
+
+        with (self.subTest(case="a probe holds the new stage lock"),
+              mock.patch.object(build_folder_lock, "open_lock", open_probed_stage),
+              mock.patch.object(time, "sleep", end_probe)):
+            with folders.tool_folder("fast-track"):
+                pass
+            self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), [])
+
+        def fill_disk(descriptor: int) -> None:
+            if any(os.path.samestat(os.fstat(descriptor), lock.stat()) for lock in self.root.glob(".removing-*.lock")):
+                raise OSError(errno.ENOSPC, "no space left")
+            mark_lock(descriptor)
+
+        with (self.subTest(case="the disk has no space for the stage mark"),
+              mock.patch.object(build_folder_lock, "mark_lock", fill_disk)):
+            with self.assertRaisesRegex(OSError, "no space left"), folders.tool_folder("fast-track") as path:
+                pass
+            self.assertTrue(path.is_dir())
+            self.assertEqual(list(self.root.glob(".removing-*")), [])
 
     def detached_tool_folder(self, systemd_run: Callable[[list[str]], subprocess.CompletedProcess[str]]) -> Path:
         original = subprocess.run

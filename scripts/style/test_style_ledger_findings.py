@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import assert_finding_proof_source, merged_not_built, ticket_owner_id
+from scripts.style import style_reader
+from scripts.style.style_reader_test_support import bulk_release, candidates, held_row, latest_held, withdrawal
+from scripts.style.ledger_migrations_test_support import MIGRATIONS
+from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
 import hashlib
 import json
@@ -30,7 +33,6 @@ from scripts.style.ledger_test_support import (remove_generation_schema, LedgerT
 
 @final
 class StyleLedgerFindingsTests(LedgerTestCase):
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_held_built_proofs_match_at_checkpoint_after_revert(self) -> None:
         original = "fn run(old: usize, other: usize) { take(old); take(other); }\n"
         ledger, issue, _ = self.binding_ticket(original, ((1, "old", "first"), (1, "other", "second")))
@@ -44,39 +46,30 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         ids = tuple(finding.finding_id for finding in ledger.proposal_findings(issue))
         self.assertEqual(len(ids), 2)
 
-        fixed_time = "2026-10-27T10:00:00+00:00"
         for at_merge in (False, True):
             with self.subTest(at_merge=at_merge):
-                readings: list[tuple[style_ledger.HeldFinding, ...]] = []
-                for source in ("python", "rust"):
-                    copy = self.root / f"held-built-{at_merge}-{source}.sqlite"
-                    style_ledger.backup_ledger(ledger.database, copy)
-                    with (assert_finding_proof_source(source, "_built_check"),
-                          mock.patch.object(style_ledger, "_now", return_value=fixed_time),
-                          style_ledger.Ledger(self.repo, copy) as reading):
-                        if at_merge:
-                            _ = reading.mark_built_at_merge(ids, checkpoint, style_ledger.NotReadByPerson())
-                        else:
-                            for identity in ids:
-                                reading.mark_built(identity)
-                        readings.append(reading.proposal_findings(issue))
-                self.assertEqual(readings[1], readings[0])
-                self.assertTrue(all(isinstance(finding.state, style_ledger.Built) for finding in readings[0]))
+                copy = self.root / f"held-built-{at_merge}.sqlite"
+                style_ledger.backup_ledger(ledger.database, copy)
+                with style_ledger.Ledger(self.repo, copy) as reading:
+                    if at_merge:
+                        self.assertEqual({row.finding_id for row in reading.mark_built_at_merge(
+                            ids, checkpoint, style_ledger.NotReadByPerson())}, set(ids))
+                    else:
+                        for identity in ids:
+                            reading.mark_built(identity)
+                    self.assertEqual({finding.finding_id: (finding.state, finding.reading)
+                                      for finding in reading.proposal_findings(issue)},
+                                     dict.fromkeys(ids, (style_ledger.Built(issue), style_ledger.NotReadByPerson())),
+                                     "the proof reads the checkpoint, not the reverted tip")
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_held_built_proofs_match_before_a_first_sync(self) -> None:
         ledger, identity, _, _ = self.checkpointed_type_findings()
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("DELETE FROM sync")
-        for source in ("python", "rust"):
-            with self.subTest(source=source):
-                copy = self.root / f"first-sync-{source}.sqlite"
-                style_ledger.backup_ledger(ledger.database, copy)
-                with (assert_finding_proof_source(source, "_built_check"),
-                      style_ledger.Ledger(self.repo, copy) as reading):
-                    reading.mark_built(identity)
-                    finding, = reading.named_held((identity,))
-                    self.assertIsInstance(finding.state, style_ledger.Built)
+        reading = self.ledger()
+        reading.mark_built(identity)
+        finding, = reading.named_held((identity,))
+        self.assertEqual(finding.state, style_ledger.Built(self.root / "decision.md"))
 
     def release_ticket(self) -> tuple[style_ledger.Ledger, str, str]:
         source = "fn run() {\n    let old = 1;\n    let missing = old + 1;\n}\n"
@@ -86,7 +79,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
 
     def test_migration_and_per_finding_release_are_atomic_idempotent_and_leave_decisions_filed(self) -> None:
         ledger, kept, refused = self.release_ticket()
-        _ = ledger.bulk_release("1", {refused: "not located"})
+        _ = bulk_release(ledger, "1", {refused: "not located"})
         self.assertEqual(ledger.ticket_get("1")["finding_ids"], [kept])
         finding, = ledger.named_held((refused,))
         self.assertIsInstance(finding.state, style_ledger.Filed)
@@ -95,31 +88,31 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertEqual((rows[0].finding_id, rows[0].ticket, rows[0].reason), (refused, "1", "not located"))
         self.assertTrue(rows[0].at)
         ticket_before = ledger.ticket_get("1")
-        self.assertEqual(ledger.bulk_release("1", {refused: "different"}), rows)
+        self.assertEqual(bulk_release(ledger, "1", {refused: "different"}), rows)
         self.assertEqual(ledger.ticket_get("1"), ticket_before)
         with self.assertRaises(style_ledger.LedgerError):
-            _ = ledger.bulk_release("1", {kept: "would release", "unknown": "not owned"})
+            _ = bulk_release(ledger, "1", {kept: "would release", "unknown": "not owned"})
         self.assertEqual(ledger.ticket_get("1"), ticket_before)
         remaining, = ledger.named_held((kept,))
         self.assertIsInstance(remaining.state, style_ledger.Filed)
         self.assertEqual(remaining.build_ticket, style_ledger.BuildTicket("1"))
         self.assertEqual(ledger.bulk_refusals("1"), rows)
-        _ = ledger.bulk_release("1", {kept: "all refused"})
+        _ = bulk_release(ledger, "1", {kept: "all refused"})
         self.assertEqual(ledger.ticket_get("1")["finding_ids"], [])
         released, = ledger.named_held((kept,))
         self.assertIsInstance(released.state, style_ledger.Filed)
         self.assertIsInstance(released.build_ticket, style_ledger.NoBuildTicket)
         with closing(sqlite3.connect(ledger.database)) as connection:
             self.assertEqual(connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0],
-                             max(style_ledger.MIGRATIONS))
+                             max(MIGRATIONS))
 
     def test_release_requires_assigned_proposal_and_nonempty_reason(self) -> None:
         ledger, kept, _ = self.release_ticket()
         with self.assertRaises(style_ledger.LedgerError):
-            _ = ledger.bulk_release("1", {kept: " "})
+            _ = bulk_release(ledger, "1", {kept: " "})
         ledger.ticket_drop("1")
         with self.assertRaises(style_ledger.LedgerError):
-            _ = ledger.bulk_release("1", {kept: "stale"})
+            _ = bulk_release(ledger, "1", {kept: "stale"})
         self.assertEqual(ledger.bulk_refusals("1"), ())
 
     def test_existing_database_gets_the_refusal_migration(self) -> None:
@@ -209,39 +202,25 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                             case.tearDown()
                             case.doCleanups()
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
-    def test_bulk_release_matches_local_rename_refusals(self) -> None:
+    def test_bulk_release_records_an_unproved_rename_under_an_unknown_attribute(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
-        for label, original, current, blocked in PARAMETER_CHANGES:
+        for label, original, current, _ in PARAMETER_CHANGES:
             with self.subTest(parameter=label):
                 case = StyleLedgerFindingsTests()
                 case.setUp()
                 try:
                     ledger, issue, _ = case.binding_ticket(original, ((2, "g", "checkout_info"),))
                     finding, = ledger.proposal_findings(issue)
-                    case.write(case.sources[0], current)
-                    _ = case.commit("Change the parameter before release")
-                    for variant in ("current", "unproved"):
-                        if variant == "unproved":
-                            case.write(case.sources[0], "#[inject] " + current)
-                            _ = case.commit("Add an attribute before release")
-                        readings: list[style_ledger.HeldFinding] = []
-                        for source in ("python", "rust"):
-                            copy = case.root / f"release-{variant}-{source}.sqlite"
-                            style_ledger.backup_ledger(ledger.database, copy)
-                            with (assert_finding_proof_source(source, "local_rename_admission"),
-                                  style_ledger.Ledger(case.repo, copy) as reading):
-                                released = reading.bulk_release("1", {finding.finding_id: "execution failed"})
-                                self.assertEqual(len(released), 1)
-                                reopened, = reading.proposal_findings(issue)
-                                readings.append(reopened)
-                        self.assertEqual(readings[0], readings[1])
-                        if variant == "unproved":
-                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingUnproved)
-                        elif blocked:
-                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingBlocked)
-                        else:
-                            self.assertIsInstance(readings[0].rename_disposition, NoOuterBindingBlock)
+                    case.write(case.sources[0], "#[inject] " + current)
+                    _ = case.commit("Change the parameter and add an attribute before release")
+                    released, = bulk_release(ledger, "1", {finding.finding_id: "execution failed"})
+                    self.assertEqual((released.finding_id, released.reason), (finding.finding_id, "execution failed"))
+                    reopened, = ledger.proposal_findings(issue)
+                    self.assertEqual((reopened.state, reopened.build_ticket),
+                                     (style_ledger.Filed(issue), style_ledger.NoBuildTicket()))
+                    disposition = reopened.rename_disposition
+                    assert isinstance(disposition, style_ledger.OuterBindingUnproved)
+                    self.assertEqual(disposition.reason, "unresolved attribute macro 'inject' at line 1")
                 finally:
                     case.tearDown()
                     case.doCleanups()
@@ -258,7 +237,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     case.write(case.sources[0], current)
                     _ = case.commit("Change the current outer parameter before release")
                     reasons = {finding.finding_id: "release for a separate execution failure"}
-                    released = ledger.bulk_release("1", reasons)
+                    released = bulk_release(ledger, "1", reasons)
                     self.assertEqual(len(released), 1)
                     reopened, = case.ledger().proposal_findings(issue)
                     self.assertEqual(reopened.state, style_ledger.Filed(issue))
@@ -270,7 +249,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     else:
                         self.assertIsInstance(reopened.rename_disposition, NoOuterBindingBlock)
                     before = ledger.database.read_bytes()
-                    self.assertEqual(ledger.bulk_release("1", reasons), released)
+                    self.assertEqual(bulk_release(ledger, "1", reasons), released)
                     self.assertEqual(ledger.database.read_bytes(), before)
                 finally:
                     case.tearDown()
@@ -402,13 +381,13 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             _ = connection.execute("UPDATE tickets SET base='' WHERE id='1'")
         ledger = self.ledger()
         reasons = {finding.finding_id: "outer binding admission refused"}
-        _ = ledger.bulk_release("1", reasons)
+        _ = bulk_release(ledger, "1", reasons)
         current, = self.ledger().proposal_findings(issue)
         self.assertEqual(current.state, style_ledger.Filed(issue))
         self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked)
         self.assertIsInstance(current.build_ticket, style_ledger.NoBuildTicket)
         before = ledger.database.read_bytes()
-        _ = ledger.bulk_release("1", reasons)
+        _ = bulk_release(ledger, "1", reasons)
         self.assertEqual(ledger.database.read_bytes(), before)
 
     def test_authoritative_anchor_matrix_at_every_built_boundary(self) -> None:
@@ -790,13 +769,13 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         ledger, issue, _ = self.binding_ticket(source, ((2, "g", "checkout_info"),))
         finding, = ledger.proposal_findings(issue)
         reason = "rename blocked by outer binding 'checkout_info' at line 1"
-        released = ledger.bulk_release("1", {finding.finding_id: reason})
+        released = bulk_release(ledger, "1", {finding.finding_id: reason})
         current, = ledger.proposal_findings(issue)
         self.assertIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked)
         self.assertEqual(current.state, style_ledger.Filed(issue))
         self.assertIsInstance(current.build_ticket, style_ledger.NoBuildTicket)
         rows = self.held_rows(ledger.database)
-        self.assertEqual(ledger.bulk_release("1", {finding.finding_id: reason}), released)
+        self.assertEqual(bulk_release(ledger, "1", {finding.finding_id: reason}), released)
         self.assertEqual(self.held_rows(ledger.database), rows)
 
     def test_restored_body_cannot_fall_back_to_an_older_clean_judgment(self) -> None:
@@ -928,7 +907,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             _ = rule_file.write_text(rule_file.read_text() + "A new requirement.\n")
             definitions = {rule.rule_id: rule for rule in rules.load_rules(self.repo)}
             expected = {row.finding_id for row in open_rows}
-            preview = ledger.superseded_findings(definitions)
+            preview = withdrawal(ledger, definitions)
             self.assertEqual({row.finding.finding_id for row in preview.withdrawn}, expected)
             self.assertIsInstance(ledger.named_held((open_rows[0].finding_id,))[0].state, style_ledger.Filed)
             result = ledger.withdraw_superseded(definitions)
@@ -959,7 +938,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                 _ = connection.execute("CREATE TRIGGER stop_withdrawal BEFORE UPDATE OF state ON held_findings "
                                        + "WHEN NEW.state='withdrawn' BEGIN SELECT RAISE(ABORT,'stop withdrawal'); END")
                 connection.commit()
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "stop withdrawal"):
+            with self.assertRaisesRegex(style_ledger.LedgerError, "stop withdrawal"):
                 _ = ledger.withdraw_superseded(definitions)
             self.assertEqual(ledger.ticket_open(ticket_owner_id("reader"))[0]["id"], "9001")
             self.assertEqual(ledger.named_held((finding.finding_id,))[0], finding)
@@ -1150,7 +1129,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             ledger.record(rule, self.sources[0], self.initial_tip, self.blob(rule), "held")
         for words in (built, "built", withdrawn, "withdrawn"):
             self.assertIn(words, str(refused.exception))
-        self.assertEqual(ledger.latest_held_judgments(), {})
+        self.assertEqual(latest_held(ledger), {})
 
     def test_record_held_maps_manifest_findings_to_their_crate_cell(self) -> None:
         rule = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
@@ -1169,10 +1148,10 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         _ = self.cli("held", "waive", "--id", finding, "--person", "nate")
         self.record(rule, self.sources[0], self.initial_tip, "waived")
         ledger = self.ledger()
-        self.assertIsInstance(ledger.newest_held_judgment(rule, self.sources[0]), style_ledger.NoHeldJudgment)
+        self.assertIsInstance(held_row(ledger, rule, self.sources[0]), style_ledger.NoHeldJudgment)
         self.assertEqual(ledger.unwaive_held((finding,), style_ledger.WaiveUndoneBy("ana")), (finding,))
         self.assertIsInstance(ledger.named_held((finding,))[0].state, style_ledger.Unfiled)
-        self.assertEqual(ledger.latest_held_judgments(), {(rule, self.sources[0]): self.initial_tip})
+        self.assertEqual(latest_held(ledger), {(rule, self.sources[0]): self.initial_tip})
 
     def _preview_capture(self) -> Path:
         build = self.root / "build"
@@ -1256,7 +1235,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database.parent.mkdir(parents=True)
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 10:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -1378,6 +1357,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         _ = self.git("rm", "-q", old, new)
         neither = self.commit("Remove both files")
         ledger = self.ledger()
+        finding, = ledger.named_held((finding.finding_id,))  # The fixture filed the finding after it returned the row.
         self.assertEqual(ledger.applied_check(finding, unapplied), RenameNotApplied(old))
         self.assertEqual(ledger.applied_check(finding, applied), AppliedInCode())
         self.assertEqual(ledger.applied_check(finding, both), NoAppliedCheck("rename"))
@@ -1474,7 +1454,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                          (before.rule, before.path, before.line, before.text, before.kind, before.before,
                           before.rule_blob, before.ticket, before.waive_undo))
         self.assertEqual(finding.waive_provenance, style_ledger.WaiveProvenance.UNIT)
-        self.assertEqual(ledger.latest_held_judgments(), {(rule, self.sources[0]): self.initial_tip})
+        self.assertEqual(latest_held(ledger), {(rule, self.sources[0]): self.initial_tip})
         self.record(rule, self.sources[0], self.initial_tip, "held", ticket="1001")
 
     def test_held_add_keeps_a_waive_until_explicit_replace(self) -> None:
@@ -1727,9 +1707,16 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE held_findings SET state='filed',proposal=? WHERE finding_id=?",
                                    (str(issue), filed.finding_id))
-        # The fold before this fix took every finding on the file.
-        with mock.patch.object(style_ledger, "moves_into_test_file_destination", return_value=True):
+        # Reproduce the old fold with valid moves. Restore the original instructions before verification.
+        originals = (elsewhere, filed, alone)
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            with connection:
+                _ = connection.executemany("UPDATE held_findings SET after=? WHERE finding_id=?",
+                                           [(moved.after, row.finding_id) for row in originals])
             folds = {group.path: group for group in ledger.fold_test_files()}
+            with connection:
+                _ = connection.executemany("UPDATE held_findings SET after=? WHERE finding_id=?",
+                                           [(row.after, row.finding_id) for row in originals])
         kept, emptied = folds[root + "widget_tests.rs"], folds[root + "split_tests.rs"]
         build = self.root / "build"
         build.mkdir()
@@ -1743,8 +1730,8 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             before = self.held_rows(ledger.database)
             prior_withdrawals = withdrawals()
             # Report the original work again when verification checks for remaining changes.
-            read_plan = cast(Callable[[], style_ledger.UnfoldPlan], getattr(ledger, "_unfold_plan"))
-            with mock.patch.object(ledger, "_unfold_plan", return_value=read_plan()) as plan:
+            read_plan = cast(Callable[[], style_ledger.UnfoldPlan], getattr(ledger, "_read_unfold"))
+            with mock.patch.object(ledger, "_read_unfold", return_value=read_plan()) as plan:
                 with self.assertRaises(style_ledger.LedgerError) as failure:
                     _ = ledger.unfold_test_files()
             self.assertEqual(plan.call_count, 2)
@@ -2068,7 +2055,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         finding, = ledger.named_held((finding_id,))
         self.assertEqual((finding.finding_id, finding.after, finding.state, finding.waive_undo),
                          (finding_id, "corrected", style_ledger.Unfiled(), style_ledger.WaiveUndoneBy("ana")))
-        self.assertEqual(ledger.latest_held_judgments(), {(rule, self.sources[0]): self.initial_tip})
+        self.assertEqual(latest_held(ledger), {(rule, self.sources[0]): self.initial_tip})
 
     def test_held_replace_refuses_each_non_waived_state_without_writes(self) -> None:
         _, _, ids = self.decision_findings()
@@ -2124,7 +2111,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                     self.record(rule, self.sources[0], self.initial_tip, verdict)
                 ledger.waive_held(finding_id, style_ledger.WaiveByUnit(ledger.named_held((finding_id,))[0].ticket))
                 _ = self.cli("held", "replace", "--id", finding_id, "--after", "Outcome::Correct")
-                self.assertEqual(ledger.latest_held_judgments(), {})
+                self.assertEqual(latest_held(ledger), {})
                 self.assertEqual(self.states(rule)[self.sources[0]], "open" if verdict == "missing" else "current")
 
     def test_held_add_of_a_built_row_names_reopen_only_when_its_rename_is_not_in_the_code(self) -> None:
@@ -2389,23 +2376,28 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE tickets SET checkpoint=? WHERE id='1'", (judged,))
         before = self.held_rows(ledger.database)
-        judged_commit = style_ledger.Ledger.judged_commit
+        read = style_ledger._decision  # pyright: ignore[reportPrivateUsage]
+        flipped = False
 
-        def judged_while_another_writer_flips(self_: style_ledger.Ledger, finding: style_ledger.HeldFinding,
-                                              ) -> style_ledger.JudgedCommit | style_ledger.NoJudgedCommit:
+        def snapshot(writer: style_reader.TicketWriter, action: str, *inputs: object) -> object:
+            nonlocal flipped
+            if action != "build-inputs" or flipped:
+                return read(writer, action, *inputs)
+            flipped = True
             # Another writer clears the checkpoint for this one read and puts it back before the write lock.
             with closing(sqlite3.connect(ledger.database)) as connection, connection:
                 _ = connection.execute("UPDATE tickets SET checkpoint='' WHERE id='1'")
             try:
-                return judged_commit(self_, finding)
+                return read(writer, action, *inputs)
             finally:
                 with closing(sqlite3.connect(ledger.database)) as connection, connection:
                     _ = connection.execute("UPDATE tickets SET checkpoint=? WHERE id='1'", (judged,))
 
-        with (mock.patch.object(style_ledger.Ledger, "judged_commit", judged_while_another_writer_flips),
+        with (mock.patch.object(style_ledger, "_decision", snapshot),
               self.assertRaisesRegex(style_ledger.LedgerError, re.escape(
                   f"{finding_id}: {self.initial_tip} is older than {judged[:7]}, where the finding was judged"))):
             _ = ledger.mark_built_at_merge((finding_id,), self.initial_tip, style_ledger.ReadByPerson("nate"))
+        self.assertTrue(flipped)
         self.assertEqual(self.held_rows(ledger.database), before)
 
     def test_held_built_at_a_merge_ignores_the_checkpoint_of_a_dropped_ticket(self) -> None:
@@ -2459,7 +2451,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         self.assertEqual(next(row for row in ledger.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule).held, 1)
         _ = ledger.unwaive_held(ids[:1], style_ledger.WaiveUndoneBy("nate"))
         self.assertEqual(next(row for row in ledger.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule).held, 2)
-        self.assertIn((rule, self.sources[0]), ledger.latest_held_judgments())
+        self.assertIn((rule, self.sources[0]), latest_held(ledger))
         self.assertIsInstance(ledger.decline_findings(ids[:1], "Keep the name", style_ledger.WaiveByPerson("user"))[ids[0]], style_ledger.CellWaived)
         # The new waive keeps the record of who undid the old one.
         waived, = ledger.held_findings(style_ledger.HeldFindingsInState("waived"))
@@ -2593,7 +2585,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                            (self.sources[2], "Consider a new rule.")):
             ledger.record_candidate("1", path, 1, idea)
         self.assertEqual(ledger.drop_candidates("Consider a new rule"), 2)
-        self.assertEqual(tuple(candidate.idea for candidate in ledger.rule_candidates()), ("Consider a new rule.",))
+        self.assertEqual(tuple(candidate.idea for candidate in candidates(ledger)), ("Consider a new rule.",))
         with self.assertRaisesRegex(style_ledger.LedgerError, "no rule candidate"):
             _ = ledger.drop_candidates("Consider a new rule")
 
@@ -2603,7 +2595,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         result = self.cli("candidate", "--ticket", "1", "--site", self.sources[0] + ":3", "--idea", "Consider a new rule")
         self.assertEqual(result.stdout, "")
         ledger = self.ledger()
-        candidate, = ledger.rule_candidates()
+        candidate, = candidates(ledger)
         self.assertEqual((candidate.ticket, candidate.unit, candidate.path, candidate.line, candidate.idea),
                          ("1", style_unit_id("names"), self.sources[0], 3, "Consider a new rule"))
         self.assertTrue(candidate.created_at)
@@ -2611,14 +2603,14 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         refused = self.cli("candidate", "--ticket", "35001", "--site", self.sources[0] + ":3", "--idea", "Another idea", success=False)
         self.assertEqual(refused.returncode, 2)
         self.assertIn("unknown ticket", refused.stderr)
-        self.assertEqual(ledger.rule_candidates(), (candidate,))
+        self.assertEqual(candidates(ledger), (candidate,))
 
     def test_withdrawal_migration_thirteen_keeps_version_twelve_findings_filed(self) -> None:
         rule = self.rule("read")
         database = self.root / "version-twelve.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 12:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2632,7 +2624,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual(finding.state, style_ledger.Filed(issue))
             self.assertEqual(ledger.held_findings(style_ledger.HeldFindingsInState("withdrawn")), ())
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT withdrawn_by FROM held_findings").fetchone(), (0,))
 
     def test_person_read_migration_fourteen_keeps_version_thirteen_findings_not_read_by_a_person(self) -> None:
@@ -2640,7 +2632,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-thirteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 13:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2653,7 +2645,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             finding, = ledger.proposal_findings(issue)
             self.assertEqual((finding.state, finding.reading), (style_ledger.Built(issue), style_ledger.NotReadByPerson()))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT person_read_by FROM held_findings").fetchone(), ("",))
 
     def test_an_unfiled_finding_withdrawn_by_a_newer_judgment_reads_and_lists_as_judged_again(self) -> None:
@@ -2675,7 +2667,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-fourteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 14:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2688,7 +2680,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             finding, = ledger.proposal_findings(issue)
             self.assertEqual(finding.state, style_ledger.Withdrawn(issue, style_ledger.ExceptionVerdict(7)))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT withdrawn_by,duplicate_of FROM held_findings").fetchone(), (7, ""))
 
     def test_unwaive_migration_sixteen_keeps_version_fifteen_waived_findings_not_unwaived(self) -> None:
@@ -2696,7 +2688,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-fifteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 15:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2709,7 +2701,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             finding, = ledger.proposal_findings(issue)
             self.assertEqual((finding.state, finding.waive_undo), (style_ledger.Waived(), style_ledger.NoWaiveUndo()))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT unwaived_by FROM held_findings").fetchone(), ("",))
 
     def test_follow_migration_seventeen_keeps_version_sixteen_findings_not_followed(self) -> None:
@@ -2717,7 +2709,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         database = self.root / "version-sixteen.sqlite"
         issue = self.root / "decision.md"
         with closing(sqlite3.connect(database)) as connection:
-            for number, migration in sorted(style_ledger.MIGRATIONS.items()):
+            for number, migration in sorted(MIGRATIONS.items()):
                 if number <= 16:
                     _ = connection.executescript(migration)
             _ = connection.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
@@ -2731,7 +2723,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual((finding.state, finding.follow),
                              (style_ledger.Withdrawn(issue, style_ledger.ExceptionVerdict(7)), style_ledger.NotFollowed()))
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(style_ledger.MIGRATIONS),))
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), (max(MIGRATIONS),))
             self.assertEqual(connection.execute("SELECT followed_from,followed_from_line,followed_at,declaration_gone_at "
                                                 + "FROM held_findings").fetchone(), ("", 0, "", ""))
 
@@ -3276,19 +3268,18 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
             _ = ledger.follow_declarations([finding_id], read, lambda _: True)
         self.assertEqual(self.held_rows(ledger.database), before)
-        original_read = declarations.read_declarations
         changed = False
 
-        def read_during_sync(text: str) -> declarations.DeclaredFile:
+        def sync_after_read(_plan: style_ledger.DeclarationReading) -> None:
             nonlocal changed
             if not changed:
                 changed = True
                 _ = self.commit_tip(ledger, {MOVED_FILE: "fn helper() {}\n"})
-            return original_read(text)
 
-        with (mock.patch.object(style_ledger, "read_declarations", read_during_sync),
-              self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved")):
-            _ = ledger.follow_declarations([finding_id], planned, lambda _: True)
+        # The sync comes after the plan and before the write lock.
+        with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
+            _ = ledger.follow_declarations([finding_id], planned, lambda _: True, validate=sync_after_read)
+        self.assertTrue(changed)
         self.assertEqual(self.held_rows(ledger.database), before)
         outcome, = self.follow_approved(ledger, [finding_id])
         self.assertIsInstance(outcome, style_ledger.DeclarationMoved)
@@ -3297,32 +3288,23 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             _ = self.commit_tip(other, {PARENT_FILE: source, MOVED_FILE: "// empty\n", TWIN_FILE: "// empty\n"})
             _, (finding_id,) = self.hold_parent(other, ((1, "fn original() {"),), kind="restructure")
             _ = self.commit_tip(other, {PARENT_FILE: source.replace("original", "renamed")})
-            judged = style_ledger.Ledger.finding_anchor
             wrote = False
 
-            def read_during_row_change(reader: style_ledger.Ledger, finding: style_ledger.HeldFinding) -> style_ledger.FindingAnchor | style_ledger.NeedsJudgment:
+            def change_row_after_read(_plan: style_ledger.DeclarationReading) -> None:
                 nonlocal wrote
                 if not wrote:
                     wrote = True
                     with closing(sqlite3.connect(other.database)) as connection, connection:
                         _ = connection.execute("UPDATE held_findings SET text='fresh request' WHERE finding_id=?", (finding_id,))
-                return judged(reader, finding)
 
-            with mock.patch.object(style_ledger.Ledger, "finding_anchor", read_during_row_change):
-                outcome, = self.follow_approved(other, [finding_id])
+            outcome, = other.follow_declarations([finding_id], other.synced_commit(), lambda _: True,
+                                                 validate=change_row_after_read).outcomes
+            self.assertTrue(wrote)
             self.assertIsInstance(outcome, style_ledger.DeclarationMoved)
             row, = other.held_findings(style_ledger.AllHeldFindings())
             self.assertEqual(row.text, "fresh request")
 
     def test_live_outside_rename_examples_follow_only_the_two_retained_children(self) -> None:
-        self._assert_live_outside_rename_examples()
-
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
-    def test_rust_follows_the_same_live_outside_rename_examples(self) -> None:
-        with assert_finding_proof_source("rust", "_declaration_reading"):
-            self._assert_live_outside_rename_examples()
-
-    def _assert_live_outside_rename_examples(self) -> None:
         ledger = self.ledger()
         old_body = ["    let rows = collect();", "    serve(move |answers| publish(answers));"]
         old_body.extend(f"    step_{index}();" for index in range(50))

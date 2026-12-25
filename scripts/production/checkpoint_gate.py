@@ -38,6 +38,7 @@ from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_m
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
 from scripts.message import session_send
+from scripts.message.send_result import ConfirmedSendOutcome, SendState, send_outcome
 from scripts.production import merge_bisect, production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
@@ -1443,6 +1444,11 @@ def send_result(path: Path, record: AfterMergeGateRecord, lookup: Callable[[str]
                         capture_output=True, text=True, check=False, env=session_send.notice_environment(),
                     )
                     if result.returncode:
+                        outcome = send_outcome(result.returncode, result.stdout)
+                        if isinstance(outcome, ConfirmedSendOutcome) and outcome.header.state is SendState.UNCERTAIN:
+                            # cargo-courier keeps the message, so a second try can make a second copy.
+                            print(f"after-merge gate send {recipient}: no second try: {' '.join(result.stdout.splitlines())}", flush=True)
+                            break
                         raise ValueError(failure_detail(result))
                     delivered.append(recipient)
                     save_record(path, current)

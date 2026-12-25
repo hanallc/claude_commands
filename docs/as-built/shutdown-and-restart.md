@@ -10,9 +10,11 @@ Callers handle `ProcessLookupError` when the group has ended.
 Shell callers use their checkout's helper through `scripts/lib/py`.
 The helper returns exit 3 for a missing group and exit 2 for refusal or failure.
 `test_process_group.unguarded_group_signals` checks Python references, embedded scripts, and shell commands for unguarded signals.
-`run_process_group(command, timeout=..., env=...)` runs a command in its own group and returns its text output.
+`run_process_group(command, timeout=..., cwd=..., env=...)` runs a command in its own group and returns its text output.
 It waits up to the timeout for the command to exit, then stops the whole group.
 After a timeout it stops the group and raises `subprocess.TimeoutExpired` with the output.
+In a `deferred_stops` region, a signal ends the wait, but it does not interrupt the start or the stop of the group.
+On macOS, a group that holds only its exited leader gives a permission error, which the stop accepts.
 Output goes to temporary files, so a helper process that keeps the output open cannot delay the result.
 Bytes that are not UTF-8 decode as replacement characters.
 `stop_process_group(process)` sends TERM, then KILL, to the group of a `start_new_session` child and closes its pipes.
@@ -609,19 +611,24 @@ The command uses `--group` when the legacy report names a group.
 The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
-The batch keeps the showrunner notices and sends a phone alert for members that still need help.
+The batch keeps the showrunner notices and sends alert 82 for members that still need help.
+Alert 82 is one urgent message to the holder of the `move-faults` duty. The phone gets no alert.
+The message shows the group, the account to leave, the next account, the qualified names, the cause and the command to retry pending moves.
 A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
 An alert error does not stop the move.
-The push shows qualified names and gives a short command to retry pending moves.
-If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
-The group and target identify the phone push for repeat suppression.
-For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
+The group, the target, the pending sessions and their causes identify the message for repeat suppression.
+The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
-A standalone resume failure uses a keyed `accounts.restart_failed` push.
-If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+A start that fails after an account move sends alert 82 to the `move-faults` duty holder and no phone push.
+The stay check that a move starts names its batch. Without that name, an unfinished move request of the session is the proof.
+The target of the request must be the account of the failure. With no such record, the failure has no known move.
+The next account and the resume command name the target of the move. The session can come up on another account.
+A failure that was already delivered causes no staff read and no request read.
+A resume failure without a known move uses a keyed `accounts.restart_failed` push.
+If the account has 0% left, that push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
 A session of a test kind or with a test name sends no phone push, for a failed start or for a pending move.
 One message from `accounts` goes to the holder of the `account-faults` duty.
 For a failed start, it names the session, the account and the reset time if the account has 0% left.
@@ -1018,6 +1025,10 @@ The command reports the staff id, account and tab.
 It updates the session label and tab title.
 When the document folder has the old name, the command moves it to the new name, updates the staff document path, and changes the full old path in the vault.
 Rename and retire refuse while the producer has a pending admission.
+The command saves its steps in `<pane record directory>/.producer-rename-<OLD>` and removes this record at the end.
+If a rename stops, the same command continues from the saved step.
+The command refuses a different new name. The message gives the saved new name.
+If the producer of the record has no staff row, `agents rename` fails and keeps the record.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
 If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
@@ -1028,14 +1039,31 @@ The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
+Before it removes the staff record, the command completes the vault lines of each stopped rename that holds the producer's staff ID. It then removes that rename record.
+- If the present document folder of the producer exists, the full old path changes to this folder. If this folder is the old folder, no line changes.
+- If the staff record still gives the old folder, and the old folder and the new folder in the rename record both exist, no line changes. The command prints one line with both folders and the files that have the old path.
+- If the present folder does not exist, the full old path changes to the new folder in the rename record.
+- If neither folder exists, no line changes. The command prints the same line.
+- If the rename moves no folder, no line changes.
+- If a search or a write fails, or a file still has the old path, the command fails. It keeps the staff record, the names and the rename record. It prints the retry command with the staff ID.
+
 It keeps the conversation files.
+The command removes the producer's own creation, cast and saved clone records, and its idle lock files.
+It does this for the current name and each former name, so another producer can use these names.
+A record belongs to the producer when it holds its staff ID or its conversation ID.
+The command keeps a record of another producer.
+A damaged record names no owner. The command removes it only if no staff row and no open creation has the name.
+A damaged rename record with an ID in the file name stays. It blocks no command that uses a name.
+It prints one line for each damaged record. If it keeps the record, the line says that the name is in use.
+If a record is damaged and the staff record is incomplete, the command fails and keeps the damaged record and the receipt.
+The command prints the retry command with the staff ID.
 A real producer keeps its document folder.
 The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
 It keeps unsafe or shared folders and prints the path and the reason.
 The command checks only the recorded local folder directly under `producer_folder_root`.
 It holds the start lock for the folder name and checks all staff rows, clones, pending starts, and the folder mount.
 It prints the path before removal.
-If a system error interrupts removal, the command keeps the receipt. Run `agents retire NAME` again to finish.
+If a system error interrupts removal, the command keeps the receipt. It prints the retry command with the staff ID.
 Producer clones and test producers skip the handoff request.
 The command can retire a test producer in one run without `handoff.md`.
 When staff removes a test producer, it records the model keys for the producer's current and former names.
@@ -1281,7 +1309,7 @@ In no-worker mode, no command starts new worker work. Each refuses with exit 2 a
 In the mode, `style_plan.py next-phase --session-dir` restores the run and phase records of each ticket and sends no assignment. It prints `style-ticket-<id>: <the refusal text>`, and the director does the ticket directly.
 `worker.restore` and account moves keep work that started before the mode, so a Claude worker with an open pass resumes.
 `agents restart`, the restart of a director, `agents resume` and unit recovery all restore workers through `worker.restore`.
-A skipped worker leaves the restart record. The next assignment resumes it.
+A skipped worker leaves the restart record. The next assignment starts it.
 `stop_resume` refuses a Codex worker row with `no-worker mode keeps Codex workers stopped`, before it opens a pane.
 `resume_message.worker_mode()` gives `WorkersHeld` in no-worker mode.
 The resume, restart and relaunch messages of an active director then carry the `no_worker_mode_on` text from `config/accounts.conf`.

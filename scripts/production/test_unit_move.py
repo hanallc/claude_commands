@@ -3282,7 +3282,7 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertRegex(director[0], f"^info: .+: was already stopped; agents restart --only {self.owner.id}$")
                     self.assertEqual([line for line in output if worker.id in line], [])
                     self.assertEqual([line for line in output if "idle worker" in line],
-                                     ["info: 1 idle worker not running; a dispatch resumes them"])
+                                     ["info: 1 idle worker not running; a dispatch starts them"])
                     before = file_versions(self.root)
                     rerun = rename_command()
                     self.assertEqual(rerun.returncode, 0, rerun.stderr)

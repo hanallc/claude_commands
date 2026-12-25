@@ -200,7 +200,7 @@ Each `store.<name>` row selects a file or folder at the same path in the box.
 `shared_copy.max_age_minutes` limits the age of a base when a run selects it.
 The run records, Git data and pictures can be older than the List by up to this limit.
 Use `--new-base` only for the last sealed proof before a live stop.
-`cutover_start_seconds` limits how long the cutover waits for the servers and both pages after each restart.
+`cutover_start_seconds` limits how long the cutover waits for the page server and both pages after each restart.
 A store with no row is missing in the box. Add the row in the change that adds the store.
 `leave_out.<name>` lists the patterns that the copy of a store leaves out.
 Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
@@ -314,6 +314,7 @@ The alert names the missing duty.
 | Duty | Alerts |
 | --- | --- |
 | `account-launch-warnings` | Accounts page launch warnings. |
+| `move-faults` | Account moves that cannot run, do not start or do not finish, and sessions that do not start after a move. |
 | `build-folder-sweep-alerts` | Build folders that need manual removal and failures in the nightly sweep. |
 | `gate-alerts` | Gate memory stops. |
 | `template-fix-notices` | Push templates that need a fix after failed review. |
@@ -1025,6 +1026,12 @@ file named.
 The zone reader ignores a production document's old `User zone` line.
 A time stored without an offset keeps its original zone.
 
+## watcher_logs.conf
+
+`events_log_max_mib` sets the maximum size of the `events.log` files of `hanadocs-prioritize` and `claude-to-codex-sync`.
+`scripts/lib/trim_log.py` reads the key at the start of each locked run.
+It keeps the newest whole lines of a larger file, at most half of the limit.
+
 ## statusline.conf
 
 Colors for each role and account in the status line, plus usage-level colors
@@ -1217,3 +1224,4 @@ It also defines `peak_hold_seconds.gate` and `peak_hold_seconds.test-affected`.
 
 `style_reader.cargo_style_commit` names the full cargo-liner commit for cargo-style and its ticket extension.
 The style unit changes the key in the same commit as its Python part.
+Commit a change of the key before you start a test run directly. `copies.py run` makes that commit itself.

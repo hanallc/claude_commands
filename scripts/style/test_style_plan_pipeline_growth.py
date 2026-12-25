@@ -279,10 +279,12 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual((code, error), (5, ""))
         self.assertIn("overlap: " + self.sources[1], output)
         self.assertEqual(self.plan.read_bytes(), before)
-        with mock.patch.object(style_ledger.Ledger, "open_ticket_reservation", side_effect=style_ledger.LedgerError("unreadable")):
-            code, output, error = self.run_next()
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("DELETE FROM ticket_reservations WHERE ticket='1'")
+        code, output, error = self.run_next()
         self.assertEqual((code, error), (5, ""))
-        self.assertIn("unreadable", output)
+        self.assertIn("footprint unknown: ", output)
+        self.assertIn("1: missing saved reservation", output)
         self.assertEqual(self.plan.read_bytes(), before)
 
     def test_pipeline_growth_checkpoint_rechecks_actual_changes(self) -> None:
@@ -332,7 +334,8 @@ class StylePlanTests(StylePlanFixture):
         reading = style_ledger.DeclarationReading(tip, (
             style_ledger.FindingSite(finding, style_ledger.UnchangedSite(self.sources[1], 1,
                 style_ledger.FindingAnchor(tip, finding.path, finding.line))),))
-        with (mock.patch.object(style_ledger.Ledger, "_declaration_reading", return_value=reading),
+        # The reader keeps a finding of an open ticket in its file. Supply the move to test the ledger write.
+        with (mock.patch.object(style_ledger.Ledger, "_proposal_declarations", return_value=reading),
               self.assertRaisesRegex(style_ledger.LedgerError, "overlap: " + self.sources[1])):
             _ = ledger.follow_declarations(origin.finding_ids, tip, lambda _: True)
         self.assertEqual(ledger.named_held(origin.finding_ids)[0], finding)

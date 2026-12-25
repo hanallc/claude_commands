@@ -42,6 +42,7 @@ from zoneinfo import ZoneInfo
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_queue import admission_records
+from scripts.build_queue.queue_view_test_support import FRESH_SECONDS, publish_queue_view
 from scripts.herdr import herdr
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
@@ -51,9 +52,11 @@ from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, removal_guard, target_leftovers
 from scripts.lib import removal_approval
 from scripts.lib.cargo_output import CargoOutputRoots
+from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
 from scripts.lib.process_supervisor import launch
+from scripts.lib.git_test_support import commit_repository
 from scripts.lib.removal_bwrap_test_support import proved_build_output
 from scripts.lib.sizes import MIB, gib
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -617,6 +620,14 @@ class AllMachineSweepTests(unittest.TestCase):
             self.assertEqual(exit_result.exception.code, 2)
             both.assert_not_called()
 
+    def test_a_merged_branch_without_its_repository_starts_no_sweep(self) -> None:
+        with (redirect_stderr(io.StringIO()) as errors, mock.patch.object(sweep, "sweep_unused_folders") as started,
+              self.assertRaises(SystemExit) as exit_result):
+            _ = sweep.main(["--unused-folders", "--branch", "landed"])
+        self.assertEqual(exit_result.exception.code, 2)
+        self.assertIn("--branch requires --repo", errors.getvalue())
+        started.assert_not_called()
+
 
 class MacSweepProofTests(unittest.TestCase):
     def test_proof_enables_the_configured_removal_mode(self) -> None:
@@ -763,7 +774,7 @@ class SweepTests(SweepCase):
             with self.assertRaisesRegex(ValueError, "expected the configured main checkout"):
                 _ = finished_output.RepositorySweep(source.with_name("elsewhere"))
         self.assertEqual(rows, [sweep.FinishedWorktree(source, unit, finished)])
-        assess.assert_called_once_with(source, unit, "unit", snapshot,
+        assess.assert_called_once_with(source, unit, "unit", snapshot, paths=None,
                                        keep_unfinished_work=finished_worktrees.OpenWork(frozenset()))
 
     def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
@@ -777,7 +788,8 @@ class SweepTests(SweepCase):
         failure = "cannot remove worktree: Permission denied"
         with (build_folders.independent_publications(),
               mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
-              mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
+              mock.patch.object(finished_worktrees, "assess_unit_worktrees",
+                                return_value=(finished_worktrees.FinishedWorktree(path),)),
               mock.patch.object(finished_worktrees, "check_finish",
                                 return_value=finished_worktrees.CheckedFinish(staff.StaffSnapshot(()))),
               mock.patch.object(worktrees, "head_branch_change", return_value=""),
@@ -1857,6 +1869,7 @@ class ReclamationTests(SweepCase):
                      argv=("cargo", "nextest", "run", "--target-dir", str(target)),
                      environ=(f"CARGO_HOME={self.build_home / 'cargo-home'}",))
         process_uses = sweep.process_uses
+        publish_queue_view(store.root())
 
         def fixture_uses(targets: Sequence[str], _proc: str = sweep.PROC_DIR) -> dict[str, sweep.TargetUse]:
             return process_uses(targets, str(proc))
@@ -9933,37 +9946,90 @@ class RunnerTargetDirTests(SweepCase):
 
 
 class WaitingStepUseTests(unittest.TestCase):
-    """Item 2795: a waiting build step keeps its output out of each removal."""
+    """Item 2795: a waiting or running build step keeps its output out of each removal."""
 
     @staticmethod
-    def step(folder: str) -> admission_records.WaitingStep:
+    def waiting(folder: str) -> admission_records.WaitingStep:
         return admission_records.WaitingStep(4242, "fixture", "unit", "nextest", folder, 0, admission_records.GIB,
                                              admission_records.ReadyForAdmission(), unit="unit")
 
-    def test_a_waiting_step_keeps_its_output_and_the_folders_around_it(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary).resolve() / "assembly" / "f022before"
-            (output / "debug").mkdir(parents=True)
-            steps = (self.step("/fixture/worktrees/hana/assembly/f022before"),)
-            with mock.patch.object(finished_output, "recorded_output_names", return_value=(output,)):
-                for folder in (output, output / "debug", output.parent):
-                    with self.subTest(folder=folder):
-                        self.assertIn("waiting step pid 4242", finished_output.waiting_step_use(folder, steps))
-                self.assertEqual(finished_output.waiting_step_use(output.parent.parent / "other", steps), "")
+    @staticmethod
+    def running(folder: str, pid: int | admission_records.PidNotRecorded) -> admission_records.RunningStep:
+        return admission_records.RunningStep("", "fixture", "nextest", folder, 0,
+                                             admission_records.MeasuredMemory(0), pid=pid)
+
+    def queue_fixture(self) -> Path:
+        """Give a private build root and build log to the checks of one test."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **private_copy_config(root).environment, "HOME": str(root / "home"), "BUILDLOG_DIR": str(root / "buildlog"),
+            "WORKTREES_STATE_DIR": str(root / "worktree-state"),
+        })))
+        return root
+
+    def test_a_queued_step_keeps_its_output_and_the_folders_around_it(self) -> None:
+        root = self.queue_fixture()
+        build = build_folders.build_root().resolve()
+        source, worktree = root / "source", root / "worktrees/hana/assembly/f022before"
+        output, copy = build / "hana/assembly/f022before", build / "hana/inspectors/1"
+        source.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(source)], check=True, timeout=30)
+        _ = commit_repository(source, "Create the source", allow_empty=True)
+        for checkout in (worktree, copy):
+            _ = subprocess.run(["git", "-C", str(source), "worktree", "add", "-q", "--detach", str(checkout)],
+                               check=True, timeout=30)
+        for folder in (output / "debug", copy / "target/debug", copy / "crates/part"):
+            folder.mkdir(parents=True)
+        (worktree / "target").symlink_to(output, target_is_directory=True)
+        unrelated = build / "hana/inspectors/2", build / "hana/other", root / "worktrees/hana/assembly/other"
+        for layout, checkout, built in (("worktree", worktree, output), ("numbered copy", copy, copy),
+                                        ("folder in a numbered copy", copy / "crates/part", copy)):
+            place = str(checkout)
+            for name, steps in (
+                ("waiting step pid 4242", finished_output.queued_step_outputs((self.waiting(place),), ())),
+                ("running step pid 4343", finished_output.queued_step_outputs((), (self.running(place, 4343),))),
+                ("running step with no recorded pid", finished_output.queued_step_outputs(
+                    (), (self.running("builds.slice", 1), self.running(place, admission_records.PidNotRecorded())))),
+            ):
+                for folder in (built, built / "debug", built / "target", built.parent):
+                    with self.subTest(layout=layout, name=name, folder=folder):
+                        self.assertEqual(finished_output.queued_step_use(folder, steps), f"{name} builds {place} in {built}")
+                for folder in unrelated:
+                    with self.subTest(layout=layout, name=name, unrelated=folder):
+                        self.assertEqual(finished_output.queued_step_use(folder, steps), "")
+        with self.subTest("a step above the build folders uses none of them"):
+            steps = finished_output.queued_step_outputs((self.waiting(str(build)), self.waiting(str(build / "hana"))), ())
+            self.assertEqual(finished_output.queued_step_use(copy, steps), "")
+        with self.subTest("a slice name is not a checkout"):
+            self.assertEqual(finished_output.queued_step_outputs((), (self.running("builds.slice", 1),)), ())
 
     def test_an_unread_queue_view_keeps_the_folder(self) -> None:
-        unread = finished_output.WaitingStepsUnread("the build queue view is unreadable: fixture")
-        self.assertEqual(finished_output.waiting_step_use(Path("/fixture"), unread), unread.reason)
+        unread = finished_output.QueuedStepsUnread("the build queue view is unreadable: fixture")
+        self.assertEqual(finished_output.queued_step_use(Path("/fixture"), (unread,)), unread.reason)
 
-    def test_no_published_view_means_that_nothing_waits(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ, {"BUILDLOG_DIR": temporary}):
-            self.assertEqual(finished_output.waiting_steps(), ())
+    def test_only_a_fresh_published_view_tells_which_steps_are_queued(self) -> None:
+        log = self.queue_fixture() / "buildlog"
+        output = Path("/fixture/output")
+        steps = (finished_output.QueuedStepOutputs("waiting step pid 4242", "/fixture/one", (output,)),
+                 finished_output.QueuedStepOutputs("running step pid 4343", "/fixture/two", (output,)))
+        old = finished_output.QueuedStepsUnread("the build queue view is too old")
+        self.assertEqual(finished_output.queued_outputs(),
+                         (finished_output.QueuedStepsUnread("the build queue publishes no view"),))
+        with mock.patch.object(finished_output, "recorded_output_names", return_value=(output,)) as reads:
+            for views in (1, 2):
+                publish_queue_view(log, waiting=(self.waiting("/fixture/one"),), running=(self.running("/fixture/two", 4343),))
+                for _ in range(2):
+                    self.assertEqual(finished_output.queued_outputs(), steps)
+                self.assertEqual(reads.call_count, views * len(steps), "each view reads the outputs one time")
+        later = time.time() + 2 * FRESH_SECONDS
+        with self.subTest("the same view becomes old"), mock.patch.object(time, "time", return_value=later):
+            self.assertEqual(finished_output.queued_outputs(), (old,))
 
-    def test_the_folder_use_check_names_the_waiting_step(self) -> None:
+    def test_the_folder_use_check_names_the_queued_step(self) -> None:
         guard = cast(removal_guard.RemovalGuard, object())
-        with mock.patch.object(finished_output, "waiting_step_use", return_value="waiting step pid 4242 builds x"):
+        with mock.patch.object(finished_output, "queued_step_use", return_value="waiting step pid 4242 builds x"):
             reason = finished_output.form_folder_use(Path("/fixture/output"), guard, platform="linux",
-                                                     check_hold=lambda _: False, read_waiting=lambda: ())
+                                                     check_hold=lambda _: False, read_queued=lambda: ())
         self.assertEqual(reason, "waiting step pid 4242 builds x")
 
 

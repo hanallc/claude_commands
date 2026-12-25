@@ -16,8 +16,8 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from scripts.production import (
-    list_destination, list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff, the_list,
-    unrouted_alert, update_registration,
+    list_design, list_destination, list_exchange, list_records, list_settings, change_review, delivery_state, session_pane, staff,
+    the_list, unrouted_alert, update_registration,
 )
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf
@@ -25,7 +25,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links import (
-    console, for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
+    console, for_you, for_you_page, images, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
     question_record, review_items, send_hold, unapplied_saves, waiting_presses,
 )
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
@@ -347,6 +347,590 @@ class ListPageTests(ListPageFixture):
   check(words.getClientRects().length && words.value==='Which check passed?',action+' keeps the draft.');
  }
 """, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_each_form_action_takes_an_answered_row_out_at_the_press(self) -> None:
+        """A press in Answered reads the answer. Only a failed save brings the row back (List 6338)."""
+        item = self.answered_item("Check the answered item")
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ for(const action of ['tell','question','read']){
+  show('answered');
+  form=await openItem();
+  form.elements.words.value='Use the short menu.';
+  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  check(row.getClientRects().length,action+' starts in Answered.');
+  submit(action);
+  check(!row.getClientRects().length,action+' takes the row out at the press.');
+  finishPost({reason:action+' failed.'});
+  await changed(()=>row.getClientRects().length && row.textContent.includes(action+' failed.') && !form.dataset.sending);
+  form=await openItem();
+  check(form.elements.words.value==='Use the short menu.',action+' keeps the words.');
+ }
+""", add_item=False, open_number=item.number, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_each_action_takes_its_answered_row_out_at_the_press(self) -> None:
+        """Each action of an item reads its answer at the press, whatever the action does (List 6338)."""
+        state = list_records.ItemState
+        kind = list_records.ItemType
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        plain = self.answered_item("Check the menu")
+        _ = the_list.update(MORTY.id, plain.id, {"tags": (list_records.Tag("speed"),)}, source="morty")
+        parked = self.ask_question_on(self.add("Check the parked menu"))
+        _ = the_list.park(MORTY.id, parked.id, NOW + timedelta(days=2), source="nate")
+        self.answer_studio_question(parked)
+        scheduled = self.answered_item("Check the time")
+        start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Check the time.")
+        _ = the_list.update(MORTY.id, scheduled.id, {"state": state.SCHEDULED, "schedule": start}, source="morty")
+        repaired = self.answer_question_on(self.file_repaired_report("Fix the menu"))
+        paused = self.answer_question_on(self.add("Resume the work", marks=frozenset({list_records.ItemMark.PAUSED})))
+        top = self.answered_item("Finish the menu first")
+        _ = the_list.make_top_priority(MORTY.id, top.id)
+        study = self.answer_question_on(self.add("Study the page", state.DELIVERED, item_type=kind.INVESTIGATION))
+        design = self.answer_question_on(the_list.add(
+            MORTY.id, "Design the page", owner=OWNER.id, source="nate", mockup=list_design.MockupChoice.FIRST,
+            changes={"item_type": kind.ENHANCEMENT, "state": state.NEW}))
+        ask = self.answered_item("Choose the width")
+        _ = the_list.add_ask(MORTY.id, ask.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                             what="Check approval.", why="The change needs approval.", config=False,
+                             requester=MORTY.id, source="morty")
+        edited = self.add("Edit the menu", evidence=f"{images.PAGE_PATH}#image=22950000a001")
+        self.add_after(edited, plain.number)
+        _ = self.answer_question_on(edited)
+        numbers = {"edited": edited.number, "plain": plain.number, "parked": parked.number, "scheduled": scheduled.number,
+                   "repaired": repaired.number, "paused": paused.number, "top": top.number, "study": study.number,
+                   "design": design.number, "ask": ask.number}
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + "const numbers=" + json.dumps(numbers) + ";"
+                                     + "const failureHtml=" + json.dumps(page_frame.action_failure(None)) + r""";
+ const itemRow=name=>document.querySelector('[data-list-item][data-number="'+numbers[name]+'"]');
+ const openForm=async name=>{
+  const current=itemRow(name);
+  if(!recordIsOpen(current)) current.querySelector('.list-toggle').click();
+  await waitForAction(()=>recordDetails(current).querySelector('[data-feedback-form]'));
+  return recordDetails(current).querySelector('[data-feedback-form]');
+ };
+ const button=value=>target=>submit(value,target);
+ const edit=name=>()=>{
+  itemRow('edited').querySelector('[data-edit-'+name+']').click();
+  const editor=itemRow('edited').querySelector('[data-'+name+'-editor]');
+  check(itemRow('edited').getClientRects().length,'An open '+name+' editor keeps the row.');
+  editor.elements[name].value='A new '+name;
+  editor.requestSubmit();
+ };
+ const draftOf=name=>()=>itemRow('edited').querySelector('[data-'+name+'-editor]').elements[name].value==='A new '+name;
+ const actions=[
+  ['Close item','plain',button('remove')],
+  ['Park','plain',target=>{target.elements.until.value='2099-12-01T09:00';submit('park',target);}],
+  ['Park until delivered','plain',button('park-until-delivered')],
+  ['Make top priority','plain',button('top')],
+  ['Remove tag','plain',()=>itemRow('plain').querySelector('[data-open-tag-editor] [data-value-pill="speed"] button').click()],
+  ['Add tag','plain',()=>{
+   const input=itemRow('plain').querySelector('[data-open-tag-editor] input');
+   input.focus();
+   input.value='menu';
+   input.dispatchEvent(new Event('input',{bubbles:true}));
+   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  }],
+  ['Unpark','parked',button('unpark')],
+  ['Schedule','scheduled',target=>{
+   target.querySelector('[data-later-toggle]').click();
+   target.querySelector('[data-schedule-words]').value='Check the new time.';
+   submit('park',target);
+  }],
+  ['Start now','scheduled',button('start-now')],
+  ['Not fixed','repaired',target=>{target.elements.words.value='The menu is closed.';submit('not works',target);}],
+  ['Works','repaired',button('works')],
+  ['Unpause','paused',button('unpause')],
+  ['Clear top priority','top',button('clear-top')],
+  ['Turn into a Bug','study',target=>{
+   target.querySelector('[data-work-item-toggle]').click();
+   target.querySelector('[data-work-item-menu] [data-target="Bug"]').click();
+  }],
+  ['Choose mockup','design',target=>target.querySelector('.mockup-setting button[name="action"]').click()],
+  ['Answer an ask','ask',()=>itemRow('ask').querySelector('[data-go-form] button').click()],
+  ['Edit the title','edited',edit('title'),draftOf('title')],
+  ['Edit the description','edited',edit('description'),draftOf('description')],
+  ['Change the start time','edited',()=>{
+   const choice=itemRow('edited').querySelector('[data-start-delay-choice]');
+   choice.value='1';
+   choice.dispatchEvent(new Event('change',{bubbles:true}));
+  }],
+  ['Link an item','edited',()=>{
+   itemRow('edited').querySelector('[data-sequence-add]').click();
+   const input=itemRow('edited').querySelector('[data-link-add-input]');
+   input.value='#'+numbers.top;
+   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  },()=>itemRow('edited').querySelector('[data-link-add-input]').value==='#'+numbers.top],
+  ['Remove a link','edited',()=>itemRow('edited').querySelector('[data-unlink-item]').click()],
+  ['Delete a picture','edited',target=>{
+   // This fixture has no picture store, so add the delete button of the server.
+   const list=itemRow('edited').querySelector('.item-links ul'),line=list.querySelector('li');
+   list.dataset.request=target.elements.request.value;
+   list.dataset.token=target.elements.token.value;
+   list.insertAdjacentHTML('afterend',failureHtml);
+   line.dataset.listPicture=line.querySelector('a').hash.split('=')[1];
+   line.insertAdjacentHTML('beforeend','<button type="button" data-delete-picture>Delete picture</button>');
+   line.querySelector('[data-delete-picture]').click();
+  },()=>[...itemRow('edited').querySelectorAll('.item-links *')].some(part=>!part.children.length &&
+   part.textContent.includes('Delete a picture failed.') && part.getClientRects().length)],
+ ];
+ for(const [label,name,press,returns=()=>true] of actions){
+  show('answered');
+  const item=itemRow(name);
+  if(!item.getClientRects().length){check(false,label+' starts in Answered.');continue;}
+  const target=await openForm(name),count=requests.length;
+  await waitForAction(()=>!target.dataset.sending);
+  press(target);
+  check(!item.getClientRects().length,label+' takes the row out at the press.');
+  try{
+   await waitForAction(()=>requests.length>count);
+   finishPost({reason:label+' failed.'});
+   await waitForAction(()=>itemRow(name).getClientRects().length && itemRow(name).textContent.includes(label+' failed.'));
+   check(returns(),label+' shows its words or its reason again.');
+  }catch(error){check(false,label+' brings the row back with the reason. '+error.message);}
+ }
+""", add_item=False, open_number=plain.number, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_undo_brings_an_answered_row_back_with_its_words(self) -> None:
+        item = self.answered_item("Check the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.studio_review_check(f"const item=row({item.number});" + r"""
+ await openRow(item);
+ const form=recordDetails(item).querySelector('[data-feedback-form]'),words=form.elements.words;
+ words.value='Use the short menu.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]').click();
+ check(!item.getClientRects().length,'Tell takes the row out at the press.');
+ const undo=()=>top.document.querySelector('[data-send-undo] button');
+ await until(undo);
+ check(!item.getClientRects().length,'The row stays out during the Undo time.');
+ undo().click();
+ await until(()=>item.getClientRects().length && !form.dataset.sending);
+ check(item.dataset.replyChip==='answered' && words.value==='Use the short menu.','Undo keeps the answer unread and the words.');
+""")
+        self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_the_first_list_after_a_saved_action_keeps_an_answered_row_out(self) -> None:
+        """The server read ends with the save, so the new list agrees with the press (List 6338)."""
+        linked = self.add("Check the window", list_records.ItemState.DELIVERED)
+        tagged = self.answered_item("Check the tag")
+        asked = self.answered_item("Choose the width")
+        _ = the_list.add_ask(MORTY.id, asked.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                             what="Check approval.", why="The change needs approval.", config=False,
+                             requester=MORTY.id, source="morty")
+        _ = the_list.mark_read(MORTY.id, linked.id, source="nate")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        helpers = f"const linked={linked.number},tagged={tagged.number},asked={asked.number};" + r"""
+ const shown=number=>Boolean(row(number)?.getClientRects().length);
+ const leaves=async(number,press,label)=>{
+  check(shown(number),label+' starts in Answered.');
+  press();
+  check(!shown(number),label+' takes the row out at the press.');
+  // Only the new list changes the reply of the row.
+  await ready(()=>row(number).dataset.replyChip!=='answered','the list after '+label,null);
+  check(!shown(number),label+' keeps the row out in the new list.');
+ };
+"""
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              self.studio_linked_changes_fixture(linked) as (_, page, status, _deliveries)):
+            for number, step in enumerate((r"""
+ await openRow(row(linked));
+ await leaves(linked,()=>{
+  const form=recordDetails(row(linked)).querySelector('[data-feedback-form]');
+  form.elements.words.value='Use the short menu.';
+  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  form.querySelector('[value="tell"]').click();
+ },'Tell with only a linked reply');
+""", r"""
+ await openRow(row(linked));
+ await ready(()=>change(2),'the linked change',null);
+ await leaves(linked,()=>thumb(2,'works').click(),'Works on a linked Change');
+ await openRow(row(tagged));
+ const words=recordDetails(row(tagged)).querySelector('[data-feedback-form]').elements.words;
+ words.value='A draft for later.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ await leaves(tagged,()=>{
+  const input=row(tagged).querySelector('[data-open-tag-editor] input');
+  input.focus();
+  input.value='menu';
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ },'Add tag with a draft');
+ check(document.activeElement!==document.body,'The keyboard focus moves to a row that shows.');
+ await openRow(row(asked));
+ await leaves(asked,()=>row(asked).querySelector('[data-go-form] button').click(),'An answer to an ask');
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+ await openRow(row(tagged));
+ check(recordDetails(row(tagged)).querySelector('[data-feedback-form]').elements.words.value==='A draft for later.',
+  'The draft stays saved.');
+""", r"""
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+ await openRow(row(linked));
+ const replies=()=>recordDetails(row(linked)).querySelector('[data-feedback-form]').elements.change_read;
+ const editor=()=>row(linked).querySelector('[data-title-editor]');
+ check(replies()?.value && editor().dataset.changeRead,'The detail and the title have the unread linked reply.');
+ const send=window.fetch;
+ let release;
+ const held=new Promise(resolve=>{release=resolve;});
+ // Hold the next list, so the title keeps the signed request from before Mark read.
+ window.fetch=async(path,options={})=>{
+  const url=new URL(path,location.href);
+  if(options.method!=='POST' && url.pathname===location.pathname && !url.search) await held;
+  return send(path,options);
+ };
+ try{
+  recordDetails(row(linked)).querySelector('[data-feedback-form] [value="read"]').click();
+  await ready(()=>!replies(),'the detail after Mark read',null);
+  check(editor().dataset.changeRead,'The title keeps the request from before Mark read.');
+  row(linked).querySelector('[data-edit-title]').click();
+  editor().elements.title.value='Check the wide window';
+  editor().requestSubmit();
+  await ready(()=>!editor().hasAttribute('data-send-pending'),'the end of the title save',null);
+  check(editor().hidden,'The title saves: '+editor().nextElementSibling.textContent);
+ }finally{release();window.fetch=send;}
+"""), start=1):
+                change_review.record_review_log(page.review_list, f"C{number}", "Answer: The window stays open.",
+                                                page.production, OWNER.id, event_time=NOW + timedelta(minutes=number))
+                self.check_studio_linked_changes(helpers + r"""
+ await refreshList();
+ if(answerChip().getAttribute('aria-pressed')!=='true') answerChip().click();
+ await ready(()=>row(linked).dataset.replyChip==='answered' && shown(linked),'the unread linked reply',null);
+""" + step)
+            self.assertEqual(list_page.signed_tag_request(status.root, MORTY.id, linked.id)["change_read"], "")
+            self.assertEqual(list_records.load(MORTY.id, linked.id).title, "Check the wide window")
+        for item in (tagged, asked):
+            self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_and_a_no_in_the_go_box_read_the_answer_of_a_linked_change(self) -> None:
+        item = self.add("Check the window")
+        _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot())),
+              self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries)):
+            for number, answer in enumerate(("go", "no"), start=1):
+                ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                                       what=f"Run gate {number}.", why="The gate needs a Go.", config=False,
+                                       requester=MORTY.id, source="morty")
+                change_review.record_review_log(page.review_list, f"C{number}", "Answer: The window stays open.",
+                                                page.production, OWNER.id, event_time=NOW + timedelta(minutes=number))
+                self.check_studio_linked_changes(f"const number={item.number},answer={json.dumps(answer)};" + r"""
+ const select=show=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+show+'"]').click();
+ const shown=()=>Boolean(row(number)?.getClientRects().length);
+ const send=()=>document.querySelector('[data-stops-now] [data-action]:not([hidden]) [data-go-box-form="'+answer+'"] button');
+ await refreshList();
+ select('answered');
+ await ready(()=>row(number).dataset.replyChip==='answered' && shown(),'the unread linked reply',null);
+ select('needs-me');
+ dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
+ await ready(send,'the Go request',null);
+ send().click();
+ select('answered');
+ check(!shown(),answer+' takes the row out at the press.');
+ // Only the new list changes the reply of the row.
+ await ready(()=>row(number).dataset.replyChip!=='answered','the list after '+answer,null);
+ check(!shown(),answer+' keeps the row out in the new list.');
+""")
+                self.assertEqual(list_page.signed_tag_request(status.root, MORTY.id, item.id)["change_read"], "")
+                saved = next(row for row in list_records.load(MORTY.id, item.id).asks if row.ask_id == ask.ask_id)
+                self.assertFalse(saved.is_open)
+
+    def add_go_ask(self, item: list_records.ListItem) -> list_records.Ask:
+        return the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run the gate.",
+                                why="The gate needs a Go.", config=False, requester=MORTY.id, source="morty")
+
+    def check_go_kept_the_answer_unread(self, item: list_records.ListItem) -> None:
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertFalse(any(ask.is_open for ask in saved.asks))
+        self.assertTrue(list_records.unread_answer_ids(saved))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_box_newer_than_the_list_leaves_the_new_answer_unread(self) -> None:
+        items = {answer: self.add(f"Check the {answer} window") for answer in ("go", "no")}
+        for item in items.values():
+            _ = self.add_go_ask(item)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot())),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            # Hold each new list, so the rows stay older than the Go box.
+            _ = self.studio_evaluate("""(()=>{
+ const send=window.fetch,held=new Promise(resolve=>{window.releaseList=resolve;});
+ window.fetch=async(path,options={})=>{
+  const url=new URL(path,location.href);
+  if(options.method!=='POST' && url.pathname===location.pathname) await held;
+  return send(path,options);
+ };
+})()""")
+            for item in items.values():
+                _ = self.answer_question_on(item)
+            numbers = json.dumps({answer: item.number for answer, item in items.items()})
+            self.studio_review_check(f"const numbers={numbers};" + r"""
+ const late=label=>new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+ const form=(answer,number)=>document.querySelector('[data-stops-now] [data-action^="list-go/"][data-list-key$="/L'+number+'"]:not([hidden]) [data-go-box-form="'+answer+'"]');
+ for(const [answer,number] of Object.entries(numbers)){
+  dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
+  await until(()=>{
+   const update=form(answer,number)?.elements.seen_update?.value;
+   return update && !row(number).dataset.titleRequest.includes(update);
+  },late('the newer Go request for '+answer));
+  check(row(number).dataset.replyChip!=='answered',answer+' starts before the List shows the answer.');
+  form(answer,number).querySelector('button').click();
+  await until(()=>!form(answer,number),late(answer));
+ }
+ window.releaseList();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
+ for(const number of Object.values(numbers))
+  await until(()=>row(number).dataset.replyChip==='answered' && row(number).getClientRects().length,late('the new answer in Answered'));
+""")
+        for item in items.values():
+            self.check_go_kept_the_answer_unread(item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_before_its_row_loads_leaves_the_answer_unread(self) -> None:
+        items = [self.add(f"Studio item {number}", number=number) for number in range(1, 42)]
+        item = self.answer_question_on(items[-1])
+        _ = self.add_go_ask(item)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        # The rows below the first screen do not arrive before the press.
+        script = list_page.SCRIPT.replace("const savedStudioTop=", r"""
+ const rowsHeld=new Promise(resolve=>{window.releaseRows=resolve;}),fixtureFetch=window.fetch;
+ window.fetch=async(path,options)=>{
+  if(options?.headers?.['X-Studio-Rows']) await rowsHeld;
+  return fixtureFetch(path,options);
+ };
+const savedStudioTop=""", 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        with (patch.object(list_page, "SCRIPT", script), patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot())),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=parked#show=needs-me")
+            self.studio_review_check(f"const number={item.number};" + r"""
+ const late=label=>new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+ const send=()=>document.querySelector('[data-stops-now] [data-action]:not([hidden]) [data-go-box-form="go"] button');
+ await until(send,late('the Go request'));
+ check(!row(number),'The row is not loaded at the press.');
+ send().click();
+ await until(()=>!send(),late('the Go'));
+ window.releaseRows();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
+ await until(()=>row(number)?.dataset.replyChip==='answered' && row(number).getClientRects().length,late('the answer in Answered'));
+""")
+        self.check_go_kept_the_answer_unread(item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_sequence_change_shows_the_reason_of_a_failed_read(self) -> None:
+        item, other = self.answered_item("Check the menu"), self.add("Read the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (self.studio_review_server() as origin,
+              patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked.")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.studio_review_check(f"const item=()=>row({item.number}),number={item.number},other={other.number};" + r"""
+ await openRow(item());
+ item().querySelector('[data-sequence-add]').click();
+ const input=item().querySelector('[data-link-add-input]');
+ input.value='#'+other;
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ check(!item().getClientRects().length,'The link takes the row out at the press.');
+ const status=document.querySelector('[data-hidden-action-status]');
+ const late=new Promise(resolve=>setTimeout(()=>resolve('The reason of the failed read did not show.'),8000));
+ await until(()=>!status.hidden && status.textContent.includes('Item '+number+': The answer is still unread.'),late);
+ await until(()=>item().getClientRects().length,late);
+""")
+        self.assertIn("The item is locked.", errors.getvalue())
+        self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_tag_removal_reads_the_answer_when_its_undo_time_ends(self) -> None:
+        item = self.answered_item("Check the tag")
+        _ = the_list.update(MORTY.id, item.id, {"tags": (list_records.Tag("speed"),)}, source="morty")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        start = f"const item=()=>row({item.number});" + r"""
+ const shown=()=>Boolean(item().getClientRects().length),notice=()=>document.querySelector('.list-tag-notice');
+ const removeTag=async()=>{
+  await openRow(item());
+  check(shown(),'The row starts in Answered.');
+  item().querySelector('[data-open-tag-editor] [data-value-pill="speed"] button').click();
+  check(!shown(),'The removal takes the row out at the press.');
+  await until(notice);
+  check(!shown(),'The row stays out during the Undo time.');
+ };
+"""
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            for end, unread, steps in (("Undo", True, r"""
+ notice().querySelector('button').click();
+ await until(shown);
+ await until(()=>!notice() && JSON.parse(item().dataset.tags).includes('speed'));
+ check(shown() && item().dataset.replyChip==='answered','Undo brings the row back unread.');
+"""), ("time", False, r"""
+ notice().getAnimations()[0].finish();
+ await until(()=>item().dataset.replyChip!=='answered');
+ check(!shown(),'The new list keeps the row out.');
+""")):
+                with self.subTest(end=end):
+                    self.studio_review_check(start + "await removeTag();")
+                    self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+                    self.studio_review_check(start + steps)
+                    saved = list_records.load(MORTY.id, item.id)
+                    self.assertEqual((bool(list_records.unread_answer_ids(saved)), bool(saved.tags)), (unread, unread))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_list_from_before_the_press_does_not_bring_an_answered_row_back(self) -> None:
+        item = self.answered_item("Check the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.studio_review_check(f"const item=()=>row({item.number});" + r"""
+ await openRow(item());
+ const fetchPage=window.fetch.bind(window);
+ let oldList,releaseOldList;
+ window.fetch=async(path,options={})=>{
+  const response=await fetchPage(path,options);
+  if(oldList || options.method==='POST' || new URL(path,location.href).search) return response;
+  oldList=true;
+  await new Promise(resolve=>{releaseOldList=resolve;document.body.dataset.oldListHeld='true';});
+  return response;
+ };
+ document.dispatchEvent(new Event('visibilitychange'));
+ await until(()=>releaseOldList);
+ const form=recordDetails(item()).querySelector('[data-feedback-form]');
+ form.elements.words.value='Use the short menu.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]').click();
+ check(!item().getClientRects().length,'Tell takes the row out at the press.');
+ const returned=[];
+ const watch=new MutationObserver(()=>{if(item()?.getClientRects().length) returned.push(item().dataset.replyChip);});
+ watch.observe(document.body,{subtree:true,childList:true,attributes:true});
+ releaseOldList();
+ await until(()=>item()?.dataset.replyChip==='answering');
+ watch.disconnect();
+ check(!returned.length && !item().getClientRects().length,'The row stays out of Answered: '+returned);
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answering"]').click();
+ check(item().getClientRects().length,'The new list shows the row in Answering.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_question_actions_take_an_answered_row_out_at_the_press(self) -> None:
+        self.file_answered_studio_question()
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ for(const action of ['question','read','work-item-bug']){
+  show('answered');
+  form=await openItem();
+  if(action==='question'){
+   form.elements.words.value='Does it fit?';
+   form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  check(row.getClientRects().length,action+' starts in Answered.');
+  if(action==='work-item-bug') form.querySelector('[data-work-item-toggle]').click();
+  submit(action);
+  check(!row.getClientRects().length,action+' takes the row out at the press.');
+  finishPost({reason:action+' failed.'});
+  await changed(()=>row.getClientRects().length && row.textContent.includes(action+' failed.') && !form.dataset.sending);
+ }
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_card_takes_an_answered_row_out_at_the_press(self) -> None:
+        _ = self.studio_team_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(REFUSE_REVIEW + r"""
+ const item=row(1),button=action=>recordDetails(item).querySelector('[data-studio-question-card] [value="'+action+'"]');
+ // The item also has an answer that nate did not read.
+ item.dataset.replyChip='answered';
+ item.dataset.agentQuestion='false';
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
+ for(const action of ['question','answer']){
+  await openRow(item);
+  await until(()=>button(action));
+  const form=button(action).form,words=form.elements.feedback;
+  words.value='Use the wide layout.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  check(item.getClientRects().length,action+' starts in Answered.');
+  button(action).click();
+  check(!item.getClientRects().length,action+' takes the row out at the press.');
+  await until(()=>reply);
+  reply();
+  reply=undefined;
+  await until(()=>item.getClientRects().length && !form.dataset.sending);
+  check(document.body.textContent.includes('Disk full.') && words.value==='Use the wide layout.',action+' shows the reason and keeps the words.');
+ }
+""")
+
+    def question_item_with_an_unread_answer(self) -> list_records.ListItem:
+        item = self.studio_team_question()
+        reply = list_exchange.Exchange(
+            list_exchange.Source.SCOPED_REPLY, "submission/question/width", "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which width?", NOW, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use 800 pixels.", NOW, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(reply.source_key) as source:
+            _ = the_list.file_exchanges(source, (reply,), reply.question,
+                                        linked=list_destination.ListDestination(MORTY.id, item.number),
+                                        owner=OWNER.id, members=staff.snapshot())
+        self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+        return item
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
+        item = self.question_item_with_an_unread_answer()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=all")
+            self.studio_review_check(r"""
+ const item=row(1),button=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
+ check(item.dataset.unreadAnswer==='true','The item has an unread answer.');
+ await openRow(item);
+ await until(button);
+ const words=button().form.elements.feedback;
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ button().click();
+ await until(()=>row(1)?.dataset.unreadAnswer!=='true');
+""")
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_question_card_reads_the_other_answer_if_the_page_closes(self) -> None:
+        saved = threading.Event()
+        save_review = serve.ReviewLinksHandler.save_review
+
+        def save(handler: serve.ReviewLinksHandler, body: str, fields: dict[str, list[str]], attempt: str) -> None:
+            save_review(handler, body, fields, attempt)
+            saved.set()
+
+        item = self.question_item_with_an_unread_answer()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(serve.ReviewLinksHandler, "save_review", save), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            # The page gets no result of the save before it closes.
+            self.studio_review_check(r"""
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(url==='/console/studio/card' && options?.method==='POST') await new Promise(()=>{});
+  return response;
+ };
+ const item=row(1),button=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
+ check(item.dataset.unreadAnswer==='true','The item has an unread answer.');
+ await openRow(item);
+ await until(button);
+ const words=button().form.elements.feedback;
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ button().click();
+""")
+            self.assertTrue(saved.wait(TEST_HANG_GUARD_SECS))
+            self.chrome().navigate("about:blank")
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_words_for_a_needs_me_item_leave_the_list_at_the_press(self) -> None:
@@ -2720,6 +3304,21 @@ class ListPageTests(ListPageFixture):
         assert producer is not None
         assert isinstance(producer.top_item, staff.TopItem)
         self.assertEqual(producer.top_item.number, second.number)
+
+    def test_a_refused_top_with_words_leaves_the_answer_unread(self) -> None:
+        root = self.root / "reviews"
+        item = self.answered_item("Check the menu")
+        unread = list_records.unread_answer_ids(item)
+        self.assertTrue(unread)
+        fields = self.fields(item, "top", words="Check this item.")
+        # The server stops before the priority save, so the repeat of the request saves nothing.
+        with patch.object(staff, "settle_priority_request", side_effect=SystemExit), self.assertRaises(SystemExit):
+            _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
+        with patch.object(change_page, "send_to_staff"):
+            list_page.recover_pending(root)
+            delivery, _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
+        self.assertIs(delivery, list_page.RefusedPriorityWords.NOT_SAVED)
+        self.assertEqual(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)), unread)
 
     def test_priority_words_resolve_a_lost_remote_writer_response(self) -> None:
         root = self.root / "reviews"

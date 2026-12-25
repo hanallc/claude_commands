@@ -12,7 +12,6 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import threading
 from typing import cast, override
@@ -30,6 +29,7 @@ from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
 from scripts.direct.verify_mac_offload_test_support import FIXED_FOLDER_HOLDER
 from scripts.lib import build_folders
 from scripts.lib.process_group import open_descendant_pidfd
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_private_build_roots
 from scripts.mac_test import eligibility, mac_test, offload, claim_state
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -714,8 +714,8 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             'import json, os, sys\nfrom pathlib import Path\n'
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
-        # The gate can set TMPDIR inside a scratch root that rejects fixed build folders.
-        private = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        # TMPDIR can be inside a scratch root that rejects fixed build folders. The socket folder is outside each one.
+        private = Path(self.enterContext(shared_socket_directory())).resolve()
         build_root = private / "build"
         build_root.mkdir()
         # The fake Mac keeps its publication locks in the private folder, as a test run.

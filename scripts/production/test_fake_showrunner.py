@@ -16,7 +16,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 class FakeShowrunnerTests(unittest.TestCase):
     def test_long_session_directory_has_a_live_socket_removed_on_close(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             sessions = Path(temporary) / ("long-session-directory-" * 6)
             self.assertGreater(len(os.fsencode(sessions)), 108)
             held = write_session(sessions, "showrunner", "demo-session")

@@ -87,6 +87,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.hanging = threading.Event()
         self.without_storage = False
         self.pending_reads = 0
+        self.failed_reads = 0
         self.refuse_pictures = False
         self.keep_seconds = send_hold.result_keep_seconds()
         self.refusals = threading.Semaphore(0)
@@ -128,7 +129,9 @@ class SaveOutboxTests(unittest.TestCase):
                         case.reading.set()
                         _ = case.release.wait(30)
                         return
-                    if case.reads <= case.pending_reads:
+                    if case.reads <= case.failed_reads:
+                        self.reply('{"pending":true,"save_failed":true}', 202, "pending")
+                    elif case.reads <= case.pending_reads:
                         self.reply('{"pending":true}', 202, "pending")
                     elif request in case.completed:
                         self.reply(case.confirmed_reply, 404, outcome="confirmed")
@@ -420,6 +423,24 @@ window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);
         self.assertEqual(len(self.applications), 1)
         self.assertEqual(len(self.confirmations), 1)
 
+    def test_a_visible_window_continues_when_the_sending_window_closes(self) -> None:
+        self.pages["/idle"] = self.pages["/console"]
+        with self.browser.page(self.origin + "/idle", 1000, 760):
+            idle = cast(dict[str, str], self.browser.command("WebDriver:GetWindowHandle"))["value"]
+            sending = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "window"}))["handle"]
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": sending})
+            self.block_first = True
+            self.pages["/send"] = "<textarea></textarea><script>" + page_frame.HELD_SEND_SCRIPT + SEND + "</script>"
+            self.navigate("/send")
+            self.assertTrue(self.first.wait(10))
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": idle})
+            self.assertFalse(self.browser.script("return document.hidden || saveOutbox.active.size>0;", []))
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": sending})
+            _ = self.browser.command("WebDriver:CloseWindow")
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": idle})
+            self.assertTrue(self.second.wait(10))
+            self.check_result()
+
     def test_undo_keeps_the_words_in_the_field(self) -> None:
         self.undo = True
         self.open_sender()
@@ -508,6 +529,32 @@ window.fetch=(url,options)=>{
         self.assertEqual(len(gaps), 4)
         for gap, least in zip(gaps, (250, 500, 1000, 1000), strict=True):
             self.assertGreaterEqual(gap, least - 5, gaps)
+
+    def test_the_entry_says_why_its_words_are_not_saved(self) -> None:
+        self.outages, self.failed_reads, self.pending_reads = 1, 2, 3
+        self.open_sender("""
+window.unsaved=[];
+addEventListener('console-save-changed',()=>{
+ const entry=localStorage.length ? JSON.parse(localStorage.getItem(localStorage.key(0))) : {};
+ if(unsaved.at(-1)!==(entry.unsavedReason ?? '')) unsaved.push(entry.unsavedReason ?? '');
+});
+""")
+        self.check_result()
+        self.assertEqual(self.browser.script("return unsaved;", []), ["", "server_error", "", "save_failed", ""])
+
+    def test_a_reload_during_a_request_does_not_mark_the_entry(self) -> None:
+        self.block_result = True
+        self.open_sender("""
+const store=Storage.prototype.setItem;
+Storage.prototype.setItem=function(key,value){
+ if(this===localStorage && JSON.parse(value).unsavedReason) store.call(sessionStorage,'marked',value);
+ return store.call(this,key,value);
+};
+""")
+        self.assertTrue(self.reading.wait(10))
+        self.navigate("/console")
+        self.check_result()
+        self.assertIsNone(self.browser.script("return sessionStorage.getItem('marked');", []))
 
     def test_a_refused_picture_stays_while_a_later_save_goes_out(self) -> None:
         self.refuse_pictures = True

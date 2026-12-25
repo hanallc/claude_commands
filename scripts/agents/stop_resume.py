@@ -1761,22 +1761,50 @@ def profile_switch_is_terminal(row: StaffRow, operation: str) -> bool:
 
 
 def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
-    """Name the open move and the command that finishes it."""
-    command = ["move", row.name, request.account]
+    """Name the open move and the command that ends it.
+
+    The refusal names no command for an exited or paused worker, a damaged switch, or a test worker without a matching request."""
+    worker = base_kind(row.kind) == "worker"
+    is_open = f"{row.name}: the move to {request.account} is still open"
+    if worker and isinstance(row.exited, staff.Exited):
+        return f"{is_open}, and the worker exited."
+    if worker and isinstance(row.paused, staff.Paused):
+        return f"{is_open}, and the worker is paused."
+    # Workers of different directors can have the same name.
+    reference = row.id if worker else row.name
+    command = ["move", reference, request.account]
+    can_finish = not worker or request.driver is not moves.ProfileFamilyMove.SWITCH
     if request.driver is moves.ProfileFamilyMove.SWITCH:
-        command = ["resume", row.name]
+        if not worker:
+            command = ["resume", reference]
         for saved in moves.profile_submissions():
+            member = _move_member(saved, row.id)
+            operation = "" if isinstance(member, NoOpenProfileMove) else member["operation_id"]
+            if (operation or saved.operation_id) != request.operation:
+                continue
+            can_finish = True
             # A paused move has a result. Only a resume of the member continues it.
-            if saved.operation_id != request.operation or saved.result:
+            if saved.result or isinstance(row.paused, staff.Paused):
                 continue
             scope, target = saved.request_target()
+            if not isinstance(member, NoOpenProfileMove) and member["account"] != request.account:
+                # An account move gave the switch another account, so only a move to that account finishes it.
+                command = ["move", reference, request.account]
+                continue
             command = ["set-model", scope.role, *(word for word in (target.model, target.effort) if word)]
             for option, value in (("--member", scope.member), ("--account", target.account),
                                   ("--request-id", saved.request_id), ("--preview-id", saved.preview_id)):
                 command.extend((option, value) if value else ())
             if target.remove_override:
                 command.append("--remove-override")
-    return f"{row.name}: the move to {request.account} is still open. To finish it, run `agents {shlex.join(command)}`."
+    if not can_finish:
+        # The account move ends the switch from its claim, its journal and the model row.
+        try:
+            _ = _open_worker_switch(row, request, ProfileSwitchJournal.read(_profile_switch_path(request.operation, row.id), row))
+            command = ["move", reference, member_launch.configured_launch(row.id).account.label]
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure):
+            return f"{is_open}."
+    return f"{is_open}. To finish it, run `agents {shlex.join(command)}`."
 
 
 def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:
@@ -2018,6 +2046,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
         if is_test_kind(row.kind):
             _ = moves.test_member_account(group, requested=account)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation, configuration=configuration,
+                                                started=bool(journal.destination),
                                                 mode=restart.destination_code_mode(row, journal.source_mode))
         if journal.needs_preflight and not preflight_checked:
             preflight_profile_switch((row.id,))
@@ -2346,7 +2375,13 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
         return ProfileSwitchPending("the legacy successor has no ownership receipt")
     if journal.step is not ProfileSwitchStep.ROLLBACK_RESERVED:
         expected = source if current.current_session == source.current_session else current
-        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, rollback_owner=expected)
+        # A repeat checks the old session against the settings that this start gives it.
+        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, rollback_owner=expected, source_settings=original)
+        journal.save(path)
+    elif journal.source_settings != original and isinstance(
+            herdr.read_conversation(source.current_session, original.kind), herdr.StoppedConversation):
+        # The earlier start failed, and this start uses other settings.
+        journal = replace(journal, source_settings=original)
         journal.save(path)
     client = herdr.Herdr(herdr.shared_session())
     expected = journal.rollback_owner if isinstance(journal.rollback_owner, staff.StaffRow) else source
@@ -2456,10 +2491,15 @@ def _bind_unsaved_destination(journal: ProfileSwitchJournal, family: staff.Nativ
 def _return_to_source(row: StaffRow, record: StaffSnapshot, original: models_registry.LaunchSettings,
                       request: moves.MemberMoveRequest, restore_profile: Callable[[], None]) -> ProfileSwitchResult:
     """End an open switch whose model row names the program of the source again."""
+    from scripts.agents import restart, worker_switch
+
     failed_family: staff.NativeFamily = "claude" if original.kind == "codex" else "codex"
     path = _profile_switch_path(request.operation, row.id)
     try:
         journal = ProfileSwitchJournal.read(path, row)
+        ended = _end_finished_switch(row, journal, path, request, retain_claim=False)
+        if not isinstance(ended, SwitchStepsOpen):
+            return ended
         claim = _admit_profile_switch(row, request)
         if journal.step is ProfileSwitchStep.ADMITTED:
             journal = replace(journal, source=staff.fence_switch_owner(journal.source), step=ProfileSwitchStep.FENCED)
@@ -2477,6 +2517,9 @@ def _return_to_source(row: StaffRow, record: StaffSnapshot, original: models_reg
                                                               destination=source.current_session), path, claim, retain_claim=False)
             if not isinstance(conversation, herdr.StoppedConversation):
                 return ProfileSwitchPending("source stop is unproved")
+        if base_kind(row.kind) == "worker" and row.current_session == source.current_session:
+            work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
+            worker_switch.settle_finished_task(source, Path(work["run"]), staff.authority_snapshot())
         return _recover_profile_source(record, original, failed_family, request.operation, path,
                                        _bind_unsaved_destination(journal, failed_family), claim, restore_profile,
                                        retain_claim=False)
@@ -3326,7 +3369,7 @@ def _deliver_move_prompt(identity: str, message: str) -> moves.MoveResumeMessage
         saved = send.Message(address, sender, summary, message, None, stamp=stamp, sent_header="")
         send.enqueue(saved, reason, send.now(), membership=staff.StaffSnapshot(()),
                      mailbox=send.ConversationRecipient(send.machine(), identity))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, staff.StaffRefused) as error:
         reason = str(error)
     else:
         print(f"{identity}: prompt anomaly: resume message queued: {reason}", file=sys.stderr)
@@ -3746,7 +3789,7 @@ def resume_for_upkeep(identity: StaffId) -> ResumeResult | StoppedOnPurpose | Wa
         if isinstance(exhausted, accounts.AccountHasQuota):
             return resume(identity)
     _ = send_restart_failure(row.current_session, shutdown_failures.RestartFailureNotice(
-        account=exhausted.label, generation="", session=row.name, reference=row.name))
+        account=exhausted.label, generation="", session=row.name, reference=row.name, cause=exhausted.reason))
     return WaitingForQuota(row.name, exhausted.reason)
 
 
@@ -4041,6 +4084,129 @@ def resume_worker_program(row: StaffRow, record: StaffSnapshot,
         return _resume_profile_switch(row, record, move, to="", began=monotonic())
 
 
+class WorkerSwitchCleared(Enum):
+    CURRENT = "the switch did not change the worker"
+
+
+def _use_move_account(row: StaffRow, move: OpenProfileMove, claim: moves.MemberMoveClaim, target: str) -> OpenProfileMove:
+    """Start the new session of a switch on the target of the account move, if both use the same program."""
+    label = note_file.parse_account_label(target)
+    if (isinstance(move.settings, SourceProgram) or target == claim.request.account
+            or not isinstance(label, note_file.NumberedAccountLabel) or label.tool != move.settings.kind):
+        return move
+    group = role_map.member_account_role(moves.member_group(row), move.settings.kind)
+    test_member = is_test_kind(row.kind)
+    revision = moves.member_move_revision(group, member=row.id, target=target, test_member=test_member)
+    if not revision or not moves.pin_member(row.id, group, target, expected_revision=revision, test_member=test_member):
+        raise ValueError(f"the account selection does not permit {target}")
+    request = replace(claim.request, account=target)
+    moves.replace_admitted_member_move_request(row.id, claim, request)
+    return replace(move, request=request)
+
+
+def _source_is_fenced(row: StaffRow) -> bool:
+    return isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced
+
+
+def _open_worker_switch(row: StaffRow, request: moves.MemberMoveRequest, journal: ProfileSwitchJournal) -> OpenProfileMove:
+    """Read the open switch of a worker that has no saved request. The model row names the program that it goes to."""
+    if row.kind != "worker":
+        raise ValueError("the request of the switch is not saved")
+    path = _profile_switch_path(request.operation, row.id)
+    if not path.is_file() and path.with_suffix(".work.json").is_file():
+        raise ValueError("the journal of the switch is missing")
+    original = journal.source_settings
+    configured = member_launch.configured_launch(row.id)
+    if isinstance(original, NoSourceSettings):
+        if _source_is_fenced(row) or journal.step is not ProfileSwitchStep.ADMITTED:
+            raise ValueError("the journal of the switch does not name the old program")
+        # The switch writes its journal before it changes the worker, so this switch is only cleared.
+        original = models_registry.LaunchSettings(configured.account.tool, "", "", "")
+    if journal.step in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK):
+        # The switch failed before this move. It ends as failed, as a switch with a saved request does.
+        if isinstance(herdr.read_conversation(journal.source.current_session, original.kind), herdr.StoppedConversation):
+            # The old session starts with the present settings of its program. A session that runs keeps its own settings.
+            original = _move_to_model_row(row, original, request, configured).original
+        failed = models_registry.LaunchSettings("claude" if original.kind == "codex" else "codex", "", "", "")
+        move = OpenProfileMove(request, original, failed, lambda: None, partial(_restore_model_row, row, original))
+    else:
+        move = _move_to_model_row(row, original, request, configured)
+    _check_switch_work(row, journal, path.with_suffix(".work.json"), move)
+    return move
+
+
+def _check_switch_work(row: StaffRow, journal: ProfileSwitchJournal, path: Path, move: OpenProfileMove) -> None:
+    """Refuse a switch that needs its work file when the file is missing or damaged."""
+    starts = journal.step is ProfileSwitchStep.ADMITTED
+    if journal.terminal or _left_live_switch(row) or starts and not _source_is_fenced(row):
+        return
+    returns = isinstance(move.settings, SourceProgram)
+    if (returns and (starts or journal.step is ProfileSwitchStep.FENCED)
+            and isinstance(herdr.read_conversation(row.current_session, move.original.kind), herdr.LiveConversation)):
+        return  # The source did not stop, so it only gets its ownership back.
+    try:
+        work = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        if starts and not returns:
+            return  # The switch writes the file again.
+        raise ValueError("the work file of the switch is missing") from None
+    except ValueError:
+        work = None
+    if not isinstance(work, dict) or "run" not in work:
+        raise ValueError("the work file of the switch is damaged")
+
+
+def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_panes.WorkerLockHold, target: str
+                         ) -> ClaudeUp | ResumeFailed | WorkerSwitchCleared:
+    """End the open program change of a worker before its account move. A rollback returns `ResumeFailed`.
+
+    The caller holds the worker lock. A change that cannot end raises the refusal."""
+    from scripts.agents import worker_switch
+
+    claim = moves.read_member_move_claims(row.id).admitted
+    if not isinstance(claim, moves.MemberMoveClaim):
+        raise ValueError(f"{row.name}: the open switch changed")
+    try:
+        if isinstance(row.paused, staff.Paused):
+            raise ValueError("the worker is paused")
+        if isinstance(row.exited, staff.Exited):
+            raise ValueError("the worker exited")
+        journal = ProfileSwitchJournal.read(_profile_switch_path(claim.request.operation, row.id), row)
+        move = _open_profile_move(row, None)
+        if isinstance(move, NoOpenProfileMove):
+            move = _open_worker_switch(row, claim.request, journal)
+        saved = move.submission
+        label = note_file.parse_account_label(target)
+        keeps_program = (isinstance(move.settings, SourceProgram)
+                         or isinstance(label, note_file.NumberedAccountLabel) and label.tool == move.original.kind)
+        # The submission claim refuses while the process of the switch still runs. Without a request, the worker lock does.
+        with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview)
+              if isinstance(saved, moves.ProfileSubmission) and not saved.result else nullcontext()):
+            if journal.step is ProfileSwitchStep.ADMITTED and not _source_is_fenced(row) and keeps_program:
+                _ = staff.end_live_switch(row)
+                if not moves.finish_member_move(row.id, claim):
+                    raise ValueError("the claim of the switch changed")
+                return WorkerSwitchCleared.CURRENT
+            if journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED,
+                                ProfileSwitchStep.EXPORTED):
+                move = _use_move_account(row, move, claim, target)
+        # The resume takes the submission claim itself. The worker lock covers the time between the two.
+        with worker_switch.use_task_lock(hold):
+            result = _resume_profile_switch(row, record, move, to="", began=monotonic())
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        reason = " ".join(str(error).splitlines())
+    else:
+        if isinstance(result, ClaudeUp):
+            return result
+        if (isinstance(result, ResumeFailed)
+                and isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)):
+            return result
+        reason = result.reason if isinstance(result, ResumeFailed) else "the worker session was not found"
+    request = _open_switch_request(row)
+    refusal = open_move_refusal(row, claim.request if isinstance(request, NoOpenProfileMove) else request)
+    raise ValueError(f"{refusal} The account move could not finish it: {reason}")
+
+
 def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:
     """Read the switch that an earlier resume of this producer started."""
     claimed = _open_switch_request(row)
@@ -4063,9 +4229,8 @@ def _settle_producer_switch(row: StaffRow, entry: pane_record.PaneLaunch | None,
         return ended
     if not isinstance(ended, SwitchStepsOpen):
         return ended.member
-    fenced = isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced
     claim = moves.read_member_move_claims(row.id).admitted
-    if (journal.step is ProfileSwitchStep.ADMITTED and not fenced and _producer_current_kind(row, entry) == family
+    if (journal.step is ProfileSwitchStep.ADMITTED and not _source_is_fenced(row) and _producer_current_kind(row, entry) == family
             and isinstance(claim, moves.MemberMoveClaim)):
         row = staff.end_live_switch(row)
         _ = moves.finish_member_move(row.id, claim)
@@ -4088,28 +4253,35 @@ def _producer_program_change(row: StaffRow, entry: pane_record.PaneLaunch | None
         original = (models_registry.LaunchSettings(current, "", "", "")
                     if isinstance(saved_settings, member_launch.NoSavedSettings) else saved_settings)
     configured = member_launch.configured_launch(row.id)
+    if isinstance(claimed, NoOpenProfileMove):
+        if original.kind == configured.account.tool:
+            return NoOpenProfileMove.CURRENT
+        claimed = moves.MemberMoveRequest(uuid4().hex, models_registry.current_launch_snapshot().revision,
+                                          configured.account.label, moves.ProfileFamilyMove.SWITCH)
+    return _move_to_model_row(row, original, claimed, configured)
+
+
+def _move_to_model_row(row: StaffRow, original: models_registry.LaunchSettings, request: moves.MemberMoveRequest,
+                       configured: member_launch.ConfiguredLaunch) -> OpenProfileMove:
+    """Give a member the program of its model row, or its old session when the row names that program again."""
     settings: models_registry.LaunchSettings | SourceProgram = models_registry.LaunchSettings(
         configured.account.tool, configured.model, configured.effort, configured.service_tier)
     if original.kind == settings.kind:
-        if isinstance(claimed, NoOpenProfileMove):
-            return NoOpenProfileMove.CURRENT
         original, settings = settings, SourceProgram.RETURN
-    request = claimed if isinstance(claimed, moves.MemberMoveRequest) else moves.MemberMoveRequest(
-        uuid4().hex, models_registry.current_launch_snapshot().revision, configured.account.label,
-        moves.ProfileFamilyMove.SWITCH)
-    return OpenProfileMove(request, original, settings, lambda: None, partial(_restore_producer_row, row, original))
+    return OpenProfileMove(request, original, settings, lambda: None, partial(_restore_model_row, row, original))
 
 
-def _restore_producer_row(row: StaffRow, original: models_registry.LaunchSettings) -> None:
-    """Give the producer the model row of the session that runs again."""
+def _restore_model_row(row: StaffRow, original: models_registry.LaunchSettings) -> None:
+    """Give a producer or a worker the model row of the session that runs again."""
     if not original.model:
         raise ValueError(f"{row.name}: the saved launch of the old session names no model")
     configuration = models_registry.current_launch_snapshot()
-    if models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind,
-                                                configuration=configuration).kind == original.kind:
+    record = staff.authority_snapshot()
+    if member_launch.staff_launch_settings(row, record, configuration).kind == original.kind:
         return
-    owner = models_registry.resolve_profile_owner("producer", row.id, staff.authority_snapshot())
-    edit = models_registry.prepare_profile_edit("producer", owner, "", configuration, models_registry.role_profile(
+    role = base_kind(row.kind)
+    owner = models_registry.resolve_profile_owner(role, row.id, record)
+    edit = models_registry.prepare_profile_edit(role, owner, "", configuration, models_registry.role_profile(
         original.kind, original.model, original.effort))
     saved = models_registry.apply_profile_edit(edit, owner)
     if saved.publication == models_registry.RegistryPublication.UNCONFIRMED:
@@ -4699,7 +4871,8 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
 
 
 def _watch_resume(identity: str, pane: str, account: str,
-                  started: herdr.AgentLaunched | sessions.LiveSessionProcess, requester: str, why: str) -> None:
+                  started: herdr.AgentLaunched | sessions.LiveSessionProcess, requester: str, why: str, *,
+                  move_batch: str = "") -> None:
     try:
         if isinstance(started, herdr.AgentLaunched):
             observed = running_on_account(identity, pane, kind="codex")
@@ -4716,6 +4889,7 @@ def _watch_resume(identity: str, pane: str, account: str,
             _ = _detach(["stay", "--session", identity, "--pane", pane,
                      "--account", account, "--pid", str(pid), "--generation", generation, "--why", why,
                      *_failure_stay_arguments(stay),
+                     *(["--move-batch", move_batch] if move_batch else []),
                      *(["--requester", requester] if requester else [])], "stay")
         else:
             print(f"{identity}: observer anomaly: process generation is unavailable", file=sys.stderr)
@@ -5013,7 +5187,7 @@ def _await_failure_stay(identity: str, account: str, pid: int, generation: str, 
 
 def _check_stay(identity: str, pane: str, account: str, pid: int, generation: str,
                 requester: str = "", why: str = "", *,
-                turn: MoveTurn | None = None,
+                turn: MoveTurn | None = None, move_batch: str = "",
                 failure_stay: FailureStayDeadline | shutdown_failures.NoActiveRestartFailure |
                 FailureStaySource = FailureStaySource.CAPTURE) -> str:
     """Observe the started generation after the command returns; recovery belongs to the watchdog."""
@@ -5056,10 +5230,11 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
             return ""
         time.sleep(operation_deadline.remaining(min(0.1, remaining)))
     return _early_exit(identity, pane, account, monotonic() - began, requester=requester, why=why, generation=generation,
-                       failure_id=failure_stay.failure_id if isinstance(failure_stay, FailureStayDeadline) else "")
+                       failure_id=failure_stay.failure_id if isinstance(failure_stay, FailureStayDeadline) else "",
+                       move_batch=move_batch)
 
 
-def _send_move_push(push: RenderedPush, key: str, *, require_sent: bool = False) -> bool:
+def _send_move_push(push: RenderedPush, key: str) -> bool:
     from scripts.message import send_budget, send_result
     from scripts.notify import push_texts, review
 
@@ -5078,7 +5253,7 @@ def _send_move_push(push: RenderedPush, key: str, *, require_sent: bool = False)
             result.header.outcome in ("sent", "skipped", "kept", "replaced")):
         print("shutdown: the sender did not confirm the move result", file=sys.stderr)
         return False
-    return not require_sent or result.header.outcome == "sent"
+    return True
 
 
 # The Restart failed row on the Alerts page (scripts/alerts/registry.py).
@@ -5156,21 +5331,92 @@ def _test_restart_text(name: str, account: str, quota: accounts.ExhaustedAccount
     return text
 
 
+@dataclass(frozen=True)
+class RestartAfterMove:
+    """The known facts of the move before a failed restart. An empty field is not known.
+
+    The target of the move can differ from the account that the session came up on.
+    """
+
+    group: str
+    source: str
+    target: str
+
+
+class RestartWithoutMove:
+    """No saved move put the session on this account."""
+
+
+def _move_before_restart(identity: str, notice: RestartFailureNotice) -> RestartAfterMove | RestartWithoutMove:
+    """Decide if the restart failed after an account move. Only a record of the mover is proof.
+
+    The stay check that a move starts names its batch. An unfinished move keeps its request, and the request
+    must name the account of the failure.
+    """
+    batch_id, group, source, target = notice.get("move_batch", ""), "", "", ""
+    try:
+        if not batch_id:
+            request = moves.read_latest_request(identity)
+            if not isinstance(request, moves.LatestMoveRequest):
+                return RestartWithoutMove()
+            named = moves.claude_move_group(request.target.removeprefix("group:"))
+            if (accounts.current_move_account(named) if named else request.target) != notice["account"]:
+                return RestartWithoutMove()
+            batch_id, group, source, target = request.request_id, named or "", request.source_account, notice["account"]
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"{identity}: could not read the move request: {error}", file=sys.stderr)
+        return RestartWithoutMove()
+    try:
+        progress = moves.read_tracked_move(batch_id).progress
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"{identity}: could not read the move record: {error}", file=sys.stderr)
+        return RestartAfterMove(group, source, target)
+    references = {identity}
+    try:
+        row = staff.snapshot().by_member_reference(identity)
+        if row is not None:
+            references.add(row.id)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"{identity}: could not read the staff row for the move fault: {error}", file=sys.stderr)
+    member = next((member for member in progress.members if member.member.reference in references), None)
+    return RestartAfterMove(group or moves.claude_move_group(progress.group) or "",
+                            source or (member.source_account or "" if member is not None else ""),
+                            target or (progress.target if isinstance(progress.target, str) else ""))
+
+
+def _send_restart_move_fault(notice: RestartFailureNotice, move: RestartAfterMove, name: str, key: str) -> bool:
+    from scripts.accounts import move_faults
+
+    account = notice["account"]
+    exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
+    quota = f"{account} has 0% of its usage left until {exhausted.until}" if isinstance(exhausted, accounts.ExhaustedAccount) else ""
+    command = shlex.join(["agents", "resume", notice["reference"], *(("--to", move.target) if move.target else ())])
+    return move_faults.send(move_faults.MoveFault(
+        f"{name} did not start after its move.", "; ".join(filter(None, (notice.get("cause", ""), quota))),
+        f"Start it again: {command}", group=move.group, accounts_to_leave=(move.source,) if move.source else (),
+        next_account=move.target, sessions=(name,)), key)
+
+
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
     """Deliver one alert for the active failure. A switched-off alert counts as sent.
 
-    The alert of a test session goes to a producer. Only other sessions send a phone alert.
+    The alert of a test session goes to a producer. A failure after a move sends alert 82. Others send a phone alert.
     """
     from scripts.alerts import switch
     from scripts.notify.push_texts import render
 
-    if not switch.allowed(RESTART_FAILED_ALERT):
-        return True
+    account, session = notice["account"], notice["session"]
 
     def send(key: str) -> bool:
-        account, session = notice["account"], notice["session"]
+        # These reads run only when a message is due.
+        test = _is_test_session(identity, session)
+        move = RestartWithoutMove() if test else _move_before_restart(identity, notice)
+        if isinstance(move, RestartAfterMove):
+            return _send_restart_move_fault(notice, move, session or identity, key)
+        if not switch.allowed(RESTART_FAILED_ALERT):
+            return True
         exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
-        if _is_test_session(identity, session):
+        if test:
             return _send_test_notice(_test_restart_text(session or identity, account, exhausted), key)
         if isinstance(exhausted, accounts.ExhaustedAccount):
             return _send_move_push(render("accounts.restart_waits_for_quota", account=account, session=session,
@@ -5186,7 +5432,7 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
 
 
 def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, requester: str = "",
-                why: str = "", failure: str = "", generation: str = "", failure_id: str = "") -> str:
+                why: str = "", failure: str = "", generation: str = "", failure_id: str = "", move_batch: str = "") -> str:
     """Build one actionable outcome for the showrunner, user push and stay log."""
     reporting = _move_failure_reporting.get()
     if isinstance(reporting, DeferredUnitMoveFailure):
@@ -5214,7 +5460,10 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
         reserved = any(session_name == row.name for row in record.retired_producers)
         reference = session_name if unique and not reserved else identity
         notice = shutdown_failures.RestartFailureNotice(account=account, generation=generation,
-                                                        session=session_name, reference=reference)
+                                                        session=session_name, reference=reference,
+                                                        cause=failure or f"it stopped {elapsed:.1f} s after its start")
+        if move_batch:
+            notice["move_batch"] = move_batch
         if failure_id:
             notice["failure_id"] = failure_id
         try:
@@ -6214,10 +6463,15 @@ def _try_pending_alert(batch: MoveBatch, entries: Mapping[str, pane_record.PaneL
         print(f"shutdown: could not report pending moves: {error}", file=sys.stderr)
 
 
+def _pending_move_cause(result: MoveResult) -> str:
+    if isinstance(result, SessionNotFound):
+        return "the session was not found"
+    return result.reason if isinstance(result, (StopFailed, ResumePending, ResumeFailed)) else ""
+
+
 def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.PaneLaunch], *,
                          finished: set[str] | None = None) -> None:
-    from scripts.notify.phone_footer import phone_message_limit
-    from scripts.notify.push_texts import render
+    from scripts.accounts import move_faults
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
     pending: dict[str, str] = {}
@@ -6251,30 +6505,22 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
             batch.alerted.update(tests)
     if not pending:
         return
-    names = list(pending.values())
-    push = render("alert.decision", sender="accounts", title="Some sessions still need to move",
-                  action=f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.",
-                  body=f"These sessions did not finish their move {destination}: " + ", ".join(names) + ".")
-    try:
-        needs_shorter_body = len(push.phone_message) > phone_message_limit(push.sender, push.id)
-    except conf.Unusable:
-        needs_shorter_body = False
-    selected = batch.automatic and isinstance(batch.intent, moves.SelectedGroupMove)
-    if selected and needs_shorter_body and len(pending) > 1:
-        sessions = list(pending)
-        middle = len(sessions) // 2
-        _try_pending_alert(batch, entries, finished=set(sessions[:middle]))
-        _try_pending_alert(batch, entries, finished=set(sessions[middle:]))
-        return
-    if needs_shorter_body:
-        push = render(push.id, **(push.values | {"body":
-            f"{len(names)} sessions did not finish their move {destination}. "
-            + f"Read the pending list on {machine} with `{moves.MOVE_COMMAND} result`."}))
-    key = f"account-move:{group}:{batch.target}"
-    if selected:
-        # A later failure in the same move needs its own repeat window.
-        key += ":" + sha256("\0".join(sorted(pending)).encode()).hexdigest()
-    if _send_move_push(push, key, require_sent=True):
+    causes: dict[str, list[str]] = {}
+    ordered = sorted(pending.items(), key=lambda item: item[1])
+    for session, name in ordered:
+        causes.setdefault(_pending_move_cause(batch.results[session]), []).append(name)
+    known = {cause: names for cause, names in causes.items() if cause}
+    cause = (next(iter(known)) if len(known) == len(causes) == 1 else
+             "; ".join(f"{', '.join(names)}: {reason}" for reason, names in known.items()))
+    fault = move_faults.MoveFault(
+        "these sessions did not finish their move.", cause,
+        f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.", group=group,
+        accounts_to_leave=tuple(sorted({label for session in pending if (label := batch.source_accounts.get(session))})),
+        next_account=batch.target, sessions=tuple(name for _session, name in ordered))
+    # A later failure in the same move needs its own repeat window. The batch ID stays out of the key:
+    # each automatic retry in refusal_watch._complete_groups makes a new batch.
+    members = sha256("\0".join((*sorted(pending), *sorted(causes))).encode()).hexdigest()
+    if move_faults.send(fault, f"account-move:{group}:{batch.target}:{members}"):
         batch.alerted.update(pending)
 
 
@@ -7561,11 +7807,13 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
         if message is not None:
             _record_resume_message(batch, session, message)
         if isinstance(outcome, ClaudeUp) and turn is not None:
-            _ = watches.submit(_watch_resume, outcome.session_id, outcome.pane_id, outcome.account, turn.live, requester, why)
+            _ = watches.submit(_watch_resume, outcome.session_id, outcome.pane_id, outcome.account, turn.live, requester, why,
+                               move_batch=batch.request_id)
         elif attempt.launched is not None and not observed_turn:
             account = outcome.account if isinstance(outcome, MoveTargetNotReached) else target
             watched = outcome.session_id if isinstance(outcome, ClaudeUp) else identity
-            _ = watches.submit(_watch_resume, watched, attempt.launch_pane, account, attempt.launched, requester, why)
+            _ = watches.submit(_watch_resume, watched, attempt.launch_pane, account, attempt.launched, requester, why,
+                               move_batch=batch.request_id)
         elif isinstance(resumed, RegistrationUnconfirmed):
             from scripts.production import showrunners
 
@@ -7851,6 +8099,10 @@ def start_console_retry(batch_id: str, reference: str) -> ConsoleRetryStarted | 
                 if reason.value == str(error):
                     return ConsoleRetryRefused(reason)
             raise
+        return ConsoleRetryStarted()
+    if member.kind is moves.MoveMemberKind.STAFF and accounts.pane_move_worker(reference, target) is not None:
+        _ = _detach(["console-move-worker", batch_id, reference, target, "--why", _MOVE_RETRY_REASON], "move",
+                    program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
         return ConsoleRetryStarted()
     token = _console_retry.set(batch_id)
     try:
@@ -8186,6 +8438,7 @@ def main(argv: list[str] | None = None) -> int:
         _ = stay.add_argument("--" + option, required=True)
     _ = stay.add_argument("--requester", default="")
     _ = stay.add_argument("--why", default="")
+    _ = stay.add_argument("--move-batch", default="", help="the account move that started this process")
     _ = stay.add_argument("--pid", type=int, required=True)
     _ = stay.add_argument("--failure-id")
     _ = stay.add_argument("--failure-deadline", type=float, default=math.inf)
@@ -8235,7 +8488,8 @@ def main(argv: list[str] | None = None) -> int:
                         failure_stay, at=max(failure_stay.at, monotonic() + conf.read("shutdown").number("stay_seconds"))))
                 return 0
             cause = _check_stay(identity, cast(str, args.pane), account, pid, generation,
-                                cast(str, args.requester), cast(str, args.why), failure_stay=failure_stay)
+                                cast(str, args.requester), cast(str, args.why), failure_stay=failure_stay,
+                                move_batch=cast(str, args.move_batch))
             _ = output.write(cause + "\n")
         return int(bool(cause))
     # The batch writes its output to the move log.

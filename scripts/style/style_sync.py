@@ -11,7 +11,6 @@ import argparse
 import fcntl
 import json
 import os
-import re
 import sqlite3
 import stat
 import subprocess
@@ -37,7 +36,7 @@ from scripts.style import style_ledger
 from scripts.style import rules as rule_catalog
 from scripts.style import _rule_request, lint_dir, style_config, style_reader
 from scripts.style import style_plan
-from scripts.style.lint_dir import VERIFIER_FILE, LintCompleted, LintPreparationFailed, OwnerRecord, git, lint_prefix
+from scripts.style.lint_dir import LintCompleted, OwnerRecord, git, lint_prefix
 from scripts.style.unit_files import changed_files
 from scripts.lib.process_failure import failure_detail
 from scripts.lib import scratch
@@ -190,37 +189,6 @@ def _tool_records(reply: dict[str, object]) -> tuple[ToolLintRecord, ...]:
     return tuple(records)
 
 
-def lint_records(output: str, checkout: Path) -> tuple[ToolLintRecord, ...]:
-    """Read verify's workspace tool boundaries, retaining diagnostic file counts."""
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        with _rule_request.session():
-            return _tool_records(_rule_request.read("lint_records", scope="output", output=output, checkout=str(checkout)))
-    passed = dict.fromkeys(TOOLS, False)
-    diagnostics: dict[style_ledger.LintTool, dict[str, int]] = {tool: {} for tool in TOOLS}
-    active: style_ledger.LintTool | None = None
-    for line in re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines():
-        marker = re.fullmatch(r"style-lint: (clippy|mend|rustfmt) (start|passed)", line)
-        if marker:
-            tool = cast(style_ledger.LintTool, marker[1])
-            active = tool if marker[2] == "start" else None
-            if marker[2] == "passed":
-                passed[tool] = True
-            continue
-        if active is None:
-            continue
-        location = re.search(r"(?:-->|:::|Diff in)\s+(.+?):\d+(?::\d+)?", line)
-        if location:
-            path = Path(location[1])
-            if path.is_absolute():
-                try:
-                    path = path.relative_to(checkout)
-                except ValueError:
-                    continue
-            name = path.as_posix().removeprefix("./")
-            diagnostics[active][name] = diagnostics[active].get(name, 0) + 1
-    return tuple(ToolLintRecord(tool, passed[tool], MappingProxyType(diagnostics[tool])) for tool in TOOLS)
-
-
 def own_handoff(repo: Path, tip: str, style_branch: str, unit: str = "") -> int:
     """Compare the tip with the unit branch or the style branch."""
     tip = git(repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
@@ -273,18 +241,10 @@ def lint_run_running(directory: Path, owner_record: OwnerRecord) -> bool:
     # Order: owner dead first, then read verifier.pgid, then the caller deletes (see VERIFIER_WRAPPER).
     if probe(os.kill, owner_record.owner):
         return True
-    if lint_dir.use_supervisor():
-        try:
-            group = lint_dir.verifier_group(directory)
-        except FileNotFoundError:
-            return False
-        return probe(process_group.send_process_group, group)
-    verifier_file = directory / VERIFIER_FILE
-    if not verifier_file.exists():
+    try:
+        group = lint_dir.verifier_group(directory)
+    except FileNotFoundError:
         return False
-    group = int(verifier_file.read_text())
-    if group <= 0:
-        raise ValueError(f"{VERIFIER_FILE} names no process group")
     return probe(process_group.send_process_group, group)
 
 
@@ -318,25 +278,15 @@ def lint_session(common_dir: Path, checkout: Path, tip: str, owner: str) -> Gene
 
 def verify_lint(session: LintSession) -> LintCompleted:
     reply = session.read()
-    if lint_dir.use_supervisor():
-        with _rule_request.session():
-            answer = lint_dir.supervise("reply", line=reply, started=False)
-            if answer.get("start"):
-                session.start()
-                reply = session.read()
-                answer = lint_dir.supervise("reply", line=reply, started=True)
-            if answer.get("malformed"):
-                return cast(LintCompleted, json.loads(reply))
-            return cast(LintCompleted, answer["result"])
-    if reply == "ready\n":
-        session.start()
-        reply = session.read()
-    if not reply:
-        raise Refusal("lint keeper exited before it returned a result")
-    result = cast(LintCompleted | LintPreparationFailed, json.loads(reply))
-    if "error" in result:
-        raise Refusal(result["error"])
-    return result
+    with _rule_request.session():
+        answer = lint_dir.supervise("reply", line=reply, started=False)
+        if answer.get("start"):
+            session.start()
+            reply = session.read()
+            answer = lint_dir.supervise("reply", line=reply, started=True)
+        if answer.get("malformed"):
+            return cast(LintCompleted, json.loads(reply))
+        return cast(LintCompleted, answer["result"])
 
 
 def _cleanup(path: Path, review: str, **facts: object) -> bool:
@@ -391,24 +341,16 @@ class LintRegistration:
     def review(self, tree: build_folders.AuthorizedRemovalParent) -> scratch.CheckedCheckoutReview:
         marker = tree.read_file(".git").strip()
         location = marker.removeprefix("gitdir:").strip()
-        if lint_dir.use_supervisor():
-            _ = _cleanup(tree.path, "registration", marker=marker, destination=os.path.normpath(tree.path / location),
-                         entry=str(self.entry.path), common=os.path.normpath(self.entry.path / self.entry.read_file("commondir").strip()),
-                         expected_common=str(self.common.path))
-        elif (not marker.startswith("gitdir:") or not location
-                or Path(os.path.normpath(tree.path / location)) != self.entry.path
-                or Path(os.path.normpath(self.entry.path / self.entry.read_file("commondir").strip())) != self.common.path):
-            raise Refusal(f"{tree.path}: the checkout does not name the selected Git registration")
+        _ = _cleanup(tree.path, "registration", marker=marker, destination=os.path.normpath(tree.path / location),
+                     entry=str(self.entry.path), common=os.path.normpath(self.entry.path / self.entry.read_file("commondir").strip()),
+                     expected_common=str(self.common.path))
         return scratch.CheckedCheckoutReview(tree, self.entry, self.common)
 
     def complete(self, files: tuple[str, ...]) -> bool:
         try:
             entries = _lint_checkout_entries(self.entry)
-            if lint_dir.use_supervisor():
-                return _cleanup(self.entry.path, "complete", files=files, entries=list(entries),
-                                regular=[name for name, info in entries.items() if stat.S_ISREG(info[2])])
-            return all(name in entries for name in files) and all(
-                name in entries and stat.S_ISREG(entries[name][2]) for name in ("HEAD", "gitdir", "commondir"))
+            return _cleanup(self.entry.path, "complete", files=files, entries=list(entries),
+                            regular=[name for name, info in entries.items() if stat.S_ISREG(info[2])])
         except OSError:
             return False
 
@@ -459,17 +401,11 @@ def _review_lint_checkout(tree: build_folders.AuthorizedRemovalParent) -> LintCh
         return result.stdout
 
     changes = query("status", "--porcelain=v1", "-z", "--untracked-files=normal")
-    if lint_dir.use_supervisor():
-        _ = _cleanup(tree.path, "work", changes=changes, unprotected="")
-    elif changes:
-        raise Refusal(f"{tree.path}: the checkout has uncommitted changes")
+    _ = _cleanup(tree.path, "work", changes=changes, unprotected="")
     head = query("rev-parse", "HEAD")
     if stat.S_ISREG(entries[".git"][2]):
         unprotected = query("rev-list", "-n1", "HEAD", "--not", "--branches", "--remotes")
-        if lint_dir.use_supervisor():
-            _ = _cleanup(tree.path, "work", changes=changes, unprotected=unprotected)
-        elif unprotected:
-            raise Refusal(f"{tree.path}: it has commits that are on no remote")
+        _ = _cleanup(tree.path, "work", changes=changes, unprotected=unprotected)
     else:
         # Legacy lint checkouts can also contain a standalone Git repository.
         reason = scratch.checked_repository_problem(tree)
@@ -490,26 +426,11 @@ def _find_lint_registration(checkout: Path, worktrees: build_folders.AuthorizedR
                 if not stat.S_ISDIR(info.st_mode):
                     continue
                 entry = candidate.enter_context(worktrees.open_child(name, info))
-                if lint_dir.use_supervisor():
-                    if _selected_entry(entry, checkout, saved_identity, info, duplicate=registration is not None):
-                        _ = opened.enter_context(candidate.pop_all())
-                        registration = LintRegistration(name, info, entry, common)
-                    continue
-                saved = saved_identity == [info.st_dev, info.st_ino]
-                try:
-                    names_checkout = _registration_names_checkout(entry, checkout)
-                except FileNotFoundError:
-                    names_checkout = saved
-                if not names_checkout:
-                    if saved:
-                        raise Refusal(f"{checkout}: the saved Git registration names a different checkout")
-                    continue
+                if _selected_entry(entry, checkout, saved_identity, info, duplicate=registration is not None):
+                    _ = opened.enter_context(candidate.pop_all())
+                    registration = LintRegistration(name, info, entry, common)
             except FileNotFoundError:
                 continue
-            if registration is not None:
-                raise Refusal(f"{checkout}: more than one Git registration names this checkout")
-            _ = opened.enter_context(candidate.pop_all())
-            registration = LintRegistration(name, info, entry, common)
     return registration
 
 
@@ -583,7 +504,7 @@ def _restored_lint_review(checkout: Path, tree: build_folders.AuthorizedRemovalP
         raise ValueError(f"{checkout}: invalid removal intent")
     fields = cast(dict[str, object], raw)
     stage = build_folders.StagedRemoval.read(fields)
-    if lint_dir.use_supervisor() and not _cleanup(checkout, "recovery", intent=fields, current=_identity(info)):
+    if not _cleanup(checkout, "recovery", intent=fields, current=_identity(info)):
         return None
     saved = fields.get("reviewed_entries")
     if (stage is None or fields.get("registration_reviewed") is not True or not isinstance(saved, dict)
@@ -595,24 +516,12 @@ def _restored_lint_review(checkout: Path, tree: build_folders.AuthorizedRemovalP
     registration_files = tuple(cast(list[str], files))
     if registration is not None:
         expected = [registration.identity.st_dev, registration.identity.st_ino]
-        if lint_dir.use_supervisor():
-            _ = _cleanup(checkout, "registered", saved=fields.get("registration_identity"), current=expected, restoring=True)
-        elif fields.get("registration_identity") != expected:
-            raise Refusal(f"{checkout}: the Git registration changed after removal began")
+        _ = _cleanup(checkout, "registered", saved=fields.get("registration_identity"), current=expected, restoring=True)
         if registration.complete(registration_files):
             return None
     previous = cast(dict[str, object], saved)
     current = _lint_checkout_entries(tree)
-    if lint_dir.use_supervisor():
-        _ = _cleanup(checkout, "restore", saved=previous, entries=_review_entries(current))
-        return LintCheckoutReview(current, "", registration_files)
-    for name, identity in current.items():
-        prior = previous.get(name)
-        if not isinstance(prior, list):
-            raise Refusal(f"{checkout}: entries changed after removal began")
-        values = cast(list[object], prior)
-        if (list(identity[:3]) if stat.S_ISDIR(identity[2]) else list(identity)) != values:
-            raise Refusal(f"{checkout}: entries changed after removal began")
+    _ = _cleanup(checkout, "restore", saved=previous, entries=_review_entries(current))
     return LintCheckoutReview(current, "", registration_files)
 
 
@@ -643,8 +552,6 @@ def _finish_lint_checkout(checkout: Path, parent: build_folders.AuthorizedRemova
 
 def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | None = None) -> bool:
     """Remove the lint checkout and its registration through checked descriptors."""
-    if not lint_dir.use_supervisor():
-        return _remove_lint_dir(repo, directory, expected)
     try:
         with _rule_request.session():
             return _remove_lint_dir(repo, directory, expected)
@@ -659,16 +566,12 @@ def _kept_lint_dir(directory: Path, error: Exception) -> bool:
 
 
 def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | None) -> bool:
-    rust = lint_dir.use_supervisor()
     with ExitStack() as opened:
         try:
             authority = opened.enter_context(build_folders.authorized_removal_parent(directory))
             status = authority.check_entry(directory.name)
-            if rust:
-                if not _cleanup(directory, "folder", owner=status.st_uid, user=os.getuid(), directory=stat.S_ISDIR(status.st_mode),
-                                expected=_identity(expected or status), current=_identity(status)):
-                    return False
-            elif expected is not None and not os.path.samestat(expected, status):
+            if not _cleanup(directory, "folder", owner=status.st_uid, user=os.getuid(), directory=stat.S_ISDIR(status.st_mode),
+                            expected=_identity(expected or status), current=_identity(status)):
                 return False
             if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
                 return False
@@ -689,11 +592,8 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                     common_path.name, common_parent.check_entry(common_path.name)))
                 worktrees = opened.enter_context(common.open_child("worktrees", common.check_entry("worktrees")))
                 registration = _find_lint_registration(checkout, worktrees, common, opened, saved_identity)
-            if rust and registration is not None:
+            if registration is not None:
                 _ = _cleanup(checkout, "registered", saved=saved_identity, current=_identity(registration.identity), restoring=False)
-            elif registration is not None and saved_identity not in (None, []):
-                if saved_identity != [registration.identity.st_dev, registration.identity.st_ino]:
-                    raise Refusal(f"{checkout}: the Git registration changed after removal began")
             before = _lint_checkout_info(parent)
             cargo: tuple[scratch.SavedCargoOutput, ...] = ()
             reviewed = None
@@ -724,12 +624,8 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                 if not os.path.samestat(observed, status):
                     return False
                 current = _lint_checkout_info(parent)
-                if rust:
-                    if not _cleanup(checkout, "stable", expected=_identity(status), current=_identity(observed),
-                                    before=_checkout_fact(before), after=_checkout_fact(current)):
-                        return False
-                elif (current is None) != (before is None) or (
-                        current is not None and before is not None and not os.path.samestat(before, current)):
+                if not _cleanup(checkout, "stable", expected=_identity(status), current=_identity(observed),
+                                before=_checkout_fact(before), after=_checkout_fact(current)):
                     return False
 
                 registration_removed = False
@@ -805,11 +701,8 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                                 with (nullcontext() if checkout_review is None
                                       else scratch.review_checked_checkout(checkout_review)):
                                     confirmed = _review_lint_checkout(tree)
-                            if rust:
-                                _ = _cleanup(checkout, "confirm", before=vars(reviewed) if reviewed else None,
-                                             after=vars(confirmed) if confirmed else None)
-                            elif confirmed != reviewed:
-                                raise Refusal(f"{checkout}: the checkout changed after its first review")
+                            _ = _cleanup(checkout, "confirm", before=vars(reviewed) if reviewed else None,
+                                         after=vars(confirmed) if confirmed else None)
                             with (nullcontext() if checkout_review is None
                                   else scratch.review_checked_checkout(checkout_review)):
                                 state = scratch.borrow_lifetime(
@@ -834,10 +727,9 @@ def _remove_lint_dir(repo: Path, directory: Path, expected: os.stat_result | Non
                         if not idle:
                             return False
                         locked = _lint_checkout_info(parent)
-                        if rust:
-                            unlink = _cleanup(checkout, "unlink", before=_checkout_fact(current), locked=_checkout_fact(locked))
-                            if unlink != (locked is not None):
-                                return False
+                        unlink = _cleanup(checkout, "unlink", before=_checkout_fact(current), locked=_checkout_fact(locked))
+                        if unlink != (locked is not None):
+                            return False
                         if locked is not None:
                             if (current is None or not os.path.samestat(current, locked)
                                     or not stat.S_ISLNK(locked.st_mode)):
@@ -884,7 +776,7 @@ def sweep_stale_lint_dirs() -> None:
     try:
         for directory in sorted(lint_temp_parent().glob(f"{lint_prefix()}*")):
             try:
-                if lint_dir.use_supervisor() and not _rule_request.in_setup():
+                if not _rule_request.in_setup():
                     readers.enter_context(_rule_request.session())
                 remove_if_stale(directory)
             except Exception as error:
@@ -916,38 +808,24 @@ def lint(repo: Path, checkout: Path, tip: str) -> int:
     if common_dir != Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve():
         raise Refusal("--repo and --checkout must belong to the same repository")
     sweep_stale_lint_dirs()
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        with _rule_request.session():
-            return _workspace_lint(repo, checkout, tip, common_dir)
-    return _workspace_lint(repo, checkout, tip, common_dir)
+    with _rule_request.session():
+        return _workspace_lint(repo, checkout, tip, common_dir)
 
 
 def _workspace_lint(repo: Path, checkout: Path, tip: str, common_dir: Path) -> int:
     with lint_session(common_dir, checkout.resolve(), tip, gate_owner(repo)) as session:
         result = verify_lint(session)
     print(result["output"], end="")
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        plan = _rule_request.read("lint_records", scope="workspace", repo=str(repo), tip=tip, **result)
-        records = _tool_records(plan)
-        target = style_reader.json_object(plan["target"])
-        with style_ledger.open_ledger(repo) as ledger:
-            for record, raw in zip(records, style_reader.json_list(plan["records"]), strict=True):
-                inputs = style_reader.json_object(style_reader.json_object(raw)["inputs"])
-                ledger.write_workspace_lint(target, record.tool, record.passed, dict(record.diagnostics), inputs)
-        if notice := style_reader.json_text(plan["notice"]):
-            print(notice)
-        return style_reader.json_integer(plan["status"])
-    rewritten = result["rewritten"]
-    records = lint_records(result["output"], Path(result["checkout"]))
-    if records:
-        with style_ledger.open_ledger(repo) as ledger:
-            for record in records:
-                passed = record.passed and not rewritten
-                ledger.lint_record(tip, record.tool, passed, dict(record.diagnostics))
-    if rewritten:
-        print("style_sync: lint rewrote the checked tree; no successful coverage recorded")
-    return int(result["status"] != 0 or rewritten
-               or not all(record.passed and not record.diagnostics for record in records))
+    plan = _rule_request.read("lint_records", scope="workspace", repo=str(repo), tip=tip, **result)
+    records = _tool_records(plan)
+    target = style_reader.json_object(plan["target"])
+    with style_ledger.open_ledger(repo) as ledger:
+        for record, raw in zip(records, style_reader.json_list(plan["records"]), strict=True):
+            inputs = style_reader.json_object(style_reader.json_object(raw)["inputs"])
+            ledger.write_workspace_lint(target, record.tool, record.passed, dict(record.diagnostics), inputs)
+    if notice := style_reader.json_text(plan["notice"]):
+        print(notice)
+    return style_reader.json_integer(plan["status"])
 
 
 def runner_value(action: str, name: str) -> str:

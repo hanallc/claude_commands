@@ -48,14 +48,15 @@ Launch, resume, account move, rename, and compaction select the command from thi
   The director writes Work Orders and dispatches workers.
   The director controls gates, checkpoints, and reports.
   The director writes no implementation code.
-  In no-worker mode, subagents have the worker roles; the Hana repository is the exception (`docs/direct/no_worker_mode.md`).
+  In no-worker mode, the director writes the code, the tests and the repairs.
+  It runs at most one subagent at a time, only for a review or a test; in the Hana repository, none (`docs/direct/no_worker_mode.md`).
 - **Worker** — a staff member under a unit or showrunner, with a native Claude or Codex conversation in a pane.
   Launchers use the run's existing transport pin.
   Pane assignments reuse an idle or resumable worker in role-number order.
   Dispatch reads the transcript before submission and completes on the matching `DONE <dispatch id>` reply.
   Wrap and promote stop workers and keep their rows and conversations for restore.
 - **Reviewer** — a unit's read-only worker, role `review`.
-  Its native conversation retains context across phases and plans.
+  Each new item or phase starts an empty native conversation. A later pass of the same phase continues it.
   Its standing instructions are in `config/review/code.md`.
 - **Merge branch** — the Git branch that receives unit checkpoints.
 - **Parent, child and root showrunner** — a production's showrunner may report
@@ -356,7 +357,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    ```
    phase <N> checkpoint <hash> — <title>. Shots: <paths | none, no visible change>. Phase <next> ETA: <HH:MM zone>
-   review trial: ux <N> findings, code <N> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
+   review trial: ux <N or unknown> findings, code <N or unknown> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
    design check: <pass | N defects, each moved to <phase>> — fresh check on exactly these shots, built from <hash>
    ```
 

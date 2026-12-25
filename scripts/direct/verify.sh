@@ -117,13 +117,18 @@
 # Format the named package and members that differ from HEAD.
 # No package formats all members.
 # --check reports findings without applying fixes.
+# With no change in a tracked file at the start, lint fails if it changes one.
+# In a list of commands, the start is before the first command.
+# The last lines name each changed file. Commit the repaired files.
+# With a change in a tracked file, lint judges the repaired files.
 # Tree writes stay on natedev under every routing flag.
 # Judgment uses the configured target order, or the pinned target.
 #
 # A manual run without a worker session always runs lint.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
 # In that session, reuse a pass or failure when the tree and inputs match.
-# A plain package lint result can answer another package in the workspace.
+# A workspace lint pass also answers each package.
+# A package lint result answers only that package.
 # Do not save a result if edits change the tree after judgment.
 # Do not save a result from a run that a signal or a hold stop ends.
 # --no-cache ignores saved results.
@@ -226,6 +231,10 @@
 # Test and lint keys exclude session files because the call writes there.
 # Test keys cover package inputs. Lint keys include tool and policy versions.
 # Keys include arguments, rustc -vV, lint.conf, verify.sh and invoke.sh.
+# Plain lint has one key. Its record name adds the package, or --all for the workspace.
+# A workspace pass answers each package. A failure of mend, Taplo or Clippy has no
+# package in its record name, so it answers each plain lint.
+# Each other lint record answers only the same call.
 # Keys also include the RUST*, CARGO_* and NEXTEST_* environment variables.
 # Test keys also include the result environment selected in direct.conf.
 # Fixed terminal values replace caller values locally and on remote targets.
@@ -235,6 +244,7 @@
 # Do not cache usage errors, sandbox failures or killed runs.
 # Do not cache lint failures if the last repair and format pass changed files.
 # Lint records use the tree left by repairs and formatting for judgment.
+# With no change in a tracked file at the start, a run that changes one saves nothing.
 # Session cleanup removes cached results. The build log keeps call records.
 # Saved time excludes Cargo build time because unchanged inputs need no build.
 # Call records include time, repository, worktree, branch, commit and call id.
@@ -447,7 +457,17 @@ parse_routing_arguments() {
             printf 'verify.sh: --fetch %s: not a plain relative folder.\n' "$MAC_FETCH" >&2
             exit 2
         fi
-        if ! git -C "$(git rev-parse --show-toplevel)" check-ignore -q -- "$MAC_FETCH/"; then
+        # Git refuses a path below a symbolic link, so ask it about the outermost link.
+        # The runner puts the files in its own state folder and never writes through the link.
+        local fetch_root ignored_path fetch_parent
+        fetch_root=$(git rev-parse --show-toplevel) || exit $?
+        ignored_path=$MAC_FETCH/ fetch_parent=$MAC_FETCH
+        while :; do
+            if [[ -L "$fetch_root/$fetch_parent" ]]; then ignored_path=$fetch_parent; fi
+            [[ "$fetch_parent" == */* ]] || break
+            fetch_parent=${fetch_parent%/*}
+        done
+        if ! git -C "$fetch_root" check-ignore -q -- "$ignored_path"; then
             printf 'verify.sh: --fetch %s: git does not ignore it; name a folder the tests write, such as one under target/.\n' "$MAC_FETCH" >&2
             exit 2
         fi
@@ -1421,7 +1441,7 @@ verify_step_count() {
 }
 
 run_verify_verbs() {
-    local verb length offset=0 status step_list=0 plan_offset=0 plan_remaining=0 plan_total index=0
+    local verb length offset=0 status step_list=0 plan_offset=0 plan_remaining=0 plan_total index=0 has_lint=0
     local -a session_args=() words=() counts=()
     if (( VERIFY_SESSION_TEMP_REQUESTED )); then session_args=(--session-dir "$UNIT_SESSION_DIR"); fi
     if (( ${#VERIFY_STEP_LENGTHS[@]} )); then
@@ -1438,6 +1458,7 @@ run_verify_verbs() {
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
         local count
         count=$(verify_step_count "${VERIFY_STEP_WORDS[offset]}")
+        if [[ "${VERIFY_STEP_WORDS[offset]}" == lint ]]; then has_lint=1; fi
         counts+=("$count")
         plan_remaining=$((plan_remaining + count))
         offset=$((offset + length))
@@ -1446,12 +1467,14 @@ run_verify_verbs() {
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
     VERIFY_PLAN_PROGRESS=$(mktemp) || return $?
+    if (( has_lint )); then start_lint_commit; fi
     plan_total=$plan_remaining
     # Keep the parent helper for plan cleanup. Each child opens its own helper.
     for length in "${VERIFY_STEP_LENGTHS[@]}"; do
         plan_remaining=$((plan_remaining - counts[index]))
         env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" VERIFY_PLAN_TOTAL="$plan_total" \
             VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
+            VERIFY_LINT_START="$$:$LINT_START_COMMIT" \
             bash "$VERIFY_START_DIR/verify.sh" \
             ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} <&0 70>&- 71<&- &
         status=0
@@ -1667,6 +1690,95 @@ if [[ -n "${VERIFY_SCRIPT_PIN:-}" ||
     BUILDLOG_SYNC=1
 fi
 FINAL_PASS_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/final_pass.py"
+# The commit that lint judges, the files that an earlier step of the call changed
+# in it, and the files that lint changed. LINT_ALSO_FAILED means a second reason to fail.
+LINT_START_COMMIT=""
+LINT_START_FILES=""
+LINT_CHANGED_FILES=""
+LINT_ALSO_FAILED=0
+
+# Print the content hash and the name of each tracked file that differs from commit $1.
+changed_commit_files() {
+    local name
+    git --no-optional-locks -C "$VERIFY_REPO_ROOT" diff -z --name-only --no-renames --no-relative "$1" -- |
+        while IFS= read -r -d '' name; do
+            printf '%s %s\n' "$(git -C "$VERIFY_REPO_ROOT" hash-object -- "$name" 2>/dev/null || echo unreadable)" "$name"
+        done
+}
+
+# Record the commit that lint judges when no tracked file has a change. Then a repair
+# of a tracked file proves a fault of the commit, also when an untracked file exists.
+# With a change in a tracked file, the writer commits the repaired files.
+# A verb list calls this before its first step and gives the commit to each step in
+# VERIFY_LINT_START, so an earlier step cannot hide the commit from lint.
+# The value counts only with the process id of the list and the commit of the worktree.
+start_lint_commit() {
+    local state commit
+    LINT_START_COMMIT=""
+    LINT_START_FILES=""
+    state="$(git --no-optional-locks -C "$VERIFY_REPO_ROOT" status --porcelain=v2 --branch --untracked-files=no)" || {
+        echo 'verify.sh: Git cannot read the state of the worktree. This call stops before lint.' >&2
+        exit 2
+    }
+    # A branch with no commit has "(initial)" as its id.
+    [[ "$state" == '# branch.oid '[0-9a-f]* ]] || return 0
+    commit=${state%%$'\n'*}
+    commit=${commit#'# branch.oid '}
+    # Each line that is not a header names a change.
+    if [[ "$state" == *$'\n'[!#]* ]]; then
+        [[ "${VERIFY_LINT_START:-}" == "$PPID:$commit" ]] || return 0
+        LINT_START_FILES="$(changed_commit_files "$commit")" || {
+            echo 'verify.sh: Git cannot compare the files with the commit. This call stops before lint.' >&2
+            exit 2
+        }
+    fi
+    LINT_START_COMMIT=$commit
+}
+
+# A commit whose files lint changed has a lint fault, so its lint cannot pass.
+# Each way out of lint calls this before it records a pass or a failure.
+judge_lint_commit() {
+    local files file
+    if (( EXIT_STATUS != 0 )); then LINT_ALSO_FAILED=1; fi
+    if ! files="$(changed_commit_files "$LINT_START_COMMIT")"; then
+        echo 'verify.sh: Git cannot compare the files with the commit; lint gives no result.' >&2
+        if (( EXIT_STATUS == 0 )); then EXIT_STATUS=2; fi
+        return 0
+    fi
+    LINT_CHANGED_FILES=""
+    while IFS= read -r file; do
+        if [[ -n "$file" && $'\n'"$LINT_START_FILES"$'\n' != *$'\n'"$file"$'\n'* ]]; then
+            LINT_CHANGED_FILES+="  ${file#* }"$'\n'
+        fi
+    done <<< "$files"
+    if [[ -n "$LINT_CHANGED_FILES" ]] && (( EXIT_STATUS == 0 )); then EXIT_STATUS=1; fi
+}
+
+report_lint_commit() {
+    local kind=repaired
+    # Another writer can also change a file before a stop.
+    if (( EXIT_STATUS == TREE_CHANGED_STATUS || EXIT_STATUS >= 128 )); then
+        kind=changed
+        echo 'verify.sh: lint did not finish. These files changed during lint:'
+    else
+        echo 'verify.sh: FAIL: the tested files have a lint fault. Lint changed these files:'
+    fi
+    printf '%s' "$LINT_CHANGED_FILES"
+    if [[ "$kind" == changed ]]; then
+        echo 'verify.sh: a repair by lint in these files shows a lint fault of the tested files.'
+    elif [[ "$LINT_ALSO_FAILED" == 1 ]]; then
+        echo 'verify.sh: lint also failed for another reason. Repair that error first.'
+    fi
+    if [[ "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" || "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" ]]; then
+        printf 'verify.sh: the %s files are only in the numbered copy %s, and the next run in that copy removes them.\n' "$kind" "$VERIFY_REPO_ROOT"
+        echo 'verify.sh: run lint in the source worktree, then commit the repaired files.'
+    elif [[ "$kind" == changed ]]; then
+        echo 'verify.sh: the changed files are in the worktree. Read them, then commit the repairs.'
+    else
+        echo 'verify.sh: the repaired files are in the worktree. Commit them.'
+    fi
+}
+
 FINAL_PASS_START=""
 finish_verify_run() {
     if [[ -n "$FINAL_PASS_START" ]]; then
@@ -1684,6 +1796,7 @@ finish_verify_run() {
         stop_verify_helper
         rm -f -- "$VERIFY_HELPER_LOCK" "$VERIFY_HELPER_LOCK.signal"
     fi
+    if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
 }
 STEP_RECORD_ACTIVE=0
 STEP_RECORD_PATH=""
@@ -1694,10 +1807,12 @@ STEP_RUNS_ON=natedev_only
 STEP_TARGET_TABLE=""
 HOLD_LINT=0
 
-# Status 101 permits repairs for lint findings and compile errors.
-# A kill or a lint hold prevents repairs.
+# A stop during a Mac fix return leaves a record in the git folder (fix_return.py).
+# The next run in the worktree finishes it. Only a left record costs a Python call.
 finish_mac_fix() {
     local record
+    # An admission request writes no file.
+    [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || return 0
     record="$(git rev-parse --git-path mac-fix.json 2>/dev/null)" || return 0
     [[ -e "$record" ]] || return 0
     verify_helper "$VERIFY_START_DIR/../mac_test/fix_return.py" finish --repo-root "$(git rev-parse --show-toplevel)"
@@ -1930,6 +2045,8 @@ if [[ "$CMD" == example-test ]]; then
 fi
 
 
+# Status 101 permits repairs for lint findings and compile errors.
+# A kill or a lint hold prevents repairs.
 first_judgment_permits_repair() {
     [[ "$HOLD_LINT" == 0 && "$1" == 101 && "${RUN_LAST_ATTEMPT_KILLED:-0}" == 0 \
         && "${CLIPPY_DIAGNOSTICS_INCOMPLETE:-0}" == 0 ]] && ! grep -qE "process didn.t exit successfully:.*signal:" "$2"
@@ -2856,8 +2973,6 @@ print_built_binaries() {
     done
 }
 
-# A stop during a Mac fix return leaves a record in the git folder (fix_return.py).
-# The run finishes it before any step reads the tree. Only a left record costs a Python call.
 fi
 
 # Use the same safe characters and single quotes as shlex.join.
@@ -2888,7 +3003,9 @@ if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ON
     FINAL_PASS_START="$("$PY" "$FINAL_PASS_SCRIPT" start "${BASH_SOURCE[0]}")"
     trap 'final_status=$?; finish_verify_run "$final_status"; finish_verify_script_pin; exit "$final_status"' EXIT
 fi
-finish_mac_fix || exit 2
+# Lint finishes a stopped Mac fix after it reads its start state, so it can name the files.
+# In a list that starts at a commit, each other command leaves the fix for lint.
+if [[ "$CMD" != lint && "${VERIFY_LINT_START:-}" != "$PPID:"?* ]]; then finish_mac_fix || exit 2; fi
 # invoke.sh reads prebuild declarations from the same manifest.
 LINT_WORKSPACE_MANIFEST="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/Cargo.toml"
 VERIFY_SETUP="$(verify_helper "$VERIFY_START_DIR/dev_features.py" "$LINT_WORKSPACE_MANIFEST" "$CMD")" || exit 2
@@ -3273,6 +3390,8 @@ VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
 LINT_FIX_INCOMPLETE=0
+# Mend, Taplo or Clippy failed. Each one reads the full workspace in each lint.
+LINT_WORKSPACE_FAILED=0
 # The machine where a held clippy failed; only a pass there clears the failure.
 LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
@@ -3287,6 +3406,9 @@ CALL_NOTED=0
 TOKEN_WAIT_S=0
 TOKEN_WAIT_FILE=""
 LOOKUP_KEY=""
+# What a plain lint record covers. No package name starts with a hyphen.
+LINT_RECORD_SCOPE=""
+if [[ "$CMD" == lint && ${#ARGS[@]} -eq 1 ]]; then LINT_RECORD_SCOPE=".${ARGS[0]:---all}"; fi
 LOOKUP_STATUS=0
 EXIT_STATUS=0
 FILTER_RUN=0
@@ -4379,6 +4501,7 @@ run_natedev_followup() {
     # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, producer 11:22).
     local LOCAL_FACT=linux-only
     local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 VERIFY_NATEDEV_FOLLOWUP=1
+    printf 'verify.sh: %s passed on the Mac; natedev now runs it for the Linux-only code.\n' "${command[cargo_index]}" >&2
     "$@"
 }
 
@@ -4602,8 +4725,6 @@ mac_only_refuse() {
     note_event failed "$SECONDS" 0 "" 0 2
     exit 2
 }
-
-# Only a busy claim can wait on a Mac-only call; every other answer ends it.
 
 PLACEMENT_STEP_NUMBER=0
 PLACEMENT_CALL_NUMBER=0
@@ -4932,11 +5053,15 @@ placement_once() {
                     fi
                     if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then
                         LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=$refusal
+                        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                            --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac refused the fix pass" >/dev/null 2>&1 || true
                         status=$LINT_LEFT_QUEUE_STATUS
                         continue
                     fi
                     if [[ "${MAC_ONLY:-0}" == 0 && "${STEP_FORCE_MAC:-0}" != 0 ]]; then
                         printf 'verify.sh: this lint step did not go to the Mac (%s).\n' "$refusal" >&2
+                        verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
+                            --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "the Mac refused the lint step" >/dev/null 2>&1 || true
                         # This is no refusal of the replacement. Empty the option only here: the next step sends it again.
                         local -a VERIFY_REPLACE_ARGS=()
                         status=2
@@ -5786,19 +5911,25 @@ cache_lookup() {
     if [[ "$CMD" == lint && ( "$MAC_ONLY" == 1 || "${PINNED_TARGET:-natedev}" != natedev ) ]]; then
         return 1
     fi
-    local record kind record_text first_line host status_line saved_s line outcome="" word recheck_mend=0
+    local record records kind record_text first_line host status_line saved_s line outcome="" word recheck_mend=0
     [[ -n "${CACHE_DIR}" ]] || return 1
     LOOKUP_KEY="$(tree_key)"
     [[ -n "${LOOKUP_KEY}" && "${NO_CACHE}" -eq 0 ]] || return 1
-    record="${CACHE_DIR}/${LOOKUP_KEY}"
+    record="${CACHE_DIR}/${LOOKUP_KEY}${LINT_RECORD_SCOPE:-}"
+    records=("${record}.pass" "${record}.fail")
+    if [[ -n "${LINT_RECORD_SCOPE:-}" ]]; then
+        # Only rustfmt has a scope. A failure of mend, Taplo or Clippy answers each plain lint.
+        records+=("${CACHE_DIR}/${LOOKUP_KEY}.--all.pass" "${CACHE_DIR}/${LOOKUP_KEY}.fail")
+    fi
     if [[ "$CMD" == lint && "${1:-}" == --after-wait ]]; then recheck_mend=1; fi
-    for kind in pass fail; do
-        [[ -f "${record}.${kind}" ]] || continue
+    for record in "${records[@]}"; do
+        [[ -f "$record" ]] || continue
+        kind="${record##*.}"
         if (( recheck_mend )); then
             verify_helper "$TREE_WATCH_SCRIPT" --recheck-mend </dev/null 2>/dev/null || return 1
             recheck_mend=0
         fi
-        record_text="$(cat -- "${record}.${kind}" 2>/dev/null)" || return 1
+        record_text="$(cat -- "$record" 2>/dev/null)" || return 1
         [[ -n "$record_text" ]] || return 1
         host="" status_line="" saved_s=""
         while IFS= read -r line; do
@@ -5823,7 +5954,7 @@ cache_lookup() {
     # Old pass records have no status line.
     if [[ -z "$status_line" && "$kind" == pass ]]; then status_line=status=0; fi
     [[ -n "${status_line#status=}" ]] || return 1
-    # Plain lint shares one cache key across packages.
+    # The plain lint key and a workspace pass do not show that the package exists.
     if [[ "$CMD" == lint && -n "$VERIFY_PACKAGE" ]]; then
         require_member "$VERIFY_PACKAGE"
     fi
@@ -5840,13 +5971,13 @@ cache_lookup() {
     fi
     if [[ "${outcome}" == reused ]]; then
         echo "verify.sh: the tree and every input are unchanged since, so nothing was rebuilt or re-run."
-        echo "verify.sh: that run's output is ${CACHE_DIR}/${LOOKUP_KEY}.log; its last lines:"
-        tail -n 5 "${CACHE_DIR}/${LOOKUP_KEY}.log" 2>/dev/null || true
+        echo "verify.sh: that run's output is ${record%.*}.log; its last lines:"
+        tail -n 5 "${record%.*}.log" 2>/dev/null || true
         echo "verify.sh: add --no-cache to run it anyway (a flake hunt)."
         return 0
     fi
     echo "verify.sh: the tree and every input are unchanged since, so lint would fail the same way; nothing was re-run. Its output:"
-    cat "${CACHE_DIR}/${LOOKUP_KEY}.log" 2>/dev/null || true
+    cat "${record%.*}.log" 2>/dev/null || true
     echo "verify.sh: FAIL (recorded), status ${LOOKUP_STATUS}: fix the error above, wherever it is in the workspace, then lint again. --no-cache runs it anyway."
 }
 
@@ -5862,19 +5993,19 @@ build_seconds() {
 
 # Records a pass, or a lint failure, under the tree its verdict was judged on
 # (VERDICT_KEY; lint's rewrites are part of it), before the token is released
-# so a peer queued on the same call finds it. A record replaces the other kind
-# on the same tree. The third word names the remote target of a test pass, or of
-# the clippy judgment of a lint pass (`host=<target>`). A natedev-pinned call
-# reuses no remote pass. A Mac test call reuses only a Mac pass; a Mac lint call
-# reuses no record. Fails when there is nothing to record, or when the tree has
-# changed since that verdict.
+# so a peer queued on the same call finds it. A record replaces each record of
+# the other kind on the same tree, also for another lint package. The third word
+# names the remote target of a test pass, or of the clippy judgment of a lint
+# pass (`host=<target>`). A natedev-pinned call reuses no remote pass. A Mac
+# test call reuses only a Mac pass; a Mac lint call reuses no record. Fails when
+# there is nothing to record, or when the tree has changed since that verdict.
 # The time in the user's zone setting, with its label; UTC (labeled) when the setting cannot be read.
 user_clock() {
     TZ="$("$PY" -S "$(dirname "${VERIFY_ENTRY_SCRIPT:-${BASH_SOURCE[0]}}")/../lib/user_zone.py" 2>/dev/null)" date '+%Y-%m-%d %H:%M:%S %Z'
 }
 
 cache_record() {
-    local kind=$1 repeat=$2 host=${3:-} key verb=passed other=fail key_options=()
+    local kind=$1 repeat=$2 host=${3:-} key record stale verb=passed other=fail key_options=()
     (( ${CLAIM_GIVE_BACK_FAILED:-0} == 0 )) || return 1
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # A lost token gives no verdict about the tree.
@@ -5905,7 +6036,10 @@ cache_record() {
     elif [[ -n "${host}" ]]; then
         verb="passed on ${host}"
     fi
-    mv -f "${RUN_LOG}" "${CACHE_DIR}/${key}.log"
+    record="${CACHE_DIR}/${key}${LINT_RECORD_SCOPE:-}"
+    if [[ "$kind" == fail && "${LINT_WORKSPACE_FAILED:-0}" == 1 ]]; then record="${CACHE_DIR}/${key}"; fi
+    for stale in "${CACHE_DIR}/${key}"*".${other}"; do rm -f "$stale" "${stale%.*}.log"; done
+    mv -f "${RUN_LOG}" "${record}.log"
     {
         printf '`verify.sh %s` %s %s, run by %s\nsaved_s=%d\nstatus=%d\n' \
             "$CMD${VERIFY_PACKAGE:+ $VERIFY_PACKAGE}${COMMAND_ARGS[*]:+ ${COMMAND_ARGS[*]}}" "${verb}" "$(user_clock)" \
@@ -5913,9 +6047,8 @@ cache_record() {
         if [[ -n "${host}" ]]; then
             printf 'host=%s\n' "${host}"
         fi
-    } > "${CACHE_DIR}/${key}.${kind}.tmp"
-    mv -f "${CACHE_DIR}/${key}.${kind}.tmp" "${CACHE_DIR}/${key}.${kind}"
-    rm -f "${CACHE_DIR}/${key}.${other}"
+    } > "${record}.${kind}.tmp"
+    mv -f "${record}.${kind}.tmp" "${record}.${kind}"
 }
 
 # Records a pass on the remote target $3, whose output is in the file $1, as this
@@ -5947,10 +6080,12 @@ record_remote_pass() {
 # admission or placement failure. A fix pass that still changes
 # the tree at the limit can leave more fixes for the next call.
 # An incomplete fix pass can also leave fixes for the next call.
+# A changed commit fails, but its repaired files can pass in the next call.
 lint_failure_is_the_tree() {
     [[ "$CMD" == lint ]] || return 1
     (( CLIPPY_FIX_LIMIT_REACHED == 0 && PLACEMENT_FAILED == 0 )) || return 1
     (( LINT_FIX_INCOMPLETE == 0 )) || return 1
+    [[ -z "${LINT_CHANGED_FILES:-}" ]] || return 1
     (( EXIT_STATUS != 2 && EXIT_STATUS != 3 && EXIT_STATUS < 128 )) || return 1
     (( ${RUN_LAST_ATTEMPT_KILLED:-0} == 0 ))
 }
@@ -6152,10 +6287,12 @@ token_wait_interrupted() {
 # same worktree, ends this one while it still waits for its first token: the
 # newer call checks a newer tree, so this verdict is no longer wanted (one
 # worker queued 27 such calls on 2026-10-21, and peers waited 20 h behind
-# them). A lint key leaves out its package, since every lint covers the
-# workspace. A waiting call keeps a file named <slot>.<key>.<start>.<pid> in
-# the board's token_waiters folder. A newer call creates a .superseded file
-# next to each older wait record. The older call reads it during the wait.
+# them). A lint key leaves out its package. A waiting call keeps a file named
+# <slot>.<key>.<start>.<pid> in the board's token_waiters folder. The file of a
+# plain lint holds its package. A newer lint of one package does not format each
+# other package, so it ends only an older lint of the same package. A newer call
+# creates a .superseded file next to each older wait record that it ends. The
+# older call reads it during the wait.
 # A call that holds the token runs to the end.
 #
 # The same files make one queue: a call tries for the token only while no
@@ -6188,6 +6325,8 @@ token_waiters_key() {
 supersede_older_waiters() {
     local file name pid stamp own=${TOKEN_WAITER_FILE%.*}
     own=${own##*.}
+    local scope=${LINT_RECORD_SCOPE:-}
+    if [[ "$scope" == .--all ]]; then scope=""; fi
     for file in "$TOKEN_WAITERS_DIR/$TOKEN_WAITER_PREFIX".*.*; do
         [[ -f "$file" ]] || continue
         name=${file##*/}
@@ -6197,7 +6336,8 @@ supersede_older_waiters() {
         [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "${TOKEN_OWNER_PID:-$$}" ]] || continue
         if ! kill -0 "$pid" 2>/dev/null; then
             rm -f -- "$file" "$file.superseded"
-        elif (( 10#$stamp < 10#$own )) && token_waiter_runs_verify "$pid"; then
+        elif (( 10#$stamp < 10#$own )) && token_waiter_runs_verify "$pid" &&
+                [[ -z "$scope" || "$(cat -- "$file" 2>/dev/null)" == "$scope" ]]; then
             (set -C; : > "$file.superseded") 2>/dev/null || true
             # The older call can remove its wait record during this write.
             [[ -f "$file" ]] || rm -f -- "$file.superseded"
@@ -6467,7 +6607,7 @@ acquire_token() {
         if [[ -n "$TOKEN_WAITER_FILE" ]]; then
             TOKEN_WAIT_ENTRY=$TOKEN_WAITER_FILE
             (( TOKEN_FIRST_WAIT_DONE == 0 )) || TOKEN_WAIT_ENTRY="$TOKEN_WAITER_FILE.again"
-            : > "$TOKEN_WAIT_ENTRY"
+            printf '%s' "${LINT_RECORD_SCOPE:-}" > "$TOKEN_WAIT_ENTRY"
         fi
         if [[ "${verify_resume_token:-0}" == 1 ]]; then
             if token_wait_check; then
@@ -7042,6 +7182,10 @@ verify_exit() {
     local outcome=error
     if (( EXIT_STATUS == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then
         EXIT_STATUS=128
+        outcome=interrupted
+    fi
+    if [[ -n "${LINT_START_COMMIT:-}" ]]; then judge_lint_commit; fi
+    if [[ "$outcome" == interrupted ]]; then
         interrupt_hold_wait >&2
         verify_cleanup interrupted >&2
         finish_verify_run "$EXIT_STATUS" >&2
@@ -7110,6 +7254,7 @@ verify_interrupted() {
     interrupt_hold_wait >&2
     stop_verify_step "$1"
     verify_cleanup interrupted >&2
+    if [[ -n "${LINT_START_COMMIT:-}" ]]; then judge_lint_commit; fi
     finish_verify_run "$EXIT_STATUS" >&2
     finish_exit_diagnostics
     stop_interrupted_run_log
@@ -7339,7 +7484,7 @@ run_lint_judgment() {
     }
 
     finish_lint_judgment() {
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         [[ -n "$PKG" ]] || echo 'style-lint: clippy passed'
     }
     if ! lint_config_enabled clippy; then
@@ -7458,7 +7603,7 @@ run_lint_held_sequence() {
     }
 
     finish_held_lint_taplo() {
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         lint_copy_return || exit 1
         local status=0
         VERIFY_STEP_CONTINUATION=finish_held_lint_toml_check workspace_taplo --check || status=$?
@@ -7466,7 +7611,7 @@ run_lint_held_sequence() {
     }
 
     finish_held_lint_toml_check() {
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         if lint_config_enabled mend; then
             local status=0
             LAST_TARGET_OUTCOME=""
@@ -7640,6 +7785,7 @@ run_lint_sequence() {
                 echo "verify.sh: cargo mend --fix failed; see the output above" >&2
             fi
             rm -f "$MEND_LOG"
+            LINT_WORKSPACE_FAILED=1
             exit 1
         fi
         rm -f "$MEND_LOG"
@@ -7656,6 +7802,7 @@ run_lint_sequence() {
         fi
         if [[ "$LINT_HELD_CLIPPY_FAILED" == 1 ]]; then
             rm -f "$MEND_LOG" "$HOLD_WAIT_DIR/lint-held"
+            LINT_WORKSPACE_FAILED=1
             exit "$1"
         fi
         HOLD_LINT=0
@@ -7667,8 +7814,7 @@ run_lint_sequence() {
     format_lint_tree() {
         # fmt compiles nothing, so it stays on the phase's own work: this
         # package and every member that differs from HEAD once mend has run.
-        # Covering them all is what lets one lint record answer for each
-        # package (tree_key).
+        # So a package lint record cannot answer the workspace (cache_lookup).
         if [[ -z "$PKG" ]]; then
             FMT_SCOPE=(--all)
         else
@@ -7716,7 +7862,7 @@ run_lint_sequence() {
             echo "verify.sh: taplo panicked; this is a tooling failure." >&2
             exit 2
         fi
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         run_lint_judgment
     }
 
@@ -7821,6 +7967,9 @@ case "$CMD" in
         parse_lint_arguments "$@"
         if [[ -n "$PKG" ]]; then require_member "$PKG"; fi
         require_taplo
+        # A writer can change files during the waits before this point.
+        start_lint_commit
+        finish_mac_fix || exit 2
         run_lint_sequence
         ;;
     doc)

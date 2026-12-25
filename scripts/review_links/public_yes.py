@@ -158,37 +158,43 @@ def transcript_path(session: str) -> Path:
     raise YesRefused(f"No session record for {session}.")
 
 
-def _screens(path: Path) -> Iterator[tuple[datetime, str]]:
-    for line in transcripts.transcript_lines(path):
-        try:
-            row = cast(object, json.loads(line))
-        except (ValueError, UnicodeError):
-            continue
-        if not isinstance(row, dict):
-            continue
-        fields = cast(dict[str, object], row)
-        stamp, message = fields.get("timestamp"), fields.get("message")
-        if fields.get("type") != "assistant" or fields.get("isSidechain") or not isinstance(stamp, str):
-            continue
-        try:
-            moment = datetime.fromisoformat(stamp)
-        except ValueError:
-            continue
-        if moment.utcoffset() is None or not isinstance(message, dict):
-            continue
-        content = cast(dict[str, object], message).get("content")
-        if isinstance(content, str):
-            yield moment, content
-        elif isinstance(content, list):
-            for block in cast(list[object], content):
-                if isinstance(block, dict) and (text := cast(dict[str, object], block).get("text")) and isinstance(text, str):
-                    yield moment, text
+def assistant_texts(path: Path, part: transcripts.ByteRange = transcripts.WHOLE_FILE) -> Iterator[tuple[datetime, str]]:
+    """Give each text that the session itself wrote, with its time. A subagent row does not count."""
+    for line in transcripts.transcript_lines(path, offset=part.start, end=part.end):
+        yield from line_texts(line)
+
+
+def line_texts(line: bytes) -> Iterator[tuple[datetime, str]]:
+    """Give the assistant texts of one transcript line, with their time."""
+    try:
+        row = cast(object, json.loads(line))
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(row, dict):
+        return
+    fields = cast(dict[str, object], row)
+    stamp, message = fields.get("timestamp"), fields.get("message")
+    if fields.get("type") != "assistant" or fields.get("isSidechain") or not isinstance(stamp, str):
+        return
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return
+    if moment.utcoffset() is None or not isinstance(message, dict):
+        return
+    content = cast(dict[str, object], message).get("content")
+    if isinstance(content, str):
+        yield moment, content
+    elif isinstance(content, list):
+        for block in cast(list[object], content):
+            if isinstance(block, dict) and (text := cast(dict[str, object], block).get("text")) and isinstance(text, str):
+                yield moment, text
 
 
 def read_session(path: Path) -> SessionPrompts:
     """Read the prompts the prompt record holds, and the assistant text, from one session record."""
     prompts = tuple(transcript_quotes.transcript_words(path, refresh_queued=False))
-    return SessionPrompts(prompts, tuple(_screens(path)))
+    return SessionPrompts(prompts, tuple(assistant_texts(path)))
 
 
 def read_source(source: Source) -> Prompts:

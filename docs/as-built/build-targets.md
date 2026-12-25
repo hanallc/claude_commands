@@ -79,7 +79,7 @@ A gate request sends the `gate.py --box-type` and `--region` pin (List 931) in `
 `macos` needs proof: a Mac job of the code (the nightly run or the folder sweep), an earlier lint step of the run that failed on the Mac, or a lint step under a natedev hold. A Mac permission is also proof. A request without proof gets one refusal line.
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session. The staff row of that session holds the permission.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
-The record must be in the `detached_runs` folder of that staff row's open run. A record path in another folder proves nothing.
+The record must be in the `detached_runs` folder of that staff row's open run or of its staff folder (`unit_runs.staff_run_folder`). A run that starts with no open run keeps its record in the staff folder. The staff folder does not count for a producer, because no tool starts a director run for one. A record path in another folder proves nothing.
 A failed read refuses only that request; the service keeps serving.
 A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
 The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
@@ -103,6 +103,7 @@ A step outside a run (for example `mac_queue_run.py --kind install`) binds the p
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 A step with the `macos` fact stays on the Mac when the permission is for a machine that is not a macOS target. The permission stays for the next run that fits.
 The queue does not pin a gate or a hand command to a machine that is off or has 0 lanes for it. The run goes where it goes with no permission, and the permission stays for the next run that fits (List 2754).
+When the Mac has no lane or a lane of 0 for the repository of a permitted gate or hand command at the first request of the run, the wait text in the run log and on the Builds page says: "This repository has no place on the Mac, so the permission has no effect." The producer gets one message with this sentence for each permission (List 6427).
 When the machine closes while such a run waits with a pin, the queue removes the pin at the run's next request. The run keeps its place in the line, and it gets no pin again. When no other machine can take the run, it keeps the pin. A run that already has an assignment on the machine keeps it.
 A verify step keeps its pin, because `verify.sh` reads the same permission.
 An unused permission ends at its `--until` time.
@@ -110,7 +111,7 @@ A natedev permission whose words name a reservation (reserve, hold, blocked, cla
 A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
-The record must be in the detached runs folder of that row's open run. A worker's record can also be in the open run folder of the unit it reports to (List 2762).
+The record must be in the detached runs folder of that row's open run or, except for a producer, of its staff folder. A worker's record can also be in the open run folder of the unit it reports to (List 2762). The staff folder of the unit does not count for a worker.
 `verify.sh` asks the queue for the caller's waiting permission at each verify call, and sends its run (`BUILDLOG_RUN`). A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
@@ -217,6 +218,28 @@ Without a matching row, `target_platform` returns no answer and status 1.
   A held line adds `until <time>` or `release expected <time>` when the record has a release time.
   A running line adds `idle since <time>` when the watcher records idle time.
   Status also reports `unreachable` or `state unreadable` with the reason.
+- The natedev line shows the live build queue when natedev has no hold, also when natedev is switched off.
+  On the Mac, the line names natedev as the place to read the queue:
+
+  | Queue | Line |
+  | --- | --- |
+  | One run at work | `natedev: running <step> (<repository>, unit <name>) since <time>; <n> runs wait` |
+  | More runs at work | `natedev: <n> runs at work, the oldest is <step> (<repository>, unit <name>) since <time>; <n> runs wait` |
+  | No run at work | `natedev: no run at work; <n> runs wait` |
+  | No run at work, none waits, a run is between two steps | `natedev: no run at work` |
+  | No live run and none waits | `natedev: free` |
+  | No answer on natedev | `natedev: the queue did not answer` |
+  | Not asked, because the command runs on the Mac | `natedev: the queue is on natedev; read it there` |
+
+  On natedev, `queue_line` reads the queue one time with `admission_client.view()` and counts runs, not steps.
+  A run is at work when one of its steps uses a reservation on natedev. A run between two steps is not at work.
+  A run that prepares on natedev for another machine holds a reservation there, so it counts as at work.
+  A run waits when natedev can take one of its waiting steps.
+  When natedev is switched off, a run that waits for it to be switched on also counts.
+  A run that starts on another machine counts as waiting until that start is confirmed.
+  A gate that waits for AWS and a step with a closed natedev lane do not count.
+  A start on an earlier day shows its date. A run at work does not also count as a waiting run.
+  The line leaves out an unknown repository or unit, and the last part when no run waits.
 - A kept claim adds ` · kept for cleanup: <owner> <what> since <time>` to the target line.
   Status uses the holder session name or the repository name.
   For a claim from an earlier day, status includes the date and zone.
@@ -328,7 +351,7 @@ See [build-memory-admission.md](build-memory-admission.md) for the keep list, en
   If the staff row is also absent, it removes the recipient from the cycle's recipient list.
   Release omits that recipient from `Not reached` and skips it on retry.
   It records `WorkerClosed` when the sender finds a closed Codex worker with no route.
-  The next assignment resumes a closed worker.
+  The next assignment starts a closed worker.
   The notice names each hold, its purpose, and its start time in the user zone.
   For example: `fps hold for frame capture, from 07:33:20 EST`.
   An old cycle without a purpose still names the hold and its start time.
@@ -461,7 +484,7 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
 | --- | --- | --- |
 | `/build:hold` | `build_hold.py` | Clear or drain a named target at Nate's request. Release a named target or check for quiet. `/build:status` shows the holds by target. |
 | `/build:mac` | `mac_test.py` | Block a target at Nate's explicit request. Unblock the target, settle and show its state, or audit Mac packages. |
-| `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
+| `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims, and the runs of the build queue on natedev. Shows the holder's showrunner and unit when its session is known. |
 | `/build:move <selector> [--place <n>]`, `/build:move grant …`, `/build:move revoke …` | `build_move.py` | Saves an approved move of one waiting run, or a move grant, with nate's words. A bare command prints usage and the Builds page link. |
 | `/build:page` | `memory_feed.py link` | Prints the shared build page link. Use the `buildlog` CLI for detailed records. |
 | `/build:mac_report` | `buildlog mac-report` | How often tests finish on the Mac when it is usable. |
@@ -751,7 +774,7 @@ Explicit task copy removal rechecks the task under the removal lock. A hold on a
   - The helper recorded a group signal that this run did not send again yet. A signal that the run ignores wakes it one time.
   - A hold changed. The wait watches the holder directory and its files, not the release record: only the removal of a holder file ends a hold. `local_release_wait.py` runs one time at the start and one time for each change there, and decides if the change ends the wait.
   - The wait time passed.
-- The wait time follows one rule. `waiting <kind>` means that the service changes the line when the kind of the wait changes, or when the run must ask. The run then waits half of `estimate_refresh_seconds` (300 s). That ask sends a new estimate time, so the estimate does not expire in the wait. With each other line, and with no line, the run asks again after `BUILD_TARGETS_POLL_S` (15 s).
+- The wait time follows one rule. `waiting <kind>` means that the service changes the line when the kind of the wait changes, or when the run must ask. The run then waits half of `estimate_refresh_seconds` (300 s). That ask sends a new estimate time, so the estimate does not expire in the wait. A step that can use only the Mac has the line `waiting mac` also while the Mac is absent or blocked. With each other line, and with no line, the run asks again after `BUILD_TARGETS_POLL_S` (15 s).
 - These waits also keep the 15 s: a reply with a short passing reason (start spacing, ready), a token that the queue does not know yet, a leave hook, a Mac-only retry, an unsafe episode name, and macOS.
 - A new target in the configuration does not change the line. It enters for a waiting run at the next ask of that run, at most half of `estimate_refresh_seconds` later.
 - Local wait poll of the other waits: 15 s (`BUILD_TARGETS_POLL_S`), with release events waking it sooner. Escalation: 2 h (`BUILD_TARGETS_ESCALATE_S`). Session lookup: three tries (`LOOKUP_TRIES`), one second apart (`LOOKUP_RETRY_S`).
@@ -933,7 +956,12 @@ A wall-clock jump can move a retry deadline because that offset is read once.
 A content key ignores touch-only changes.
 
 A lint key includes the compiler, mend, nightly rustfmt, clippy, and Taplo versions.
-Plain lint shares one key across packages. Verify checks a named package before it returns a cached lint result.
+Plain lint has one key. `LINT_RECORD_SCOPE` adds the package to the record name, or `--all` for the workspace.
+A workspace pass answers the workspace and each package. A package pass answers only that package, because package lint formats only that package and the members that differ from HEAD.
+A failure of mend, Taplo or Clippy answers each plain lint, because these tools read the full workspace. Its record name has no scope.
+A rustfmt failure, or a failure with no known step, answers only the same call.
+A new record removes each record of the other kind with the same key, and its log.
+Verify checks a named package before it returns a cached lint result.
 Per-call version files avoid repeated probes.
 Unknown or empty tool versions prevent reuse and publication.
 `lint_code_key` covers verify.sh, the installed invoke.sh, and the selected lint configuration.
