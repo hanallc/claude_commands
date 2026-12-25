@@ -847,9 +847,11 @@ The reader still gets the result with the usual tries, unless the row also has `
 If the last try fails, the message-owner duty gets the result. This rule is the same for a unit and a worker.
 Send tells the duty before the row parks or leaves the queue. If the notice fails, the row stays active and the next release tries again.
 A parked worker result leaves the queue when its pass ends or changes, or when the worker leaves the staff. The duty then gets no second notice.
-There are two known limits:
+There are three known limits:
 
 - If the holder of the duty changes between two tries, each holder can get the notice.
+- If no staff member holds the message notices or the unrouted alerts, no reader gets the notice at once.
+  Send archives the result in `undelivered-messages` and queues it for the pending reader. The release tries that queue until a holder exists.
 - A row that an old program saved has no `run_stopped`. It follows the rules of a run that was not stopped.
 
 You can install the new code while hooks, finishers, timers and release workers run.

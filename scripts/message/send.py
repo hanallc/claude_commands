@@ -12844,14 +12844,14 @@ def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, det
             if (entry["key"] != "detached-run:" + run_id or entry["reason"] != RUN_RESULT
                     or entry["to"] != owner or entry.get("after_stop")):
                 continue
-            if entry.get("result_director_accepted"):
-                return True
             if "resume_failure" not in entry:
                 status, _, log = (details or entry.get("result_details", "")).partition("\n")
                 extra = [line for line in (status, log) if line not in entry["text"]]
                 entry["resume_failure"] = "\n".join([reason, *extra])
                 rows[index] = _new_queue_row(entry)
                 _rewrite_queue(path, rows)
+            if entry.get("result_director_accepted"):
+                return True
             break
         else:
             return False
@@ -13140,7 +13140,7 @@ def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
     run_id = (entry["key"] or "").removeprefix("detached-run:")
     if not entry.get("result_director_accepted") or entry.get("resume_failure", "").partition("\n")[0] != reason:
         print(f"deliver-kept: {run_id}: {reason}", file=sys.stderr)
-    if not entry.get("result_director_accepted") and not entry.get("resume_failure"):
+    if not entry.get("resume_failure"):
         if report_resume_failure(member.id, run_id, reason, result.details):
             entry["result_director_accepted"] = True
     return Result("retry", reason)
