@@ -11,6 +11,7 @@ from unittest import mock
 
 from scripts.build_queue import admission_protocol as wire, admission_service as service, named_machines, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+from scripts.build_queue.placement_test_support import write_mac_block
 from scripts.build_queue.test_place_take import REPLACED, UNIT, unit_request
 from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 from scripts.lib.shell_test_support import shell_functions
@@ -154,12 +155,17 @@ lint_config_enabled() {
                 caller_provider_controls(self.fixture, admission).set_host("mac", placement.TemporaryExclusion("blocked"))
                 # With no connection the pass runs now, so the run has its place before the refusal.
                 _ = previous(request)
+                # The queue reads the block record itself, so the later Mac steps are refused only with a real record.
+                write_mac_block("other-session")
                 holder.unlink()
                 return [wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                     placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason))]
             return previous(request, connection)
 
-        with mock.patch.object(admission.server, "handle_request", side_effect=refuse_judgment):
+        # The queue and the lint read the same private block record.
+        mac_state = {"MAC_TEST_STATE_DIR": self.fixture.environment["MAC_TEST_STATE_DIR"]}
+        with (mock.patch.dict(os.environ, mac_state),
+              mock.patch.object(admission.server, "handle_request", side_effect=refuse_judgment)):
             result = self.run_verify("lint", "sample", "--no-cache", *options)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
