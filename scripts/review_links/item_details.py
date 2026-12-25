@@ -61,7 +61,8 @@ class DetailSteps:
         steps = ", ".join(f"{end.name} {end.time - start.time:.2f} (CPU {end.cpu - start.cpu:.2f})"
                           for start, end in pairwise(self._ends))
         first, last = self._ends[0], self._ends[-1]
-        others = last.process_cpu - first.process_cpu - (last.cpu - first.cpu)
+        # The two clocks differ a little, so an idle process can give a value below zero.
+        others = max(0.0, last.process_cpu - first.process_cpu - (last.cpu - first.cpu))
         return f"{steps}; CPU of the other threads {others:.2f}"
 
 

@@ -36,6 +36,12 @@ class DetailStepsTests(unittest.TestCase):
                          "review-links Studio detail keeper/L1: 0.8 s, disk, load 108: before the read 0.00, "
                          + f"{parts}; after the read 0.25\n")
 
+    def test_the_cpu_time_of_the_other_threads_is_never_below_zero(self) -> None:
+        clocks = SimpleNamespace(monotonic=lambda: 1.0, thread_time=MagicMock(side_effect=[1.0, 1.002]), process_time=lambda: 1.0)
+        with patch.object(item_details, "time", clocks), item_details.measured_read() as steps:
+            pass
+        self.assertEqual(steps.parts(), "release 0.00 (CPU 0.00); CPU of the other threads 0.00")
+
     def test_a_line_without_a_read_has_no_steps_and_a_fast_request_has_no_line(self) -> None:
         self.assertEqual(self.slow_line(10.0, 12.0, DetailSource.STILL_READING, None),
                          "review-links Studio detail keeper/L1: 2.0 s, still reading, load 108\n")
