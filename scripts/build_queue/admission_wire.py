@@ -492,6 +492,8 @@ class MachinePermission:
     `member_id` is the holder (the unit of a worker). `named_id` is the staff member that the producer named.
     A permission that names a worker covers only that worker; one that names its holder covers the holder's workers (L3152).
     An empty `named_id` is a permission saved before L3152, and it covers the holder's workers.
+    `without_place` names the episodes that the permission did not pin, because the Mac lane for their
+    repository is missing or 0 (List 6427). The producer hears it at the first one that was not in line at the grant.
     """
     member_id: str
     member: str
@@ -503,6 +505,7 @@ class MachinePermission:
     older: tuple[str, ...] = ()
     pinned: RunIdentity | NoRun = NO_RUN
     named_id: str = ""
+    without_place: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

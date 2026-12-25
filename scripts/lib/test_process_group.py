@@ -212,6 +212,18 @@ class ProcessGroupTests(PrivateGroupFixture):
         self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual(child.returncode, 0)
 
+    @unittest.skipUnless(hasattr(os, "waitid"), "the test checks the wait status without reaping")
+    def test_stop_accepts_the_macos_error_for_a_group_with_only_its_exited_leader(self) -> None:
+        child = self.private_child()
+        with (patch.object(sys, "platform", "darwin"),
+              patch.object(process_group, "send_process_group", side_effect=PermissionError)):
+            with self.assertRaises(PermissionError):
+                process_group.stop_process_group(child)
+            child.kill()
+            process_group.wait_for_group_leader_exit(child, timeout=TEST_HANG_GUARD_SECS)
+            process_group.stop_process_group(child)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+
     def test_invalid_ids_raise_without_sending_a_signal(self) -> None:
         invalid: tuple[object, ...] = (MagicMock(), True, False, 0, 1, -2, os.getpgrp())
         with patch.object(os, "killpg") as send:

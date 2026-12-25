@@ -4134,6 +4134,33 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
                 self.assertEqual(send.deliver_kept(self.worker_id), 0)
                 self.assertFalse(send.read_queue(mailbox))
 
+    def test_result_records_a_stopped_or_replaced_run(self) -> None:
+        for name, code, reason, stopped in (("finished", 1, "", False), ("canceled", 143, "canceled", True),
+                                            ("replaced", detached_runs.SUPERSEDED_STATUS, "", True)):
+            with self.subTest(name=name):
+                path = self.record(["true"], run_id=name)
+                if reason:
+                    self.update_record(path, stop_reason=reason, run_stop_committed=True)
+                with patch.object(detached_runs, "_send_result"):
+                    _ = finish(path, code)
+                entry = next(row for row in send.read_queue(send.queue_path(send.staff_queue_key(self.worker_id)))
+                             if row["key"] == "detached-run:" + name)
+                self.assertEqual(entry.get("run_stopped", False), stopped)
+
+    def test_signal_to_the_waiter_is_no_stop_of_the_run(self) -> None:
+        for name, reason, stopped in (("signaled", "", False), ("canceled", "canceled", True)):
+            with self.subTest(name=name):
+                path = self.record(["true"], run_id=name)
+                if reason:
+                    self.update_record(path, stop_reason=reason, run_stop_committed=True)
+                path.with_suffix(".signaled").touch()
+                with patch.object(detached_runs, "_send_result"):
+                    _ = finish(path, 143)
+                entry = next(row for row in send.read_queue(send.queue_path(send.staff_queue_key(self.worker_id)))
+                             if row["key"] == "detached-run:" + name)
+                self.assertEqual(entry.get("run_stopped", False), stopped)
+                self.assertIn("Result: STOPPED (exit 143)", entry["text"])
+
     def test_legacy_delivery_text_cannot_suppress_a_stop_result(self) -> None:
         self.set_pass("active", time.time())
         progress_history.link_dispatch_state(self.worker_id, self.session)
@@ -4909,6 +4936,135 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(send.read_queue(queue))
                 self.assertIn(action, detached_runs.prune_finished(path.parent))
                 self.assertFalse(path.exists())
+
+    def stopped_result(self, name: str) -> tuple[staff.StaffRow, str, Path, datetime]:
+        """Queue the result of a stopped run for an open pass and return its notice time."""
+        # A slow machine must not end a release before its last write.
+        _ = self.enterContext(patch.object(review_hold, "batch_retry_seconds", return_value=3600))
+        row = self.fixture.worker(name, family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        record = self.record(row, name)
+        record.update(status="finished", pane_dispatch_id=dispatch)
+        write_text_atomic(Path(record["log"]).with_suffix(".json"), json.dumps(record))
+        send.queue_run_result(row.id, name, "Detached run: " + name, run_stopped=True, result_pass=send.LinkedResultPass(dispatch))
+        queue = send.queue_path(send.staff_queue_key(row.id))
+        entry, = send.read_queue(queue)
+        return row, dispatch, queue, datetime.fromtimestamp(entry.get("kept_notice_at", 0), timezone.utc)
+
+    @contextlib.contextmanager
+    def interrupt_after_notice(self, error: BaseException) -> Generator[None]:
+        """Stop a release after the duty has the notice and before the row changes."""
+        tell = send.give_result_to_duty
+
+        def interrupted(entry: send.QueuedMessage, reason: str, membership: staff.StaffSnapshot) -> send.Result:
+            _ = tell(entry, reason, membership)
+            raise error
+
+        with patch.object(send, "give_result_to_duty", interrupted):
+            yield
+
+    def duty_copies(self, name: str) -> int:
+        """Count the saved notices of one result. This staff has no duty holder, so each notice waits for a reader."""
+        path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        return sum("Detached run: " + name in entry["text"] for entry in send.read_queue(path)) if path.exists() else 0
+
+    def test_pass_end_gives_the_stopped_result_to_the_duty_once(self) -> None:
+        for action in ("complete", "replace", "stop"):
+            with self.subTest(action=action):
+                row, dispatch, queue, deadline = self.stopped_result(action)
+                with (patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()),
+                      patch.object(send, "hand_off_kept") as parent):
+                    if action == "stop":
+                        with self.interrupt_after_notice(KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+                            send.release_kept(row.id, {})
+                        self.assertEqual([send.active_kept(entry) for entry in send.read_queue(queue)], [True])
+                        self.assertEqual(self.duty_copies(action), 1)
+                    send.release_kept(row.id, {}, ready=action == "stop")
+                    parked, = send.read_queue(queue)
+                    self.assertFalse(send.active_kept(parked))
+                    self.assertEqual(self.duty_copies(action), 1)
+                    if action == "replace":
+                        _ = self.begin_pane_pass(row)
+                    else:
+                        progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
+                    parent.assert_not_called()
+                self.assertFalse(send.read_queue(queue))
+                self.assertEqual(self.duty_copies(action), 1)
+                self.assertFalse(self.notices)
+
+    def test_failed_duty_notice_keeps_the_stopped_result(self) -> None:
+        for action in ("complete", "replace"):
+            with self.subTest(action=action):
+                row, dispatch, queue, deadline = self.stopped_result(action)
+                with patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()):
+                    with patch.object(send, "save_failed_message", side_effect=OSError("disk")):
+                        send.release_kept(row.id, {})
+                    kept, = send.read_queue(queue)
+                    self.assertTrue(send.active_kept(kept))
+                    self.assertEqual(self.duty_copies(action), 0)
+                    # The next release tries the notice again.
+                    send.release_kept(row.id, {}, ready=True)
+                    self.assertEqual(self.duty_copies(action), 1)
+                    if action == "replace":
+                        _ = self.begin_pane_pass(row)
+                    else:
+                        progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
+                self.assertFalse(send.read_queue(queue))
+                self.assertEqual(self.duty_copies(action), 1)
+                self.assertFalse(self.notices)
+
+    def test_release_after_the_pass_end_removes_an_active_stopped_result(self) -> None:
+        for action in ("complete", "replace"):
+            with self.subTest(action=action):
+                row, dispatch, queue, deadline = self.stopped_result(action)
+                retries: dict[staff.StaffId, float] = {}
+                with patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()):
+                    with self.interrupt_after_notice(TimeoutError("deadline passed")):
+                        send.release_kept(row.id, retries)
+                    self.assertIn(row.id, retries)
+                    if action == "replace":
+                        _ = self.begin_pane_pass(row)
+                    else:
+                        progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
+                    self.assertEqual([send.active_kept(entry) for entry in send.read_queue(queue)], [True])
+                    send.release_kept(row.id, retries, ready=True)
+                self.assertFalse(send.read_queue(queue))
+                self.assertEqual(self.duty_copies(action), 1)
+                self.assertFalse(self.notices)
+
+    def test_stopped_result_without_its_pass_does_not_stop_the_next_result(self) -> None:
+        row = self.fixture.worker("impl", family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        dispatch, _ = self.begin_pane_pass(row)
+        send.queue_run_result(row.id, "stopped", "Detached run: stopped", run_stopped=True,
+                              result_pass=send.LinkedResultPass("older-pass"))
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            _ = send.deliver_kept(row.id)
+            record = self.record(row, "normal")
+            record.update(status="finished", pane_dispatch_id=dispatch)
+            write_text_atomic(Path(record["log"]).with_suffix(".json"), json.dumps(record))
+            send.queue_run_result(row.id, "normal", "Detached run: normal", result_pass=send.LinkedResultPass(dispatch))
+            _ = send.deliver_kept(row.id)
+            self.assertEqual([body for _, body in self.inputs], ["Detached run: normal"])
+            for _ in range(2):
+                send.release_kept(row.id, {}, ready=True)
+        self.assertEqual(error.getvalue().count("deliver-kept: stopped: the worker pass does not match the detached result\n"), 1)
+        waiting, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+        self.assertEqual(waiting["key"], "detached-run:stopped")
+        self.assertFalse(self.notices)
+
+    def test_canceled_pass_gives_its_active_stopped_result_to_the_duty(self) -> None:
+        row, _, queue, _ = self.stopped_result("canceled-pass")
+        self.assertEqual(progress_history.cancel_worker_passes(self.run_dir, row.id), 1)
+        entry, = send.read_queue(queue)
+        self.assertTrue(send.active_kept(entry))
+        with patch.object(send, "hand_off_kept") as parent:
+            _ = send.deliver_kept(row.id)
+            parent.assert_not_called()
+        self.assertFalse(send.read_queue(queue))
+        self.assertFalse(self.inputs)
+        self.assertEqual(self.duty_copies("canceled-pass"), 1)
+        self.assertFalse(self.notices)
 
     def test_notifier_finds_worker_results_without_wake_records(self) -> None:
         inbox = self.fixture.root / "restart"
@@ -6059,11 +6215,15 @@ with (root / "release").open() as command:
         queued = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
         self.assertCountEqual([entry["key"] for entry in queued],
                               ["detached-run:no-pane-pass", "detached-run:different-pass"])
-        director = send.staff_queue_key(self.fixture.parent.id)
-        self.assertEqual(len(self.notices), 2)
+        # The message-owner duty gets each result when the last try ends. The director gets nothing.
+        due = datetime.fromtimestamp(max(entry.get("kept_notice_at", 0) for entry in queued), timezone.utc)
+        with patch.object(send, "now", return_value=due), contextlib.redirect_stderr(io.StringIO()):
+            for _ in queued:
+                _ = send.deliver_kept(row.id)
         for name in ("no-pane-pass", "different-pass"):
-            self.assertEqual([target for target, text in self.notices if f"Detached run: {name}" in text.splitlines()],
-                             [director])
+            self.assertEqual(self.duty_copies(name), 1)
+        self.assertFalse([entry for entry in send.read_queue(send.queue_path(send.staff_queue_key(row.id))) if send.active_kept(entry)])
+        self.assertFalse(self.notices)
 
     def cancel_pass_after_result(self, row: staff.StaffRow, dispatch: str, path: Path) -> None:
         """Exercise pass cancellation separately from delivery of a stopped run."""

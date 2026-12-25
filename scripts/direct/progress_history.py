@@ -1097,6 +1097,30 @@ def _latest_dispatch(worker_id: staff.StaffId, reads: DispatchReads
                             pass_recorder.string(latest.get("instance_id")) or missing, pass_recorder.string(latest.get("status")) or missing)
 
 
+def history_lines(state: dict[str, object]) -> list[str]:
+    """Read the history ledger of one run."""
+    ledger = pass_recorder.string(state.get("history_file"))
+    if not ledger:
+        raise ValueError("the recorder state names no history ledger")
+    with Path(ledger).open(encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        return handle.read().splitlines()
+
+
+def last_started_phase(worker_id: staff.StaffId, lines: list[str]) -> str | NoDispatchRecorded:
+    """Read the phase of the newest pass that one history ledger has for a worker."""
+    # The newest line answers, so an unreadable line of other work cannot stop the read.
+    for line in reversed(lines):
+        if worker_id not in line or '"pass_started"' not in line:
+            continue
+        event = pass_recorder.json_object(line)
+        if event is None:
+            raise ValueError("a pass record of the worker in the history ledger is unreadable")
+        if event.get("event_type") == "pass_started" and event.get("worker_id") == worker_id:
+            return pass_recorder.string(event.get("phase_id"))
+    return NoDispatchRecorded()
+
+
 def _last_finished_phase(state: dict[str, object]) -> dict[str, object] | None:
     """Read the last finished phase."""
     phase = pass_recorder.object_dict(state.get("phase"))
@@ -8928,21 +8952,29 @@ def _review_points(session_dir: Path, instance_id: str, started: float) -> Itera
             yield raised
 
 
-def _trial_findings(kind: str, in_ledger: int, reviews: Iterable[tuple[subagent_reviews.CompletedReview, str]], phase_id: str) -> str:
+def _trial_findings(kind: str, in_ledger: int,
+                    reviews: Iterable[tuple[subagent_reviews.CompletedReview | subagent_reviews.ReviewWithoutResult, str]],
+                    phase_id: str) -> str:
     """Add the findings that reviews outside the ledger name. Each review has the options that enter its findings."""
     from scripts.direct import subagent_reviews
 
     readable = in_ledger
     all_readable = True
     for review, options in reviews:
-        named = subagent_reviews.named_findings(review.result)
-        if isinstance(named, int):
-            readable += named
-            continue
+        started_at = datetime.fromtimestamp(review.started_at, user_zone())
+        name = f'{kind} review "{review.activity}" ({shown_time(started_at, labeled=True)})'
+        enter = f"Enter each of its findings with findings.py open --phase {phase_id} {options} ..."
+        if isinstance(review, subagent_reviews.CompletedReview):
+            named = subagent_reviews.named_findings(review.result)
+            if isinstance(named, int):
+                readable += named
+                continue
+            warning = f'the result of the {name} has no readable finding count: "{review.result}". {enter}'
+        else:
+            warning = (f"the {name} has no result, because it is not closed, was interrupted, or ended with an error. {enter}, "
+                       + f"or record the review again as completed with --phase-id {phase_id}, the same activity text, --started-at {started_at.isoformat()} and its real end.")
         all_readable = False
-        started = shown_time(datetime.fromtimestamp(review.started_at, user_zone()), labeled=True)
-        print(f'Warning: the result of the {kind} review "{review.activity}" ({started}) has no readable finding count: '
-              + f'"{review.result}". Enter each of its findings with findings.py open --phase {phase_id} {options} ...', file=sys.stderr)
+        print(f"Warning: {warning}", file=sys.stderr)
     if all_readable:
         return str(readable)
     print(f"The readable part has {readable} {kind} {'finding' if readable == 1 else 'findings'}.", file=sys.stderr)
@@ -8960,8 +8992,10 @@ def _review_trial(args: argparse.Namespace) -> None:
     Without a UX finding in the ledger, the one completed `UX review` activity that names findings gives the UX count.
     If two or more name findings, they can repeat the same rows, and the UX count is `unknown`.
     If such a result has no readable count, that count is `unknown`. Stderr names the review and the known part of the count.
-    Review-worker minutes count finished review passes, `UX review` activities and
-    `Subagent review` activities.
+    A `Subagent review` activity that is not closed, was interrupted, or ended with an error also makes the code count
+    `unknown`, until a finding names it or a completed review replaces it. A canceled one does not.
+    Review-worker minutes count finished review passes, finished `UX review` activities and
+    completed `Subagent review` activities.
     UX check minutes count `UX review` activities.
     UX repair minutes count fix passes whose dispatched batch includes a UX finding.
     Each time rounds to the nearest whole minute.
@@ -9049,12 +9083,15 @@ def _review_trial(args: argparse.Namespace) -> None:
         elif (
             event_type == "activity_finished"
             and pass_recorder.string(event.get("activity_label")) == SUBAGENT_REVIEW_ACTIVITY_LABEL
+            and event.get("status") == "completed"
         ):
             review_seconds += pass_recorder.integer(event.get("activity_elapsed_seconds"))
     code_reviews = subagent_reviews.completed_reviews(events, instance_id, SUBAGENT_REVIEW_ACTIVITY_LABEL)
     code_findings = _trial_findings("code", len(code_entries), [
         (review, f'--caught-by worker --detail "{review.reference}"')
-        for review in subagent_reviews.outside_ledger(code_reviews, code_entries) if review.started_at >= started
+        for review in (*subagent_reviews.outside_ledger(code_reviews, code_entries),
+                       *subagent_reviews.reviews_without_result(events, instance_id, SUBAGENT_REVIEW_ACTIVITY_LABEL, code_entries))
+        if review.started_at >= started
     ], phase_id)
     # A UX review after a repair judges the old rows again, so one UX finding in the ledger settles all UX reviews.
     ux_reviews = [] if ux_finding_ids else [
