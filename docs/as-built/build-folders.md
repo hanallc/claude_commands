@@ -730,7 +730,7 @@ A worktree is finished when all of these are true:
 5. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
    An open phase can have no phase folder, or no `worktree` file in it. Then the sweep compares the phase name with each worktree of the unit that owns the run.
    The names of a worktree are its short name, its recorded branch and its HEAD branch. The prefix `<unit>-` of a branch does not count.
-   The sweep keeps a worktree if one of its names is equal to the phase name, if one name contains the other, or if both have the same number of 3 or more digits.
+   The sweep keeps a worktree if one of its names is equal to the folder form of the phase name, if one name contains the other, or if both have the same number of 3 or more digits.
    Upper and lower case are equal. An equal name gives the reason before a near name. Of several near names, the longest phase name gives the reason. The unit home always stays (point 1).
    The printed reason is `open phase <phase>`.
    The run of a worker counts for its unit. For the run of a showrunner or a producer, only the `worktree` file and the worker tasks count.
