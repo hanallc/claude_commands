@@ -409,6 +409,9 @@ A pause or exit does not retire a unit.
 The sweep lists retired unit folders under a separate rule at any age.
 The approval text reads "build folders of retired units, with a hidden copy of commits that are not on main".
 Removal needs remove mode, proof from three lists and nate's approval of the rule.
+The listing reads the outputs of the staff homes, the process paths and the runner uses one time for all folders (`finished_output.RetiredOutputFacts`).
+If one of these reads fails, each folder that needs it stays with that reason.
+The removal reads each fact again for its folder under the locks.
 
 The sweep checks the name again under the removal locks.
 The sweep holds the staff lock only to check and delete a retirement record.
@@ -577,7 +580,11 @@ A finished worktree stays with its output when the copy is in the output or in t
 The check runs when the sweep makes the list and again before the removal. For a whole output, the last check comes after the last walk, immediately before the rename.
 A numbered copy gets the check with its Git checks, at the list and before the rename. A started delete continues.
 
-The sweep assesses the unused outputs of open worktrees and of Verify last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in a random order and removes each one before it assesses the next one.
+The sweep assesses the unused outputs of open worktrees and of Verify last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in the order of their paths and removes each one before it assesses the next one.
+Each sweep starts after the last output that a full sweep assessed, and continues at the first path after the last one. So the outputs that waited longest come first.
+The file `last-unused-output` in the lint sweep state folder names that output (`judged_outputs.in_turn`). A missing or bad file means a start at the first path.
+Only a full sweep writes the file, also when it stops at its limit. A dry run, a sweep of one repository and a sweep that stops before the first output do not write it. If the write fails, the sweep prints one line.
+If a stop ends the walk of an output, the next sweep starts with that output. If it was the first output of the sweep, the next sweep starts after it, so one slow output cannot use the time of each sweep.
 The rows go on the one list of the sweep, which the sweep publishes again. At a stop request, the sweep prints the number of outputs that it did not assess. The rows on the list stay valid.
 
 The scan prints the processes that it cannot read. They keep no folder.
@@ -631,7 +638,7 @@ The record is in `judged-outputs.json` in the lint sweep state folder. It names 
 - A missing, damaged or older record means a full judgment. A failed read, a held Cargo lock, a stop signal or a listed part makes no record.
 - A build that writes only into a unit that exists can stay hidden from the folder times. The daily sweep (`--all-machines`, which runs `--unused-folders --judge-all`) ignores the records and writes them new. Such a change waits for the next daily sweep that starts outside a natedev build hold.
 - A full sweep keeps only the records of its outputs. `--dry-run` reads and writes no record.
-- The line `sweep parts: N of M outputs have no change since their last judgment` gives the count.
+- The line `sweep parts: N of M outputs have no change since their last judgment; K outputs have no Cargo folder` gives the counts. An output with no Cargo profile folder has no folder times and gets no record, so M does not include it. If K is 0, the line ends after `judgment`.
 
 An output whose owner is not the sweep user is not judged; its line is `sweep parts of <output>: not judged, owned by <user>`.
 The CI runner caches `<build root>/hana/ci/<N>` are such outputs: the runner user owns them, and the sweep user can only read them.
@@ -783,6 +790,14 @@ Report mode lists each finished worktree with the reason `finished worktree` and
 When only equal changes prove HEAD, the reason is `finished worktree, its changes are on main in other commits` and the kind is `finished-worktree-equal`.
 This kind has its own approval and its own proof record `finished-worktree-equal-removal-proof.json` (`sweep.FINISHED_WORKTREE_EQUAL_RULE`). The approval of `finished-worktree` does not cover it.
 Each check before the removal finds the kind again. If it is not the kind of the row, the worktree stays with `it is now of the kind <kind>`.
+A worktree that gets no check has the line `kept '<path>': <reason>`:
+
+- A repository folder with no usable main checkout has one line for all worktrees in it.
+- A folder with content whose name is no unit in the staff record has one line. The sweep does not judge it as a unit folder. A worktree in it that a different unit claims still gets its check.
+- A worktree that Git cannot read, or whose Git data belongs to a different repository, has a line.
+- A worktree in a unit folder has a line if its record cannot be read, or if its record names a unit that the sweep does not judge for this repository.
+
+If there is no staff record, one line says that every finished worktree stays.
 In `remove` mode, the sweep ends each one with `finished_worktrees.finish`, the function of `worktrees.py finish`. It never uses `--discard`.
 Four parts go, in this order: the checkout, the build folder, the branch on origin and the local branch. The worktree record goes last.
 All checks of [Finish](worktrees.md#finish) apply, for example a free build folder and each branch tip on `origin/main`. For `finished-worktree-equal`, a tip can also have equal changes there. If HEAD is on main and another tip has only equal changes, the sweep keeps the worktree. `worktrees.py finish` by hand can end it. A failed check before the checkout removal keeps all four parts.
