@@ -5,12 +5,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 import os
 import time
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 import uuid
 
 from scripts.lib import conf
 from scripts.message.send_result import (
-    ACTION_HEADER, HANDOFF_HEADER, ID_HEADER, STATE_HEADER, HandoffWait, NoSendState, Outcome, SendState,
+    ACTION_HEADER, HANDOFF_HEADER, ID_HEADER, NOT_ARRIVED_HEADER, STATE_HEADER, HandoffWait, NoSendState, Outcome, SendState,
     UnconfirmedSendOutcome, send_outcome,
 )
 
@@ -29,6 +29,8 @@ class CourierClaim(TypedDict):
     urgent: bool
     # The line of send.py before the text. It names the worker when the holder gets the message.
     heading: str
+    # cargo-courier accepted words of the user. The claim stays until their arrival has a proof.
+    accepted: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -80,7 +82,7 @@ def claim_limit(repeat: timedelta | None, timeout: float) -> timedelta:
     the age at which cargo-courier refuses the ID.
     """
     if not repeat:
-        return timedelta(hours=conf.read("send").whole("courier.receipt.keep_hours"))
+        return timedelta(hours=conf.read("send").value("courier.receipt.keep_hours", int, default=24))
     return max(repeat, timedelta(seconds=2 * time_limit(timeout)))
 
 
@@ -100,9 +102,10 @@ def read_answer(returncode: int | None, stdout: str, send_id: str) -> CourierAns
                          CourierReport(header.send_id, header.state, header.action, header.wait or NoHandoff()))
 
 
-def report_lines(report: CourierReport) -> list[str]:
+def report_lines(report: CourierReport, not_arrived: str) -> list[str]:
     """The lines after the result line, in the order that send_result.parse_outcome reads."""
     handoff = "" if isinstance(report.handoff, NoHandoff) else report.handoff
     state = "" if isinstance(report.state, NoSendState) else report.state
-    return [header + value for header, value in ((HANDOFF_HEADER, handoff), (ID_HEADER, report.send_id),
-                                                 (STATE_HEADER, state), (ACTION_HEADER, report.action)) if value]
+    return [header + value for header, value in ((HANDOFF_HEADER, handoff), (NOT_ARRIVED_HEADER, not_arrived),
+                                                 (ID_HEADER, report.send_id), (STATE_HEADER, state),
+                                                 (ACTION_HEADER, report.action)) if value]

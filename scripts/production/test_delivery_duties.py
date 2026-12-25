@@ -782,6 +782,16 @@ class CourierDueTests(StaffTestCase):
             folder = courier_index.pending_folder(name)
             folder.parent.mkdir(parents=True)
             _ = folder.write_text("no folder")
+        self.assert_unreadable_mail_counts()
+
+    def test_a_folder_of_the_mailboxes_that_is_not_readable_counts_as_mail(self) -> None:
+        folder = courier_index.pending_folder(self.mailboxes()[0]).parents[1]
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        _ = folder.write_text("no folder")
+        self.assert_unreadable_mail_counts()
+
+    def assert_unreadable_mail_counts(self) -> None:
+        """Each start of the member stays, and one line gives the cause."""
         with redirect_stderr(io.StringIO()) as errors:
             _ = self.roll_back()
             self.end_well()
