@@ -134,6 +134,16 @@ class EqualChangesTests(unittest.TestCase):
         with mock.patch.object(equal_changes, "_occurs_once", return_value=True):
             self.assertTrue(self.on_main())
 
+    def test_lines_that_only_main_has_at_two_places_give_no_proof(self) -> None:
+        changed = TEXT.replace("line 15\n", "new line 15\n")
+        self.write("text", changed)
+        _ = self.commit("Change a line")
+        self.change_main("text", TEXT * 2)
+        self.change_main("text", TEXT + changed)
+        self.assertFalse(self.on_main())
+        with mock.patch.object(equal_changes, "_occurs_once", return_value=True):
+            self.assertTrue(self.on_main())
+
     def test_the_same_lines_below_another_heading_give_no_proof(self) -> None:
         values = "  host: db\n  user: app\n  pool: 5\n  port: 1\n  ssl: on\n  retry: 3\n  log: off\n"
         changed = values.replace("port: 1", "port: 2")

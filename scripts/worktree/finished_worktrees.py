@@ -396,7 +396,7 @@ def ignored_work(path: Path) -> UncommittedWork | None:
 
 
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
-                 timeout: float | None = None, accept_equal_changes: bool = True,
+                 timeout: float | None = None, accept_equal_changes: bool = False,
                  ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal removes nothing.
 
@@ -530,14 +530,14 @@ class RemovedOutput:
 
 
 def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None = None,
-           accept_equal_changes: bool = True) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
+           accept_equal_changes: bool = False) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
     A caller that no person started gives a recheck, which finish runs inside its locks. Then finish ends only
     the branch that the record names, and each read of origin has a time limit.
-    Without accept_equal_changes, main must contain each branch tip itself.
+    Main must contain each branch tip itself. With accept_equal_changes, a tip can also have equal changes on main.
     """
     timeout = build_folders.repository_git_timeout() if recheck is not None else None
     discard_line = ""
@@ -562,7 +562,8 @@ def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None 
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
         if recheck is None:
-            adopted = worktrees.adopt_head_branch(path, record, discard=discard)
+            adopted = worktrees.adopt_head_branch(path, record, discard=discard,
+                                                  accept_equal_changes=accept_equal_changes)
             if isinstance(adopted, worktrees.Kept):
                 return adopted
         elif reason := worktrees.head_branch_change(path, record.branch):
@@ -625,7 +626,7 @@ class CheckoutWaitingForMove(worktrees.Kept):
 
 def try_finish(path: Path, discard: bool) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     try:
-        return finish(path.expanduser(), discard=discard)
+        return finish(path.expanduser(), discard=discard, accept_equal_changes=True)
     except worktrees.WorktreeMoveLockHeld as error:
         return CheckoutWaitingForMove(path, str(error))
 

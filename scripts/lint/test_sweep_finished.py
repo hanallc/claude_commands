@@ -1442,6 +1442,34 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.git(self.source, "push", "-q", "origin", "main")
         return landed
 
+    def refuse_pushes(self) -> Path:
+        """Make origin refuse each push and each deletion until the hook is removed."""
+        hook = self.base / "proof.git/hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        _ = hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        return hook
+
+    def no_approval_of_equal_changes(self) -> AbstractContextManager[object]:
+        def fault(kind: removal_approval.RemovalKind) -> str:
+            return "no approval" if kind is removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL else ""
+
+        return mock.patch.object(removal_approval, "approval_fault", fault)
+
+    def test_equal_changes_only_on_the_origin_branch_wait_for_the_command_of_a_person(self) -> None:
+        landed = self.pick_landed()
+        picked = worktrees.git(landed, "rev-parse", "HEAD").stdout.strip()
+        self.git(landed, "reset", "-q", "--hard", "origin/main")
+        printed = self.sweep("remove")
+        self.assertIn(f"kept for a manual removal list: {landed} (sweep, finished worktree)\n", printed)
+        self.assertIn(f"kept {str(landed)!r}: landed: work has not reached main (origin): {picked}\n", printed)
+        self.assertEqual(self.parts(), (True, False, True, True), printed)
+        scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
+        with (mock.patch.object(checkout_safety, "process_directories", return_value=scan),
+              redirect_stdout(io.StringIO()) as output_text):
+            self.assertEqual(finished_worktrees.finish_command(landed), 0, output_text.getvalue())
+        self.assertEqual(self.parts(), (False, False, False, False), output_text.getvalue())
+
     def test_a_worktree_with_its_changes_on_main_in_other_commits_ends_and_its_line_says_so(self) -> None:
         landed = self.pick_landed()
         printed = self.sweep("remove")
@@ -1466,25 +1494,41 @@ class FinishedWorktreeTests(unittest.TestCase):
                 self.assertEqual(self.parts(), (True, False, True, True), printed)
 
     def test_a_started_end_with_equal_changes_waits_for_the_approval_of_its_kind(self) -> None:
-        kinds = removal_approval.RemovalKind
         landed = self.pick_landed()
-        hook = self.base / "proof.git/hooks/pre-receive"
-        hook.parent.mkdir(exist_ok=True)
-        _ = hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
+        hook = self.refuse_pushes()
         printed = self.sweep("remove", status=1)
         self.assertEqual(self.parts(), (False, False, True, True), printed)
         hook.unlink()
 
-        def fault(kind: removal_approval.RemovalKind) -> str:
-            return "no approval" if kind is kinds.FINISHED_WORKTREE_EQUAL else ""
-
-        with mock.patch.object(removal_approval, "approval_fault", fault):
+        with self.no_approval_of_equal_changes():
             printed = self.sweep("remove")
         self.assertIn(f"{landed} (sweep, {sweep.FINISHED_WORKTREE_EQUAL_REASON}, the checkout is removed)\n", printed)
         self.assertIn("finished worktree sweep: report only. no approval.\n", printed)
         self.assertEqual(self.parts(), (False, False, True, True), printed)
         printed = self.sweep("remove")
+        self.assertEqual(self.parts(), (False, False, False, False), printed)
+
+    def test_a_marker_without_a_kind_ends_as_a_finished_worktree_and_a_wrong_kind_keeps_the_branches(self) -> None:
+        # A second failure sends a notice.
+        _ = self.enterContext(mock.patch.object(sweep, "send_sweep_keep", return_value=True))
+        landed = self.push_landed()
+        hook = self.refuse_pushes()
+        printed = self.sweep("remove", status=1)
+        self.assertEqual(self.parts(), (False, False, True, True), printed)
+        hook.unlink()
+        marker = sweep.worktree_end_marker(landed)
+        for kind in ("unknown", removal_approval.RemovalKind.SESSION.value):
+            with self.subTest(kind=kind):
+                _ = marker.write_text(f"{landed}\n{kind}")
+                printed = self.sweep("remove")
+                self.assertIn(f"cannot read the worktree end of {marker}: ", printed)
+                self.assertEqual(self.parts(), (False, False, True, True), printed)
+                self.assertTrue(marker.exists())
+        _ = marker.write_text(str(landed))
+
+        with self.no_approval_of_equal_changes():
+            printed = self.sweep("remove")
+        self.assertIn(f"{landed} (sweep, finished worktree, the checkout is removed)\n", printed)
         self.assertEqual(self.parts(), (False, False, False, False), printed)
 
     def test_a_commit_made_during_the_proof_keeps_the_worktree(self) -> None:
@@ -1516,10 +1560,7 @@ class FinishedWorktreeTests(unittest.TestCase):
 
     def test_a_refused_deletion_on_origin_gives_a_notice_and_the_next_sweep_ends_the_branches(self) -> None:
         landed = self.push_landed()
-        hook = self.base / "proof.git/hooks/pre-receive"
-        hook.parent.mkdir(exist_ok=True)
-        _ = hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
+        hook = self.refuse_pushes()
         with mock.patch.object(sweep, "send_sweep_keep", return_value=True) as send:
             for notices in (0, 1, 1):
                 printed = self.sweep("remove", status=1)

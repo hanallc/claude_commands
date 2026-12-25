@@ -981,7 +981,8 @@ def head_branch_change(path: Path, branch: str) -> str:
     return ""
 
 
-def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = False) -> WorktreeRecord | Kept:
+def adopt_head_branch(path: Path, record: WorktreeRecord, *, accept_equal_changes: bool,
+                      discard: bool = False) -> WorktreeRecord | Kept:
     """Return the proposed record for a clean checkout without writing it.
 
     An explicit discard can adopt a round branch with work outside main.
@@ -1005,7 +1006,7 @@ def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = Fal
         if log.returncode or move not in log.stdout.splitlines():
             return record
     else:
-        found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads(), accept_equal_changes=True)
+        found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads(), accept_equal_changes=accept_equal_changes)
         if isinstance(found, (NotOnMain, Kept)):
             return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
     return adopted

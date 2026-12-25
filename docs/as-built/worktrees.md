@@ -90,7 +90,7 @@ Before it removes the checkout, it checks these conditions.
 - the checkout has no uncommitted or untracked file;
 - the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again. An unchanged copy of the [settings template](#settings-template-copy) does not keep the checkout;
 - the landed-record checks of `end_landed` pass, except the keep of a tree with no work of its own;
-- each local, origin and push tip of the branch is on the origin `main` tip, or has [equal changes](#equal-changes-on-main) on it;
+- each local, origin and push tip of the branch is on the origin `main` tip, or has [equal changes](#equal-changes-on-main) on it. The sweep accepts equal changes only when HEAD has them;
 - `origin_retention` and `branch_keep_reason` permit the branch delete;
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
@@ -133,7 +133,8 @@ A cherry-pick or a new merge can put the changes of a branch on main in other co
 - A commit with one parent: a commit on main outside the history of the tip has the exact same change. The files, the modes, the removed and added lines, 10 context lines, the spaces and the binary content are equal.
   Main has at least as many commits with a change as the branch has. So a branch that makes a change, reverts it and makes it again needs that change two times on main.
   In both commits, the lines that each hunk replaces are at only one place in the old file. If not, the same lines can be a change at another place.
-- A merge commit with two parents: Git makes the merge again with no conflict and gets the same tree. `git show --remerge-diff` makes it, and its new objects go to a temporary folder.
+- A merge commit with two parents: Git makes the merge again without folder renames, finds no conflict and gets the same tree. `git show --remerge-diff` makes it, and its new objects go to a temporary folder.
+  With folder renames, Git can move a new file or report a conflict about its folder. If the merge has the file in its first folder, the proof accepts the merge.
 
 The proof does not compare the messages of the commits. It does not see a difference that is more than 10 lines away from the change, for example another heading.
 
@@ -141,6 +142,7 @@ All other cases keep the worktree: an empty commit, a commit without a parent, a
 One proof takes at most `git_timeout_seconds` in `copies.conf`. It does not read the Git config of the machine or the user, and it ignores replace refs.
 It reads no `.gitattributes` file and no file of the checkout, so each checkout of the repository gives the same answer. A missing object gives no proof.
 The proof runs only for a tip outside main. The sweep uses it for its list and for each check before the removal, and such a worktree has its own removal kind `finished-worktree-equal`. `finish` without `--discard` uses it for each branch tip.
+If HEAD is on main and another tip has only equal changes, the sweep keeps the worktree. `worktrees.py finish` by hand can end it.
 `end_landed`, unit retirement, numbered copies and `make_worktree.sh` do not use it.
 
 ### Settings template copy
@@ -229,7 +231,7 @@ If both branches are absent, the command requires a verified rescue ref for each
 
 ### Saved commits
 
-Each command that deletes a branch saves its commits in Git first, or proves that they are on main. `worktrees.py finish` and the sweep also accept [equal changes](#equal-changes-on-main) on main.
+Each command that deletes a branch saves its commits in Git first, or proves that they are on main. `worktrees.py finish` by hand and the sweep kind `finished-worktree-equal` also accept [equal changes](#equal-changes-on-main) on main.
 A saved tip is a hidden ref in the main repository on this machine: `refs/rescue/discarded/<branch>/<first 12 characters of the commit ID>`.
 Before the first removal, the command fetches a missing commit by ID, writes the ref and reads the ref and all its objects back.
 If this fails, the command stops and keeps the branch and the checkout.
