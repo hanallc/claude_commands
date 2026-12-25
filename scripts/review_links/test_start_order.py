@@ -297,9 +297,12 @@ class RestartedServerTests(ReviewLinksServerFixture):
                 with order.item_read():
                     pass
                 # No job after the Review build can start before its end, also with no item read.
+                self.assertGreater(order._end, -math.inf)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(order._start(StartJob.INDEX), order._end)  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(self.turns.ended.empty())
             finally:
                 release.set()
+            self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
             self.assertEqual([self.turns.next() for _ in range(3)],
                              [(StartJob.INDEX, True), (StartJob.SWEEP, True), (StartJob.REPLY_PROOFS, True)])
 

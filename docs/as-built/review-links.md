@@ -6022,7 +6022,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
     When the rows do not prove the holders, or when the process keeps the full List, the page uses the full read.
     The head of the file holds a version, the time zone and the stamp of `the_list.conf`. A different head gives no saved rows.
     This version is not the version of the List index. A new index version keeps the rows, so the first List item after the restart does not wait for the new index.
-    Until the repair of the index, a page shows a List row from an older version, and the version of its card names this. An open card thus reads its detail again after the repair.
+    Until the repair of the index, a page shows a List row from an older version, and the version of its links names this. An open card thus shows its detail again after the repair.
     When the time zone or `the_list.conf` changes while the server runs, the server does not save the link rows, and the next start makes one full read.
     While the pages show a backup of the List, the server does not write this file. It never holds rows of a backup.
   - `<unit history>/delivery_records.json` holds the text of each readable file in the `merge_records` folder beside it.

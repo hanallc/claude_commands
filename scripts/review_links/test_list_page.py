@@ -6002,7 +6002,7 @@ addEventListener('load',async()=>{
             page = (list_page.render(root, include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
                     + list_page.render_closed_rows(root)).decode()
             return {found[1]: found[2] for found in re.finditer(
-                r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"', page)}
+                r'data-key="[^"]+/(L\d+)"[^>]* data-list-prose-version="([^"]*)"', page)}
 
         before = versions()
         _ = the_list.remove_tag(MORTY.id, named.id, tag, source="morty")
