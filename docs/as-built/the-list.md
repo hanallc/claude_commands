@@ -121,6 +121,8 @@ The owner update counts links to the same folder once.
 It reads and saves the item with the physical folder's keeper.
 When no keeper's List folder is the physical folder, it keeps the keeper whose link it followed.
 The owner cannot select a folder with `--keeper`.
+The owner can set `--title` one time, on an item that nate filed with New item.
+If a log entry has a title that differs from the filed title, the List refuses the full update.
 An owner or producer update marks a work item unread.
 On a Question, a field update from the owner or producer leaves the unread mark and unread updates unchanged.
 The List sends no message for this update.
@@ -218,7 +220,30 @@ The page hides the sent notice and its links.
 A repeat of close can handle a missed end without a second message.
 A failed follower edit does not stop the List from checking the other followers.
 
-The Studio Sequence uses the connected group of After and Related links (List 2257).
+When you open an item, Studio shows its Sequence. The heading gives the step number, the number of steps and the plan number, if any.
+For an item of a Plan, the heading also gives the closed count, for example “14 of 31 closed”. It counts all items of the Plan, also those outside the Sequence.
+`plan_state.closed_counts` makes the count from the List index. An item detail reads only the items that it shows.
+The frame scrolls in both directions. It opens at the current item and grows to a maximum height of 640 pixels.
+A refresh keeps the scroll position and the stack setting. A new opening starts at the current item.
+
+The stack on the left counts the items in consecutive completed steps from step 1.
+A step is complete when each visible item is Delivered or Closed. A missing item keeps the step open.
+The first incomplete step shows “now”. Later completed steps stay in place.
+Press the stack to show or hide its steps. It opens automatically if it contains the current item.
+
+Each card shows the item number, owner, title, state badges and type icon when available.
+An active card shows its ETA or “No ETA yet”. Each time includes the zone.
+The current item keeps its start delay control when it has an After link and remains open.
+Other cards show their delays, waits and checks when applicable.
+With the new model, a New, Queued or Blocked card shows **After item 531** or **After items 371 and 372** while it waits.
+With the old model, a Blocked or Paused card, or a card with a start delay, shows **Waits for item 531** or its delay.
+
+Focus a step or point to it to show its two + buttons.
+Use + in the label to add an item in parallel. Use + on the arrow to add an item after the step.
+Focus a card or point to it to show Unlink. Touch screens show these controls without a hover.
+Unlink hides the item during the Undo period. The stack excludes hidden items.
+
+The Sequence uses the connected group of After and Related links.
 An After link is a `blocked_by` entry with the condition Delivered.
 A Related link is a `related_to` entry.
 Each After link places the waiting item in a later step.
@@ -396,7 +421,7 @@ New item saves the full text. The byte limit applies to the whole request.
 The title limit is 100 characters for a Question and 120 for other types.
 If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
 If no word fits, the List cuts the first word. The limit includes the ellipsis.
-The New item message asks the producer for a short summary title.
+If nate chose a showrunner or a unit as the assignee, the New item message asks that assignee for a short summary title. If not, it asks the producer.
 A Scheduled item uses the same title rule for its instruction. Its description and run keep the full instruction.
 The start must be a valid future time. `--preview` checks the start and repeat without saving.
 

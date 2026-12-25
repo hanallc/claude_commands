@@ -38,7 +38,7 @@ The title limit is 100 characters for a Question and 120 for other types.
 If the line exceeds the limit, the List ends the title at a full word and adds an ellipsis.
 If no word fits, the List cuts the first word. The limit includes the ellipsis.
 For a Scheduled item, the List uses the instruction and keeps the full instruction in the run.
-The producer writes a short summary title. A Bug or Enhancement title starts with "Fix:".
+If nate chose a showrunner or a unit as the assignee, that assignee writes a short summary title. If not, the producer writes it. A Bug or Enhancement title starts with "Fix:".
 
 ## Steps
 
