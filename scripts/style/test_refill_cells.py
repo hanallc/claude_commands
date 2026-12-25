@@ -189,6 +189,9 @@ class JudgmentCellsTests(LedgerTestCase):
     def test_unchanged_reopen_reads_no_historical_judgment_source(self) -> None:
         rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
         self.write("rustfmt.toml", "ignore = []\n")
+        # The template objects are in one pack. This commit gives the test object files that it can hide.
+        self.write("Cargo.toml", (self.repo / "Cargo.toml").read_text() + "\n# The historical manifest.\n")
+        self.write(self.sources[0], "// A historical comment.\npub fn value() -> u32 { 1 }\n")
         base = self.commit("Add historical configuration")
         self.set_tip(base)
         self.record(rule, self.sources[0], base)
