@@ -1572,6 +1572,10 @@ class NewItemServerTests(unittest.TestCase):
         # A first part of only punctuation keeps its characters.
         self.assertEqual(title("- " * 59 + "x" * 20), "- " * 59 + "x…")
         self.assertEqual(title("\n  First word\t" + "x" * 130), "First word…")
+        for picture_only, shown in (("Image:", "Picture"), ("Enhancement: Image:", "Enhancement: Picture"),
+                                    ("Use the word Image: here.", "Use the word Image: here.")):
+            with self.subTest(words=picture_only):
+                self.assertEqual(title(picture_only), shown)
 
     def test_new_item_send_files_a_long_bug_or_enhancement_description(self) -> None:
         # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.

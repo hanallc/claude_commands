@@ -7,7 +7,7 @@ from pathlib import Path
 
 from scripts.aws_target import cloud_gate, deploy, gpu_size_trial, ledger, remote
 from scripts.aws_target.aws_cli import AwsCli
-from scripts.aws_target.cloud_gate_test_support import FakeGateAws
+from scripts.aws_target.cloud_gate_test_support import FakeGateAws, fixture_pack
 from scripts.aws_target.ledger_test_support import CostFixture
 
 
@@ -30,7 +30,8 @@ class OneTimeLaunchTests(CostFixture):
         now = int(datetime(2026, 1, 15, 1, tzinfo=UTC).timestamp())
         folder = self.root / 'attempt'
         folder.mkdir()
-        request: dict[str, object] = {'attempt': folder.name, 'commit': 'commit', 'tree': 'tree',
+        _ = fixture_pack(self.state)
+        request: dict[str, object] = {'style_commits': {'style': 'b' * 40}, 'attempt': folder.name, 'commit': 'commit', 'tree': 'tree',
             'mode': 'gate', 'origin': '/fixture', 'modules': [], 'named_modules': True,
             'expires': now + 1200, 'module_time_limit_s': 1800, 'source_key': ''}
         deployment: dict[str, object] = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket',

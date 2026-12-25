@@ -145,6 +145,18 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn('<ul><li><strong>Approve the move</strong>. The draft moves to the archive.</li>'
                       + '<li><strong>Keep the draft</strong>. The draft stays in its current folder.</li></ul>', markup)
 
+    def test_question_card_shows_the_picture_of_its_words(self) -> None:
+        for reason, words, picture in (("Image:", "", '<span class="saved-pictures">Picture</span>'),
+                                       (f"Which side?\nImage: /old/pasted/{'0' * 20}.png", "Which side?", "Picture not found")):
+            for key in ("question/fixture", "action/fixture"):
+                with self.subTest(reason=reason, key=key):
+                    markup = for_you_page.card(for_you.ForYouRow(key, "action", "Choose the side", "", "", "",
+                                                                "fixture", reason, "", "", "open", "automatic"))
+                    self.assertIn(picture, markup)
+                    self.assertIn(words, markup)
+                    self.assertNotIn("Image:", markup)
+                    self.assertNotIn("/pasted/", markup)
+
     def test_refusal_cards_copy_a_command_in_a_long_fence(self) -> None:
         command = "cat > example.md <<'END'\n```\nAnswers\n<example> & text\n```\nEND"
         for length in (4, 6):

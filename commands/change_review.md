@@ -471,10 +471,12 @@ It ignores legacy page context and reads the current owner and production docume
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
 The console server logs each unrouted row and sends no alert.
-A command outside the server alerts `unrouted_alert_recipient` once for each unrouted row and reason.
+A command outside the server alerts once for each unrouted row and reason.
+If the producer has no current session, the alert goes to the holder of `missing-agent-questions`.
+For all other reasons, it goes to the holder of the duty in `unrouted_alert_recipient`.
 It alerts only for a list in the real change-review folder; a list elsewhere never alerts.
 It alerts only from the production staff record; a `STAFF_FILE` override never alerts.
-This config key starts at `natedev`.
+`unrouted_alert_recipient` starts at `unrouted-alerts`.
 `unrouted_alert_retry_seconds` starts at 60 seconds and accepts 5 through 3600 seconds.
 Both keys are in `config/review_links.conf` and are read when used.
 Failed alerts remain pending until the configured pause ends.
