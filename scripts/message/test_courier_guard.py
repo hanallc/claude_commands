@@ -319,12 +319,19 @@ class CourierGuardTests(CourierGuardFixture):
         self.set_mailbox()
         self.assert_left(self.saved(), lambda: send.main(["release-legacy-review", "recipient"]))
 
-    def test_the_unread_recovery_ends_without_a_search(self) -> None:
+    def test_the_unread_recovery_gives_each_message_to_the_reader_one_time(self) -> None:
         self.set_mailbox()
-        with (mock.patch.object(send, "unread_peers") as search, redirect_stderr(io.StringIO())):
-            self.assertTrue(send.recover_unread(MEMBER, ["deliver-kept", MEMBER, "--unread", fixture_runtime_id("previous")],
-                                                [], self.root))
-        search.assert_not_called()
+        reader = self.add_reader()
+        found = send.UnreadSearch([self.message()], {})
+        with (mock.patch.object(send, "unread_peers", return_value=found), redirect_stderr(io.StringIO()),
+              mock.patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
+            for _ in range(2):
+                self.assertTrue(send.recover_unread(
+                    MEMBER, ["deliver-kept", MEMBER, "--unread", fixture_runtime_id("previous")], [], self.root))
+        notice, = self.queued(reader)
+        self.assertIn(BODY, notice["text"])
+        self.assertIn("The mailbox is transferred to cargo-courier", notice["text"])
+        self.assertEqual(self.queued(MEMBER), [])
 
     def test_an_absent_program_gives_one_line(self) -> None:
         with (mock.patch.object(courier_index, "find_courier", side_effect=courier_index.CourierAbsent("no program")),

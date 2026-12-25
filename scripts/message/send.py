@@ -18657,17 +18657,36 @@ class InvalidUnreadRequest(ValueError):
     """The request cannot identify a previous session or a remaining mailbox."""
 
 
-def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path, *,
-                live: bool = False, restarted: datetime | None = None) -> dict[str, TranscriptPosition]:
-    """Return the start positions for the next recovery. The mailbox holds the messages before them."""
+def _search_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path, *,
+                   live: bool, restarted: datetime | None) -> tuple[staff.StaffSnapshot, UnreadSearch]:
     membership = staff.authority_snapshot()
     if membership.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise staff.StaffUnreadable("The staff authority snapshot is incomplete.")
     member = membership.by_id(identity)
     if member is None:
         raise InvalidUnreadRequest(f"Cannot find the current session for {identity}")
+    return membership, unread_peers(previous, member.current_session, staff_queue_key(identity), damage, checkpoint,
+                                    live=live, restarted=restarted)
+
+
+def report_unread_of_transferred(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path, *,
+                                 live: bool = False, restarted: datetime | None = None) -> dict[str, TranscriptPosition]:
+    """Do the work of `keep_unread` for a mailbox that send.py does not own: give each message to the reader of failed messages."""
+    membership, search = _search_unread(identity, previous, damage, checkpoint, live=live, restarted=restarted)
     owner = staff_queue_key(identity)
-    search = unread_peers(previous, member.current_session, owner, damage, checkpoint, live=live, restarted=restarted)
+    for message in search.messages:
+        # A later pass finds the same message, and the reader gets it one time.
+        _ = keep_for_reader(owner, message.shown_sender or message.sender, message.text,
+                            "The mailbox is transferred to cargo-courier. Send the message again if the member still needs it.",
+                            f"unread:{identity}:{unread_header(message)}", membership, context=OrdinaryMessage.ORDINARY)
+    return search.next_starts
+
+
+def keep_unread(identity: staff.StaffId, previous: staff.StaffId, damage: list[str], checkpoint: Path, *,
+                live: bool = False, restarted: datetime | None = None) -> dict[str, TranscriptPosition]:
+    """Return the start positions for the next recovery. The mailbox holds the messages before them."""
+    owner = staff_queue_key(identity)
+    _, search = _search_unread(identity, previous, damage, checkpoint, live=live, restarted=restarted)
     if not search.messages:
         return search.next_starts
     path = queue_path(owner)
@@ -18756,14 +18775,13 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
         previous = staff.native_id(args[3])
     except staff.StaffRefused as error:
         raise InvalidUnreadRequest(str(error)) from error
+    save = keep_unread
     try:
         mailbox_guard.require_old_mailbox(staff_queue_key(identity))
     except mailbox_guard.MailboxNotOwned as error:
         if error.member.mailbox_owner != staff.MailboxOwner.CARGO_COURIER:
             raise
-        # The request ends, so the worker does not read the transcript again.
-        _ = left_mailbox(error.member)
-        return True
+        save = report_unread_of_transferred
     match args[4:]:
         case [host] if host != "--after-exit":
             machine = machine_routes.machine_alias(host)
@@ -18780,7 +18798,7 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
             except ValueError as error:
                 raise InvalidUnreadRequest(str(error)) from error
             try:
-                starts = keep_unread(identity, previous, damage, checkpoint, live=True, restarted=restarted)
+                starts = save(identity, previous, damage, checkpoint, live=True, restarted=restarted)
             except MissingPreviousTranscript as error:
                 raise InvalidUnreadRequest(str(error)) from error
             # The stopped process can write no more messages.
@@ -18799,7 +18817,7 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
     ended = isinstance(liveness, sessions.SessionNotLive)
     if ended or len(args) == 4:
         try:
-            _ = keep_unread(identity, previous, damage, checkpoint, live=not ended)
+            _ = save(identity, previous, damage, checkpoint, live=not ended)
         except MissingPreviousTranscript as error:
             if ended:
                 if any(next(transcripts.codex_rollouts(home / folder, previous,
