@@ -37,6 +37,7 @@ from scripts.lib.display_text import display_field
 from scripts.lib.output_sweep_request import (
     ALL_SWEEP_FOLDERS as ALL_SWEEP_FOLDERS,
     AllSweepFolders as AllSweepFolders,
+    MergedWorktreeSweep as MergedWorktreeSweep,
     RepositorySweep as RepositorySweep,
     SweepScope as SweepScope,
     submit_unused_folder_sweep as submit_unused_folder_sweep,

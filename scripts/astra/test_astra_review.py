@@ -387,6 +387,23 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(command[command.index("--ask-for-approval") + 1], "never")
         self.assertEqual(report.read_text().strip(), self.fixture.agent.final)
 
+    def test_consultation_without_a_model_or_effort_is_refused_before_a_pane_opens(self) -> None:
+        arguments = ["--role", "review", "--operation", "astra-review", "--target", "consultation-pane",
+                     "--policy", "astra-reviewer", "--new-worker", "selected-reviewer",
+                     "--prompt", str(self.document), "--reply-file", str(self.root / "selected-review.md")]
+        no_model = "The Astra review needs a model. Give --model.\n"
+        no_effort = "The Astra review needs an effort. Give --effort.\n"
+        neither = "The Astra review needs a model and an effort. Give --model and --effort.\n"
+        for flags, refusal in ((("--model", "", "--effort", "high"), no_model),
+                               (("--model", " ", "--effort", "high"), no_model),
+                               (("--model", "gpt-review-fixture", "--effort", ""), no_effort),
+                               (("--model", "gpt-review-fixture", "--effort", " "), no_effort),
+                               ((), neither)):
+            with self.subTest(flags=flags):
+                result = invoke_cli(assign, assign.main, [*arguments, *flags], self.environment, self.root)
+                self.assertEqual((result.returncode, result.stderr), (worker_panes.ExitCode.REFUSED, refusal))
+                self.assertEqual(self.world.requests, [])
+
     def test_consultation_waits_after_idle_until_the_question_and_reply_reach_the_transcript(self) -> None:
         self.fixture.agent.consultation_delivery = "second wait"
         result = self.run_script(str(self.document))
