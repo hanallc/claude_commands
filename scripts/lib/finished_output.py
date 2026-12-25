@@ -1758,7 +1758,7 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | 
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                                   on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
                                   = ignore_kept_checkout,
-                                  save_retired: Callable[[checkout_safety.CheckedRetiredHead], None] | None = None,
+                                  require_saved: Callable[[checkout_safety.CheckedRetiredHead], None] | None = None,
                                   require_retirement: Callable[[], None] | None = None) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
@@ -1767,9 +1767,9 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | 
 
     def check_checkout(location: Path, *, delete_started: bool) -> None:
         head = check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started,
-                                       retired=save_retired is not None)
-        if save_retired is not None and head is not None and head.outside_main:
-            save_retired(head)
+                                       retired=require_saved is not None)
+        if require_saved is not None and head is not None and head.outside_main:
+            require_saved(head)
             current = check_numbered_checkout(row.path, location, on_kept, delete_started=False, retired=True)
             if current is None or current.commit != head.commit or current.repository != head.repository:
                 reason = checkout_safety.WorktreeKeepReason.HEAD_CHANGED

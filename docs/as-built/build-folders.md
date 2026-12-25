@@ -381,9 +381,17 @@ The checks for leases, locks, mounts, keep files, staff homes, borrowers and pro
 A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
 Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
 The list and the dry run show the commit count and the proposed ref.
-Before removal, the sweep saves the tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
+Before the first removal, the sweep saves each tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
 It checks the ref and all reachable objects. It checks HEAD, the checkout and the retirement again under the removal locks.
 The copy stays if any check or the save fails.
+After the saves, the sweep sends one message to each producer with all its commits. Then it removes the folders.
+The message gives the folder, the unit, each full commit ID and first line, the repository, the ref and a Git command that makes a branch.
+The retirement record names the showrunner of the unit. `producer_map.producer_for` gives the producer of that showrunner.
+The holder of the `kept-branches` duty gets the message if the record has no showrunner or no live producer is on record.
+Exit 0 of the sender accepts the message, also when the sender keeps it for a batch. Another exit code or a timeout is a failure.
+If the message fails, its folders stay and the sweep prints the reason. The next sweep sends it again. The other folders continue.
+The sweep removes a copy only if HEAD is still the commit that the message named.
+A list-only run saves no commit and sends no message about commits.
 A separate Git store, a shallow repository or an alternate object store prevents this save.
 The sweep keeps unknown files. It releases unused lock and lease records and removes empty unit folders.
 Only a full sweep can delete a retirement record.
@@ -461,9 +469,9 @@ Each sweep, including a report run, sends at most one message to the `build-fold
 The message lists new kept folders and their reasons in path order.
 The sweep records each folder identity and reason type in `~/.local/state/removal-lists/sweep-keeps`.
 After the sender accepts the message, the sweep skips that combination until the folder clears or the reason changes.
-Before it creates a rescue ref, the sweep writes a pending notice in `~/.local/state/removal-lists/sweep-rescues`.
-Each message includes all pending copies with verified refs. Each entry gives the folder, unit, commit IDs, titles and a Git branch command.
-The holder asks the producer whether to use or drop each copy.
+Before it creates a rescue ref, the sweep writes a pending record in `~/.local/state/removal-lists/sweep-rescues`.
+The record keeps the address that accepted the message about the commit, so a later sweep does not send that commit again.
+The sweep removes the record when the folder is gone.
 The sweep retries a failed send. The message key covers all entries.
 If the list exceeds the message limit, the sweep saves the full list beside the failure markers.
 The message gives the remaining count and the file path.
