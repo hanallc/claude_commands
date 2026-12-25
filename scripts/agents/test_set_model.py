@@ -28,7 +28,7 @@ from scripts.accounts.test_role_map import set_fixture_test_route as set_fixture
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
-from scripts.herdr import pane_reader, herdr, herdr_types
+from scripts.herdr import pane_reader, herdr, herdr_types, worker_panes
 from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
@@ -2917,6 +2917,17 @@ unit.director=flex
                 operation = claim.request.operation
                 self.assertEqual(operation, claimed.setdefault(partition, operation))
         self.assertEqual(len(set(claimed.values())), len(partitions))
+
+        # The claim has the operation of the group, not of the request. Only the request finishes the switch.
+        row = snapshot.by_id(groups[0][0].id)
+        assert row is not None and isinstance(row.parent, staff.ReportsTo)
+        claim = moves.read_member_move_claims(row.id).admitted
+        self.assertNotIn(saved.operation_id, claimed.values())
+        with worker_panes.worker_lock(row.parent.id, staff.WorkerName.parse(row.name)) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold), hold
+            with self.assertRaisesRegex(ValueError, "still open. The account move could not finish it: the request of the switch is not saved"):
+                _ = stop_resume.settle_worker_switch(row, snapshot, hold, "codex2")
+        self.assertEqual(moves.read_member_move_claims(row.id).admitted, claim)
 
         with patch.object(moves, "admit_member_move", side_effect=AssertionError("Retry admitted a new claim.")):
             result = submit()
