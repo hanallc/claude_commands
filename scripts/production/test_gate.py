@@ -569,7 +569,7 @@ class GateFolderGuardTests(unittest.TestCase):
             (worktrees / "sample").mkdir(parents=True)
             output = build / "sample" / "worker" / "done"
             output.mkdir(parents=True)
-            (output / "artifact").touch()
+            (output / ".rustc_info.json").touch()
             environment = config_environment(root / "settings")
             key = removal_guard.PATH_TEMPLATES_KEY
             template = f"{build}/<repo>/<unit>/<short>"
