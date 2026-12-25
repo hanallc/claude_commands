@@ -46,7 +46,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_doc import Refusal
 from scripts.style.style_plan_test_support import run_style_command
 from scripts.production.staff_test_support import fixture_unit_location, recorded_showrunner
-from scripts.style.fixture_storage_test_support import fast_fixture_storage
+from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.style.ledger_test_support import (private_ticket_reader, style_staff_fixture, style_unit_id, ticket_owner_id,
                                                write_style_units)
 from scripts.style.style_config import StyleUnitAssignment
@@ -186,7 +186,7 @@ class StyleSyncTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        _ = cls.enterClassContext(fast_fixture_storage())
+        _ = cls.enterClassContext(disk_syncs_skipped())
         cls.initial_repository = Path(cls.enterClassContext(
             tempfile.TemporaryDirectory(prefix="style-sync-seed-"))) / "sample"
         cls.initial_repository.mkdir()
