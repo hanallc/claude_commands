@@ -448,3 +448,32 @@ done_when_length: "0"
             else:
                 with self.assertRaises(r.ListError):
                     _ = the_list.turn_into(row.keeper, item.id, r.ItemType.PLAN, "plan")
+
+    def test_turn_into_reads_the_answer_of_an_old_closed_question(self) -> None:
+        """List 6340: an old question has a filed answer but no native question record."""
+        for source, key in ((list_exchange.Source.SCOPED_REPLY, "submission/question/old"),
+                            (list_exchange.Source.PICTURE, "image/old")):
+            with self.subTest(source=source):
+                exchange = list_exchange.FiledExchange.from_exchange(list_exchange.Exchange(source, key, "followup:1",
+                    list_exchange.Direction.ANSWER_TO_NATE, "When does the button change?", START,
+                    list_exchange.Nate.USER, RUNNER.id,
+                    list_exchange.ExchangeAnswer("It changes today.", START, list_exchange.AnswerRead.READ)))
+                old = replace(self.fixture.add(), item_type=r.ItemType.QUESTION, state=r.ItemState.CLOSED, closed=START,
+                              closing_words="Same request as item 156.", filed_exchanges=(exchange,))
+                with self.store.locked():
+                    the_list.save_item(self.store, old)
+                saved = r.load(KEEPER, old.id)
+                self.assertIs(saved.native_question, r.NoQuestionItem.ORDINARY)
+                self.assertIsNone(saved.conversation)
+                self.assertEqual(the_list.turn_targets(saved), (r.ItemType.BUG, r.ItemType.ENHANCEMENT,
+                    r.ItemType.INVESTIGATION, r.ItemType.PROPOSAL, r.ItemType.TASK, r.ItemType.PLAN))
+                waiting = replace(exchange, answer=list_exchange.QuestionWithoutAnswer.OPEN)
+                self.assertEqual(the_list.turn_targets(replace(saved, filed_exchanges=(waiting,))), ())
+                request = uuid4().hex
+                task = the_list.turn_into(KEEPER, old.id, r.ItemType.TASK, request,
+                                          assignment=the_list.TaskAssignment(BOB.id, request))
+                self.assertEqual((task.number, task.item_type, task.state, task.owner),
+                                 (old.number, r.ItemType.TASK, r.ItemState.WORKING, BOB.id))
+                notice = the_list.feedback_requests(task)[request]
+                self.assertIn(exchange.question, notice.words)
+                self.assertIn("It changes today.", notice.words)

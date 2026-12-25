@@ -1003,6 +1003,7 @@ The List removes the reservation after it saves the answer on L42.
 **Turn into** keeps the item number, tags and open questions.
 Start a Scheduled Question before you change its type.
 An answered Question can become a Bug, Enhancement, Investigation, Proposal, Task or Plan.
+This includes an old Closed Question that has only a filed answer.
 The **Turn into ▾** menu for a Delivered Investigation or Proposal offers Bug, Enhancement and Plan.
 An open Investigation, Proposal or Enhancement offers only Plan.
 A Task starts in Working with the selected assignee. Other targets start in New.

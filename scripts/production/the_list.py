@@ -10855,9 +10855,14 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
     return _convert_item(keeper, identity, item_type, kind, source, assignment)
 
 
+def _conversion_exchanges(item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
+    """Find the exchanges of a question. An old question without a native record owns all its exchanges."""
+    return question_item_exchanges(item) if isinstance(item.native_question, NativeQuestionItem) else item.filed_exchanges
+
+
 def _has_question_answer(item: ListItem) -> bool:
     return (bool(item.conversation and item.conversation.replies())
-            or any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in question_item_exchanges(item))
+            or any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in _conversion_exchanges(item))
             or any(isinstance(q.answer, question_record.Answer) for q in item.questions)
             or any(isinstance(q.status, list_records.AgentQuestionAnswer) for q in item.agent_questions))
 
@@ -11023,7 +11028,7 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
             return new_item_dialog.NATE_AUTHOR if person is list_exchange.Nate.USER else names.page_name(person, unavailable=person)
 
         parts = {item_description(before) or item.title: author}
-        for exchange in question_item_exchanges(before):
+        for exchange in _conversion_exchanges(before):
             if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
                 _ = parts.setdefault(exchange.question, author if exchange.asker is list_exchange.Nate.USER else name(exchange.asker))
                 _ = parts.setdefault(exchange.answer.text, name(exchange.answerer))
