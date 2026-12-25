@@ -38,7 +38,9 @@ from scripts.lib import build_copies, build_folder_lock, build_folders, conf, fi
 from scripts.lib import judged_outputs, removal_approval, scratch, session_folder, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, proved_build_output
+from scripts.lib.removal_bwrap_test_support import (
+    HOLD, LINUX_CHECKOUT, RemovalSandbox, approval_fault_line, inventory, proved_build_output, set_removal_mode,
+)
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.message import session_send
 from scripts.lib.berth_test_support import write_unconfigured_berth
@@ -54,20 +56,6 @@ HOLD_LINE = ("lint sweep: a build hold is in force (hana); this sweep does not s
 
 # This exceeds the highest assignable PID on Linux and macOS.
 FIRST_FIXTURE_PID = 2**22
-
-HOLD = """
-import os
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-if path.is_dir():
-    os.chdir(path)
-else:
-    held = path.open("rb")
-print("ready", flush=True)
-_ = sys.stdin.read()
-"""
 
 
 def output(build: Path, name: str, repo: str = "proof", unit: str = "unit") -> Path:
@@ -2389,14 +2377,6 @@ BUSY = {
 }
 
 
-def set_removal_mode(settings: Path, mode: str) -> None:
-    """Set the removal mode in a sandbox copy of the settings, whatever the live value is."""
-    text, count = re.subn(r"(?m)^removal\.mode=.*$", f"removal.mode={mode}", settings.read_text())
-    if count != 1:
-        raise AssertionError(f"{settings} has {count} removal.mode lines, not one")
-    _ = settings.write_text(text)
-
-
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedFolderProofTests(unittest.TestCase):
     def run_sweep(self, mode: str) -> tuple[RemovalSandbox, dict[str, Path], str]:
@@ -2772,6 +2752,34 @@ class BuildOutputProofTests(unittest.TestCase):
         result = sandbox.python("-c", BUILD_OUTPUT_PROOF, str(LINUX_CHECKOUT), HOLD, str(listing), digest, *map(str, used))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_the_timer_removes_no_row_without_the_approval(self) -> None:
+        """A finished folder, an old-layout part and an older session stay with the proof record and no approval."""
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-build-approval-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        sandbox.withdraw(removal_approval.RemovalKind.BUILD_OUTPUT)
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        self.assertTrue(sandbox.host_path(sandbox.home / "sweep" / sweep.BUILD_OUTPUT_RULE.record).is_file())
+        build = sandbox.host_path(Path("/build"))
+        sandbox.host_path(sandbox.home / "worktrees/proof/unit/live").mkdir(parents=True)
+        _ = output(build, "gone")
+        _ = cargo_output(build, "live")
+        before = inventory(build)
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        [listing] = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
+        rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
+        parts = PRIVATE / "live/debug"
+        self.assertEqual({row.path for row in rows}, {
+            PRIVATE / "gone", parts / "deps", parts / ".fingerprint", parts / "incremental/proof-0abc/s-a-1-svh"})
+        self.assertEqual({sweep.row_kind(row) for row in rows}, {removal_approval.RemovalKind.BUILD_OUTPUT})
+        after = inventory(build)
+        self.assertEqual({path: after.get(path) for path in before}, before, printed)
+        fault = approval_fault_line(removal_approval.RemovalKind.BUILD_OUTPUT, sandbox.home)
+        self.assertIn(f"kept {str(PRIVATE / 'gone')!r}: {fault}", printed)
+        self.assertRegex(printed, rf"(?m)^sweep parts of {PRIVATE / 'live'}: 3 listed .*; kept 3: {re.escape(fault)}")
 
     def test_only_unchanged_free_rows_of_the_four_reasons_go(self) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-build-output-proof-"))).resolve()
@@ -3381,7 +3389,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-checkout, tools = sys.argv[1:]
+checkout, tools, proved = sys.argv[1:]
+sys.path.insert(0, checkout)
+from scripts.lib.removal_approval import RemovalKind
+from scripts.lib.removal_bwrap_test_support import check_kept_without_approval
+
 os.environ["PATH"] = tools + ":" + os.environ["PATH"]
 os.environ.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Proof",
                    "GIT_AUTHOR_EMAIL": "proof@example.invalid", "GIT_COMMITTER_NAME": "Proof",
@@ -3427,10 +3439,18 @@ for row in record["rows"]:
         row["doc"] = {"machine": "natedev", "path": str(document), "state": "live"}
         row["showrunner_log"] = "proof-log.md"
 (home / "staff.json").write_text(json.dumps(record))
+
+
+def sweep():
+    return subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
+                           "--unused-folders"], capture_output=True, text=True)
+
+
 with open(units / "held.lock", "w") as held:
     fcntl.flock(held, fcntl.LOCK_EX)
-    result = subprocess.run([str(Path(checkout) / "scripts/lib/py"), str(Path(checkout) / "scripts/lint/sweep.py"),
-                             "--unused-folders"], capture_output=True, text=True)
+    if proved == "proved":
+        check_kept_without_approval(RemovalKind.FINISHED_WORKTREE, sweep, units)
+    result = sweep()
 print(result.stdout, end="")
 print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
@@ -3446,6 +3466,7 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         self.check_removal(proved=True)
 
     def check_removal(self, *, proved: bool) -> None:
+        """Run the sweep. With the proof record, one run without the approval comes first and removes nothing."""
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
@@ -3458,7 +3479,8 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         git = shutil.which("git")
         assert git is not None
         write_unconfigured_berth(sandbox.host_path(sandbox.home))
-        result = sandbox.python("-c", WORKTREE_PROOF, str(LINUX_CHECKOUT), f"{sandbox.home}:{Path(git).parent}")
+        result = sandbox.python("-c", WORKTREE_PROOF, str(LINUX_CHECKOUT), f"{sandbox.home}:{Path(git).parent}",
+                                "proved" if proved else "unproved")
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         units = sandbox.home / "worktrees/proof/unit"
