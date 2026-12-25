@@ -8046,9 +8046,11 @@ def _questions_to_nate(item: ListItem, since: datetime) -> Iterator[datetime | N
     for ask in item.asks:
         if ask.kind is AskKind.CHOICE and _with_zone(ask.opened) >= since:
             yield None if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
+    # The record of a staff question has its time in whole minutes. One from the same minute counts.
+    minute = since.replace(second=0, microsecond=0)
     for exchange in item.filed_exchanges:
         if (exchange.direction is list_exchange.Direction.QUESTION_TO_NATE and isinstance(exchange.asked_at, datetime)
-                and _with_zone(exchange.asked_at) >= since):
+                and _with_zone(exchange.asked_at) >= minute):
             if exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN:
                 yield None
             elif isinstance(exchange.answer, list_exchange.ExchangeAnswer) and isinstance(exchange.answer.time, datetime):
@@ -8102,7 +8104,7 @@ def _open_new_item_question(item: ListItem) -> NativeQuestion | None:
 def new_item_question_agent(item: ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> staff.StaffId | None:
     """Return the agent that must answer the open question from New item now, or None when no such question is open.
 
-    With an unreadable receipt, return the first agent of the route.
+    With an unreadable receipt, return the first agent of the route. With no readable route, return the owner.
     """
     native = _open_new_item_question(item)
     if native is None:
@@ -8111,8 +8113,11 @@ def new_item_question_agent(item: ListItem, keeper: staff.StaffId, members: staf
         return _present_agent(item, native, keeper, members)
     except RECORD_FAULTS as error:
         print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+    try:
         route = [row.id for row in _native_route(native, members, keeper)]
-        return native.owner if native.owner in route else next(iter(route), None)
+    except RECORD_FAULTS:
+        return native.owner
+    return native.owner if native.owner in route else next(iter(route), None)
 
 
 def new_item_report_agents(item: ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> dict[str, staff.StaffId]:
@@ -8255,7 +8260,7 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
                        if question.answer is None and question.question_id not in cancelled
                        for reminder in (_question_reminder_due(item.id, question, receipts, moment),)
                        if reminder is not None)
-        except (ListError, ValueError, OSError) as error:
+        except RECORD_FAULTS as error:
             print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
     return due
 
@@ -8508,7 +8513,7 @@ def _open_waits(item: ListItem) -> dict[str, None]:
              *(native.question.question_id for native in waiting_native_questions(item))]
     for key in _sent_reports(item):
         # One unreadable record must not hide the other waits.
-        with suppress(ValueError, OSError):
+        with suppress(*RECORD_FAULTS):
             native = _read_sent_report(item, key)
             if native.accepts_answer and not native.replaced_by:
                 waits.append(native.question.question_id)
@@ -8786,7 +8791,7 @@ def due_change_question_orders(store: record_store.NumberedRecords, members: sta
             key = f"{path.stem.removeprefix(change_review.PREFIX)}/{row['#']}"
             try:
                 order = _delivery_question_order(store, key, row, delivery, members, moment)
-            except (ListError, ValueError, OSError) as error:
+            except RECORD_FAULTS as error:
                 print(f"the_list: {key}: question reminder: {error}", file=sys.stderr)
                 continue
             if order is not None:
@@ -8798,7 +8803,7 @@ def _send_question_orders(orders: Iterable[QuestionOrder], receipts: Path, membe
     for order in orders:
         try:
             _send_question_order(order, receipts, members)
-        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+        except (*RECORD_FAULTS, subprocess.SubprocessError) as error:
             print(f"the_list: {order.subject}: question reminder: {error}", file=sys.stderr)
 
 
@@ -8826,7 +8831,7 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
     _send_native_questions(store, members, moment, headers)
     try:
         changes = due_change_question_orders(store, members, moment, headers)
-    except (change_review.ChangeReviewError, ValueError, OSError) as error:
+    except (*RECORD_FAULTS, change_review.ChangeReviewError) as error:
         print(f"the_list: changes: question reminder: {error}", file=sys.stderr)
         return
     _send_question_orders(changes, receipts, members)

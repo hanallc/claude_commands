@@ -3428,6 +3428,52 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertTrue(self.question_is_late(identity, keeper))
                 self.assertEqual((receivers(29), receivers(30)), ([], [last.id]))
 
+    def test_a_staff_question_to_nate_in_the_minute_of_the_report_stops_the_orders_and_late(self) -> None:
+        """The record of a staff question has its time in whole minutes."""
+        saved, identity, keeper, (assignee, _, _) = self.assigned_item(SENT_FORMS[1])
+        start = self.asked_time(saved, identity, keeper)
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        self.ask_nate(identity, keeper, assignee, start.replace(second=0, microsecond=0), None, "exchange")
+        self.assertEqual(receivers(10), [])
+        since = start.replace(second=50)
+        item = list_records.load(keeper, identity)
+        self.assertEqual(list(the_list._questions_to_nate(item, since)), [None])  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(list(the_list._questions_to_nate(item, since + timedelta(minutes=1))), [])  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_fault_of_the_staff_or_of_a_question_record_stops_no_order_of_another_item(self) -> None:
+        # One fixture gives the two items.
+        filed = self.filed_studio_team_question()
+        with patch.object(self, "filed_studio_team_question", return_value=filed):
+            saved, identity, keeper, (assignee, _, _) = self.assigned_item(SENT_FORMS[1])
+            *_, (receiver, _, _) = self.assigned_item(SENT_FORMS[2])
+        read = the_list._read_sent_report  # pyright: ignore[reportPrivateUsage]
+        failure = update_registration.RegistrationFailure("questions", "no record")
+
+        def fail_first(item: list_records.ListItem, key: str) -> the_list.NativeQuestion:
+            if item.id == identity:
+                raise failure
+            return read(item, key)
+
+        def orders(minutes: int) -> tuple[list[staff.StaffId], str]:
+            with (patch.object(the_list, "now", return_value=self.asked_time(saved, identity, keeper) + timedelta(minutes=minutes)),
+                  patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                  patch.object(the_list, "_session_stopped", return_value=False),
+                  patch.object(the_list, "_send_assignment_notice") as send, redirect_stderr(io.StringIO()) as errors):
+                the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+            return [cast(staff.StaffRow, call.args[0]).id for call in send.call_args_list], errors.getvalue()
+
+        with patch.object(the_list, "_read_sent_report", side_effect=fail_first):
+            sent, errors = orders(11)
+        self.assertEqual(sent, [receiver.id])
+        self.assertIn(f"the_list: {identity}: question reminder: {failure}", errors)
+        # A List question goes out before the reports. Its staff fault also stops no report.
+        key = review_submissions.sent_item(saved.key).record_key
+        _ = list_question_delivery.ask_work(keeper, identity, key, assignee.id, "Which label?", self.server.delivery_status)
+        with patch.object(the_list, "_send_question_order", side_effect=staff.StaffRefused("no staff")):
+            sent, errors = orders(22)
+        self.assertEqual(len(sent), 1)
+        self.assertIn(": question reminder: no staff", errors)
+
     def test_two_holders_of_the_last_resort_duty_stop_no_route(self) -> None:
         saved, identity, keeper, (assignee, producer, _) = self.assigned_item(SENT_FORMS[1])
         with (patch.object(staff, "duty_holder", side_effect=staff.StaffRefused("two holders")),
