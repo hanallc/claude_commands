@@ -3996,7 +3996,16 @@ Words that the action does not send also keep the row. A row that stays keeps it
 - In Answered, these actions take the row out at the press: each form action, tag change, Go, question card,
   verdict on a linked Change, title or description save, Sequence change and picture deletion (List 6338).
   An open editor without a save keeps the row. The Undo of a title keeps the answer read.
-  The save reads the answers that the page showed, also those of linked Changes. A later answer stays unread.
+  The request of the action carries the signed read of the answers that the page showed, also those of linked Changes.
+  The server compares them before it saves the action, and reads them before its reply. A closed page changes nothing.
+  This also applies to a retry of saved words, to a Tell with the same words and to an action in a Review window.
+  A Tell with the same words sends no action while its first send runs. That press reads the answers in its own request.
+  A later answer stays unread and keeps the item in Answered. An owner update after the page load does not keep it there.
+  A failed read does not refuse or repeat the action. The server writes the error to its log.
+  The row comes back at once, and "The answer is still unread." shows above the rows with the item number until a read succeeds.
+  A reply that saves nothing, such as the reply for a lost Go, reads nothing.
+  After a server stop, the repeat of the same request completes the read and does not save the action again.
+  A question on a linked Change also reads the shown answers. The item moves to **Answering**.
   The Go box in Needs me shows no linked Changes, so its Go and No read only the answers of the item.
   A tag removal reads the answers when its Undo time ends. Undo brings the row back unread.
   If the page closes before that Undo time ends, the answer stays unread.
@@ -5573,7 +5582,8 @@ The card shows the change age and an amber **Open** badge.
 The Studio uses a muted title for a change with a **Works** verdict.
 The studio icon stays blue until a verdict ends the check.
 The Review card shows the question and answer between the Review log and **Your words**.
-A new question on a Change keeps the previous answer unread. The item moves to **Answering**.
+A new question on a Change reads the shown answer, also in a Review card window. A later answer stays unread.
+The item moves to **Answering**.
 The open or closed List detail shows each unread reply before the folded Log.
 The unread reply block includes linked Change replies before you expand a Change.
 The **Answered** filter and **New answer** mark use the same unread replies as the block.

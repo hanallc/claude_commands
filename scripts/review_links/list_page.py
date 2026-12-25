@@ -3145,6 +3145,9 @@ class UnreadItemReplies:
     list_times: Mapping[list_records.UnreadAnswerId, datetime] = field(
         default_factory=dict[list_records.UnreadAnswerId, datetime])
     linked: tuple[LinkedChangeReply, ...] = ()
+    # The List copies of the linked replies. A verdict reads the linked reply, and then the List shows its copy.
+    copies: Mapping[list_records.UnreadAnswerId, datetime] = field(
+        default_factory=dict[list_records.UnreadAnswerId, datetime])
 
     def __bool__(self) -> bool:
         return bool(self.list_times or self.linked)
@@ -3164,21 +3167,25 @@ class UnreadItemReplies:
         if not times:
             return ''
         cutoff = max(times).astimezone(UTC)
-        return ','.join((cutoff.isoformat(), *sorted(self.fingerprints_through(cutoff))))
+        fingerprints = self.fingerprints_through(cutoff) | list_reply_fingerprints(self.copies, cutoff)
+        return ','.join((cutoff.isoformat(), *sorted(fingerprints)))
 
     def fingerprints_through(self, cutoff: datetime) -> frozenset[str]:
-        fingerprints = {
-            reply_fingerprint('question', (identity,), time)
-            if isinstance(identity, str)
-            else reply_fingerprint('filed', (identity.source_key, identity.exchange_id), time)
-            for identity, time in self.list_times.items() if time <= cutoff
-        }
-        fingerprints.update(
+        """Name each reply through the cutoff one time. A List copy is not a different reply."""
+        return list_reply_fingerprints(self.list_times, cutoff) | {
             reply_fingerprint('change', (reply.change.key, reply.answer.who, reply.answer.words,
                                          reply.answer.feedback_request_id), reply.answer.time)
             for reply in self.linked if reply.answer.time <= cutoff
-        )
-        return frozenset(fingerprints)
+        }
+
+
+def list_reply_fingerprints(times: Mapping[list_records.UnreadAnswerId, datetime], cutoff: datetime) -> frozenset[str]:
+    return frozenset(
+        reply_fingerprint('question', (identity,), time)
+        if isinstance(identity, str)
+        else reply_fingerprint('filed', (identity.source_key, identity.exchange_id), time)
+        for identity, time in times.items() if time <= cutoff
+    )
 
 
 def reply_fingerprint(kind: str, identity: tuple[str, ...], time: datetime) -> str:
@@ -3193,12 +3200,14 @@ def unread_item_replies(item: list_records.ListItem, changes: ItemChangesSection
     if not linked or not times:
         return UnreadItemReplies(times, linked)
     visible = {(reply.change.key, reply.answer.time, reply.answer.words.removeprefix('Answer: ')) for reply in linked}
+    copies: dict[list_records.UnreadAnswerId, datetime] = {}
     # Keep a List copy if the linked Change no longer shows the reply.
     for entry in item.log:
         if (isinstance(answer := entry.what, list_records.ReturnedAnswer)
-                and (answer.identity.source_key, entry.time, answer.words) in visible):
-            _ = times.pop(answer.identity, None)
-    return UnreadItemReplies(times, linked)
+                and (answer.identity.source_key, entry.time, answer.words) in visible
+                and (time := times.pop(answer.identity, None)) is not None):
+            copies[answer.identity] = time
+    return UnreadItemReplies(times, linked, copies)
 
 
 def shown_replies_digest(observed: str) -> str:
@@ -3232,8 +3241,11 @@ class LinkedAnswerChanged(the_list.ActionChanged):
 
 
 def prepare_item_reply_read(root: Path, keeper: staff.StaffId, shown_read: ShownReplyRead,
-                            item: list_records.ListItem) -> the_list.PreparedReplyRead:
-    """Prepare the read from the same replies that the detail shows."""
+                            item: list_records.ListItem, *, moves_question: bool = False) -> the_list.PreparedReplyRead:
+    """Prepare the read from the same replies that the detail shows.
+
+    Mark read moves a question to its next state, so it needs all replies on the page.
+    """
     changes = item_changes(ListRecord(keeper, item),
                            review_page.read_linked_changes(root, set(item.reviews), staff.snapshot(), zone=user_zone()))
     replies = unread_item_replies(item, changes)
@@ -3245,7 +3257,7 @@ def prepare_item_reply_read(root: Path, keeper: staff.StaffId, shown_read: Shown
         return isinstance(cutoff, datetime) and time <= cutoff
 
     later_change = any(not within_cutoff(reply.answer.time) for reply in replies.linked)
-    if the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY and later_change:
+    if moves_question and the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY and later_change:
         raise LinkedAnswerChanged(the_list.NEW_ANSWER_REFUSAL)
     writes: dict[str, tuple[review_items.ChangeSource, Path, datetime]] = {}
     for reply in replies.linked:
@@ -4787,6 +4799,7 @@ class TaskRowAssignment(TypedDict):
 
 
 class SavedActionState(TypedDict):
+    answer_unread: NotRequired[bool]
     plan_count: NotRequired[str]
     task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
@@ -5037,21 +5050,134 @@ def _shown_item(keeper: staff.StaffId, identity: str,
     return item if the_list.unread_update(item) == update else None
 
 
+def _read_list_before_lock(item: list_records.ListItem) -> None:
+    """Read the List into memory for the linked Changes, so that other saves do not wait for that read in the lock."""
+    if not item.reviews or not change_store.moved():
+        return
+    try:
+        _ = list_records.read_kept_items(the_list.change_item_records)
+    except (OSError, ValueError, list_records.ListError) as error:
+        # The read in the lock gives the error to the page.
+        print(f"review-links List read before the lock: {error}", file=sys.stderr)
+
+
+class AnswerReadReply(TypedDict, total=False):
+    answer_read: bool
+    answer_unread: bool
+
+
+class StoppedAnswerRead(Enum):
+    """The shown answers stay unread. The action itself continues."""
+
+    # A reply that the page did not show came before the last shown reply.
+    NEW_ANSWER = "new answer"
+    FAILED = "failed"
+
+    @classmethod
+    def failed(cls, error: object) -> StoppedAnswerRead:
+        """Write the error to the server log. The page shows only that the answer is unread."""
+        print(f"review-links answer read failed: {error}", file=sys.stderr)
+        return cls.FAILED
+
+    def save(self) -> AnswerReadReply:
+        return {"answer_unread": True} if self is StoppedAnswerRead.FAILED else {"answer_read": False}
+
+
 def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, shown: list_records.ListItem | None,
-                            shown_read: ShownReplyRead) -> list_records.ListItem | None:
-    if shown is None:
+                            shown_read: ShownReplyRead) -> list_records.ListItem | StoppedAnswerRead | None:
+    """Read what the page showed after the save of the action. A failure never refuses the action."""
+    replies_shown = isinstance(shown_read.cutoff, datetime)
+    if not replies_shown and (shown is None or not isinstance(shown.unread_at, datetime)):
         return None
     try:
-        if isinstance(shown_read.cutoff, datetime):
-            # Also read the answers of the linked Changes that the page showed.
-            with change_review.linked_answer_read_lock(root):
-                return the_list.mark_read_after_action(
-                    keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read))
-        if not isinstance(shown.unread_at, datetime):
-            return None
-        return the_list.mark_read_after_action(keeper, identity, shown)
-    except (OSError, ValueError, list_records.ListError, change_review.ChangeReviewError):
-        return None
+        if not replies_shown:
+            return the_list.mark_read_after_action(keeper, identity, shown)
+        item = list_records.load(keeper, identity)
+        _read_list_before_lock(item)
+        # Also read the answers of the linked Changes that the page showed.
+        with change_review.linked_answer_read_lock(root) if item.reviews else nullcontext():
+            return the_list.mark_read_after_action(
+                keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read))
+    except LinkedAnswerChanged:
+        print(f"review-links answer read {identity}: a reply that the page did not show keeps the answers unread",
+              file=sys.stderr)
+        return StoppedAnswerRead.NEW_ANSWER
+    except (OSError, ValueError, list_records.ListError, change_review.ChangeReviewError) as error:
+        return StoppedAnswerRead.failed(f"{identity}: {error}")
+
+
+ANSWER_READ_FIELD = "answer_read"
+
+
+@dataclass(frozen=True)
+class ShownAnswerRead:
+    """The answers that the page showed at the press of an action. The save of the action comes before this read."""
+
+    root: Path
+    keeper: staff.StaffId
+    identity: str
+    shown: list_records.ListItem | None
+    replies: ShownReplyRead
+
+    def save(self) -> AnswerReadReply:
+        read = _mark_read_after_action(self.root, self.keeper, self.identity, self.shown, self.replies)
+        return read.save() if isinstance(read, StoppedAnswerRead) else {"answer_read": True}
+
+
+def split_answer_read(body: bytes) -> tuple[bytes, str]:
+    """Take the signed read out of the form of an action. The action keeps the bytes that identify it."""
+    start = ANSWER_READ_FIELD.encode() + b"="
+    parts = body.split(b"&")
+    signed = next((part for part in parts if part.startswith(start)), b"")
+    if not signed:
+        return body, ""
+    fields = parse_qs(signed.decode(errors="replace"), keep_blank_values=True)
+    return b"&".join(part for part in parts if not part.startswith(start)), fields[ANSWER_READ_FIELD][0]
+
+
+def action_was_saved(status: int, reply: Mapping[str, object]) -> bool:
+    """Tell if the reply confirms an action or its words. Only then does the server read the shown answers."""
+    if reply.get("words_saved") is True:
+        return True
+    return status == 200 and reply.get("applied") is not False and reply.get("words_delivery") not in ("absent", "lost")
+
+
+def prepare_answer_read(root: Path, signed: str) -> ShownAnswerRead | StoppedAnswerRead:
+    """Compare the shown answers with the item before the save of the action. A failure never refuses the action."""
+    try:
+        fields = parse_qs(signed, keep_blank_values=True, strict_parsing=True)
+        if fields.keys() != {"keeper", "id", "request", "token", "change_read"} or any(len(values) != 1 for values in fields.values()):
+            raise question_record.AnswerRefused("Use the answer that this page shows.")
+        keeper, identity, _, prefix = _signed_list_request(root, fields)
+        replies = shown_reply_read(prefix, fields["change_read"][0])
+        return ShownAnswerRead(root, keeper, identity, _shown_item(keeper, identity, prefix.seen_update), replies)
+    except (OSError, ValueError, list_records.ListError) as error:
+        return StoppedAnswerRead.failed(error)
+
+
+def recover_answer_read(root: Path, path: str, body: bytes, status: int, reply: Mapping[str, object]) -> Mapping[str, object]:
+    """Complete the read of a saved action after a server stop. The action itself is not saved again."""
+    if not action_was_saved(status, reply):
+        return {}
+    action, signed = split_answer_read(body)
+    if signed:
+        return prepare_answer_read(root, signed).save()
+    form = action.decode(errors="replace")
+    fields = parse_qs(form, keep_blank_values=True)
+    # A form with its own read does not read if only its words were saved.
+    if reply.get("applied") is False or not fields.get("change_read", [""])[0]:
+        return {}
+    if path == go_ledger.GO_PATH:
+        try:
+            keeper, identity, *_ = _signed_go(root, form)
+            seen, replies = _shown_with_go(form)
+        except (OSError, ValueError, list_records.ListError) as error:
+            return StoppedAnswerRead.failed(error).save()
+        return ShownAnswerRead(root, keeper, identity, _shown_item(keeper, identity, seen), replies).save()
+    if "token" not in fields or fields.get("action") == ["read"]:
+        return {}
+    names = ("keeper", "id", "request", "token", "change_read")
+    return prepare_answer_read(root, urlencode({name: fields[name][0] for name in names if name in fields})).save()
 
 
 def _replay_ask(keeper: staff.StaffId, item: list_records.ListItem, receipt: list_records.QuestionRequestReceipt,
@@ -5861,19 +5987,24 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
                     if kind is the_list.WorkItemKind.TASK else change_page.NoMessageDelivery())
     elif action == "read":
         shown_read = shown_reply_read(prefix, fields.get("change_read", [""])[0])
+        _read_list_before_lock(list_records.load(keeper, identity))
         with change_review.linked_answer_read_lock(root):
             read_edit = the_list.mark_read_edit(keeper, identity, source=list_records.PAGE_SOURCE, update=prefix.seen_update,
                 page_request=list_records.PageRequest(request, "read", words),
                 signed_recipient=prefix.recipient,
-                prepare_reply_read=partial(prepare_item_reply_read, root, keeper, shown_read))
+                prepare_reply_read=partial(prepare_item_reply_read, root, keeper, shown_read, moves_question=True))
         delivery = _with_action_words(keeper, read_edit.item, request,
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
-    changed_item = _mark_read_after_action(root, keeper, identity, shown, shown_read) or changed_item
+    read = _mark_read_after_action(root, keeper, identity, shown, shown_read) if reads else None
+    if isinstance(read, list_records.ListItem):
+        changed_item = read
     if isinstance(delivery, PlanApprovalDelivery) and delivery.pending:
         return delivery, None
-    if (not include_detail and action != "approve-plan") or action == "delete-picture":
+    # The page needs no state after a picture deletion, but it must know about a failed read.
+    if (not include_detail and action != "approve-plan"
+            or action == "delete-picture" and read is not StoppedAnswerRead.FAILED):
         return delivery, None
     try:
         item = changed_item if changed_item is not None else list_records.load(keeper, identity)
@@ -5886,6 +6017,8 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
                              read_closed_detail=action == "read", definition=definition)
+        if read is StoppedAnswerRead.FAILED:
+            state["answer_unread"] = True
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -6482,8 +6615,7 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
 
 
 def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "", token_checked: bool = False,
-            review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK
-            ) -> tuple[str, SavedActionState | None]:
+            review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK) -> tuple[str, SavedActionState | None]:
     """Close the ask. Reuse the delivery ID when nate repeats an answer."""
     keeper, identity, ask_id, page, words, answer = _signed_go(root, body, token_checked=token_checked)
     seen, shown_read = _shown_with_go(body)
@@ -6537,10 +6669,15 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
                 raise
     if not previous:
         unapplied_saves.clear(ledger, keeper, identity, ask_id)
-        item = _mark_read_after_action(root, keeper, identity, shown, shown_read) or item
+    # A repeat also reads, because the server can stop between the save of the Go and the read.
+    read = _mark_read_after_action(root, keeper, identity, shown, shown_read) if isinstance(shown_read.cutoff, datetime) else None
+    if isinstance(read, list_records.ListItem):
+        item = read
     try:
         state = action_state(keeper, item, review_records=review_records, include_detail=True,
                              top_priority=TopPriority.SHOWN)
+        if read is StoppedAnswerRead.FAILED:
+            state["answer_unread"] = True
     except Exception as error:
         print(f"review-links List Go {identity}: {error}", file=sys.stderr)
         state = None
@@ -9123,17 +9260,32 @@ function freshListRequest(prefix){
 }
 /** Give the request that reads the answers that the item shows. Without an unread answer, a card action reads nothing. */
 function answerRequest(key,item){
- const fields=tagRequest(key,...key.split('/'),item),{replyChip,unreadAnswer}=(rowIn(content,key) ?? item).dataset;
- if(fields instanceof Promise) void fields.catch(()=>{});
+ const fields=shownRequest(key,item);
+ if(!fields) return null;
+ const {replyChip,unreadAnswer}=(rowIn(content,key) ?? item).dataset;
  return replyChip==='answered' || unreadAnswer==='true' || fields.change_read ? fields : null;
 }
-/** Read the replies on the server that the page showed at the press of a change outside the item form. */
+/** Read the shown answers at the press of an action. The server reads them in the same request as the action. */
+function startAnswerRead(data,key,signed){
+ if(signed){
+  const [keeper,id]=key.split('/');
+  data.set('answer_read',String(new URLSearchParams({keeper,id,...signed})));
+ }
+ const answer=readAnswer(key);
+ let finished=false;
+ return {undo:answer.undo,repeat:answer.repeat,finish(result,saved){
+  if(finished) return;
+  finished=true;
+  answer.end(saved || result?.answer_read===true,result);
+ }};
+}
+/** Read the shown replies for a press that sends no action: the end of the Undo time of a tag removal, or a Tell that still sends. */
 async function saveAnswerRead(key,fields,answer){
  // Without an unread update in the request, the item had no reply to read.
  const unread=signed=>/^[a-f0-9]{96}/.test(signed.request) || signed.change_read;
  if(!fields || !(fields instanceof Promise) && !unread(fields)){answer.end(true);return;}
  startListSave();
- let saved=false;
+ let saved=false,outcome;
  try{
   const signed=await fields;
   if(unread(signed)){
@@ -9141,14 +9293,14 @@ async function saveAnswerRead(key,fields,answer){
    const {response,result}=await postListAction(new URLSearchParams({action:'read-shown',words:'',until:'',keeper,id,
     request:freshListRequest(signed.request),token:signed.token,change_read:signed.change_read}),{buttonName:'Mark read'});
    if(!response.ok || result.applied===false) throw new Error(result.reason || 'HTTP '+response.status);
+   outcome=result;
   }
   saved=true;
  }catch(error){
-  const row=rowIn(content,key);
-  if(row) tableView.showActionResult(row,undefined,'Item '+row.dataset.number,
-   {kind:'failure',message:'The answer is still unread. '+error.message});
+  console.error('The answer read failed: '+error.message);
+  outcome={answer_unread:true};
  }finally{
-  answer.end(saved);
+  answer.end(saved,outcome);
   saving--;
   refreshAfterListSave(true);
  }
@@ -9200,9 +9352,9 @@ async function saveListTag(key,edit,draft,undo,answer){
  const [keeper,id]=key.split('/');
  const {action,words,query,reads}=edit;
  const fields=tagRequest(key,keeper,id);
- let request='',result,saved=false,message;
+ let request='',result,reply,saved=false,message;
  // The read after a removal belongs to the replies at the press.
- const endRead=done=>{if(done && !reads) void saveAnswerRead(key,fields,answer);else answer.end(done);};
+ const endRead=done=>{if(done && !reads) void saveAnswerRead(key,fields,answer);else answer.end(done,reply);};
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
@@ -9211,6 +9363,7 @@ async function saveListTag(key,edit,draft,undo,answer){
   if(reads) body.set('change_read',signed.change_read);
   result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
    slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
+  reply=result;
   if(result.applied===false){answer?.end(false);return false;}
   if(result.held){
    if(tagSaves.get(key).latest===edit) tagErrors.set(key,result.held);
@@ -9371,7 +9524,21 @@ function readAnswer(key){
  repeat();
  // The action removed the reason above the rows.
  queueMicrotask(showUnsavedReasons);
- return {repeat,undo,end:saved=>{if(saved) read.saved=true;else undo();}};
+ /** The reply of the action tells if the server read the answers. */
+ return {repeat,undo,end(saved,result){
+  const failed=Boolean(result?.answer_unread);
+  if(saved && !failed) read.saved=true;else undo();
+  if(failed || saved && result?.answer_read!==false) showAnswerRead(key,failed);
+ }};
+}
+/** Show the reason of a failed read above the rows until a read succeeds. No text of an action replaces it. */
+function showAnswerRead(key,failed){
+ const row=rowIn(content,key);
+ if(!row) return;
+ const notice='answer-read',message='The answer is still unread.',label='Item '+row.dataset.number;
+ if(failed) tableView.showActionResult(row,undefined,label,
+  {kind:'failure',message,questionKey:notice,hiddenMessage:label+': '+message});
+ else tableView.clearQuestionNotice(row,notice,message);
 }
 function releaseSavedAnswerReads(){
  for(const read of answerReads) if(read.saved) answerReads.delete(read);
@@ -10827,8 +10994,7 @@ function bindLinkedChange(card,view){
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const action=data.get('outcome');
   const itemKey=item.dataset.key;
-  // A question on a Change keeps the previous answer unread. The item moves to Answering.
-  const shownReplies=action==='question' ? null : answerRequest(itemKey,item);
+  const shownReplies=answerRequest(itemKey,item);
   const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
   const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){
@@ -10838,9 +11004,9 @@ function bindLinkedChange(card,view){
   bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
   const focus=control===document.activeElement ? control : null;
   const unchanged=[...card.querySelectorAll('.change-verdicts [aria-pressed=true]')].some(button=>changeVerdictAction(button)===action);
-  let refresh=false,saved=false,kept=false;
+  let refresh=false,saved=false;
   startListSave();
-  const answer=readAnswer(itemKey);
+  const answer=startAnswerRead(data,itemKey,shownReplies);
   showNotice('');
   const refused=async reason=>{
    refresh=true;
@@ -10864,7 +11030,6 @@ function bindLinkedChange(card,view){
    },
    kept:()=>{
     refresh=true;
-    kept=true;
     // A fresh card shows the saved verdict and accepts a new one.
     pendingChangeVerdicts.delete(key);undoAll();
     return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
@@ -10874,9 +11039,8 @@ function bindLinkedChange(card,view){
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
    foundSaved:()=>endUnconfirmedSave('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]'),
-   finished:()=>{
-    if(saved || kept) void saveAnswerRead(itemKey,shownReplies,answer);
-    else answer.end(false);
+   finished:(_conflict,result)=>{
+    answer.finish(result,saved || result?.words_saved===true);
     saving--;
     pendingChangeVerdicts.delete(key);
     if(!saved) undoAll();
@@ -11330,7 +11494,7 @@ function bindStudioQuestion(item,card,form,view){
   // The item closes at the press. Its row shows the result of the save.
   if(asks) view.closeCard(key);
   const submission=tableView.startAction(resultItem,{questionKey});
-  const answer=readAnswer(key);
+  const answer=startAnswerRead(data,key,shownReplies);
   let saved=false;
   showNotice('');
   if(asks){
@@ -11339,7 +11503,7 @@ function bindStudioQuestion(item,card,form,view){
    focusAfterAsk(key);
   }
   const refuse=async reason=>{
-   answer.end(false);
+   answer.undo();
    // The reason stays above the rows when the item is closed or a different item is open.
    const label='Item '+item.dataset.number;
    tableView.showActionResult(resultItem,asks ? submission : undefined,label,
@@ -11384,9 +11548,8 @@ function bindStudioQuestion(item,card,form,view){
     if(view===tableView && !asks) await loadStudioQuestion(item,card,view);
     await refuse(reason);
    },
-   finished:()=>{
-    if(saved) void saveAnswerRead(key,shownReplies,answer);
-    else answer.end(false);
+   finished:(_conflict,result)=>{
+    answer.finish(result,saved && (result?.applied!==false || result?.words_saved===true));
     if(staysInPlace && !saved) returnAnswer();
     hold.restore();
     // After a save, the row stays away until the next refresh brings its saved state.
@@ -12216,7 +12379,7 @@ function bindAgentReply(form,item,view){
   const requestState=view.startItemRequest(item.dataset.key);
   startListSave();
   const answerRead=readAnswer(item.dataset.key);
-  let saved=false,refresh=false,restoreLink;
+  let saved=false,refresh=false,restoreLink,reply;
   const questionKey=form.dataset.agentReply;
   const row=rowIn(content,item.dataset.key) ?? item;
   const submission=tableView.startAction(row,{questionKey});
@@ -12245,6 +12408,7 @@ function bindAgentReply(form,item,view){
    const {response,result}=await postListAction(data,{hasWords:Boolean(field.value.trim()),
     buttonName:button.getAttribute('aria-label') || button.textContent.trim(),
     onRequestId:id=>{pending.requestId=id;},onStored:showStored});
+   reply=result;
    refresh=response.ok;
    if(!response.ok || (result.applied===false && !result.words_saved)) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
@@ -12281,7 +12445,7 @@ function bindAgentReply(form,item,view){
    if(document.activeElement===document.body) current.elements.words.focus({preventScroll:true});
   }finally{
    delete pending.requestId;
-   answerRead.end(saved);
+   answerRead.end(saved,reply);
    saving--;
    refreshAfterListSave(refresh);
   }
@@ -12582,9 +12746,10 @@ function bindFeedbackForm(form,view=tableView){
    startListSave();
    const answer=readAnswer(key);
    const priority=beginPrioritySave(item,'top');
-   let saved=false;
+   let saved=false,reply;
    try{
     const {response,result}=await postListAction(data,{buttonName:'Top'});
+    reply=result;
     if(result.applied===false) return;
     if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
     saved=result.applied!==false;
@@ -12592,7 +12757,7 @@ function bindFeedbackForm(form,view=tableView){
    }catch(error){
     showActionFailure(notice,error.message);
    }finally{
-    answer.end(saved);
+    answer.end(saved,reply);
     priority.finish(saved);saving--;
     refreshAfterListSave(true);
    }
@@ -12748,7 +12913,11 @@ function bindFeedbackForm(form,view=tableView){
     const pending=[...(unresolvedActionWords.get(key)?.values() ?? [])].find(record=>
      record.typedTell && (record.data.get('words') ?? record.preview?.words)?.trim()===submittedWords);
     if(pending){
-     if(pending.sending) bindActionWordsRetries(item,view);
+     if(pending.sending){
+      bindActionWordsRetries(item,view);
+      // The send already runs, so this press sends no action with the read.
+      void saveAnswerRead(key,answerRequest(key,item),readAnswer(key));
+     }
      else await checkActionWords(item,view.startAction(item),pending.data,{...pending,view,retry:true});
      return;
     }
@@ -12888,7 +13057,7 @@ function bindFeedbackForm(form,view=tableView){
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
-   let saved=false,applied=false,notApplied=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
+   let saved=false,applied=false,notApplied=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm,reply;
    let keptByFilter=false;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
@@ -13303,6 +13472,7 @@ function bindFeedbackForm(form,view=tableView){
      retried=true;
      result=await post();
     }
+    reply=result;
     const showOlderResult=()=>{if(result?.applied===false && result.reason) showUnsaved(result.reason);};
     if(!latestRequest()){showOlderResult();return;}
     saved=true;
@@ -13553,7 +13723,7 @@ function bindFeedbackForm(form,view=tableView){
     if(unknownRead) reportReadFailure(error);
    }
    finally{
-    answer.end(saved && !notApplied);
+    answer.end(saved && !notApplied,reply);
     if(hold.restore() || listed) view.applyAction();
     listedHold?.restore();
     if(asksQuestion) void stops.askEnded(key,saved && !notApplied);
@@ -14003,12 +14173,15 @@ async function sendLostGoWords(item,pressed=false){
   const body=new URLSearchParams(record.data);
   const unsent=record.lost==='unsent';
   body.set('delivery-mode',unsent ? 'unsent' : 'lost');
-  let refused=false;
+  const answer=pressed ? startAnswerRead(body,key,answerRequest(key,item)) : undefined;
+  let refused=false,result;
   try{
    const response=await heldFetch(record.path,{method:'POST',body,signal:listRequestSignal(),keepalive:false,
     allowUndo:false,itemName:listItemName(key),buttonName:'Send words',requestTimeoutSeconds:listRequestSeconds()});
    refused=response.status>=400 && response.status<500;
-   const reason=response.ok ? '' : (await response.json().catch(()=>null))?.reason || 'HTTP '+response.status;
+   result=await response.json().catch(()=>null);
+   const reason=response.ok ? '' : result?.reason || 'HTTP '+response.status;
+   answer?.finish(result,response.ok);
    // A refusal can mean that the record is back, so checkGoWords reads the state once more. It never sends the words again.
    if(refused) Object.assign(record,unsent ? {lost:false,keepRefused:true} : {lost:false,refused:reason});
    if(reason) throw new Error(reason);
@@ -14016,6 +14189,7 @@ async function sendLostGoWords(item,pressed=false){
    record.confirmed?.();
    refreshAfterListSave(true);
   }catch(error){
+   answer?.finish(result,false);
    record.sending=false;
    if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
   }
@@ -14097,6 +14271,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const replied=Boolean(check);
  readingSavedWords.get(key)?.add(identity);
  if(go) keepGoWords(data);
+ const shownAnswer=new URLSearchParams();
+ let answer=retry ? startAnswerRead(shownAnswer,key,answerRequest(key,item)) : undefined;
  const latestKey=key+'\n'+identity,latest={};
  latestActionWordsChecks.set(latestKey,latest);
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
@@ -14115,6 +14291,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    const request=new URLSearchParams(data);
    request.set(go ? 'delivery-mode' : 'action',go ? (retry ? 'retry' : 'status') : 'retry-words');
    if(priority && retry) request.set('priority-words','1');
+   if(retry && shownAnswer.has('answer_read')) request.set('answer_read',shownAnswer.get('answer_read'));
    if(check) request.set('delivery',check);
    return heldFetch(path,{...options,method:'POST',body:request,keepalive:false,allowUndo:false,
     itemName:listItemName(key),buttonName:retry ? 'Retry' : data.get('answer'),requestTimeoutSeconds:listRequestSeconds()});
@@ -14132,6 +14309,9 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    if(!payload || typeof payload!=='object' || Array.isArray(payload))
     throw new Error('The saved words status is unavailable.');
    result=payload;
+   // Only the reply tells if the server read the answers. A lost Go and absent words save nothing.
+   answer?.finish(result,false);
+   answer=undefined;
    neverSaved=go && unknown && response.status>=400 && response.status<500;
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
    // The send still runs. Read its result with the delivery key.
@@ -14147,6 +14327,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
    return;
   }
  }catch(failure){error=failure.message;}
+ answer?.finish(result,false);
  if(latestActionWordsChecks.get(latestKey)!==latest) return;
  latestActionWordsChecks.delete(latestKey);
  const records=unresolvedActionWords.get(key) ?? new Map();
@@ -14457,7 +14638,7 @@ document.addEventListener('submit',async event=>{
    else (recordDetails(item)?.querySelector('[data-go-form] button') ?? item.querySelector('.list-toggle')).focus();
   }
  }finally{
-  answer.end(Boolean(result) && result.applied!==false);
+  answer.end(Boolean(result) && result.applied!==false,result);
   saving--;
   if(refreshListToken && view!==tableView) void pageRefresh.refresh(true);
   else refreshAfterListSave(Boolean(result) || refreshListToken);
@@ -15755,9 +15936,9 @@ async function saveListTitle(key,signed,before,title,{undo=false}={}){
  titleSaves.add(key);
  startListSave();
  const answer=undo ? null : readEditedAnswer(key);
- let saved=false,applied=true;
+ let saved=false,applied=true,result;
  try{
-  const result=await postListEdit(body,'The title could not be saved.',{hasWords:Boolean(title.trim()),refused:reason=>
+  result=await postListEdit(body,'The title could not be saved.',{hasWords:Boolean(title.trim()),refused:reason=>
    item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined});
   if(result.applied===false){
    saved=true;applied=false;
@@ -15771,7 +15952,7 @@ async function saveListTitle(key,signed,before,title,{undo=false}={}){
   return result.title;
  }finally{
   titleSaves.delete(key);
-  answer?.end(saved && applied);
+  answer?.end(saved && applied,result);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -15954,12 +16135,12 @@ async function submitDescriptionEditor(form){
  descriptionSaves.add(key);
  startListSave();
  const signed=editRequest(key,form.dataset),answer=readEditedAnswer(key);
- let saved=false,applied=true;
+ let saved=false,applied=true,result;
  try{
   const [keeper,id]=key.split('/');
   const body=new URLSearchParams({...signed,keeper,id,request:freshListRequest(signed.request),
    action:'edit-description',words:JSON.stringify([before,words]),until:''});
-  const result=await postListEdit(body,'The description could not be saved.',{hasWords:Boolean(words.trim())});
+  result=await postListEdit(body,'The description could not be saved.',{hasWords:Boolean(words.trim())});
   if(result.applied===false){
    saved=true;applied=false;
    text.replaceChildren(...previous);
@@ -15981,7 +16162,7 @@ async function submitDescriptionEditor(form){
   error.textContent=reason.message;error.hidden=false;
  }finally{
   descriptionSaves.delete(key);
-  answer.end(saved && applied);
+  answer.end(saved && applied,result);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -16079,7 +16260,7 @@ async function finishPictureDelete(key,picture,send,button){
  startListSave();
  const answer=key && readEditedAnswer(key);
  setPictureRows(picture,true);
- let saved=false;
+ let saved=false,result;
  const failure='The picture could not be deleted. Try again.';
  const onUndo=()=>{
   pending.restoring=true;
@@ -16094,8 +16275,8 @@ async function finishPictureDelete(key,picture,send,button){
  };
  try{
   const response=await send(onUndo);
+  result=await response.json().catch(()=>null);
   if(!response.ok){
-   const result=await response.json().catch(()=>null);
    setPictureRows(picture,false,result?.reason || failure);
    return;
   }
@@ -16107,7 +16288,7 @@ async function finishPictureDelete(key,picture,send,button){
   if(undone) button?.focus({preventScroll:true});
  }finally{
   pendingPictureDeletes.delete(picture);
-  answer?.end(saved);
+  answer?.end(saved,result);
   saving--;
   refreshAfterListSave(saved);
  }
@@ -16160,6 +16341,9 @@ function openReviewFrame(href,title,returnFocus,{returnEditor,listCard,sourceKey
  frame.consoleLinkHandler=window.frameElement?.consoleLinkHandler;
  frame.style.visibility='hidden';
  frame.studioItemKey=sourceKey;
+ // The window shows the answers of the time when it opened. A later answer stays unread.
+ const shownReplies=answerRequest(sourceKey);
+ frame.startAnswerRead=data=>startAnswerRead(data,sourceKey,shownReplies);
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
