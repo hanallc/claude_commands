@@ -1177,6 +1177,8 @@ def hand_removal_use(path: Path) -> str:
     try:
         guard = removal_guard.read()
         root = guard.root.resolve()
+        if copy_record.in_build_clone(path):
+            return "a task clone uses this folder"
         found = _containing_form(path, root)
         if found is None:
             return "the path is in no build folder form"
