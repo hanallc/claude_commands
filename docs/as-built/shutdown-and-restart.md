@@ -20,7 +20,8 @@ Bytes that are not UTF-8 decode as replacement characters.
 `stop_process_group(process)` sends TERM, then KILL, to the group of a `start_new_session` child and closes its pipes.
 Every headless Firefox and Chrome run starts with `run_process_group`, or with `Popen(start_new_session=True)` and ends with `stop_process_group`.
 On macOS the gate has no subreaper, and its group kill does not reach a browser group when it stops a module during a browser run.
-The Node proof `memory_page_proof.mjs` starts Chrome, so its tests start Node with `run_process_group`.
+The Node proof `memory_page_proof.mjs` uses the Chrome of its test class.
+Without such a Chrome, one Python process (`hold_proof_chrome`) starts it in its own session and ends it when the proof ends.
 A browser leaves helper processes after its own exit or a timeout, and a plain `subprocess.run` stops only the leader.
 
 ## Session commands
