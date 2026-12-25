@@ -72,6 +72,9 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
 from scripts.build_queue import named_machines
+from scripts.build_queue.mac_install_hold import (
+    MAC_BERTH_INSTALL_FAILED, MAC_BERTH_INSTALL_PENDING, MAC_BERTH_PENDING_FILE, MacInstallHold, read_mac_install_hold,
+)
 from scripts.build_queue import placement
 from scripts.build_queue import stack_sampler
 from scripts.build_queue import step_estimator
@@ -1972,23 +1975,8 @@ class MacDiskRecovery:
     thread: threading.Thread
 
 
-MAC_BERTH_INSTALL_PENDING = "Installing cargo-berth on the Mac"
-MAC_BERTH_INSTALL_FAILED = "cargo-berth install failed on the Mac"
-
-
 def _waits_for_mac_berth(reason: str) -> bool:
     return reason == MAC_BERTH_INSTALL_PENDING or reason.startswith(MAC_BERTH_INSTALL_FAILED + ": ")
-
-
-@dataclass(frozen=True)
-class MacBerthReturn:
-    """Hold new Mac work until the install for this return succeeds."""
-
-    reason: str
-
-    @property
-    def failed(self) -> bool:
-        return self.reason.startswith(MAC_BERTH_INSTALL_FAILED + ": ")
 
 
 @dataclass(frozen=True)
@@ -3524,8 +3512,8 @@ class AdmissionServer:
         self.host_targets: dict[tuple[str, str], HostEvidenceWorker] = {}
         self.mac_recovery_lock: threading.Lock = threading.Lock()
         self.mac_recovery_retry_at: dict[str, float] = {}
-        self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
-        self.mac_berth_return: MacBerthReturn | None = self._read_mac_berth_return()
+        self.mac_berth_pending_file: Path = state_dir / MAC_BERTH_PENDING_FILE
+        self.mac_berth_return: MacInstallHold | None = self._read_mac_install_hold()
         self.mac_berth_install: MacBerthInstall | None = None
         # A failed install starts again only after a change: new main inputs, a Mac return or a service start (L5639).
         self.mac_berth_stopped_inputs: MacBerthInputs | None = None
@@ -7511,32 +7499,34 @@ class AdmissionServer:
             previous = self.mac_berth_return
             if previous is not None and previous.reason == reason:
                 return
-            self.mac_berth_return = MacBerthReturn(reason)
+            self._hold_mac_berth(reason)
             self.mac_berth_stopped_inputs = None
-            if previous is None or previous.failed:
-                self._save_mac_berth_return("pending")
 
-    def _save_mac_berth_return(self, reason: str) -> None:
+    def _hold_mac_berth(self, reason: str) -> None:
+        """Save the reason. The start time and the sent alert stay until an install ends the hold."""
+        previous = self.mac_berth_return
+        self._save_mac_install_hold(replace(previous, reason=reason) if previous is not None
+                                    else MacInstallHold(reason, self.clock.now()))
+
+    def _save_mac_install_hold(self, hold: MacInstallHold) -> None:
+        self.mac_berth_return = hold
         try:
             self.writes.require(self.mac_berth_pending_file)
-            write_text_atomic(self.mac_berth_pending_file, reason + "\n", new_file_mode=0o600)
+            write_text_atomic(self.mac_berth_pending_file, hold.file_text(), new_file_mode=0o600)
         except (OSError, override_guard.SharedStateWriteRefused) as error:
             print(f"memory admission: cannot save the Mac install hold: {error}", file=sys.stderr)
 
-    def _read_mac_berth_return(self) -> MacBerthReturn | None:
+    def _read_mac_install_hold(self) -> MacInstallHold | None:
         try:
-            reason = self.mac_berth_pending_file.read_text().strip()
+            saved = read_mac_install_hold(self.mac_berth_pending_file)
         except FileNotFoundError:
             return None
-        except (OSError, UnicodeError) as error:
-            return MacBerthReturn(f"{MAC_BERTH_INSTALL_FAILED}: {error}")
-        saved = MacBerthReturn(reason)
-        return saved if saved.failed else MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
+        except (OSError, ValueError) as error:
+            return MacInstallHold(f"{MAC_BERTH_INSTALL_FAILED}: {error}", self.clock.now())
+        return saved if saved.failed else replace(saved, reason=MAC_BERTH_INSTALL_PENDING)
 
     def _fail_mac_berth_install(self, detail: str) -> None:
-        reason = f"{MAC_BERTH_INSTALL_FAILED}: {' '.join(detail.split())}"
-        self.mac_berth_return = MacBerthReturn(reason)
-        self._save_mac_berth_return(reason)
+        self._hold_mac_berth(f"{MAC_BERTH_INSTALL_FAILED}: {' '.join(detail.split())}")
 
     def _start_mac_berth_install(self, _settings: eligibility.SshProbeSettings, *, claude_head: str) -> None:
         """Start the install after a probe confirms the Mac can answer."""
@@ -7552,11 +7542,8 @@ class AdmissionServer:
             self.mac_berth_stopped_inputs = None
             if not target_config.target_enabled(conf.read("build_targets"), "mac"):
                 return
-            retrying = pending.failed
-            if retrying or pending.reason in ("off", "backoff", "unreachable"):
-                pending = self.mac_berth_return = MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            thread = threading.Thread(target=self._install_mac_berth, args=(pending, controller, inputs),
+            thread = threading.Thread(target=self._install_mac_berth, args=(controller, inputs),
                                       name="mac-berth-install", daemon=True)
             try:
                 thread.start()
@@ -7564,11 +7551,10 @@ class AdmissionServer:
                 self._fail_mac_berth_install(str(error))
             else:
                 self.mac_berth_install = MacBerthInstall(controller, thread)
-                if retrying:
-                    self._save_mac_berth_return("pending")
+                if pending.reason != MAC_BERTH_INSTALL_PENDING:
+                    self._hold_mac_berth(MAC_BERTH_INSTALL_PENDING)
 
-    def _install_mac_berth(self, pending: MacBerthReturn, controller: offload.ProcessController,
-                           inputs: MacBerthInputs) -> None:
+    def _install_mac_berth(self, controller: offload.ProcessController, inputs: MacBerthInputs) -> None:
         from scripts.mac_test import offload
 
         try:
@@ -7580,7 +7566,9 @@ class AdmissionServer:
             failure = str(error) or type(error).__name__
         with self.mac_recovery_lock:
             self.mac_berth_install = None
-            if self.closed or self.mac_berth_return is not pending:
+            hold = self.mac_berth_return
+            # A lost connection or an off switch during the install changes the reason, so the Mac needs a new install.
+            if self.closed or hold is None or hold.reason != MAC_BERTH_INSTALL_PENDING:
                 return
             if not failure:
                 try:
@@ -7601,11 +7589,20 @@ class AdmissionServer:
             stopped = self.mac_berth_stopped_inputs is not None
         if stopped and switch.allowed(PLACEMENT_ALERT):
             detail = " ".join(failure.split())
-            _ = self.settlement_alert_send.send_build_queue_alert(
+            sent = self.settlement_alert_send.send_build_queue_alert(
                 f"Build queue: the cargo-berth install failed on the Mac, so Mac work waits.\nFailure: {detail}\n"
                 + "The next install starts after a new cargo-liner main commit, a new ~/.claude commit on the Mac,"
                 + " a Mac return or a queue service reload.",
-                once_key=f"mac-berth-install-failed:{detail}")
+                once_key=f"mac-berth-install-failed:{int(hold.since)}:{detail}")
+            if sent:
+                self._confirm_mac_berth_alert(hold)
+
+    def _confirm_mac_berth_alert(self, alerted: MacInstallHold) -> None:
+        """Save that the install alert of this hold was sent. The idle Mac watches are then silent."""
+        with self.mac_recovery_lock:
+            hold = self.mac_berth_return
+            if not self.closed and hold is not None and hold.since == alerted.since:
+                self._save_mac_install_hold(replace(hold, alert_sent=True))
 
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest, *,
                                    floor: float | None = None) -> MacDiskRecoveryState:

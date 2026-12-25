@@ -441,7 +441,30 @@ It lists the waiting steps and their wait evidence.
 The views place the same `MAC IDLE` alert first.
 `MAC UNREACHABLE` shows the deadline of the current retry backoff or failed probe.
 The failed probe stops contributing to this alert at its deadline.
-Running Mac CI counts as work after the connection backoff when eligible steps wait.
+Running Mac CI makes the reading busy after the connection backoff when eligible steps wait.
+A GitHub job does not end an idle outage.
+A lost connection does not end the outage of the idle watch while a step waits.
+During a GitHub job or a lost connection, `alert.json` keeps the outage in `continuing_outage`.
+The machine watch starts a new outage when a step has waited for `alert_seconds` during the loss, because the notice kind changes.
+It can thus send a second message for the same idle Mac.
+While the job runs, the watches send no message about an idle Mac.
+After the job, the outage continues with its start time and its message mark.
+An idle outage ends when a queue step works on the Mac, when no step waits, or when the Mac switch is off.
+`all_waiting` counts each step that waits, also a step that has not waited for `alert_seconds`.
+An active mirror busy backoff also ends the outage.
+The next idle outage sends a new message.
+While an install hold with a sent alert stays on the Mac, the watches send no message about an idle Mac.
+This includes the outage message, the message for each waiting call, and the idle block message.
+The install alert of the queue is the one alert for that cause.
+`mac_install_hold.alerted_install_holds_mac` reads the hold from the queue file `admission/mac-berth-pending`.
+The silence continues through a lost connection, a new install attempt and a service restart, until the hold ends.
+A hold with no sent alert does not stop the usual idle messages.
+During the silence, the watch also writes no `missing_leave_hook` row and does not query the admission service.
+If the queue service stops, the hold file stays and alert 15 (Queue service down) reports the stop.
+`alert.json` keeps the last silent pass in `silent_at`.
+A pass with a lost connection and no waiting step also sets `silent_at`, so the next idle outage has its own message.
+After the silence, each watch counts its full wait again.
+The views still show the `MAC IDLE` line during the hold.
 `MAC IDLE WATCH` identifies unreadable or stale state.
 The unreachable state sends the message after `alert_seconds` while eligible steps wait.
 The outage clock starts when the watch first reads an unreachable or unreadable state.
@@ -457,6 +480,7 @@ The Mac Linux guest keeps its outage notice until a probe answers.
 A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone push.
 `mac_idle` counts a waiting step only after `alert_seconds`.
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
+A GitHub job on the Mac does not restart that time.
 A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
 With `enabled.mac=off`, only alert 76 can send a message about the Mac.
