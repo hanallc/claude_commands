@@ -25,6 +25,9 @@ from scripts.lint.test_sweep_finished import VERIFY_ALLOCATE
 UNIT = Path("/build/proof/unit")
 # These names have the form of a target triple.
 PERSON_FOLDERS = ("l113-h-before", "shots-before-after", "notes-for-nate")
+# A person wrote one file below a folder that a build tool makes.
+PERSON_FILES = {"in-tmp": "tmp/times.wN8te6wh", "in-runs": "test-runs/times.txt", "in-debug": "debug/notes.md",
+                "in-triple": "x86_64-unknown-linux-gnu/debug/notes.md"}
 IDLE = removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT
 BERTH = removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
 BERTH_WAITS = "cargo-berth-output (build output with test repositories of cargo-berth) waits"
@@ -248,7 +251,9 @@ def old_output(build: Path, name: str, *, parent: str = "proof/unit", marked: bo
     """Write a target folder with an old use mark."""
     path = build / parent / name
     (path / "debug").mkdir(parents=True)
-    _ = (path / "debug/output").write_text(CANARY)
+    built = path / "debug/output.d"
+    _ = built.write_text(CANARY)
+    os.utime(built, (0, 0))
     if marked:
         mark = path / build_folders.COPY_USE_STAMP
         mark.touch()
@@ -263,6 +268,7 @@ def berth_output(build: Path, name: str, templates: str = TEMPLATES) -> Path:
     for folder in ("objects", "refs"):
         (git / folder).mkdir(parents=True)
     _ = (git / "HEAD").write_text(CANARY)
+    os.utime(git / "HEAD", (0, 0))
     return path
 
 
@@ -347,6 +353,8 @@ class IdleOutputProofTests(unittest.TestCase):
             "nextest": "runs cargo-nextest in", "verify": "runs verify.sh in",
             "git-top": "Git", "git-tmp": "Git", "git-deep": "Git", "git-bare": "Git",
             **{name: f"no build tool makes these names: {name}" for name in PERSON_FOLDERS},
+            **{name: f"no build tool makes these names: {inner}" for name, inner in PERSON_FILES.items()},
+            "new-file": "a file in the output changed after the cutoff",
             "measure-1": "no build tool makes these names: measure-1",
             "shots": "no build tool makes these names: shots", "homed": "a staff home folder is in this output",
             **{name: "no build tool makes these names: target" for name in ("target-more", "target-empty", "target-link")},
@@ -398,6 +406,14 @@ class IdleOutputProofTests(unittest.TestCase):
         for name in PERSON_FOLDERS:
             (folders[name] / name).mkdir()
             _ = (folders[name] / name / "notes.md").write_text(CANARY)
+        for name, inner in PERSON_FILES.items():
+            path = folders[name] / inner
+            if name == "in-tmp":
+                path /= "merge.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(CANARY)
+        # A build that does not renew the use mark writes a new file.
+        os.utime(folders["new-file"] / "debug/output.d")
         (folders["measure-1"] / "measure-1/.fingerprint").mkdir(parents=True)
         _ = (folders["measure-1"] / "measure-1/notes.md").write_text(CANARY)
         (folders["shots"] / "shots").mkdir()
@@ -449,8 +465,8 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual(after, kept, printed)
         self.assertEqual(inventory(self.worktrees), source, printed)
         self.assertEqual(inventory(repository), commits, printed)
-        self.assertEqual((mounted / "at/debug/output").read_text(), CANARY)
-        self.assertEqual((mounted / "below/debug/output").read_text(), CANARY)
+        self.assertEqual((mounted / "at/debug/output.d").read_text(), CANARY)
+        self.assertEqual((mounted / "below/debug/output.d").read_text(), CANARY)
         self.assertEqual(self.sandbox.outside.read_bytes(), outside)
         records = "".join(path.read_text() for path in self.sandbox.host_path(self.sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"idle worktree output"'), len(gone), records)
@@ -633,7 +649,7 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, printed)
         self.assertIn(f"removed {str(UNIT / stage.name)!r}: a removal of this folder started and did not end", printed)
         self.assertEqual(list(unit.glob(".removing-*")), [], printed)
-        self.assertFalse((folders["during"] / "debug/output").exists(), printed)
+        self.assertFalse((folders["during"] / "debug/output.d").exists(), printed)
         if "build ended 0: " in printed:
             self.assertEqual((folders["during"] / "debug/built").read_text(), "built\n", printed)
         else:
@@ -712,11 +728,11 @@ class IdleOutputProofTests(unittest.TestCase):
                 self.assertEqual(printed.count(f"build in {name} ended 0: cargo runs\n"), 1, printed)
                 self.assertIn(f"would remove {UNIT / name}: ", printed)
                 self.assert_kept(printed, {name: "a build used the output after the cutoff"})
-                self.assertEqual((folders[name] / "debug/output").read_text(), CANARY)
+                self.assertEqual((folders[name] / "debug/output.d").read_text(), CANARY)
 
     def assert_queue_keeps(self, reason: str) -> None:
         self.assert_kept(self.sweep(), {"queued": reason})
-        self.assertEqual((self.build / "proof/unit/queued/debug/output").read_text(), CANARY)
+        self.assertEqual((self.build / "proof/unit/queued/debug/output.d").read_text(), CANARY)
 
     def test_a_waiting_step_and_an_unreadable_queue_keep_the_output(self) -> None:
         _ = self.add_worktrees("queued")

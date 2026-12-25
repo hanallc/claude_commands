@@ -649,7 +649,11 @@ def remove_output(output: Path, approval: finished_output.UnitNameApproval = fin
         result = finished_output.remove_finished_output(output, parent=parent, approval=approval)
     if isinstance(result, finished_output.OutputWaitingForMove):
         return CheckoutOutputWaitingForMove(output, f"the checkout is removed; its build output stays: {result.reason}")
-    return result.reason if isinstance(result, removal_guard.Kept) else ""
+    if not isinstance(result, removal_guard.Kept):
+        return ""
+    if result.reason.startswith(finished_output.UNKNOWN_NAMES_REASON):
+        return f"{result.reason}. Move them out of this folder, then run finish again."
+    return result.reason
 
 
 @dataclass(frozen=True)

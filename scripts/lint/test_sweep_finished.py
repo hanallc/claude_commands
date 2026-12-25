@@ -66,7 +66,9 @@ FIRST_FIXTURE_PID = 2**22
 def output(build: Path, name: str, repo: str = "proof", unit: str = "unit") -> Path:
     path = build / repo / unit / name
     (path / "debug").mkdir(parents=True)
-    _ = (path / "debug" / "output").write_text(CANARY)
+    built = path / "debug" / "output.d"
+    _ = built.write_text(CANARY)
+    os.utime(built, (0, 0))
     return path
 
 
@@ -402,6 +404,59 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(result, removal_guard.Kept(removal_guard.GIT_METADATA))
         self.assertTrue(folder.is_dir())
 
+    def test_finish_keeps_an_output_with_a_file_of_a_person_and_tells_what_to_do(self) -> None:
+        folder = self.finished_output_for_removal()
+        place = self.base / "saved"
+        for name in PERSON_FILES.values():
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(CANARY)
+        self.assertEqual(
+            finished_worktrees.remove_output(folder),
+            "no build tool makes these names: debug/notes.md, shots, test-runs/times.txt, tmp/times.wN8te6wh, "
+            + "x86_64-unknown-linux-gnu/debug/notes.md. Move them out of this folder, then run finish again.")
+        for name in PERSON_FILES.values():
+            self.assertEqual((folder / name).read_text(), CANARY)
+            (place / name).parent.mkdir(parents=True)
+            _ = (folder / name).rename(place / name)
+        (folder / "shots").rmdir()
+        self.assertEqual(finished_worktrees.remove_output(folder), "")
+        self.assertFalse(folder.exists())
+
+    def test_a_file_of_a_person_that_comes_after_the_last_walk_keeps_the_output(self) -> None:
+        folder = self.finished_output_for_removal()
+        notes = folder / "tmp/notes.md"
+        verify = removal_guard.ListedEntry.verify
+
+        def verify_then_write(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> None:
+            verify(row, checked)
+            notes.parent.mkdir()
+            _ = notes.write_text(CANARY)
+
+        with mock.patch.object(removal_guard.ListedEntry, "verify", verify_then_write):
+            self.assertIn("no build tool makes these names: tmp/notes.md", finished_worktrees.remove_output(folder))
+        self.assertEqual(notes.read_text(), CANARY)
+
+    def test_the_names_that_build_tools_make_do_not_keep_an_output(self) -> None:
+        folder = output(self.build, "gone")
+        run, tool = folder / "test-runs/rz1z52wpg", folder / "queue-place"
+        for path in (run, tool, folder / "gate-test-runs/r0123_abc", folder / "tmp/cargo-berth-templates/suite",
+                     folder / "tmp/tmp.wN8te6whAb", folder / "debug/proof.dSYM/Contents", folder / "debug/deps",
+                     folder / "x86_64-unknown-linux-gnu/release/incremental", folder / "mend-analyzing"):
+            path.mkdir(parents=True)
+        for path in (run.with_name("rz1z52wpg.lock"), run / "merge.log", tool / "admit-wait.request",
+                     folder / "queue-place.lock", folder / "queue-place.lease.json"):
+            _ = path.write_text(CANARY)
+        for name in ("tmp/tmp.wN8te6whAc", "debug/.cargo-lock"):
+            (folder / name).touch()
+        for name, start in (("proof", b"\x7fELF\2\1"), ("libproof.a", b"!<arch>\n"), ("libproof.rmeta", b"rust\0\0\0"),
+                            ("proof-mac", b"\xcf\xfa\xed\xfe")):
+            _ = (folder / "debug" / name).write_bytes(start + b"more")
+        self.assertEqual(finished_output.unknown_output_names(folder), ())
+        # A lock with no lease beside it is not a lock of a tool run.
+        _ = (folder / "uv.lock").write_text(CANARY)
+        self.assertEqual(finished_output.unknown_output_names(folder), ("uv.lock",))
+
     def test_a_lint_copy_that_comes_after_the_last_walk_keeps_the_output(self) -> None:
         folder = self.finished_output_for_removal()
         copy = folder / "package/verify-lint-copy"
@@ -588,7 +643,7 @@ class FinishedFolderTests(unittest.TestCase):
 
     def test_expired_output_with_an_open_file_stays(self) -> None:
         _source, path = self.old_output()
-        self.assert_output_stays_with_child(path, path / "debug/output")
+        self.assert_output_stays_with_child(path, path / "debug/output.d")
 
     def assert_output_stays_with_child(self, folder: Path, held: Path) -> None:
         staff_file = self.base / "staff.json"
@@ -862,7 +917,7 @@ class FinishedFolderTests(unittest.TestCase):
                 _ = retired.remove_one(folder, sweep.RetiredBuildStep.OUTPUT, retired.guard())
         self.assertIn(f"kept {str(folder)!r}: pid 42 works in it {folder}\n", printed.getvalue())
         self.assertIn(f"kept {str(folder)!r}: {finished_output.STAFF_HOME_OUTPUT}\n", printed.getvalue())
-        self.assertEqual((folder / "debug/output").read_text(), CANARY)
+        self.assertEqual((folder / "debug/output.d").read_text(), CANARY)
 
     def head_commit(self, source: Path) -> str:
         return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True,
@@ -1110,7 +1165,7 @@ class FinishedFolderTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("build_folders"), f"main_checkout.proof.{host}={checkout}\n")
         expected = self.build / "proof/main"
         (expected / "debug").mkdir(parents=True)
-        _ = (expected / "debug/output").write_text(CANARY)
+        _ = (expected / "debug/output.d").write_text(CANARY)
         with build_folders.folder_removal_lease(expected, create=True):
             pass
         launch = checkout / "nested"
@@ -1152,7 +1207,7 @@ class FinishedFolderTests(unittest.TestCase):
             result = finished_output.remove_listed_output(plan.rows[expected], guard, check_use=after_staff_check)
         self.assertEqual(result, removal_guard.Kept("keep the output for inspection"))
         self.assertEqual(staff.by_id(row.id), row)
-        self.assertEqual((expected / "debug/output").read_text(), CANARY)
+        self.assertEqual((expected / "debug/output.d").read_text(), CANARY)
 
     def test_output_adopted_after_listing_stays(self) -> None:
         (self.worktrees / "proof").mkdir(parents=True)
@@ -1190,7 +1245,7 @@ class FinishedFolderTests(unittest.TestCase):
                     )
                 expected = "an open retirement holds this output" if name == "retirement" else finished_output.STAFF_HOME_OUTPUT
                 self.assertEqual(result, removal_guard.Kept(expected))
-                self.assertEqual((path / "debug" / "output").read_text(), CANARY)
+                self.assertEqual((path / "debug" / "output.d").read_text(), CANARY)
                 self.assertEqual(deleted, [])
 
     def verify_output(self) -> Path:
@@ -1372,7 +1427,7 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(list(plan.rows), [gone])
         self.assertEqual(plan.rows[gone].reason, finished_output.FINISHED_REASON)
         for folder in (gone, present):
-            self.assertEqual((folder / "debug" / "output").read_text(), CANARY)
+            self.assertEqual((folder / "debug" / "output.d").read_text(), CANARY)
 
     def test_finished_outputs_share_one_process_scan(self) -> None:
         self.publish_empty_queue()
@@ -1393,7 +1448,7 @@ class FinishedFolderTests(unittest.TestCase):
             f"State:\tS\nUid:\t{os.geteuid()}\t{os.geteuid()}\nThreads:\t1\n",
         )
         _ = (process / "cmdline").write_text(f"cargo-nextest\0nextest\0run\0--target-dir\0{waiting}\0")
-        _ = (process / "maps").write_text(f"1000-2000 r--p 00000000 00:00 1 {busy_file}/debug/output\n")
+        _ = (process / "maps").write_text(f"1000-2000 r--p 00000000 00:00 1 {busy_file}/debug/output.d\n")
         host = conf.local_host_key_name()
         _ = write_config_fixture(conf.path("build_folders"),
                                  f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
@@ -1402,7 +1457,7 @@ class FinishedFolderTests(unittest.TestCase):
         lsof = tuple(arg for arg in tmp_sweep.LSOF if arg != "-w")
         reads = (
             subprocess.CompletedProcess(
-                lsof, 0, f"p{cwd_pid}\nfcwd\nn{busy_cwd}\np{file_pid}\nf3\nn{busy_file}/debug/output\n", "",
+                lsof, 0, f"p{cwd_pid}\nfcwd\nn{busy_cwd}\np{file_pid}\nf3\nn{busy_file}/debug/output.d\n", "",
             ),
             subprocess.CompletedProcess(
                 finished_output.MAC_BUILD_PS, 0,
@@ -3851,7 +3906,19 @@ print(result.stderr, end="", file=sys.stderr)
 raise SystemExit(result.returncode)
 """
 PRIVATE = Path("/build/proof/unit")
+PERSON_FILES = {
+    "in-tmp": "tmp/times.wN8te6wh/merge.log",
+    "in-runs": "test-runs/times.txt",
+    "in-debug": "debug/notes.md",
+    "in-triple": "x86_64-unknown-linux-gnu/debug/notes.md",
+    "in-shots": "shots/before.png",
+}
 BUSY = {
+    "in-tmp": "no build tool makes these names: tmp/times.wN8te6wh",
+    "in-runs": "no build tool makes these names: test-runs/times.txt",
+    "in-debug": "no build tool makes these names: debug/notes.md",
+    "in-triple": "no build tool makes these names: x86_64-unknown-linux-gnu/debug/notes.md",
+    "in-shots": "no build tool makes these names: shots",
     "busy-cwd": "pid ",
     "busy-cargo": "the Cargo lock is busy: ",
     "busy-lease": "the folder or a child holds a lease",
@@ -3874,7 +3941,12 @@ class FinishedFolderProofTests(unittest.TestCase):
         folders["copy"] = output(build, "7")
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
-        (folders["gone"] / "escape").symlink_to(sandbox.home / "keep.txt")
+        for name, file in PERSON_FILES.items():
+            person = folders[name] / file
+            person.parent.mkdir(parents=True, exist_ok=True)
+            _ = person.write_text(CANARY)
+        (folders["gone"] / "debug/deps").mkdir()
+        (folders["gone"] / "debug/deps/escape").symlink_to(sandbox.home / "keep.txt")
         (build / "proof" / "unit" / "link").symlink_to(sandbox.home)
         # Cargo makes the .fingerprint folder of a build tree right after it takes the tree lock.
         (folders["busy-cargo"] / "debug" / ".fingerprint").mkdir()
@@ -3905,13 +3977,13 @@ class FinishedFolderProofTests(unittest.TestCase):
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         for name, path in folders.items():
             if name != "gone":
-                self.assertEqual((path / "debug" / "output").read_text(), CANARY, path)
+                self.assertEqual((path / "debug" / "output.d").read_text(), CANARY, path)
         return sandbox, folders, printed
 
     def test_report_mode_lists_only_free_finished_output_and_removes_nothing(self) -> None:
         _, folders, printed = self.run_sweep("report")
         self.assertNotIn("removed ", printed)
-        self.assertEqual((folders["gone"] / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((folders["gone"] / "debug" / "output.d").read_text(), CANARY)
 
     def test_remove_mode_removes_only_free_finished_output_and_records_it(self) -> None:
         sandbox, folders, printed = self.run_sweep("remove")
@@ -5359,7 +5431,7 @@ for pid, cwd in ((17, "/"), (18, "/build/proof/unit/busy")):
     (process / "status").write_text(f"State:\\tS\\nUid:\\t{current}\\t{current}\\t{current}\\t{current}\\n"
                                    "CapPrm:\\t0000000000000000\\nThreads:\\t1\\n")
     (process / "maps").touch()
-(proc / "17/fd/3").symlink_to("/build/proof/unit/free/debug/output")
+(proc / "17/fd/3").symlink_to("/build/proof/unit/free/debug/output.d")
 scandir = os.scandir
 
 
@@ -5398,7 +5470,7 @@ class UnreadableProcessProofTests(unittest.TestCase):
         self.assertIn(f"removed {str(PRIVATE / 'free')!r}", printed)
         self.assertIn(f"kept {str(PRIVATE / 'busy')!r}: pid 18 ", printed)
         self.assertFalse(free.exists())
-        self.assertEqual((busy / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((busy / "debug" / "output.d").read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 
@@ -5767,7 +5839,7 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
             return not subprocess.run(["git", "-C", str(sandbox.host_path(repo)), "show-ref", "--verify", "-q",
                                        f"refs/heads/{name}"], check=False, timeout=30).returncode
 
-        built = sandbox.host_path(PRIVATE / name) / "debug/output"
+        built = sandbox.host_path(PRIVATE / name) / "debug/output.d"
         checkout = "linked" if name == "link" else f"worktrees/proof/unit/{name}"
         return (os.path.lexists(sandbox.host_path(sandbox.home / checkout) / ".git"),
                 built.is_file() and built.read_text() == CANARY, branch(sandbox.home / "rust/proof"),
@@ -6090,7 +6162,7 @@ class ExpiredFolderProofTests(unittest.TestCase):
         self.assertIn(f"kept {str(PRIVATE / '7')!r}: {checkout_safety.WorktreeKeepReason.IN_USE.value} (pid ", printed)
         for name in ("busy", "7"):
             self.assertNotIn(f"would remove {PRIVATE / name}: ", printed)
-            self.assertEqual((folders[name] / "debug" / "output").read_text(), CANARY, printed)
+            self.assertEqual((folders[name] / "debug" / "output.d").read_text(), CANARY, printed)
         for name in ("ahead", "free"):
             self.assertRegex(printed, rf"would remove {PRIVATE / name}: .*\(unused output of an open worktree\)")
             self.assertTrue((parent / "fixture/home/removal-proof/worktrees/proof/unit" / name / ".git").is_file(), printed)
@@ -6160,7 +6232,7 @@ class LowDiskTriggerProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, printed)
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
-        self.assertEqual((kept / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((kept / "debug" / "output.d").read_text(), CANARY)
         return gone, kept, printed
 
     def test_low_build_disk_runs_the_sweep_and_it_removes_only_listed_output(self) -> None:
@@ -6174,7 +6246,7 @@ class LowDiskTriggerProofTests(unittest.TestCase):
         gone, _, printed = self.run_trigger(0)
         self.assertIn("started=False", printed)
         self.assertNotIn("removed ", printed)
-        self.assertEqual((gone / "debug" / "output").read_text(), CANARY)
+        self.assertEqual((gone / "debug" / "output.d").read_text(), CANARY)
 
 
 class LowDiskTriggerTests(unittest.TestCase):
