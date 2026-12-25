@@ -18,7 +18,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import shown_time
 from scripts.list_copy.validation_list import OPERATIONS
 from scripts.list_copy.validation_result import NotBuilt
-from scripts.list_copy.validation_words import operation_sentence
+from scripts.list_copy.validation_words import failure_sentence, operation_sentence
 from scripts.production.footer_counts import plural
 from scripts.review_links import console_theme, page_frame
 
@@ -33,7 +33,7 @@ class PartResult(TypedDict):
 class StopStep(TypedDict):
     step: int                # cutover step 2 to 7
     name: str
-    limit_seconds: float | None      # only step 2 has a fixed limit; None there: the measurement is missing
+    limit_seconds: float | None      # only the first step has a fixed limit; None there: the measurement is missing
     measured_seconds: float | None   # None: the measurement is missing
 
 
@@ -118,11 +118,8 @@ class MissingPart(TypedDict):
 
 
 class ListPart(TypedDict):
-    """One of the processes that run the List operations at the same time."""
+    """One of the processes that run the List operations at the same time. Its end is in the failures of the report."""
     name: str
-    exit_code: int
-    count: int
-    expected_count: int
     seconds: float
 
 
@@ -165,10 +162,8 @@ CHANGES = {
     "LINK_MARK": "Items that lose Blocked",
     "QUESTION_WORKING": "Questions to you that become Working",
 }
-# The part of the check, the program with its exit code, and the name of the tool.
-TOOL_PART = re.compile(r"(?:(?:pages(?:\.[\w-]+)?|records|outbox|action|work): )?"
-                       + r"(?:(?:[\w.-]+: )?\S+\.py \S+ ended with -?\d+: stderr: (?:[a-z_]+: )?)?")
-FIXED_LIMIT_STEP = 2
+CHECK_PART = re.compile(r"(?:pages(?:\.[\w.-]+)?|records|items|outbox|action|work|words): ")
+TOOL_PART = re.compile(r"(?:[\w.-]+: )?(\S+)\.py \S+ ended with -?\d+: (?=stderr: |stdout: )")
 MESSAGES = {"send": "Messages to agents", "pushover": "Phone alerts"}
 EMPTY_LIST_REPORT = ListReport(revision="", count=0, operations=[], failures=[], not_built=[], background=[])
 EMPTY_FULL_RUN = FullRun(
@@ -235,8 +230,16 @@ def _text(words: str, style: str = "") -> str:
 
 
 def _plain(words: str) -> str:
-    """Remove the tool part from the start of a fault or a refusal."""
-    return TOOL_PART.sub("", words, count=1) or words
+    """Remove the name of the check. Of the text of a tool, keep its last error, or its other text without an error."""
+    if check := CHECK_PART.match(words):
+        words = words[check.end():]
+    tool = TOOL_PART.match(words)
+    if not tool:
+        return words
+    output = words[tool.end():].removeprefix("stderr: ")
+    name = f"{tool[1]}: "
+    errors = [line for line in output.splitlines() if line.startswith(name)]
+    return errors[-1].removeprefix(name) if errors else re.split(r"(?m)^stdout: ", output)[-1]
 
 
 def _named(sentence: str, name: str) -> str:
@@ -271,13 +274,9 @@ def _measurement(seconds: float | None) -> str:
     return '<span class="warn">Missing</span>' if seconds is None else _duration(seconds)
 
 
-def _limit_missing(step: StopStep) -> bool:
-    return step["step"] == FIXED_LIMIT_STEP and step["limit_seconds"] is None
-
-
 def _stop_time(full: FullRun) -> float | None:
     """Add the fixed limit and the time of each other step, as the page shows them. One missing value makes the sum missing."""
-    times = [step["limit_seconds"] if step["step"] == FIXED_LIMIT_STEP else step["measured_seconds"] for step in full["stop"]]
+    times = [step["measured_seconds"] if index else step["limit_seconds"] for index, step in enumerate(full["stop"])]
     known = [math.ceil(time) for time in times if time is not None]
     return sum(known) if times and len(known) == len(times) else None
 
@@ -289,7 +288,7 @@ def _shown_step(step: StopStep) -> int:
 
 def _missing_measurements(full: FullRun) -> list[str]:
     missing = [f"The limit of step {_shown_step(step)}, {step['name']}. The time of the stop needs it."
-               for step in full["stop"] if _limit_missing(step)]
+               for step in full["stop"][:1] if step["limit_seconds"] is None]
     if full["restore_seconds"] is None:
         missing.append("The time to put the old List back. You need it if the new List fails after Go.")
     missing.extend(f"The time in this run of step {_shown_step(step)}, {step['name']}. It shows how long the step took."
@@ -317,25 +316,12 @@ def _progress(report: ListReport) -> tuple[int, int]:
     return total - len(_unfinished(report)) - _timed_out(report), total
 
 
-def _short_parts(report: ListReport) -> list[ListPart]:
-    return [part for part in report.get("parts", []) if part["count"] < part["expected_count"]]
-
-
 def _list_problems(report: ListReport) -> list[Problem]:
-    problems = [Problem(failure["detail"], f"{operation_sentence(failure['operation'])} This failed.", failure["operation"])
+    problems = [Problem(failure["detail"], failure_sentence(failure["operation"]), failure["operation"])
                 for failure in report["failures"]]
-    short = _short_parts(report)
-    parts = report.get("parts", [])
-    # Exit code 1 means that an operation failed. With two such parts, a failure can belong to only one of them.
-    one_failed = bool(report["failures"]) and sum(part["exit_code"] == 1 for part in parts) == 1
-    for part in parts:
-        explained = part["exit_code"] == 0 or part["exit_code"] == 1 and one_failed
-        if part in short or not explained:
-            problems.append(Problem("One group of the List operations did not end correctly.",
-                                    f"{part['count']} of {part['expected_count']} operations ended. "
-                                    + f"The exit code is {part['exit_code']}.", f"part {part['name']}"))
     completed, total = _progress(report)
-    if not short and completed + _timed_out(report) < total:
+    # A report with parts has a failure for each part that ended early.
+    if not report.get("parts") and completed + _timed_out(report) < total:
         names = ", ".join(_unfinished(report))
         problems.append(Problem("Some List operations have no result.",
                                 f"{completed} of {total} operations completed." + (f" No result: {names}" if names else ""),
@@ -391,7 +377,9 @@ def _missing_results(report: ListReport, full: FullRun) -> list[str]:
                        for item in full["watched"] if not item["cause"])
     if _passed(full, "owner_move") and not full["owner_moves"]:
         missing.append("The owner moves. They show which queue entries part 4 keeps and drops.")
-    missing.extend(f"The title or the time of item {fault['number']}. The list of the faults that stay needs it."
+    if not full["stays"]:
+        missing.append("The faults that stay after Go. The run got no list of these faults.")
+    missing.extend(f"The title or the planned repair of item {fault['number']}. The list of the faults that stay needs it."
                    for fault in full["stays"] if not fault["title"] or not fault["time"])
     return missing
 
@@ -422,8 +410,8 @@ def _decision(full: FullRun) -> str:
                + _card("<h3>If you say No</h3>", _text("Nothing changes."), _text("The List continues as it is now.")))
     steps = _table({"Step": 10, "Name": 46, "Limit": 22, "Time in this run": 22}, (
         (str(_shown_step(step)), html.escape(step["name"]),
-         _measurement(step["limit_seconds"]) if step["limit_seconds"] is not None or _limit_missing(step) else "",
-         _measurement(step["measured_seconds"])) for step in full["stop"]))
+         "" if index else _measurement(step["limit_seconds"]),
+         _measurement(step["measured_seconds"])) for index, step in enumerate(full["stop"])))
     numbers = (_card("<h3>The List stops for about</h3>", f'<p class="number">{_measurement(limit)}</p>',
                      _text("Step 1 has a fixed limit. The other steps use their time in this run, "
                            + "so the stop can be longer.", "facts"))
@@ -451,9 +439,9 @@ def _failures(problems: Sequence[Problem], missing: Sequence[str]) -> str:
 
 
 def _stays(full: FullRun) -> str:
-    content = _table({"Item": 10, "Title": 60, "Time": 30}, (
+    content = _table({"Item": 10, "Title": 60, "Planned repair": 30}, (
         (str(fault["number"]), html.escape(fault["title"]), html.escape(fault["time"])) for fault in full["stays"]
-    )) if full["stays"] else _text("None.")
+    )) if full["stays"] else _text("The run got no list of these faults.", "warn")
     return _section("Faults that stay after Go", _card(_text("The move does not repair these faults."), content))
 
 
@@ -472,7 +460,8 @@ def _parts(report: ListReport, full: FullRun) -> str:
     rows.extend(row(*PARTS[part["key"]], part["state"],
                     "Not recorded" if part["seconds"] is None else _duration(part["seconds"])) for part in full["parts"])
     early = "" if full["ended"] else _text("The run ended early.", "bad")
-    unfinished = _text(f"No result: {', '.join(_unfinished(report))}") if _short_parts(report) and _unfinished(report) else ""
+    names = _unfinished(report) if seconds and report["count"] < total else []
+    unfinished = _text(f"No result: {', '.join(names)}") if names else ""
     return _section("The six parts", _card(
         early, _text(f"Completed operations: {completed} of {total}."), unfinished,
         _table({"Part": 10, "Name": 46, "Result": 22, "Time": 22}, rows)))

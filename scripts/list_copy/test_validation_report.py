@@ -16,7 +16,7 @@ from scripts.list_copy.validation_report import (
     write_page,
 )
 from scripts.list_copy.validation_result import NotBuilt, OperationResult, compare, write_report
-from scripts.list_copy.validation_words import operation_sentence
+from scripts.list_copy.validation_words import operation_sentence, readable_name
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 READY = "Ready for your Go: 0 failures, 0 missing results."
@@ -36,6 +36,7 @@ def full_run() -> FullRun:
         "owner_moves": [OwnerMove(owner="unit-a", entries=5, kept=3, dropped=["Old words: the work is done"],
                                   marked_by_run=1, made=[6301, 6302])],
         "pictures": [Picture(file="studio.png", caption="The Studio page")],
+        "stays": [StayingFault(number=6316, title="A fault", time="Dec 28 18:00 +07")],
         "restore_seconds": 95, "recording": "recording.mp4", "outbox": "outbox.jsonl",
     }
 
@@ -54,7 +55,8 @@ class ReportPageTests(unittest.TestCase):
             (self.folder / name).touch()
 
     def page(self, full: FullRun, results: list[OperationResult] | None = None) -> str:
-        write_report(self.folder, REVISION, [passed(name) for name in BUILT] if results is None else results)
+        write_report(self.folder, REVISION, [passed(name) for name in BUILT] if results is None else results,
+                     expected=len(BUILT))
         _ = (self.folder / "full.json").write_text(json.dumps(full), encoding="utf-8")
         return write_page(self.folder).read_text(encoding="utf-8")
 
@@ -94,10 +96,7 @@ class ReportPageTests(unittest.TestCase):
     def test_expected_count_gives_the_size_of_the_list(self) -> None:
         for count, state in ((2, "Failed"), (3, "Passed")):
             with self.subTest(count=count):
-                write_report(self.folder, REVISION, [passed(name) for name in BUILT[:count]])
-                path = self.folder / "report.json"
-                report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-                _ = path.write_text(json.dumps({**report, "expected_count": 3}), encoding="utf-8")
+                write_report(self.folder, REVISION, [passed(name) for name in BUILT[:count]], expected=3)
                 _ = (self.folder / "full.json").write_text(json.dumps(full_run()), encoding="utf-8")
                 page = write_page(self.folder).read_text(encoding="utf-8")
                 self.assertIn(f"Completed operations: {count} of 3.", page)
@@ -110,12 +109,6 @@ class ReportPageTests(unittest.TestCase):
         page = self.page(full_run(), [late, *map(passed, BUILT[1:])])
         self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
         self.assertIn(f"Completed operations: {len(BUILT) - 1} of {len(BUILT)}.", page)
-        path = self.folder / "report.json"
-        report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-        _ = path.write_text(json.dumps({**report, "expected_count": len(BUILT)}), encoding="utf-8")
-        page = write_page(self.folder).read_text(encoding="utf-8")
-        self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
-        self.assertIn(f"Completed operations: {len(BUILT) - 1} of {len(BUILT)}.", page)
 
     def test_each_missing_result_prevents_all_is_good(self) -> None:
         no_limit, no_time = full_run(), full_run()
@@ -125,8 +118,9 @@ class ReportPageTests(unittest.TestCase):
         no_cause = [WatchedItem(number=2592, title="", result="The copy does not hold this item.", cause="")]
         no_title = [StayingFault(number=6316, title="", time="Dec 28")]
         no_day = [StayingFault(number=6316, title="A fault", time="")]
-        fault = "The title or the time of item 6316. The list of the faults that stay needs it."
+        fault = "The title or the planned repair of item 6316. The list of the faults that stay needs it."
         cases: tuple[tuple[str, FullRun], ...] = (
+            ("The faults that stay after Go. The run got no list of these faults.", {**full_run(), "stays": []}),
             (fault, {**full_run(), "stays": no_title}),
             (fault, {**full_run(), "stays": no_day}),
             ("The limit of step 1, Stage 2. The time of the stop needs it.", no_limit),
@@ -189,45 +183,29 @@ class ReportPageTests(unittest.TestCase):
                         page.index("<h2>Items that lose Blocked</h2>"))
 
     def test_parts_of_the_list_run_give_the_time_and_their_failures(self) -> None:
-        def show(first: tuple[int, int], *results: OperationResult, second: int = 0) -> str:
-            exit_code, lost = first
-            write_report(self.folder, REVISION, results)
+        def show(results: list[OperationResult], *failures: dict[str, str]) -> str:
+            _ = self.page(full_run(), results)
             path = self.folder / "report.json"
             report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
-            half = len(BUILT) // 2
-            report.update(expected_count=len(BUILT), parts=[
-                {"name": "flow", "exit_code": exit_code, "count": half - lost, "expected_count": half, "seconds": 61},
-                {"name": "work", "exit_code": second, "count": len(BUILT) - half, "expected_count": len(BUILT) - half, "seconds": 95}])
+            report["failures"] = [*cast(list[object], report["failures"]), *failures]
+            report["parts"] = [{"name": "flow", "seconds": 61}, {"name": "work", "seconds": 95}]
             _ = path.write_text(json.dumps(report), encoding="utf-8")
-            _ = (self.folder / "full.json").write_text(json.dumps(full_run()), encoding="utf-8")
             return write_page(self.folder).read_text(encoding="utf-8")
 
-        half = len(BUILT) // 2
         complete = [passed(name) for name in BUILT]
-        failed = OperationResult(BUILT[0], {}, [], {}, {}, ("The page failed.",))
-        page = show((0, 0), *complete)
+        page = show(complete)
         self.assertIn(READY, page)
         self.assertIn("<td>1 min 35 s</td>", self.section(page, "The six parts"))
-        for first, results, words in (
-            ((-9, 0), complete, f"{half} of {half} operations ended. The exit code is -9."),
-            ((9, 1), complete[1:], f"{half - 1} of {half} operations ended. The exit code is 9."),
-            ((1, 0), [failed, *complete[1:]], "The page failed."),
-        ):
-            with self.subTest(words=words):
-                page = show(first, *results)
+        detail = "The part ended with exit code -9 after 68 of 69 operations."
+        for results, unfinished in ((complete, False), (complete[1:], True), ([], True)):
+            with self.subTest(results=len(results)):
+                page = show(results, {"operation": "flow", "detail": detail})
                 self.assertIn("Not ready for Go: 1 failure, 0 missing results.", page)
-                self.assertIn(words, self.section(page, "Failures"))
-                self.assertIn("Failed", self.section(page, "The six parts"))
-                self.assertEqual("part flow" in self.section(page, "Failures"), first[0] != 1)
-                self.assertEqual(f"No result: {BUILT[0]}" in self.section(page, "The six parts"), first[1] == 1)
-        with self.subTest("two parts end with 1"):
-            page = show((1, 0), failed, *complete[1:], second=1)
-            self.assertIn("Not ready for Go: 3 failures, 0 missing results.", page)
-            for words in ("The page failed.", "part flow", "part work"):
-                self.assertIn(words, self.section(page, "Failures"))
-        with self.subTest("no operation has a result"):
-            row = self.section(show((1, half)), "The six parts").partition("The List operations")[2].partition("</tr>")[0]
-            self.assertIn("Failed", row)
+                self.assertIn(detail, self.section(page, "Failures"))
+                self.assertIn("The List operations, part flow, ended early.", self.section(page, "Failures"))
+                parts = self.section(page, "The six parts")
+                self.assertIn("Failed", parts.partition("The List operations")[2].partition("</tr>")[0])
+                self.assertEqual(f"No result: {BUILT[0]}" in parts, unfinished)
 
     def test_work_rows_and_steps_of_both_forms_show(self) -> None:
         old = {"item": "task", "state": "queued", "in_queue": True, "place": 1, "row": NotBuilt("23"), "reason": NotBuilt("23")}
@@ -257,7 +235,7 @@ class ReportPageTests(unittest.TestCase):
 
     def test_missing_files_give_a_page(self) -> None:
         with self.subTest("no full.json"):
-            write_report(self.folder, REVISION, [passed(name) for name in BUILT])
+            write_report(self.folder, REVISION, [passed(name) for name in BUILT], expected=len(BUILT))
             page = write_page(self.folder).read_text(encoding="utf-8")
             self.assertIn("The file full.json", page)
             self.assertIn("This part did not run.", page)
@@ -302,17 +280,24 @@ class ReportPageTests(unittest.TestCase):
 
     def test_faults_that_stay_come_after_go_or_no(self) -> None:
         title = "Faults that stay after Go"
-        self.assertIn("<p>None.</p>", self.section(self.page(full_run()), title))
-        page = self.page({**full_run(), "stays": [StayingFault(number=6316, title="A fault", time="Dec 28 18:00 +07")]})
-        self.assertIn(READY, page)
-        self.assertIn("<td>6316</td><td>A fault</td><td>Dec 28 18:00 +07</td>", self.section(page, title))
+        empty = self.section(self.page({**full_run(), "stays": []}), title)
+        self.assertIn("The run got no list of these faults.", empty)
+        page = self.page(full_run())
+        faults = self.section(page, title)
+        self.assertIn("<th>Planned repair</th>", faults)
+        self.assertIn("<td>6316</td><td>A fault</td><td>Dec 28 18:00 +07</td>", faults)
         self.assertEqual(re.findall("<h2>(.*?)</h2>", page)[1:3], ["Go or No", title])
 
     def test_tool_part_is_not_in_the_main_line(self) -> None:
         tool = "the_list.py update ended with 1: stderr: the_list: "
+        move, backup = "unit-b: owner_transfer.py run ended with 1: ", "stderr: The backup of the last stop stays."
         for text, plain in ((f"{tool}The items form a cycle.", "The items form a cycle."),
                             (f"action: {tool}The items form a cycle.", "The items form a cycle."),
                             ("unit-a: owner_transfer.py run ended with 1: stderr: The queue changed.", "The queue changed."),
+                            (f"{move}{backup}\nowner_transfer: The queue changed.", "The queue changed."),
+                            (f"{move}{backup}\nstdout: key-1 Old words", "key-1 Old words"),
+                            (f"{move}stdout: key-1 Old words", "key-1 Old words"),
+                            ("pages.work.ready: The page is old.", "The page is old."),
                             ("pages.bug: The page is old.", "The page is old."),
                             ("Item 5: the page is old.", "Item 5: the page is old.")):
             with self.subTest(text=text):
@@ -358,11 +343,11 @@ class ReportPageTests(unittest.TestCase):
         self.assertIn("Part 1 cannot do these operations before plan step 18: rules.5", operations)
 
     def test_each_operation_has_a_sentence(self) -> None:
-        for name in (operation.name for operation in OPERATIONS):
+        for name in BUILT:
             with self.subTest(name=name):
-                self.assertRegex(operation_sentence(name), r"\w.*\.$")
-        self.assertEqual(operation_sentence("marks.paused.set"), "Put the mark Paused on the task item.")
-        self.assertEqual(operation_sentence("buttons.not_fixed"), "Press the button Not fixed on the page of the bug item.")
+                self.assertNotEqual(operation_sentence(name), readable_name(name))
+        self.assertEqual(operation_sentence("marks.paused.set"), "Put the mark Paused on the item “task”.")
+        self.assertEqual(operation_sentence("buttons.not_fixed"), "Press the button “Not fixed” for the item “bug”.")
         page = self.page(full_run(), [OperationResult("new_table.a_row", {}, [], {}, {}, ("The page failed.",)), *map(passed, BUILT)])
         self.assertIn('New table a row. <span class="step">new_table.a_row</span>', self.section(page, "The List operations"))
         self.assertIn("New table a row. This failed.", self.section(page, "Failures"))
@@ -399,7 +384,8 @@ class ReportPageTests(unittest.TestCase):
         reports = {"approved": ("The items form a cycle.", ()), "refusal": ("The item is closed.", ()),
                    "background": ("The items form a cycle.", (alert,))}
         for name, (refusal, sent) in reports.items():
-            write_report(self.folder / name, REVISION, [OperationResult("after.cycle", {}, sent, {}, {}, refusal=refusal)])
+            write_report(self.folder / name, REVISION, [OperationResult("after.cycle", {}, sent, {}, {}, refusal=refusal)],
+                         expected=1)
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(compare(self.folder / "approved", self.folder / "background"), 0)

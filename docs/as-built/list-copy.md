@@ -128,7 +128,7 @@ Run the proof again after a change to `scripts/list_copy/` or to the stores of t
 
 The full run tests the List cutover on a copy of the real records.
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py full --report <folder>`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py full --report <folder> --stays <item number>`.
 2. Open `<folder>/report.html`.
 
 The command removes the files of an earlier full run from the folder.
@@ -136,6 +136,7 @@ It makes one fresh copy. Before a program runs on it, `box.same_start` gives a s
 The run removes the second copy after part (a).
 `--cutover-only` skips part (a) and makes no second copy. The page then shows part (a) as not run.
 `--stays <item number>` names an item for a known fault that the move does not repair. Use it one time for each item.
+Leave it out if there is no such fault.
 The page shows the title and the ETA of each such item from the copy. It names a missing title or ETA as a missing result.
 The code is in `full_run.py`. The file `validation_report.py` writes the page.
 
@@ -169,6 +170,7 @@ The limit of step 2, "End the actions that run now", is `drain_limit_seconds`. N
 `full.json` holds the results of parts (b) to (e). The run writes it after each part.
 The folder also gets `report.json`, the cutover `report.md` and `plan.json`, the outbox, the pictures and the recording.
 The recording shows the item page of part (d) at each step. A failed picture or recording does not stop a part.
+An error that ends part (a) is a failure row in `report.json` with the operation name `list_operations`, so the page shows it.
 `validation.limit_seconds` limits part (a) and, separately, parts (b) to (e).
 After a failure or the time limit, the run exports its files and writes the page.
 Exit 0 means that each operation and each part passed.
@@ -180,9 +182,21 @@ Exit 0 means that each operation and each part passed.
 3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>`.
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
-It uses a fresh sealed copy and the actions in `validation_list.py`.
+It makes a fresh sealed copy. It then gives each part its own copy with the same start.
+The parts run at the same time. Each part has its own process, producer, two units, page server and browser.
+No part sees the items of another part.
+
+| Part | File | Operations |
+| --- | --- | --- |
+| `base` | `validation_list.py` | The item types and the basic List operations. |
+| `work` | `validation_work.py` | Readiness, results, takes and the "not before" wake. |
+| `plans` | `validation_plans.py` | The Plan: design, line numbers, approval and count. |
+| `flow` | `validation_flow.py` | Steps, buttons, found work, marks, workflows and rules. |
+
+`--part <base|work|plans|flow|all>` selects the part to run. The default is `all`.
+`--first <n>` runs only the first `n` operations of each selected part. The default 0 runs all of them.
+
 Question allocation checks each production folder.
-It adds one producer and two units to the staff of the copy.
 It uses each type that the List command offers.
 Each name gives the table and row. A third part names an extra action for that row.
 The roles change owners, marks, links and states. They deliver and close items while other items wait for them.
@@ -191,9 +205,14 @@ The report keeps the original proof and gives the path that the List reads from 
 The browser moves a row with the queue grip. It files a Question for the producer.
 The producer uses the reply command from Studio. The browser presses Mark read on the answer.
 The browser also presses Not fixed, Works and Close.
-The run keeps the model switch off. A row that needs the switch has its plan step as a missing row.
+Each part sets the new List model in its copy. The setting of the real List does not change.
 
-The report gives the Git revision, operation count, failures and each missing part.
+The report joins the results in the order `base`, `work`, `plans`, `flow`.
+It gives the Git revision, operation count, failures and each missing feature.
+`count` is the number of operations with a result. `expected_count` is the number of operations that the run selected.
+`parts` has one row for each part that ran: `name`, `exit_code`, `count`, `expected_count` and `seconds`.
+A part that ends early, or fails without a failed operation, has a failure row with its name.
+There is no report if no operation has a result.
 The summary counts each missing row once under `row`.
 An expected refusal records the exact tool error in `refusal`.
 A different error, an unexpected success or a record change during a refusal fails the operation.
@@ -202,7 +221,8 @@ Each action records four parts.
 1. The changed fields of each List record, including queues and the next number
 2. The new outbox lines
 3. All test items of each role, with `in_queue` for queue membership and `place` for position
-4. The visible state, marks, step and action buttons on each affected item page
+4. The visible state, marks, step and action buttons on each affected item page.
+   For a Plan with a visible count, `plan_count` holds the words of the count.
 
 The report uses the fault generation to identify Review alerts for faults that the copy already had.
 It keeps those alerts in `background` unless they name a test item. The comparison uses the outbox lines of the operations.
@@ -217,8 +237,8 @@ A read failure names its part. The other parts and later operations continue.
 
 The driver requests a current Studio render before it opens a tab.
 The browser uses the open card for the next press. It reads the saved item in a new tab because a press can close the card.
-In `config/list_copy.conf`, `validation.operation_seconds` limits each operation. The full run uses `validation.limit_seconds`.
-If the run reaches the limit, the report keeps the completed operations.
+In `config/list_copy.conf`, `validation.operation_seconds` limits each operation. `validation.limit_seconds` is one limit for all parts together.
+If the run reaches the limit, the report keeps the completed operations of each part.
 It starts a new browser after a page failure.
 It waits for the current card and the saved log entry before it reads the badges.
 The report uses the fixed names in `workflow.conf`. It keeps other visible action labels as `shown: <word>`.
@@ -231,14 +251,15 @@ It names each request ID and review delivery key by the operation that first use
 It numbers additional IDs and keys in that operation.
 It gives planned times in seconds from the start.
 A missing feature has the value `not built` and the plan step that supplies it.
-Validation returns 1 for an operation failure. A missing feature alone does not fail the run.
+Validation returns 0 if each part is complete and no operation failed. A missing feature alone does not fail the run.
+If not, it returns the first exit code of a part that is not 0, or 1 for an incomplete part.
 The comparison ignores the revision. It prints each changed operation and part and returns 1 for a difference.
 
 ### Validation clock
 
 Only the validation command adds `stand_ins/clock` to `PYTHONPATH`.
 Python loads `usercustomize.py` at startup.
-The run starts at noon UTC on January 1, 2030. Each operation starts one hour after the previous start.
+Each part starts at noon UTC on January 1, 2030. Each operation starts one hour or more after the previous start.
 The driver replaces `/sealed/work/clock-offset` with the difference in seconds from the system clock.
 Each Python process uses that offset for `time.time()` and `datetime.now()`.
 Firefox applies the same offset to each new document before its page scripts run.

@@ -31,9 +31,11 @@ from scripts.list_copy import box, manifest, validation
 from scripts.list_copy.box import CLOCK_OFFSET, HOME, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, copy_store
 from scripts.list_copy.inside import ScriptedRole, box_browser, outbox, proof_roles
 from scripts.list_copy.proof import Item, Page, need
-from scripts.list_copy.validation_list import FIRST, PRODUCER, SECOND
+from scripts.list_copy.validation_actions import PRODUCER
+from scripts.list_copy.validation_list import FIRST, SECOND
 from scripts.list_copy.validation_report import (
-    EMPTY_FULL_RUN, FullRun, LostBlocked, OwnerMove, StayingFault, StopStep, WatchedItem, write_page,
+    EMPTY_FULL_RUN, EMPTY_LIST_REPORT, FullRun, ListReport, LostBlocked, OwnerMove, StayingFault, StopStep, WatchedItem,
+    write_page,
 )
 from scripts.list_copy.wait import Failed, wait_for
 from scripts.list_stop import admission, backup, list_stop
@@ -150,12 +152,23 @@ def copy_owner_reviews(copy: SealedCopy) -> list[str]:
     return failures
 
 
+def add_list_failures(folder: Path, failures: Sequence[str]) -> None:
+    """Add the errors of part (a) itself to its report. The page shows them with the failed operations."""
+    path = folder / "report.json"
+    report = cast(ListReport, json.loads(path.read_text(encoding="utf-8"))) if path.exists() else deepcopy(EMPTY_LIST_REPORT)
+    report["failures"].extend({"operation": "list_operations", "detail": words} for words in failures)
+    write_text_atomic(path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+
+
 def list_operations(copy: SealedCopy, folder: Path) -> bool:
     """Run part (a) in its own copy with the validation clock. A failure does not stop the other parts."""
     passed = False
-    with continue_after("The List operations did not end"), box.same_start(copy) as other:
+    failures: list[str] = []
+    with continue_after("The List operations did not end correctly", failures), box.same_start(copy) as other:
         passed = validation.validate(other, folder) == 0
-    return passed
+    if failures:
+        add_list_failures(folder, failures)
+    return passed and not failures
 
 
 def cutover_parts(copy: SealedCopy, folder: Path, revision: str, owner_failures: Sequence[str],

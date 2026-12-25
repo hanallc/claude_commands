@@ -5,17 +5,21 @@ import json
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 from scripts.lib.user_zone import shown_time
-from scripts.list_copy import box, full_run
+from scripts.list_copy import box, full_run, validation
 from scripts.list_copy.box import OUTBOX, REPORT, SealedCopy
 from scripts.list_copy.full_run import PlanEntry
-from scripts.list_copy.validation_list import FIRST, PRODUCER
-from scripts.list_copy.validation_report import EMPTY_FULL_RUN
+from scripts.list_copy.validation_actions import PRODUCER
+from scripts.list_copy.validation_list import FIRST
+from scripts.list_copy.validation_report import EMPTY_FULL_RUN, EMPTY_LIST_REPORT, ListReport
 from scripts.production.followers import FOLLOW_SOURCE
 from scripts.production.list_records import FieldChange, ItemChange, ItemState
 from scripts.production.test_cutover_plan import BLOCKED, MOMENT
@@ -40,6 +44,11 @@ CUTOVER_REPORT = """# List cutover
 def failed_reviews(_copy: SealedCopy) -> list[str]:
     """Copy no file of the real owners."""
     return ["The marks are missing."]
+
+
+def list_failures(folder: Path) -> list[str]:
+    report = cast(ListReport, json.loads((folder / "report.json").read_text(encoding="utf-8")))
+    return [row["detail"] for row in report["failures"]]
 
 
 class FullRunTests(unittest.TestCase):
@@ -118,7 +127,28 @@ class FullRunTests(unittest.TestCase):
               patch.object(full_run, "cutover_parts", parts)):
             self.assertEqual(full_run.full(SealedCopy(folder / "copy"), folder / "report", cutover_only=False, stays=[7]), 1)
         self.assertEqual(started, ["abc", "The marks are missing.", "7"])
-        self.assertTrue((folder / "report/report.html").is_file())
+        self.assertEqual(list_failures(folder / "report"), ["The List operations did not end correctly: Git failed."])
+        self.assertIn("Git failed.", (folder / "report/report.html").read_text(encoding="utf-8"))
+
+    def test_a_failed_removal_of_the_second_copy_adds_to_the_complete_report(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        report = deepcopy(EMPTY_LIST_REPORT)
+        report["count"] = 5
+
+        @contextmanager
+        def failed_removal(copy: SealedCopy) -> Generator[SealedCopy]:
+            yield copy
+            raise OSError("The folder is not empty.")
+
+        def validate(_copy: SealedCopy, target: Path) -> int:
+            _ = (target / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            return 0
+
+        with patch.object(box, "same_start", failed_removal), patch.object(validation, "validate", validate):
+            self.assertFalse(full_run.list_operations(SealedCopy(folder / "copy"), folder))
+        self.assertEqual(list_failures(folder), ["The List operations did not end correctly: The folder is not empty."])
+        saved = cast(ListReport, json.loads((folder / "report.json").read_text(encoding="utf-8")))
+        self.assertEqual(saved["count"], 5)
 
     def test_a_time_limit_keeps_the_files_and_the_page(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
