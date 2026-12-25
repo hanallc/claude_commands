@@ -482,7 +482,9 @@ Recovery uses the existing run lock checks when the original machine ID answers.
 The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Targets`.
-The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
+The tooltip keeps label words intact. Long values wrap or clip in the value column.
+In a running row with no recorded Folder and no program memory charts, the title stays on one line, and a long title ends in an ellipsis.
+In a waiting row with no recorded Folder, a long title wraps.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
 A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
 The longest line is the larger of the title with its status and the widest label plus the widest value.
@@ -3721,7 +3723,7 @@ The gap starts at 12 px and can decrease to 4 px before the card needs to scroll
 The label column is as wide as the widest row title or showrunner line, running or waiting, so each memory bar starts right after the unit names.
 The `Free <amount>` label sets its smallest width. A waiting note never sets its width: the note uses the free space on its row.
 The reorder handle of a waiting row is beside its place number in the table. The Running and Waiting titles share one left edge.
-A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives the full text.
+A row title never wraps. In a pane too narrow for it, the title ends in an ellipsis, and the row hover gives more of the text. A title that is too long for the hover text ends in an ellipsis there too.
 A small line under a title shows the showrunner, the repository, or a waiting note. The line stays on one line and ends in an ellipsis when space is short.
 The layout starts with compact gaps and a label width of up to 9 rem.
 It evaluates normal gaps and a label width of up to 12 rem.
