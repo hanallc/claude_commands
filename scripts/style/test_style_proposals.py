@@ -470,7 +470,7 @@ class StyleProposalsTests(unittest.TestCase):
         assert isinstance(site, style_ledger.UnchangedSite)
         self.assertEqual((site.path, site.line), ("alpha/src/b.rs", 4))
         self.assertEqual(sites[gone.finding_id],
-                         style_ledger.NeedsJudgment("no source site after proved declaration removal"))
+                         style_ledger.NeedsJudgment("existing declaration proof refused this transition"))
         self.assertEqual(sites[legacy.finding_id], style_ledger.FilingEligibleWithoutHistory("alpha/src/lib.rs", 1))
 
     def test_filing_sites_check_the_rust_snapshot_before_reuse(self) -> None:
