@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
-from scripts.agents import detached_runs, remote
+from scripts.agents import detached_runs, remote, stop_resume
 from scripts.astra import astra_review  # noqa: E402
 from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture
@@ -387,6 +387,23 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(command[command.index("--ask-for-approval") + 1], "never")
         self.assertEqual(report.read_text().strip(), self.fixture.agent.final)
 
+    def test_consultation_without_a_model_or_effort_is_refused_before_a_pane_opens(self) -> None:
+        arguments = ["--role", "review", "--operation", "astra-review", "--target", "consultation-pane",
+                     "--policy", "astra-reviewer", "--new-worker", "selected-reviewer",
+                     "--prompt", str(self.document), "--reply-file", str(self.root / "selected-review.md")]
+        no_model = "The Astra review needs a model. Give --model.\n"
+        no_effort = "The Astra review needs an effort. Give --effort.\n"
+        neither = "The Astra review needs a model and an effort. Give --model and --effort.\n"
+        for flags, refusal in ((("--model", "", "--effort", "high"), no_model),
+                               (("--model", " ", "--effort", "high"), no_model),
+                               (("--model", "gpt-review-fixture", "--effort", ""), no_effort),
+                               (("--model", "gpt-review-fixture", "--effort", " "), no_effort),
+                               ((), neither)):
+            with self.subTest(flags=flags):
+                result = invoke_cli(assign, assign.main, [*arguments, *flags], self.environment, self.root)
+                self.assertEqual((result.returncode, result.stderr), (worker_panes.ExitCode.REFUSED, refusal))
+                self.assertEqual(self.world.requests, [])
+
     def test_consultation_waits_after_idle_until_the_question_and_reply_reach_the_transcript(self) -> None:
         self.fixture.agent.consultation_delivery = "second wait"
         result = self.run_script(str(self.document))
@@ -544,6 +561,8 @@ class AstraReviewTests(StaffTestCase):
 
     def test_staff_review_saves_the_report_for_units_and_explicit_showrunner_assignments(self) -> None:
         _ = self.enterContext(patch.object(astra_review, "fresh_review_route", return_value=None))
+        # The second reviewer gets work in another run, so its earlier agent ends.
+        _ = self.enterContext(patch.object(stop_resume, "release_source", side_effect=self.fixture.fixture.release_source))
         ordinary_owner = self.fixture.fixture.parent
         for scenario in ("unit", "enrolled", "end prepared run", "end prepared run during admission",
                          "recorder state appears during start", "recover after release", "release interrupted",

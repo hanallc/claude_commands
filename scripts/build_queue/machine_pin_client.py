@@ -1,4 +1,4 @@
-"""Ask the build queue which machine a producer pinned this caller's next run to (List 2602).
+"""Ask the build queue which machine a producer pinned this caller's run to (List 2602).
 
 verify.sh starts this once for each call. It imports only the wire format: the full admission client
 costs about 0.2 CPU s to start, and this module about a fifth of that.
@@ -28,7 +28,7 @@ def query_timeout_seconds() -> float | None:
 
 
 def machine_pin() -> wire.MachinePin:
-    """Ask once which machine a producer pinned this caller's next run to (List 2602).
+    """Ask once which machine a producer pinned this caller's run to (List 2602).
 
     A queue that does not answer at once has no permission to give; the queue pins a permitted run's steps anyway.
     """

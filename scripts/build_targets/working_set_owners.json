@@ -118,10 +118,6 @@
       "owner": "verify-unit"
     },
     {
-      "path": "scripts/lint/folder_audit.py",
-      "owner": "resources-unit"
-    },
-    {
       "path": "scripts/lint/invoke.sh",
       "owner": "verify-unit"
     },
@@ -155,10 +151,6 @@
     },
     {
       "path": "scripts/lint/sweep.py",
-      "owner": "resources-unit"
-    },
-    {
-      "path": "scripts/lint/test_folder_audit.py",
       "owner": "resources-unit"
     },
     {

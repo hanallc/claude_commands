@@ -156,7 +156,7 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
 
 - **Why.** A session's large tool results are saved under `~/.claude*/projects/**/tool-results/`, and `settings.json` already allows the Read tool there. Claude Code asks before it runs `awk`, or a sed script with a `$` or `/re/` address, and that prompt waits on the user. Probes in default mode on 2026-10-18 found these prompt: `sed -n '5,$p'`, `sed -n '$p'`, `sed -n '/a/,$p'`, `sed -n '/a/,/b/p'` and `awk 'NR>=5'`. These do not: `sed -n '1,5p'`, `grep -n`, `grep -n -A3`, `head -5`, `head -40 | tail -5`, `tail -n +5`, `cat` and `wc -l`.
 - **Check.** It acts only on a Bash command that names a path matching `\.claude\d*/projects/\S*tool-results/`. `segments` splits the command with `shlex` (punctuation `();<>|&` and newline) into simple commands. A simple command whose program is `awk`, `gawk`, `mawk` or `nawk`, or `sed` with any script other than `N` or `N,M` then `p` (each `-e` value, else the first operand), is refused with a `deny` that names the Read tool, `grep -n`, `tail -n +N`, `head -N | tail -M` and `sed -n 'N,Mp'`. A command `shlex` cannot split, a non-Bash call and input that is not JSON pass.
-- **Changes and copies.** `changes_output` refuses a simple command whose program is `rm`, `cp`, `mv` or `tee` with an argument matching the same pattern, and a redirect operator (`>`, `>>`, `&>`, `>|`) whose target matches it. These also prompt, and units waited hours on an `rm` of the saved `cargo-berth board --json` output (2026-10-21). The `deny` says to leave saved output alone and names `cat <file> > /tmp/claude/<name>` to keep a copy. `commands/unit/direct.md` now reads only `.status` from the board through `jq`, so that output is not saved.
+- **Changes and copies.** `changes_output` refuses a simple command whose program is `rm`, `cp`, `mv` or `tee` with an argument matching the same pattern, and a redirect operator (`>`, `>>`, `&>`, `>|`) whose target matches it. These also prompt, and units waited hours on an `rm` of the saved `cargo-berth board --json` output (2026-10-21). The `deny` says to leave saved output alone and names `cat <file> > $TMPDIR/<name>` to keep a copy. `commands/unit/direct.md` now reads only `.status` from the board through `jq`, so that output is not saved.
 - **Not an allow rule.** A `Bash(sed -n …)` or `Bash(awk …)` allow rule would also allow `sed -n 'w <file>'` and `awk 'BEGIN{system(…)}'`, so the guard sends the session to the forms that already run with no prompt.
 
 ### Account usage rate
@@ -225,7 +225,7 @@ Files: `scripts/hooks/pre-tool-use-tool-output-read.py`, `scripts/hooks/test_too
   Linux uses a transient `systemd-run --user --collect --quiet --no-block` service named `session-notifier-<name>-<pid>-<random>`.
   macOS uses a `launchctl submit` job that runs `run-due-and-remove <name> <label>` and removes its own label.
   Without either launcher, the notifier logs `run launcher unavailable: <name>; waiting after tick` and runs the job after it releases the tick lock.
-  The job claims its slot and replaces `<instance>/run.log` with its command output.
+  The job claims its slot and writes its command output to its own file. When the run ends, that file replaces `<instance>/run.log`.
   A `zselect` watchdog sends TERM at the timeout.
   The job appends `run result timeout` or `run result exit <rc>` to `fire.log`. Exit `0` records success.
   Other jobs run inside the tick.

@@ -25,11 +25,16 @@ from scripts.mac_test.mac_transport import MacPlacement, RemoteRun, RemoteState
 from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, MachineFailed, MachineRun, Output, Placed,
                                                 Program, Refused, note)
 
+# The folders of the macOS programs.
+MACOS_FOLDERS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+# The folders of the programs that Nix installs for all users.
+NIX_FOLDERS = ("/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin")
 # Root-owned folders of Mac system programs: a program in them starts with no check.
-MAC_SYSTEM_FOLDERS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/run/current-system/sw/bin",
-                      "/nix/var/nix/profiles/default/bin")
-# The PATH of the Mac program: the system folders, then the rustup folder, where only a compiled program starts.
-MAC_PROGRAM_FOLDERS = (*MAC_SYSTEM_FOLDERS, "~/.cargo/bin")
+MAC_SYSTEM_FOLDERS = (*MACOS_FOLDERS, *NIX_FOLDERS)
+# The PATH of the Mac program. The cargo folder is after the macOS folders, so no file in it replaces a macOS
+# program. It is before the Nix folders, so cargo finds the cargo-nextest of the user, not an older one of Nix.
+# A command word starts only a compiled program from the cargo folder.
+MAC_PROGRAM_FOLDERS = (*MACOS_FOLDERS, "~/.cargo/bin", *NIX_FOLDERS)
 # The Mac command that prints the first four bytes of a file in hex.
 MAC_FIRST_BYTES = ("/usr/bin/od", "-An", "-N4", "-tx1")
 # The first four bytes of a compiled Mac program: Mach-O 32 and 64 bit in each byte order, and universal.

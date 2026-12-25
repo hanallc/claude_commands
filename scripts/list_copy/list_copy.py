@@ -3,6 +3,7 @@
 `list_copy.py run -- <program>` runs one program in the box of a fresh copy and gives its output and its exit code.
 `list_copy.py prove --report <folder>` runs each operation of the List on a fresh copy, tries each way out of the box,
 and then searches the real stores for the marker of the run. Exit 0 only when each check passes.
+`list_copy.py full --report <folder>` runs the full test of the List cutover and writes the page report.html.
 """
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib import cancellation, conf, tailscale
-from scripts.list_copy import manifest, validation, validation_result
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.list_copy import full_run, manifest, validation, validation_result
 from scripts.list_copy.box import CODE, HOME, REAL_CODE, REPORT, SealedCopy, fresh_copy
 from scripts.list_copy.proof import Check, Report, Request
 
@@ -99,16 +101,29 @@ def main(arguments: Sequence[str] | None = None) -> int:
     validate = commands.add_parser("validate", help="run the fixed List operations on a fresh copy")
     _ = validate.add_argument("--report", type=Path, required=True)
     _ = validate.add_argument("--parent", type=Path)
+    _ = validate.add_argument("--part", choices=validation.PART_NAMES, default=validation.ALL_PARTS, help="run only this part")
+    _ = validate.add_argument("--first", type=int, default=validation.ALL_OPERATIONS,
+                              help="run only this number of operations from the start of each part; 0 runs all of them")
     compare = commands.add_parser("compare", help="print each change between two validation reports")
     _ = compare.add_argument("approved", type=Path)
     _ = compare.add_argument("new", type=Path)
     proof = commands.add_parser("prove", help="prove that nothing leaves a sealed copy")
     _ = proof.add_argument("--report", type=Path, required=True, help="the folder for the report and the pictures")
     _ = proof.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
+    complete = commands.add_parser("full", help="test the List cutover on two equal copies and write its page")
+    _ = complete.add_argument("--report", type=Path, required=True, help="the folder for the page and its files")
+    _ = complete.add_argument("--parent", type=Path, help="the folder that holds the copies during the run")
+    _ = complete.add_argument("--approved", type=Path,
+                              help="the folder of the approved report; without it, the page is not ready for Go")
+    _ = complete.add_argument("--changes", type=Path, metavar="FILE",
+                              help="the result of the check of the changes; without it, the page is not ready for Go")
+    _ = complete.add_argument("--cutover-only", action="store_true", help="skip part (a), the List operations")
+    _ = complete.add_argument("--stays", action="append", type=int, default=[], metavar="NUMBER",
+                              help="the number of an item for a known fault that the move does not repair")
     program = commands.add_parser("run", help="run one program on a fresh copy")
     _ = program.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
     _ = program.add_argument("program", nargs="+", help="the program and its arguments, with their paths in the box")
-    for choice in (validate, program, proof):
+    for choice in (validate, program, proof, complete):
         _ = choice.add_argument("--new-base", action="store_true",
                                  help="Make a new base only for the last sealed proof before a live stop.")
     options = parser.parse_args(arguments)
@@ -117,13 +132,29 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return validation_result.compare(cast(Path, options.approved), cast(Path, options.new))
     if command == "validate":
         validation.clear_report(cast(Path, options.report))
+    approved: str | None = None
+    if command == "full":
+        report, changes = cast(Path, options.report), cast(Path | None, options.changes)
+        # The report folder can hold these files, so read them before the removal.
+        if (folder := cast(Path | None, options.approved)) is not None:
+            approved = (folder / "report.json").read_text(encoding="utf-8")
+        check = None if changes is None else changes.read_text(encoding="utf-8")
+        full_run.clear_report(report)
+        if check is not None:
+            # Save the result now, because a failure to make the copy must not lose it.
+            report.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(report / "changes.json", check)
     settings = manifest.read()
     # A stop signal ends the block, so the run removes its copy and releases its base.
     with (cancellation.exit_on_signal(),
           fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
                      new_base=cast(bool, options.new_base)) as copy):
         if command == "validate":
-            return validation.validate(copy, cast(Path, options.report))
+            return validation.validate(copy, cast(Path, options.report), part=cast(str, options.part),
+                                       first=cast(int, options.first))
+        if command == "full":
+            return full_run.full(copy, cast(Path, options.report), approved=approved,
+                                 cutover_only=cast(bool, options.cutover_only), stays=cast(list[int], options.stays))
         if command == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,
                                   check=False).returncode

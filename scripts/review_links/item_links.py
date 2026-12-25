@@ -127,9 +127,10 @@ def row_target(row: list_records.ScannedListRow) -> ItemLinkTarget:
 def change_link(key: str) -> str:
     """Return the item that holds a moved change. A change on no item has no address here."""
     if item_changes.moved():
-        index = item_changes.index()
-        if identity := index.holders.get(key):
-            return row_target(index.items[identity]).studio_url()
+        with item_changes.named((key,)):
+            holder = item_changes.holder(key)
+        if holder is not item_changes.NoChangeHolder.ABSENT:
+            return row_target(holder).studio_url()
     return ""
 
 
@@ -379,6 +380,10 @@ def reference_tags(markup: str) -> Iterator[str]:
     """Read the '#word' tag names from the same text nodes that can contain links."""
     for reference in _references(markup, _text_tags):
         yield reference.tag
+
+
+# A link with this attribute opens only the question box of its item.
+ASK_LINK = " data-list-ask"
 
 
 def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:

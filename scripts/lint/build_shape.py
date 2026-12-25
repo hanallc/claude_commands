@@ -58,9 +58,28 @@ def recorded_build_shape(raw: object) -> BuildShape | NoBuildShape:
         return NoBuildShape()
 
 
+def cargo_profile(argv: Sequence[str], option: str = "--profile") -> str:
+    """Read the Cargo build profile from `option` or --release, and stop before arguments to the program."""
+    profile = "dev"
+    arguments = iter(argv)
+    for argument in arguments:
+        if argument == "--":
+            break
+        flag, equals, value = argument.partition("=")
+        if flag == option:
+            if not equals:
+                value = next(arguments, "")
+            if not value or value.startswith("-"):
+                raise ValueError(f"{flag} needs a value")
+            profile = value
+        elif argument == "--release":
+            profile = "release"
+    return profile
+
+
 def build_shape(argv: Sequence[str]) -> BuildShape:
     """Read Cargo's shape flags, stopping before arguments to the program."""
-    profile = "dev"
+    profile = cargo_profile(argv)
     features: set[str] = set()
     targets: set[str] = set()
     arguments = iter(argv)
@@ -68,19 +87,15 @@ def build_shape(argv: Sequence[str]) -> BuildShape:
         if argument == "--":
             break
         flag, equals, value = argument.partition("=")
-        if flag in ("--profile", "--features", "-F", "--bin", "--example"):
+        if flag in ("--features", "-F", "--bin", "--example"):
             if not equals:
                 value = next(arguments, "")
             if not value or value.startswith("-"):
                 raise ValueError(f"{flag} needs a value")
-            if flag == "--profile":
-                profile = value
-            elif flag in ("--features", "-F"):
+            if flag in ("--features", "-F"):
                 features.update(value.replace(",", " ").split())
             else:
                 targets.add(f"{flag[2:]}:{value}")
-        elif argument == "--release":
-            profile = "release"
         elif argument in ("--all-features", "--no-default-features"):
             features.add(argument)
         elif argument == "--lib":

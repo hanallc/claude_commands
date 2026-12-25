@@ -23,7 +23,7 @@ from scripts.list_stop import admission, list_stop
 from scripts.prioritize import renumber
 from scripts.prioritize.tests.test_renumber import GOALS, issue_text
 from scripts.production import obsolete_records, proposal_move, proposals_folder, proposals_table
-from scripts.production import family_move, list_exchange, list_records, list_settings, new_records, proposal_issue
+from scripts.production import family_move, investigation, issues, list_exchange, list_records, list_settings, new_records, proposal_issue
 from scripts.production import record_store, staff, the_list, unit_names
 from scripts.production.list_records import ItemState, ListItem, ListReport, ReportKind
 from scripts.production.list_settings import Family, Route
@@ -32,7 +32,7 @@ from scripts.review_links import review_actions, review_items, review_link, revi
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
-from scripts.style import style_config, style_proposals
+from scripts.style import style_proposals
 
 FAMILY = Family.PROPOSALS
 UNIT = staff.StaffId("df641d78-71ed-410e-9647-a66393b405dd")
@@ -457,7 +457,8 @@ class ProposalMoveTests(ListPageFixture):
             with self.subTest(value=value):
                 facts = new_records.ProposalDetails(fields={"proposed_by": [OWNER.id], "style_rules": [value],
                                                           "style_answer_words": [value]}, waiting_why=value)
-                issue = proposal_issue.NewProposal(OWNER.id, f"Names {index}", "Body", facts).file()
+                issue = proposal_issue.NewProposal(OWNER.id, f"Names {index}", "Body", facts,
+                                                   list_records.ItemType.ENHANCEMENT).file()
                 _ = proposal_issue.edit(issue.path, {"project": "changed"}, TODAY)
                 item = list_records.load(MORTY.id, issue.path.stem)
                 expected = {**facts, "fields": {**facts["fields"], "project": ["changed"]}}
@@ -478,8 +479,10 @@ class ProposalMoveTests(ListPageFixture):
         self.assertCountEqual([row.value("proposal_id") for row in proposals_folder.open_proposals(document)],
                               [first.id, closing.id])
         _ = proposal_issue.edit(removed, {"status": "closed"}, TODAY)
-        added = proposal_issue.NewProposal(OWNER.id, "Added", "New body", {"fields": {"proposed_by": [OWNER.id]}}).file()
-        _ = proposal_issue.NewProposal(OTHER.id, "Other", "Other body", {"fields": {"proposed_by": [OTHER.id]}}).file()
+        added = proposal_issue.NewProposal(OWNER.id, "Added", "New body", {"fields": {"proposed_by": [OWNER.id]}},
+                                           list_records.ItemType.PROPOSAL).file()
+        _ = proposal_issue.NewProposal(OTHER.id, "Other", "Other body", {"fields": {"proposed_by": [OTHER.id]}},
+                                       list_records.ItemType.PROPOSAL).file()
         ranking = "goal 1 - Ship Hana · alignment ⭐⭐ · impact ⭐⭐⭐ · urgency ⭐ · effort ⭐"
         self.assertTrue(proposal_issue.fill_ranking(path, ranking))
         sources.clear()
@@ -507,6 +510,45 @@ class ProposalMoveTests(ListPageFixture):
         self.assertEqual(shown(), (0, 0, []))
         moved, = [card for card in review_items.read(self.root / "reviews") if card.type is review_items.ReviewType.PROPOSAL]
         self.assertTrue(review_items.on_list(moved))
+
+    def test_full_reads_decode_only_the_rows_of_their_family(self) -> None:
+        others = {self.add(f"Other work {number}").id for number in range(3)}
+        old, moved = self.source("Old", held=CURRENT)
+        closed, _ = self.source("Closed", closed=True)
+        _ = self.move_records()
+        family_move.write_plan(family_move.Plan(Family.INVESTIGATIONS, MORTY.id, ()))
+        list_settings.write_routes(list_records.folder(MORTY.id), {Family.INVESTIGATIONS: Route.MOVED})
+        added = proposal_issue.NewProposal(OWNER.id, "Added", "New body", {"fields": {"proposed_by": [OWNER.id]}},
+                                           list_records.ItemType.PROPOSAL).file()
+        report = investigation.write_record(OWNER.id, "Check the build", "Why did the check fail?",
+                                            waiting_why="The owner checks the result.")
+        scan = list_records.scan_list_records
+
+        def full_scan(*, only_items: frozenset[str] | list_records.AllItems = list_records.AllItems.INCLUDED,
+                      naming: tuple[str, ...] = ()) -> tuple[list_records.ScannedListRow, ...]:
+            """Ignore the keys, so the scan decodes each row."""
+            self.assertTrue(naming)
+            return scan(only_items=only_items)
+
+        def read() -> tuple[list[tuple[issues.Issue, new_records.ProposalDetails, Path]], dict[staff.StaffId, list[Path]]]:
+            return list(proposal_issue.proposal_sources()), investigation.list_paths_by_owner()
+
+        with patch.object(list_records, "load", wraps=list_records.load) as load:
+            proposals, reports = read()
+        decoded = {cast(str, call.args[1]) for call in load.call_args_list}
+        self.assertTrue(decoded.isdisjoint(others), decoded)
+        self.assertIn(moved.id, decoded)
+        self.assertCountEqual([issue.path for issue, _, _ in proposals], [old, closed, added.path])
+        self.assertEqual({owner: [path.stem for path in paths] for owner, paths in reports.items()}, {OWNER.id: [report.id]})
+        with patch.object(list_records, "scan_list_records", full_scan):
+            self.assertEqual(read(), (proposals, reports))
+        path = list_records.item_store(MORTY.id).path(min(others))
+        _ = path.write_text(path.read_text().replace("\n---\n", "\n", 1))
+        for function in (lambda: list(proposal_issue.proposal_sources()), investigation.list_paths_by_owner):
+            with self.assertRaises(list_records.IncompleteListScan):
+                _ = function()
+            with patch.object(list_records, "scan_list_records", full_scan), self.assertRaises(list_records.IncompleteListScan):
+                _ = function()
 
     def test_renumber_writes_only_active_files(self) -> None:
         scope = renumber.Scope(self.folder.parent, self.folder, self.root / "goals.md")
@@ -568,8 +610,7 @@ class ProposalMoveTests(ListPageFixture):
             sources[name] = path, item
 
         def decisions() -> list[tuple[str, str]]:
-            with (patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON),
-                  patch.object(style_proposals, "owned_decision_rules", return_value=frozenset(sources))):
+            with patch.object(style_proposals, "owned_decision_rules", return_value=frozenset(sources)):
                 return [(issue.path.stem, issue.value("date_created"))
                         for issue in style_proposals.approved_decisions(self.folder, "names")]
 

@@ -5,15 +5,18 @@ import json
 import os
 import subprocess
 import unittest
-from contextlib import redirect_stderr
+from collections.abc import Callable
+from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from scripts.lib import file_lock
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_destination, list_exchange, update_registration
+from scripts.message.send import delivery_copy_limit
+from scripts.production import change_routing, list_destination, list_exchange, update_registration
 from scripts.production import followers, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production import list_records as r
 from scripts.production.list_records import ItemMark, ItemState, ItemType
@@ -22,7 +25,7 @@ from scripts.production.test_list_workflows import KEEPER, PROOF
 from scripts.production.test_not_before import turn
 from scripts.production.test_the_list import START
 from scripts.production.test_work_read import TASK
-from scripts.review_links import answer_sources, list_page, staff_names, test_answer_sources
+from scripts.review_links import answer_sources, change_page, list_page, notice_alerts, staff_names, test_answer_sources
 
 LATER = START + timedelta(hours=1)
 LAST = LATER + timedelta(hours=1)
@@ -219,7 +222,7 @@ class SavedFollowerTests(unittest.TestCase):
             notice, = notices(r.load(KEEPER, item.id))
             self.assertEqual(self.fixture.notices.count((RUNNER.id, notice.words)), 1)
 
-    def test_timed_out_notice_stays_pending_and_next_item_runs(self) -> None:
+    def test_stopped_notice_counts_and_alerts_and_next_item_runs(self) -> None:
         first = self.follower("Check the title", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
         second = self.follower("Check the units", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
         with patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit):
@@ -227,21 +230,29 @@ class SavedFollowerTests(unittest.TestCase):
         limit = test_the_list.scheduled_send_seconds()
         self.fixture.send_patch.stop()
 
-        def send(command: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+        def send(command: list[str], *, timeout: float, input: str, **options: object) -> subprocess.CompletedProcess[str]:
             del options
             self.assertGreater(timeout, 0)
             self.assertLessEqual(timeout, limit)
-            if first.title in command[command.index("--text") + 1]:
+            if first.title in input:
                 raise subprocess.TimeoutExpired(command, timeout)
             return subprocess.CompletedProcess(command, 0, "SENT: delivered", "")
 
-        errors = io.StringIO()
-        with patch.object(subprocess, "run", new=send), redirect_stderr(errors):
-            turn(LATER)
-        self.assertIn(first.id, errors.getvalue())
-        pending, = notices(r.load(KEEPER, first.id))
-        sent, = notices(r.load(KEEPER, second.id))
-        self.assertEqual((pending.state, sent.state), ("pending", "sent"))
+        copies = delivery_copy_limit()
+        run = Mock(side_effect=send)
+        with (patch.object(subprocess, "run", new=run),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            for count in range(1, copies + 2):
+                turn(LATER + timedelta(minutes=count))
+                pending, = notices(r.load(KEEPER, first.id))
+                sent, = notices(r.load(KEEPER, second.id))
+                self.assertEqual((pending.state, sent.state), ("pending", "sent"))
+                path = self.fixture.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(pending.request, RUNNER.id)
+                self.assertEqual(notice_alerts.read(path).stops, count)
+                self.assertEqual(alert.call_count, int(count >= copies))
+        failure, = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
+        self.assertEqual(failure.recipient, RUNNER.id)
+        self.assertEqual(run.call_count, copies + 2)
 
     def test_no_repair_without_a_later_end(self) -> None:
         task = self.fixture.add("Send the chart", changes={
@@ -618,7 +629,76 @@ class QuestionRecoveryTests(unittest.TestCase):
             with self.subTest(route=route):
                 self.check_question(route)
 
-    def check_question(self, route: str) -> None:
+    def test_question_end_sends_the_start_notice_without_locks(self) -> None:
+        for route in ("close", "filing"):
+            with self.subTest(route=route):
+                self.check_locks_at_the_send(route)
+
+    def check_locks_at_the_send(self, route: str) -> None:
+        keeper, asker = test_answer_sources.KEEPER.id, test_answer_sources.ASKER
+        end = test_answer_sources.FIRST_REPLY
+        record, question, task = self.question_with_follower()
+        root = change_routing.review_root()
+        changes = (root / ".review-link-delivery.lock", root / ".change-image-references.lock") if route == "close" else ()
+        locks = (*changes, update_registration.outstanding_path_for_owner(record.owner).with_suffix(".lock"),
+                 record_store.state_root() / ".list-allocation.lock", r.item_store(keeper).lock_path())
+        held: list[file_lock.LockAvailability] = []
+
+        def stop(owner: staff.StaffRow, words: str, *, once_key: str) -> None:
+            self.assertEqual((owner, once_key), (asker, notices(r.load(keeper, task.id))[0].request))
+            self.assertIn(f"Item {task.number} can start", words)
+            self.assertEqual([lock for lock in locks if not lock.exists()], [])
+            held.extend(map(file_lock.probe_existing_exclusive, locks))
+            raise SystemExit
+
+        with (patch.object(the_list, "now", return_value=end), patch.object(the_list, "_send_assignment_notice", stop),
+              self.assertRaises(SystemExit)):
+            self.end_question(route, record, question)
+        self.assertEqual(held, [file_lock.LockAvailability.AVAILABLE] * len(locks))
+        self.assertIs(r.load(keeper, question.id).state, ItemState.CLOSED)
+        started = r.load(keeper, task.id)
+        pending, = notices(started)
+        self.assertEqual((started.state, pending.state), (ItemState.WORKING, "pending"))
+        with patch.object(the_list, "_send_assignment_notice") as send:
+            turn(end)
+            turn(end)
+        send.assert_called_once_with(asker, pending.words, once_key=pending.request)
+        settled, = notices(r.load(keeper, task.id))
+        self.assertEqual(settled, replace(pending, state="sent"))
+
+    def test_question_close_sends_the_start_notice_once(self) -> None:
+        """The close can fail after its write. The scheduled job can send the saved notice first."""
+        keeper, asker = test_answer_sources.KEEPER.id, test_answer_sources.ASKER
+        end = test_answer_sources.FIRST_REPLY
+        deliver = the_list.deliver_feedback
+
+        def job_first(owner: staff.StaffId, identity: str, request: str,
+                      send: Callable[[r.ListItem, r.PageFeedback], r.PageFeedback]) -> None:
+            with patch.object(the_list, "deliver_feedback", deliver):
+                turn(end)
+            deliver(owner, identity, request, send)
+
+        for case in ("error after the write", "job sends first"):
+            with self.subTest(case=case):
+                _, question, task = self.question_with_follower()
+                fails = case == "error after the write"
+                failure = (patch.object(the_list, "_question_close_notice_pending", side_effect=OSError("Disk full"))
+                           if fails else patch.object(the_list, "deliver_feedback", job_first))
+                with (patch.object(the_list, "now", return_value=end), failure,
+                      patch.object(the_list, "_send_assignment_notice", return_value=the_list.AssignmentDelivery.ACCEPTED) as send,
+                      self.assertRaisesRegex(OSError, "Disk full") if fails else nullcontext()):
+                    _ = the_list.close(keeper, question.id, "Done.", source=asker.name,
+                                       assigned_to=the_list.ListCloseCaller(asker, False))
+                    turn(end)
+                turned = r.load(keeper, task.id)
+                notice, = notices(turned)
+                self.assertEqual((turned.state, notice.state), (ItemState.WORKING, "sent"))
+                with patch.object(the_list, "_send_assignment_notice") as repeated:
+                    turn(end)
+                repeated.assert_not_called()
+                send.assert_called_once_with(asker, notice.words, once_key=notice.request)
+
+    def question_with_follower(self) -> tuple[update_registration.QuestionRecord, r.ListItem, r.ListItem]:
         fixture = test_answer_sources.AnswerSourceTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -627,30 +707,39 @@ class QuestionRecoveryTests(unittest.TestCase):
         _ = write_config_fixture(fixture.root / "config" / "the_list.conf", "late_working_time=23:59\n")
         keeper = test_answer_sources.KEEPER.id
         asker = test_answer_sources.ASKER
-        members = test_answer_sources.MEMBERS
         start = test_answer_sources.START
-        end = test_answer_sources.FIRST_REPLY
         with patch.object(list_settings, "now", return_value=start):
             list_settings.write_model(r.folder(keeper), list_settings.Model.NEW)
         record = fixture.cut_native_question("choose-runner")
         with patch.object(the_list, "now", return_value=start):
-            answer_sources.file_saved_question(record, members, required=True)
+            answer_sources.file_saved_question(record, test_answer_sources.MEMBERS, required=True)
             question, = the_list.records(keeper)
             _ = the_list.update(keeper, question.id, {"marks": r.NO_ITEM_MARKS}, source="morty")
             task = the_list.add(keeper, "Run the check", owner=asker.id, source="nate", changes={
                 "item_type": ItemType.TASK, "blocked_by": (link(question.number),)})
+        return record, question, task
+
+    def end_question(self, route: str, record: update_registration.QuestionRecord, question: r.ListItem) -> None:
+        keeper, asker = test_answer_sources.KEEPER.id, test_answer_sources.ASKER
+        if route == "close":
+            _ = the_list.close(keeper, question.id, "Done.", source=asker.name,
+                               assigned_to=the_list.ListCloseCaller(asker, False))
+            return
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            list_destination.ListDestination(keeper, question.number), asker.id, asker.name, "Done.",
+            test_answer_sources.FIRST_REPLY, update_registration.WithdrawalListState.NEW)
+        with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)):
+            saved = update_registration.save_list_question_withdrawal(record, withdrawal)
+        answer_sources.file_saved_question(saved, test_answer_sources.MEMBERS, required=True)
+
+    def check_question(self, route: str) -> None:
+        keeper = test_answer_sources.KEEPER.id
+        asker = test_answer_sources.ASKER
+        end = test_answer_sources.FIRST_REPLY
+        record, question, task = self.question_with_follower()
         with (patch.object(the_list, "now", return_value=end),
               patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit)):
-            if route == "close":
-                _ = the_list.close(keeper, question.id, "Done.", source=asker.name,
-                                   assigned_to=the_list.ListCloseCaller(asker, False))
-            else:
-                withdrawal = update_registration.ListQuestionWithdrawal(
-                    list_destination.ListDestination(keeper, question.number), asker.id, asker.name, "Done.", end,
-                    update_registration.WithdrawalListState.NEW)
-                with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)):
-                    saved = update_registration.save_list_question_withdrawal(record, withdrawal)
-                answer_sources.file_saved_question(saved, members, required=True)
+            self.end_question(route, record, question)
         self.assertEqual(r.load(keeper, question.id).state, ItemState.CLOSED)
         self.assertEqual(r.load(keeper, task.id).state, ItemState.QUEUED)
         with patch.object(the_list, "_send_assignment_notice") as send:

@@ -34,6 +34,16 @@ class Fixture(unittest.TestCase):
         print(json.dumps([os.environ['TMPDIR'], str(path), os.getpid()]), flush=True)
         sys.stdin.read(1)
 """
+ACCOUNTS_FIXTURE = """import json, os, sys, unittest
+from pathlib import Path
+from scripts.production import staff_test_support
+class Fixture(unittest.TestCase):
+    def test_folder(self):
+        home = staff_test_support.fixture_account_home(staff_test_support._LOGIN_HOME / '.claude')
+        home.mkdir(parents=True)
+        print(json.dumps([os.environ['TMPDIR'], str(home), os.getpid()]), flush=True)
+        sys.stdin.read(1)
+"""
 GATE_FIXTURE = """import os, subprocess, tempfile, unittest
 from pathlib import Path
 from scripts.lib import build_folders
@@ -286,6 +296,20 @@ class Bytecode(unittest.TestCase):
         output, errors = live.communicate("x", timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(live.returncode, 0, output + errors)
         self.assertEqual(list(live_folder.parent.iterdir()), [])
+
+    def test_the_next_run_removes_the_staff_accounts_of_a_killed_run(self) -> None:
+        _ = (self.root / "test_fixture.py").write_text(ACCOUNTS_FIXTURE)
+        stopped, folder, accounts, _ = self.start()
+        self.assertTrue(accounts.is_relative_to(folder), accounts)
+        stopped.kill()
+        _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertTrue(accounts.is_dir())
+        following, following_folder, following_accounts, _ = self.start()
+        self.assertFalse(folder.exists())
+        output, errors = following.communicate("x", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(following.returncode, 0, output + errors)
+        self.assertFalse(following_accounts.exists())
+        self.assertEqual(list(following_folder.parent.iterdir()), [])
 
     def test_the_next_run_starts_and_keeps_a_killed_run_with_a_read_only_backup(self) -> None:
         stopped, folder, child, _ = self.start()

@@ -73,7 +73,7 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
             assert marks[list_exchange.exchange_message_id(row)] == row.answer.read, item.id
     entry = list_page.ListRecord(keeper, item)
     waiting = item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
-    agent = the_list.has_open_question_to_nate(item)
+    agent = the_list.question_needs_nate(item)
     approval = bool(the_list.needs_me_asks(item, members))
     needs_me = the_list.needs_nate(item, members, parked=False, asked_after_park=False)
     names = staff_names.StaffNames(members, read_colors=False)
@@ -88,12 +88,18 @@ def check_row(keeper: staff.StaffId, original: list_records.ListItem, conversati
         label = names.html(owner, list_page.owner_name(members, owner))
         assert f"{label} answering" in note, item.id
     assert bool(note) == (expected == "answering"), item.id
-    reply = list_page.item_reply(item, parked=False, unread_reply=bool(list_records.unread_answer_ids(item)),
+    unread = bool(list_records.unread_answer_ids(item))
+    reply = list_page.item_reply(item, parked=False, unread_reply=unread,
                                  open_question=waiting, open_ask=approval, agent_question=agent)
     chip = reply.chip
+    read = expected == "answered" and not unread
     if not isinstance(chip, the_list.ListChip):
-        assert expected == "closed" and item.question_kind is list_records.NoQuestionItem.ORDINARY, item.id
+        assert read or expected == "closed" and item.question_kind is list_records.NoQuestionItem.ORDINARY, item.id
         chip = list_page.list_chip(item.state, parked=False, marks=item.marks)
+        expected = chip.value
+    elif read:
+        # nate read the answer, so the row shows the state of the item or a saved Tell.
+        assert chip is not the_list.ListChip.ANSWERED, item.id
         expected = chip.value
     counts: dict[str, Counter[str]] = {facet.name: Counter() for facet in list_page.FILTER_FACETS}
     followup = the_list.has_open_followup(item)

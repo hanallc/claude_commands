@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -138,7 +139,7 @@ def mac_linux_fixture(fixture: AdmissionFixture, *, enabled: str = "on", registe
 
 def mac_linux_candidate() -> placement.PlacementCandidate:
     return placement.PlacementCandidate(placement.PlacementDestination(
-        "ssh", "mac-linux", "fixture-guest", RepositoryScope("claude"), 1))
+        "ssh", "mac-linux", "fixture-guest", RepositoryScope("claude")))
 
 
 def publish_candidate(fixture: PlacementFixture, request: wire.PlacementRequest,
@@ -232,6 +233,15 @@ def confirm_scaler_absent(binding: gate_dispatch.GateDispatchBinding, folder: Pa
 
 def dispatch_probe_pending(_worker: service.HostEvidenceWorker, probe: service.DispatchEvidenceProbe) -> bool:
     return isinstance(probe.read(), placement.DispatchPathPending)
+
+
+def write_mac_block(holder: str) -> None:
+    """Block the Mac for each session but this one. The service checks this record itself, so a blocked reading needs it."""
+    record, now = claim_state.state_paths().block, datetime.now(UTC)
+    record.parent.mkdir(exist_ok=True)
+    mac_test.write_block(record, claim_state.ActiveMacBlock(
+        "fixture-holder", "fixture work", now, now + timedelta(hours=1), claim_state.RecordedSession(holder, "fixture-holder"),
+        mac_test.NO_SHOWRUNNER, "not_configured", mac_test.FREE_MESSAGE_NOT_NEEDED))
 
 
 def assignment_for(fixture: AdmissionFixture, request: wire.PlacementRequest) -> placement.PlacementAssignment:
