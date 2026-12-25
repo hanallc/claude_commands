@@ -2074,6 +2074,8 @@ class ReviewSnapshotCache:
     _news_waits_for_first_build: bool = field(default=False, init=False)
     _initialization_requested: bool = field(default=False,init=False)
     _generation: int = field(default=0,init=False)
+    # The start used the fact of an earlier proof move, so the server must look at the notes after the start.
+    reply_proof_check_due: bool = field(default=False, init=False)
     readers: PageReaders = field(default_factory=PageReaders, init=False)
     _checked_saves: int = field(default=0, init=False)
     _check_failed: bool = field(default=False, init=False)
@@ -2086,11 +2088,13 @@ class ReviewSnapshotCache:
             try:
                 with admission.operation(wait=False) as entered:
                     if entered is admission.Admission.ADMITTED and staff.is_owner():
-                        _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
-            except (review_submissions.ProofMoveNoteFailure, record_store.ReviewScanRefusal) as error:
-                raise OSError(f"Cannot start Review links because the reply proof move failed. {error}") from None
-            except (OSError, ValueError, update_registration.RegistrationFailure):
-                raise OSError("Cannot start Review links because the reply proof move failed.") from None
+                        self.reply_proof_check_due = review_submissions.reply_proofs_moved()
+                        if not self.reply_proof_check_due:
+                            _ = review_submissions.move_reply_proofs(
+                                review_submissions.LocalProofMove(self.root), dry_run=False)
+            except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+                raise OSError("Cannot start Review links because the reply proof move failed."
+                              + review_submissions.proof_failure_detail(error)) from None
         elif (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
             self._initialization_requested = True
             try:

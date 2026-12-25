@@ -1909,6 +1909,7 @@ A password, passphrase, or token input field in or after the dialog prevents the
 The watcher saves the skip reason and time. It writes the reason to stderr.
 It logs each new decision on a prompt one time in `~/.local/state/notifier/stall-watch/fire.log`, which stays after the prompt ends.
 The decisions are `Escape sent`, `not refused: <reason>`, `refused` and `no refusal notice: <result>`.
+It logs no `not refused` line when it sees no prompt, or after it saves an Escape or a refusal.
 A logged reason holds no command text. It names the last line of the prompt when the watcher cannot read that line.
 It saves a screen excerpt only if the screen shows a verified permission dialog.
 The watcher accepts wrapped choice text below its numbered choice.

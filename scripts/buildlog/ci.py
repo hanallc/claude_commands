@@ -36,6 +36,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.alerts import github_sign_in
 from scripts.buildlog import store
+from scripts.lib import installed_tools
 from scripts.lib.atomic_file import write_locked_atomic
 
 REPOS = ("hanallc/hana",)
@@ -48,8 +49,14 @@ _RERUN_SECONDS = 5 * 60
 _RERUN_PASS_SECONDS = 20
 _RECENT_RUN_SECONDS = 30 * 60
 _RUNNER_LOST = "The self-hosted runner lost communication with the server."
+# GitHub gives a run the status "queued" while one of its jobs waits for a runner, also when other jobs run.
+# Our workflow has no approval and no job group, so a run with another status has no running job.
+_RUNNING_RUN_STATUSES = ("in_progress", "queued")
 _SAFE_CONCLUSIONS = {"success", "skipped", "neutral"}
 _SIGN_IN_REFUSAL = re.compile(r"\b(?:HTTP 401|Bad credentials)\b", re.IGNORECASE)
+_HTTP_STATUS = re.compile(r"HTTP \d{3}")
+# The parts of a connection fault that change with each request: the URL, and the two addresses with their ports.
+_REQUEST_PARTS = re.compile(r"https?://\S+|\S+->\S+")
 
 
 class GhRun(TypedDict):
@@ -151,11 +158,35 @@ PollState = CompletedPoll | CappedPoll | NeverPolled
 
 
 class GhError(Exception):
-    pass
+    """A failed call of gh or github-warm-status. Two errors with the same cause can have different texts."""
+
+    def __init__(self, text: str, cause: str = "") -> None:
+        super().__init__(text)
+        self.cause: str = cause or text
 
 
 class GitHubSignInRefused(GhError):
     pass
+
+
+def _run_tool(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run gh or github-warm-status, also when PATH leaves out the profile folders."""
+    # A name that is in no place gives the normal FileNotFoundError, which names the tool.
+    executable = str(installed_tools.installed_tool(args[0]) or args[0])
+    return subprocess.run(args, executable=executable, timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+
+
+def check_sign_in(timeout: float = 30) -> None:
+    """Raise GhError with the cause when the GitHub sign-in is not ready."""
+    try:
+        result = _run_tool(["github-warm-status"], timeout)
+    except FileNotFoundError as error:
+        raise GhError("github-warm-status is not installed") from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GhError(f"github-warm-status: {error}") from error
+    if result.returncode != 0:
+        raise GhError("the GitHub sign-in is cold; run github-warmup")
 
 
 def warm() -> bool:
@@ -164,10 +195,10 @@ def warm() -> bool:
 
 def _credentials_warm(timeout: float) -> bool:
     try:
-        result = subprocess.run(["github-warm-status"], capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
+        check_sign_in(timeout)
+    except GhError:
         return False
-    return result.returncode == 0
+    return True
 
 
 def gh_get(path: str, fields: dict[str, str]) -> object:
@@ -178,20 +209,21 @@ def _gh_get(path: str, fields: dict[str, str], timeout: float) -> object:
     args = ["gh", "api", "-X", "GET", path]
     for name, value in fields.items():
         args += ["-f", f"{name}={value}"]
-    environment = {**os.environ, "GH_PROMPT_DISABLED": "1"}
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                                env=environment)
+        result = _run_tool(args, timeout)
     except (OSError, subprocess.SubprocessError) as error:
-        raise GhError(f"gh api {path}: {error}") from error
+        raise GhError(f"gh api {path}: {error}", f"gh: {type(error).__name__}") from error
     if result.returncode != 0:
         if ("agent refused operation" not in result.stderr.casefold()
                 and _SIGN_IN_REFUSAL.search(result.stderr)):
-            if "GH_TOKEN" not in environment:
+            if "GH_TOKEN" not in os.environ:
                 github_sign_in.refused(store.root())
-            raise GitHubSignInRefused(f"gh api {path}: GitHub refused sign-in (HTTP 401)")
-        raise GhError(f"gh api {path}: {(result.stderr.strip().splitlines() or ['no output'])[-1]}")
-    if "GH_TOKEN" not in environment:
+            raise GitHubSignInRefused(f"gh api {path}: GitHub refused sign-in (HTTP 401)", "HTTP 401")
+        reason = (result.stderr.strip().splitlines() or ["no output"])[-1]
+        # The text of a refusal can hold a request ID and a time, which are new in each answer.
+        status = _HTTP_STATUS.search(reason)
+        raise GhError(f"gh api {path}: {reason}", status.group() if status else _REQUEST_PARTS.sub("", reason))
+    if "GH_TOKEN" not in os.environ:
         github_sign_in.accepted(store.root())
     return cast(object, json.loads(result.stdout))
 
@@ -483,9 +515,7 @@ def _attempt_evidence(repo: str, run_id: int, attempt: int, budget: _RerunBudget
 
 
 def _request_rerun(repo: str, run_id: int, timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo],
-                          timeout=timeout, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+    return _run_tool(["gh", "run", "rerun", str(run_id), "--failed", "--repo", repo], timeout)
 
 
 def attempt_run(repo: str, run_id: int, attempt: int) -> GhRun:
@@ -494,8 +524,13 @@ def attempt_run(repo: str, run_id: int, attempt: int) -> GhRun:
 
 
 def running_runs(repo: str) -> list[GhRun]:
-    data = cast(GhRuns, gh_get(f"repos/{repo}/actions/runs", {"status": "in_progress", "per_page": str(PER_PAGE)}))
-    return data["workflow_runs"]
+    """The runs that can have a running job, each one time."""
+    runs: dict[int, GhRun] = {}
+    for status in _RUNNING_RUN_STATUSES:
+        data = cast(GhRuns, gh_get(f"repos/{repo}/actions/runs", {"status": status, "per_page": str(PER_PAGE)}))
+        # A run that changes its status between the two requests can be in both answers.
+        runs.update((run["id"], run) for run in data["workflow_runs"])
+    return list(runs.values())
 
 
 def running_jobs(repo: str, run_id: int, attempt: int) -> list[GhJob]:
@@ -506,9 +541,7 @@ def running_jobs(repo: str, run_id: int, attempt: int) -> list[GhJob]:
 def cancel_run(repo: str, run_id: int) -> None:
     """Ask GitHub to cancel the whole run. The run ends later; attempt_run shows its end."""
     try:
-        result = subprocess.run(["gh", "run", "cancel", str(run_id), "--repo", repo],
-                                timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+        result = _run_tool(["gh", "run", "cancel", str(run_id), "--repo", repo], GH_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as error:
         raise GhError(f"gh run cancel {run_id}: {error}") from error
     if result.returncode != 0:

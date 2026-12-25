@@ -6705,6 +6705,23 @@ def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.Sweep
     return False
 
 
+def build_hold_stops_sweep() -> bool:
+    """Say in one line that a build hold is in force, and that this sweep does not start.
+
+    Save no request for the sweep. The timer starts a sweep of all managed repositories each two hours,
+    so the first timer sweep after the hold covers each sweep that did not start.
+    """
+    from scripts.build_hold import build_hold
+
+    state = build_hold.read_holders(build_hold.holder_directory())
+    if isinstance(state, build_hold.NoHolders):
+        return False
+    names = ", ".join(holder.name for holder in state.holders)
+    print(f"lint sweep: a build hold is in force ({names}); this sweep does not start, "
+          + "and the next timer sweep covers all repositories")
+    return True
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
                          scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS,
                          judge_all: bool = False) -> int:
@@ -6713,6 +6730,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
     With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     With judge_all, judge the parts of each output, also of one with no change since its last judgment.
+    A sweep does not start in a build hold. A hold that starts after the first folder read does not stop it.
     """
     from scripts.lint import tmp_sweep
 
@@ -6725,12 +6743,17 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
         dry_run = True
     with ExitStack() as held:
         if not dry_run:
+            if build_hold_stops_sweep():
+                return 0
             lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock = held.enter_context(lock_path.open("a"))
             if not take_unused_folder_lock(lock, scope, lint_settings):
                 # Two sweeps never judge the same folders at one time; the second stops before its first check.
                 print("lint sweep: another unused-folder sweep runs; this sweep stops")
+                return 0
+            # A hold can start while this sweep waits for the lock.
+            if build_hold_stops_sweep():
                 return 0
         notices = SweepNotices()
         token = SWEEP_NOTICES.set(NoSweepNotices() if dry_run else notices)

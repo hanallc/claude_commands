@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, cast, override
@@ -30,7 +31,8 @@ from uuid import uuid4
 
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
-from scripts.build_hold import cargo_folder
+from scripts.build_hold import build_hold, cargo_folder
+from scripts.build_hold.shared_state_defaults import ssh_hold_target
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
 from scripts.lib import judged_outputs, removal_approval, session_folder, target_leftovers
@@ -46,6 +48,9 @@ from scripts.mac_test import floor_claims
 from scripts.production import duty_alert, retired_units, staff
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
+
+HOLD_LINE = ("lint sweep: a build hold is in force (hana); this sweep does not start, "
+             "and the next timer sweep covers all repositories\n")
 
 # This exceeds the highest assignable PID on Linux and macOS.
 FIRST_FIXTURE_PID = 2**22
@@ -97,6 +102,8 @@ class FinishedFolderTests(unittest.TestCase):
         self.worktrees = self.base / "worktrees"
         environment = config_environment(self.base / "config")
         environment["WORKTREES_STATE_DIR"] = str(self.base / "assignment-state")
+        environment["BUILD_HOLD_DIR"] = str(self.base / "holders")
+        environment["BUILD_HOLD_RELEASE_DIR"] = str(self.base / "release")
         _ = write_config_fixture(Path(environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.workspace={self.worktrees}\nremoval.mode=report\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**environment, "HOME": str(self.base)})))
@@ -218,12 +225,17 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertIn("sweep notices stopped: a stop signal\n", printed)
 
     def finished_output_for_removal(self) -> Path:
-        (self.worktrees / "proof/unit").mkdir(parents=True)
-        folder = output(self.build, "gone")
+        folder, = self.finished_outputs_for_removal("proof")
+        return folder
+
+    def finished_outputs_for_removal(self, *repositories: str) -> tuple[Path, ...]:
+        for repository in repositories:
+            (self.worktrees / repository / "unit").mkdir(parents=True)
+        folders = tuple(output(self.build, "gone", repo=repository) for repository in repositories)
         host = conf.local_host_key_name()
         _ = write_config_fixture(conf.path("build_folders"),
                                  f"removal.path_templates.{host}={self.build}/<repo>/<unit>/<short>\n")
-        names = removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"}))
+        names = removal_guard.KnownNames(frozenset(repositories), frozenset({"unit"}))
         guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
         _ = self.enterContext(mock.patch.object(removal_guard, "read", return_value=guard))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.base / "buildlog")})))
@@ -231,7 +243,110 @@ class FinishedFolderTests(unittest.TestCase):
             finished_output.form_folder_use, check_hold=lambda _: False,
             read_linux_uses=partial(finished_output.process_uses, proc=str(self.proc)),
         )))
-        return folder
+        return folders
+
+    def repositories_for_removal(self) -> tuple[tuple[Path, Path], tuple[Path, Path]]:
+        """Give two main checkouts, each with a finished output folder that a sweep removes."""
+        proof, other = self.finished_outputs_for_removal("proof", "other")
+        settings = ["removal.mode=remove"]
+        for name in ("proof", "other"):
+            checkout = self.base / name
+            _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=30)
+            _ = subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                                f"git@example.invalid:group/{name}.git"], check=True, timeout=30)
+            settings.append(f"main_checkout.{name}={checkout}")
+        _ = write_config_fixture(conf.path("build_folders"), "\n".join(settings) + "\n")
+        _ = self.enterContext(mock.patch.object(
+            sweep, "process_uses", partial(finished_output.process_uses, proc=str(self.proc))))
+        return (self.base / "proof", proof), (self.base / "other", other)
+
+    def start_build_hold(self) -> Path:
+        """Start a hold of the selected target, and give its holder file."""
+        directory = build_hold.holder_directory()
+        self.assertTrue(directory.is_relative_to(self.base))
+        with mock.patch.object(build_hold, "start_recorder"):
+            _ = build_hold.start_hold(directory, build_hold.HolderIdentity("hana", "hana"), "fixture",
+                                      build_hold.NoReleaseEta(), datetime.now(UTC))
+        return build_hold.holder_path(directory, "hana")
+
+    def hold_sweep_lock(self) -> io.TextIOWrapper:
+        """Hold the sweep lock, as another sweep does. Close the file to end that sweep."""
+        lock_path = tmp_sweep.state_dir() / sweep.UNUSED_FOLDER_SWEEP_LOCK
+        self.assertTrue(lock_path.is_relative_to(self.base))
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        running = self.enterContext(lock_path.open("a"))
+        fcntl.flock(running, fcntl.LOCK_EX)
+        return running
+
+    def run_unused_folders(self, *arguments: str) -> str:
+        with redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(sweep.main(["--unused-folders", *arguments]), 0, printed.getvalue())
+        return printed.getvalue()
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_sweep_that_starts_in_a_build_hold_prints_one_line_and_reads_no_folder(self) -> None:
+        (checkout, folder), _ = self.repositories_for_removal()
+        _ = self.start_build_hold()
+        for arguments in ((), ("--repo", str(checkout))):
+            with (self.subTest(arguments=arguments),
+                  mock.patch.object(sweep, "take_unused_folder_lock") as take_lock,
+                  mock.patch.object(sweep, "assess_unused_folders", wraps=sweep.assess_unused_folders) as assess):
+                self.assertEqual(self.run_unused_folders(*arguments), HOLD_LINE)
+                take_lock.assert_not_called()
+                assess.assert_not_called()
+                self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_one_sweep_after_a_build_hold_covers_each_repository_left_out(self) -> None:
+        repositories = self.repositories_for_removal()
+        holder = self.start_build_hold()
+        for checkout, folder in repositories:
+            self.assertEqual(self.run_unused_folders("--repo", str(checkout)), HOLD_LINE)
+            self.assertTrue(folder.is_dir())
+        holder.unlink()
+        printed = self.run_unused_folders()
+        for _, folder in repositories:
+            self.assertFalse(folder.exists(), printed)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_hold_of_the_mac_does_not_stop_the_sweep(self) -> None:
+        (_, folder), _ = self.repositories_for_removal()
+        with ssh_hold_target("mac"):
+            self.assertTrue(self.start_build_hold().is_file())
+        printed = self.run_unused_folders()
+        self.assertNotIn(HOLD_LINE, printed)
+        self.assertFalse(folder.exists(), printed)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_build_hold_that_starts_in_the_lock_wait_stops_the_sweep(self) -> None:
+        (_, folder), _ = self.repositories_for_removal()
+        running = self.hold_sweep_lock()
+
+        def start_hold_and_end_the_running_sweep(_seconds: float) -> None:
+            _ = self.start_build_hold()
+            running.close()
+
+        with (mock.patch.object(time, "sleep", side_effect=start_hold_and_end_the_running_sweep),
+              mock.patch.object(sweep, "assess_unused_folders", wraps=sweep.assess_unused_folders) as assess):
+            printed = self.run_unused_folders()
+        self.assertEqual(printed, "lint sweep: another unused-folder sweep runs; this sweep waits for it\n" + HOLD_LINE)
+        assess.assert_not_called()
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_a_build_hold_that_starts_after_the_assessment_starts_does_not_stop_the_sweep(self) -> None:
+        (_, folder), _ = self.repositories_for_removal()
+
+        def start_hold(*_args: object, **_options: object) -> object:
+            _ = self.start_build_hold()
+            return cast(object, mock.DEFAULT)
+
+        with mock.patch.object(finished_output, "finished_build_folders",
+                               wraps=finished_output.finished_build_folders, side_effect=start_hold):
+            printed = self.run_unused_folders()
+        self.assertTrue(build_hold.holder_path(build_hold.holder_directory(), "hana").is_file())
+        self.assertNotIn(HOLD_LINE, printed)
+        self.assertFalse(folder.exists(), printed)
 
     def process(self, pid: int, *, uid: int, cwd: Path, capabilities: int = 0) -> Path:
         process = self.proc / str(pid)
@@ -961,6 +1076,7 @@ class FinishedWorktreeTests(unittest.TestCase):
             **environment, **GIT_ENVIRONMENT, "HOME": str(self.base), "STAFF_FILE": str(staff),
             "LINT_SWEEP_STATE_DIR": str(self.base / "sweep"),
             "BUILDLOG_DIR": str(self.base / "buildlog"),
+            "BUILD_HOLD_DIR": str(self.base / "holders"),
         })))
         tools = self.base / "unconfigured"
         tools.mkdir()
@@ -1336,6 +1452,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             **configuration.environment,
             "HOME": str(self.root),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
+            "BUILD_HOLD_DIR": str(self.root / "holders"),
         })))
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text(staff.StaffSnapshot(()).encode())

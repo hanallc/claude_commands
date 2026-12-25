@@ -357,7 +357,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_list_answer_waits_for_a_send_that_the_timer_started(self) -> None:
         morty, _unit, item, forms = self.list_answer_forms()
         started, release = threading.Event(), threading.Event()
-        save_go = list_page.save_go
+        save_go, save_go_no = list_page.save_go, list_page.save_go_no
         request = uuid4().hex
         card: dict[str, list[str]] = {"keeper": [morty.id], "id": [item.id], "request": [request],
                 "token": [list_page.request_token(self.root, morty.id, item.id, request)]}
@@ -377,10 +377,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 return saved
 
-            for name, words in (("Go", ""), ("Undo", "Keep the notes.")):
+            def save_no_before_the_timer(root: Path, body: str, *, replay: bool, token_checked: bool) -> list_page.GoNo:
+                closed = save_go_no(root, body, replay=replay, token_checked=token_checked)
+                _ = timer.submit(list_page.recover_notices, self.root)
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                return closed
+
+            for name, words in (("No", ""), ("Go", ""), ("Undo", "Keep the notes.")):
                 path, body = forms[name]
                 body += "&" + urlencode({"words": words})
                 with (self.subTest(name), patch.object(list_page, "save_go", side_effect=save_before_the_timer),
+                      patch.object(list_page, "save_go_no", side_effect=save_no_before_the_timer),
                       patch.object(change_page, "send_to_staff", side_effect=slow) as sent):
                     started.clear()
                     release.clear()
@@ -388,18 +395,23 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         code, reply = self.post(path, body)
                         self.assertEqual(code, 200, reply)
                         check = cast(dict[str, str], json.loads(reply))["delivery"]
+                        holds = set((self.root / send_hold.HOLD_FOLDER).glob("*.json"))
                         with patch.object(send_hold, "result_wait", return_value=0.2):
                             self.assertEqual(self.list_send_status(path, body, check), serve.SEND_CONTINUES)
-                        # The card offers no Retry while the first send runs.
-                        during = list_page.saved_words_retries(self.root, self.root, card)
-                        self.assertEqual((during.retries, during.complete), ([], False))
-                        # The browser keeps the words, and no page calls the send unconfirmed.
-                        states = list_page.go_words_states(self.root, self.root, [body])
-                        self.assertEqual(states, ["stored"])
+                        if name != "No":
+                            # The card offers no Retry while the first send runs.
+                            during = list_page.saved_words_retries(self.root, self.root, card)
+                            self.assertEqual((during.retries, during.complete), ([], False))
+                            # The browser keeps the words, and no page calls the send unconfirmed.
+                            states = list_page.go_words_states(self.root, self.root, [body])
+                            self.assertEqual(states, ["stored"])
                     finally:
                         release.set()
                     self.assertEqual(self.list_send_result(path, body, check)["words_delivery"], "delivered")
                     self.assertEqual(len({call.args[0] for call in sent.call_args_list}), sent.call_count)
+                    # The answer has its hold. A read of its result adds none.
+                    self.assertTrue(holds)
+                    self.assertEqual(set((self.root / send_hold.HOLD_FOLDER).glob("*.json")), holds)
 
     def test_list_answer_keeps_the_text_of_a_failed_send(self) -> None:
         _morty, _unit, _item, forms = self.list_answer_forms()

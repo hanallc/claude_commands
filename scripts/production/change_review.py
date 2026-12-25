@@ -1210,14 +1210,14 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
                 return item_changes.finish_validation(changed, key, *validation)
             return changed
 
-        with _image_reference_lock():
+        with image_reference_lock():
             item_changes.edit_change(path, row, edit)
         return results[0]
     if item_changes.native(row):
         raise ChangeReviewError(f"{row} is a List change. The table command cannot change it.")
     path.parent.mkdir(parents=True, exist_ok=True)
     with _list_lock(path):
-        with _image_reference_lock():
+        with image_reference_lock():
             text = path.read_text(encoding="utf-8") if path.exists() else skeleton(path, production, day)
             lines = text.splitlines(keepends=True)
             result = write(lines)
@@ -1687,7 +1687,7 @@ def _join_list_locks(path: Path, root: Path) -> Generator[None]:
         _ = locks.enter_context(_list_lock(path))
         if path.is_file():
             if root.is_dir():
-                _ = locks.enter_context(_image_reference_lock())
+                _ = locks.enter_context(image_reference_lock())
             console_folder = root / change_routing.CONSOLE_FOLDER
             if console_folder.is_dir():
                 _ = locks.enter_context(file_lock.exclusive(console_folder / change_routing.SEEN_LOCK))
@@ -2546,7 +2546,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             links_saved = binding.links_saved
 
     if item_changes.moved():
-        with (nullcontext() if rehearsal else _image_reference_lock(),
+        with (nullcontext() if rehearsal else image_reference_lock(),
               nullcontext() if rehearsal else record_store.list_destination_lock()):
             if rehearsal is None:
                 item_changes.drop_index()
@@ -2575,7 +2575,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             path.parent.mkdir(parents=True, exist_ok=True)
         with _list_lock(path) if bind_items else nullcontext():
             if bind_items:
-                with _image_reference_lock():
+                with image_reference_lock():
                     publication = publication_intent(path, production, merged, items, request_id,
                                                       automatic_image=automatic_image, requested_item=requested_item)
                     intent, request_id = publication.path, publication.request_id
@@ -5150,7 +5150,7 @@ def checked_review_write(path: Path, root: Path, check: Callable[[], Result]) ->
 @contextmanager
 def _list_image_lock(folder: Path) -> Generator[None]:
     """Lock the Review directory and then the shared images."""
-    with _list_directory_lock(folder), _image_reference_lock():
+    with _list_directory_lock(folder), image_reference_lock():
         yield
 
 
@@ -5166,13 +5166,13 @@ def linked_answer_read_lock(root: Path) -> Generator[None]:
 @contextmanager
 def item_link_write(path: Path) -> Generator[None]:
     """Keep the List destination stable until the Review row saves its Item."""
-    with (_image_reference_lock() if item_changes.moved() else _list_image_lock(path.parent),
+    with (image_reference_lock() if item_changes.moved() else _list_image_lock(path.parent),
           record_store.list_destination_lock()):
         yield
 
 
 @contextmanager
-def _image_reference_lock() -> Generator[None]:
+def image_reference_lock() -> Generator[None]:
     """Protect image checks, row writes, and image cleanup across all lists."""
     lock = change_routing.review_root().resolve() / ".change-image-references.lock"
     held = _held_review_locks.get()
@@ -5257,7 +5257,7 @@ class RowWrite[Result]:
 @item_changes.session
 def _remove_unused_image(path: Path, identity: str) -> None:
     """Remove an image only after all known review lists release it."""
-    with _image_reference_lock():
+    with image_reference_lock():
         item_changes.drop_index()
         try:
             paths = {path, *path.parent.glob(PREFIX + "*.md"), *lists_directory().glob(PREFIX + "*.md")}
@@ -6426,12 +6426,12 @@ def _move_item(target: ReviewRowTarget, separate: WorkListItem, work: WorkListIt
         raise ChangeReviewError("--from and --item must name different items")
     path, row = target.path, target.row
     if item_changes.moved():
-        with review_delivery_lock(change_routing.review_root()), _image_reference_lock():
+        with review_delivery_lock(change_routing.review_root()), image_reference_lock():
             item_changes.transfer(path, row, work.identity, separate.identity)
         return
     key = f"{_owner(path)}/{row}"
     items_api = _list_items_api()
-    with review_delivery_lock(change_routing.review_root()), _list_lock(path), _image_reference_lock():
+    with review_delivery_lock(change_routing.review_root()), _list_lock(path), image_reference_lock():
         lines = path.read_bytes().decode().splitlines(keepends=True)
         matches: list[tuple[list[str], int]] = []
         for section in (SECTION, REVIEWED):
@@ -7021,7 +7021,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     root = change_routing.review_root()
     root.mkdir(parents=True, exist_ok=True)
     delivery = change_routing.delivery_path(root, path, local_row)
-    with (review_delivery_lock(root), _image_reference_lock() if item_changes.moved() else nullcontext(),
+    with (review_delivery_lock(root), image_reference_lock() if item_changes.moved() else nullcontext(),
           record_store.list_destination_lock() if item_changes.moved() else nullcontext()):
         if item_changes.moved():
             key = item_changes.row_key(path, local_row)
@@ -8406,7 +8406,7 @@ def batch(file: Path) -> list[str]:
     if item_changes.moved():
         root.mkdir(parents=True, exist_ok=True)
         finishes: list[Callable[[], list[str]]] = []
-        with review_delivery_lock(root), _image_reference_lock(), record_store.list_destination_lock():
+        with review_delivery_lock(root), image_reference_lock(), record_store.list_destination_lock():
             holders = item_changes.index().holders
             keys = [item_changes.row_key(item.path, item.row) for item in items]
             for item, key in zip(items, keys):
@@ -8443,7 +8443,7 @@ def batch(file: Path) -> list[str]:
     items[0].path.parent.mkdir(parents=True, exist_ok=True)
     root.mkdir(parents=True, exist_ok=True)
     after: list[Callable[[], list[str]]] = []
-    with review_delivery_lock(root), _list_lock(items[0].path), _image_reference_lock():
+    with review_delivery_lock(root), _list_lock(items[0].path), image_reference_lock():
         original: dict[Path, str] = {}
         lines_by_path: dict[Path, list[str]] = {}
         for item in items:
