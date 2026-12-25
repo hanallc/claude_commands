@@ -25,6 +25,9 @@ from scripts.lint.test_sweep_finished import VERIFY_ALLOCATE
 UNIT = Path("/build/proof/unit")
 # These names have the form of a target triple.
 PERSON_FOLDERS = ("l113-h-before", "shots-before-after", "notes-for-nate")
+# A person wrote one file below a folder that a build tool makes.
+PERSON_FILES = {"in-tmp": "tmp/times.wN8te6wh", "in-runs": "test-runs/times.txt", "in-debug": "debug/notes.md",
+                "in-triple": "x86_64-unknown-linux-gnu/debug/notes.md"}
 IDLE = removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT
 BERTH = removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
 BERTH_WAITS = "cargo-berth-output (build output with test repositories of cargo-berth) waits"
@@ -248,7 +251,9 @@ def old_output(build: Path, name: str, *, parent: str = "proof/unit", marked: bo
     """Write a target folder with an old use mark."""
     path = build / parent / name
     (path / "debug").mkdir(parents=True)
-    _ = (path / "debug/output").write_text(CANARY)
+    built = path / "debug/output.d"
+    _ = built.write_text(CANARY)
+    os.utime(built, (0, 0))
     if marked:
         mark = path / build_folders.COPY_USE_STAMP
         mark.touch()
@@ -263,6 +268,7 @@ def berth_output(build: Path, name: str, templates: str = TEMPLATES) -> Path:
     for folder in ("objects", "refs"):
         (git / folder).mkdir(parents=True)
     _ = (git / "HEAD").write_text(CANARY)
+    os.utime(git / "HEAD", (0, 0))
     return path
 
 
@@ -345,8 +351,10 @@ class IdleOutputProofTests(unittest.TestCase):
             "busy": "works in", "cargo": "runs cargo in", "mend": "runs cargo-mend in", "rustc": "runs rustc in",
             "clippy": "runs clippy-driver in",
             "nextest": "runs cargo-nextest in", "verify": "runs verify.sh in",
-            "git-top": "Git", "git-tmp": "Git", "git-deep": "Git", "git-bare": "Git",
+            "git-top": "Git", "git-tmp": "no build tool makes these names: tmp/test", "git-deep": "Git", "git-bare": "Git",
             **{name: f"no build tool makes these names: {name}" for name in PERSON_FOLDERS},
+            **{name: f"no build tool makes these names: {inner}" for name, inner in PERSON_FILES.items()},
+            "new-file": "a file in the output changed after the cutoff",
             "measure-1": "no build tool makes these names: measure-1",
             "shots": "no build tool makes these names: shots", "homed": "a staff home folder is in this output",
             **{name: "no build tool makes these names: target" for name in ("target-more", "target-empty", "target-link")},
@@ -358,8 +366,8 @@ class IdleOutputProofTests(unittest.TestCase):
         for name in ("at", "below"):
             _ = old_output(mounted, name, parent="")
         self.sandbox = RemovalSandbox(fixture, binds=(
-            (mounted / "at", UNIT / "mounted"), (mounted / "below", UNIT / "mount-below/debug/inner")))
-        for path in (UNIT / "mounted", UNIT / "mount-below/debug/inner"):
+            (mounted / "at", UNIT / "mounted"), (mounted / "below", UNIT / "mount-below/debug/deps/inner")))
+        for path in (UNIT / "mounted", UNIT / "mount-below/debug/deps/inner"):
             self.sandbox.host_path(path).mkdir(parents=True)
         units = self.sandbox.home / "worktrees/proof/unit"
         result = self.sandbox.python("-c", SETUP, str(LINUX_CHECKOUT), *gone, *reasons)
@@ -369,7 +377,7 @@ class IdleOutputProofTests(unittest.TestCase):
         # The worktree of this output is gone, so an older rule removes it.
         folders = {name: old_output(self.build, name) for name in (*gone, *reasons, "ended", "ended-copy")}
         reasons["ended-copy"] = finished_output.LINT_COPY_REASON
-        (folders["mount-below"] / "debug/inner").mkdir()
+        (folders["mount-below"] / "debug/deps/inner").mkdir(parents=True)
         for name in ("doc", "package", "tmp", "mend-analyzing", "test-runs", "wasm32-unknown-unknown/debug", "custom"):
             (folders["known"] / name).mkdir(parents=True)
         for lock in ("custom/.cargo-lock", "doc/.lock"):
@@ -394,10 +402,18 @@ class IdleOutputProofTests(unittest.TestCase):
         for name, git in (("git-top", ".git"), ("git-tmp", "tmp/test/.git"), ("git-deep", "debug/build/x/.git")):
             (folders[name] / git).mkdir(parents=True)
         for name in ("HEAD", "objects", "refs"):
-            (folders["git-bare"] / "tmp/store" / name).mkdir(parents=True)
+            (folders["git-bare"] / "debug/deps/store" / name).mkdir(parents=True)
         for name in PERSON_FOLDERS:
             (folders[name] / name).mkdir()
             _ = (folders[name] / name / "notes.md").write_text(CANARY)
+        for name, inner in PERSON_FILES.items():
+            path = folders[name] / inner
+            if name == "in-tmp":
+                path /= "merge.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text(CANARY)
+        # A build that does not renew the use mark writes a new file.
+        os.utime(folders["new-file"] / "debug/output.d")
         (folders["measure-1"] / "measure-1/.fingerprint").mkdir(parents=True)
         _ = (folders["measure-1"] / "measure-1/notes.md").write_text(CANARY)
         (folders["shots"] / "shots").mkdir()
@@ -449,8 +465,8 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual(after, kept, printed)
         self.assertEqual(inventory(self.worktrees), source, printed)
         self.assertEqual(inventory(repository), commits, printed)
-        self.assertEqual((mounted / "at/debug/output").read_text(), CANARY)
-        self.assertEqual((mounted / "below/debug/output").read_text(), CANARY)
+        self.assertEqual((mounted / "at/debug/output.d").read_text(), CANARY)
+        self.assertEqual((mounted / "below/debug/output.d").read_text(), CANARY)
         self.assertEqual(self.sandbox.outside.read_bytes(), outside)
         records = "".join(path.read_text() for path in self.sandbox.host_path(self.sandbox.home / "buildlog").rglob("*.jsonl"))
         self.assertEqual(records.count('"idle worktree output"'), len(gone), records)
@@ -512,10 +528,10 @@ class IdleOutputProofTests(unittest.TestCase):
     def test_other_git_data_keeps_an_output_with_test_repositories_of_cargo_berth(self) -> None:
         self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
         # Each value names one more Git folder, or the only templates folder at a place that is not exact.
-        beside = {"top": ".git", "in-tmp": "tmp/.git", "beside": "tmp/other/.git", "deep": "debug/work/.git"}
+        beside = {"top": ".git", "in-tmp": "tmp/.git", "beside": "tmp/other/.git", "deep": "debug/deps/work/.git"}
         places = {"near": "tmp/cargo-berth-templates2", "upper": "tmp/Cargo-berth-templates",
-                  "level": "debug/tmp/cargo-berth-templates", "lower": "tmp/x/cargo-berth-templates",
-                  "above": "debug/cargo-berth-templates"}
+                  "level": "debug/deps/tmp/cargo-berth-templates", "lower": "tmp/x/cargo-berth-templates",
+                  "above": "debug/deps/cargo-berth-templates"}
         links = {"link-tmp": "tmp", "link-templates": TEMPLATES}
         cases = (*beside, *places, *links, "bare")
         opened = [f"open-{case}" for case in cases]
@@ -529,18 +545,23 @@ class IdleOutputProofTests(unittest.TestCase):
             if case in beside:
                 (path / beside[case]).mkdir(parents=True)
             elif case in links:
-                target = path / "debug/moved"
+                target = path / "debug/deps/moved"
+                target.parent.mkdir(exist_ok=True)
                 _ = (path / links[case]).rename(target)
-                (path / links[case]).symlink_to(target.relative_to(path) if case == "link-tmp" else Path("../debug/moved"))
+                (path / links[case]).symlink_to(target.relative_to(path) if case == "link-tmp" else Path("../debug/deps/moved"))
                 self.assertTrue((path / TEMPLATES / "suite-0123/template/4567/.git/HEAD").is_file())
             elif case == "bare":
                 for part in ("HEAD", "objects", "refs"):
-                    (path / "debug/store" / part).mkdir(parents=True)
+                    (path / "debug/deps/store" / part).mkdir(parents=True)
         before = {name: inventory(path) for name, path in folders.items()}
         printed = self.sweep()
-        # The check of the top names finds this link before the Git check.
+        # The check of the names finds these entries before the Git check.
+        names = {"open-beside": "tmp/other", "open-near": "tmp/cargo-berth-templates2",
+                 "open-upper": "tmp/Cargo-berth-templates", "open-lower": "tmp/x",
+                 **{f"{state}-link-tmp": "tmp" for state in ("open", "gone")},
+                 **{f"{state}-link-templates": TEMPLATES for state in ("open", "gone")}}
         self.assert_kept(printed, dict.fromkeys(folders, "Git") | {
-            "open-link-tmp": "no build tool makes these names: tmp"})
+            name: f"no build tool makes these names: {entry}" for name, entry in names.items()})
         self.assertEqual({name: inventory(path) for name, path in folders.items()}, before, printed)
 
     def test_a_stopped_removal_of_test_repositories_needs_the_same_kind(self) -> None:
@@ -633,7 +654,7 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, printed)
         self.assertIn(f"removed {str(UNIT / stage.name)!r}: a removal of this folder started and did not end", printed)
         self.assertEqual(list(unit.glob(".removing-*")), [], printed)
-        self.assertFalse((folders["during"] / "debug/output").exists(), printed)
+        self.assertFalse((folders["during"] / "debug/output.d").exists(), printed)
         if "build ended 0: " in printed:
             self.assertEqual((folders["during"] / "debug/built").read_text(), "built\n", printed)
         else:
@@ -712,11 +733,11 @@ class IdleOutputProofTests(unittest.TestCase):
                 self.assertEqual(printed.count(f"build in {name} ended 0: cargo runs\n"), 1, printed)
                 self.assertIn(f"would remove {UNIT / name}: ", printed)
                 self.assert_kept(printed, {name: "a build used the output after the cutoff"})
-                self.assertEqual((folders[name] / "debug/output").read_text(), CANARY)
+                self.assertEqual((folders[name] / "debug/output.d").read_text(), CANARY)
 
     def assert_queue_keeps(self, reason: str) -> None:
         self.assert_kept(self.sweep(), {"queued": reason})
-        self.assertEqual((self.build / "proof/unit/queued/debug/output").read_text(), CANARY)
+        self.assertEqual((self.build / "proof/unit/queued/debug/output.d").read_text(), CANARY)
 
     def test_a_waiting_step_and_an_unreadable_queue_keep_the_output(self) -> None:
         _ = self.add_worktrees("queued")

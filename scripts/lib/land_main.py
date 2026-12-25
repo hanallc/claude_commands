@@ -16,7 +16,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 import hashlib
@@ -29,7 +29,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from scripts.lib import build_folders, main_push_lock, output_sweep_request, public_items, removal_guard
+from scripts.lib import build_folders, git_files, main_push_lock, output_sweep_request, public_items, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -390,14 +390,24 @@ def commit_order(source: Path, current: str, requested: str, *,
 def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                         environment: dict[str, str] | None = None) -> Generator[Path]:
     """Supply the tracked hook and files from the recorded commit."""
+    # Load this before the body, which can install new code in the live checkout.
+    from scripts.lib import scratch
+
     folder = Path(tempfile.gettempdir()).resolve() / ("promotion-hook-" + uuid4().hex)
     exact = folder / "checkout"
-    with (build_folders.child_publication_descriptors((source, folder), repository=source),
-          ExitStack() as cleanup):
+    with build_folders.child_publication_descriptors((source, folder), repository=source):
         folder.mkdir(mode=0o700)
-        _ = cleanup.callback(folder.rmdir)
-        _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
-                        environment=environment)
+        try:
+            _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
+                            environment=environment)
+        except BaseException:
+            with suppress(OSError):
+                folder.rmdir()
+            raise
+        made = exact.lstat()
+        entry = git_files.at(exact)
+        registration = scratch.WorktreeRemoval(entry.git_dir, entry.git_dir_status.st_dev,
+                                               entry.git_dir_status.st_ino, run_cleanup=False)
         try:
             local_hook = source / HOOK_PATH
             exact_hook = exact / HOOK_PATH
@@ -412,7 +422,15 @@ def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                 _ = exact_hook.write_bytes(contents)
             yield exact
         finally:
-            _ = checked_git(source, "worktree", "remove", "--force", str(exact), environment=environment)
+            # A removal error keeps the checkout. It does not change the result of the push or the hook.
+            try:
+                with build_folders.authorized_removal_parent(exact, root=folder) as parent:
+                    if parent.contains(exact.name):
+                        build_folders.CheckedRemovalTree(exact, parent, made).remove(repair_access=True)
+                    registration.remove(exact, parent)
+                folder.rmdir()
+            except Exception as error:
+                print(f"land_main: kept {exact}: {error}", file=sys.stderr)
 
 
 def retry_hook(source: Path, sha: str, branch: str, hook_digest: str, *,

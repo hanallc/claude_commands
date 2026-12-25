@@ -270,12 +270,12 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             layout = worktrees.output_record("origin", "demo", "probe")
             _ = worktrees.create_checkout(tree, self.repository, build_folders.NewWorktreeBranch(branch, "HEAD"),
                                           layout, owner="demo", merge_branch="integration")
-        _ = (layout.output / "artifact").write_text("build output")
+        _ = (layout.output / ".rustc_info.json").write_text("build output")
         _ = self.commit(tree, "code.txt", "landed\n")
         self.publish(tree, branch)
         self.land(branch)
         self.assertEqual(self.finish_landed(reviewed=(layout.output, tree)), [{"kind": "Kept", "path": str(tree), "detail": "the checkout landed and requires manual review"}])
-        self.assertEqual((layout.output / "artifact").read_text(), "build output")
+        self.assertEqual((layout.output / ".rustc_info.json").read_text(), "build output")
         self.assertTrue(tree.is_dir())
         self.assertTrue(self.record_path(tree).is_file())
 
@@ -524,7 +524,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             layout = worktrees.output_record("origin", "fixture-unit", "probe")
             _ = worktrees.create_checkout(tree, self.repository, build_folders.NewWorktreeBranch(branch, "HEAD"),
                                           layout, owner="fixture-unit", merge_branch="integration")
-        _ = (layout.output / "artifact").write_text("build output")
+        _ = (layout.output / ".rustc_info.json").write_text("build output")
         _ = self.on_main(tree, branch)
         build, read_guard = self.root / "build", removal_guard.read
 
@@ -564,7 +564,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             finished = self.finish_worktree(tree)
             self.assertEqual(finished.returncode, 1, finished.stdout + finished.stderr)
             self.assertEqual(finished.stdout, f"{tree} kept: the build output {output} is in use: {reason}\n")
-            self.assertEqual((output / "artifact").read_text(), "build output")
+            self.assertEqual((output / ".rustc_info.json").read_text(), "build output")
             self.assertEqual(proof.read_text(), "fixed output")
             self.assertTrue(tree.is_dir())
 
@@ -593,7 +593,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse(tree.with_name(tree.name + ".lock").exists())
         self.assertFalse(tree.with_name(tree.name + ".lease.json").exists())
         self.assertTrue(self.record_path(tree).is_file())
-        self.assertTrue((output / "artifact").is_file())
+        self.assertTrue((output / ".rustc_info.json").is_file())
 
         retry = self.finish_worktree(tree)
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
@@ -632,7 +632,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertEqual(self.finish_landed(), [{"kind": "Kept", "path": str(tree),
                                                 "detail": f"{output} stays: run worktrees.py finish {shlex.quote(str(tree))}"}])
         self.assertEqual(self.record_path(tree).read_bytes(), saved)
-        self.assertEqual((output / "artifact").read_text(), "build output")
+        self.assertEqual((output / ".rustc_info.json").read_text(), "build output")
         for repo in (self.repository, self.origin):
             self.assertEqual(self.git(repo, "rev-parse", ref), tip)
 
@@ -655,7 +655,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             busy = self.finish_worktree(output)
         self.assertEqual(busy.returncode, 1, busy.stdout + busy.stderr)
         self.assertIn(f"{output} kept: the checkout is removed; its build output stays: busy", busy.stdout)
-        self.assertTrue((output / "artifact").is_file())
+        self.assertTrue((output / ".rustc_info.json").is_file())
 
         result = self.finish_worktree(output)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

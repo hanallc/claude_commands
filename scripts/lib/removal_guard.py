@@ -1020,7 +1020,8 @@ class Survey:
     """What one walk of an entry records (List 2901).
 
     size is the allocated bytes of the entries below the root, with each hard-linked file one time. newest is the
-    newest change time of the root and its entries, in nanoseconds. A walk with no checked entry also records the
+    newest change time of the root and its entries, in nanoseconds. newest_file is the newest modification time of the files
+    that are not empty: a cleanup changes the times of folders and makes lock files. A walk with no checked entry also records the
     device and mount of each folder and any Git metadata, so accept_survey can check the entry later with no second
     walk. test_repositories tells that only TEST_REPOSITORIES holds Git data that would keep the entry.
     """
@@ -1032,6 +1033,7 @@ class Survey:
     mounts: frozenset[tuple[int, str]]
     has_git: bool
     test_repositories: bool
+    newest_file: int
 
 
 def refuse_near_git(checked: CheckedEntry) -> None:
@@ -1071,7 +1073,7 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
     """
     digest = hashlib.sha256()
     size = 0
-    newest = 0
+    newest = newest_file = 0
     root: tuple[int, ...] = ()
     mounts: set[tuple[int, str]] = set()
     has_git = in_tests = other_bare = False
@@ -1079,12 +1081,14 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
     stop_requested = WALK_STOP.get()
 
     def visit(parent: int, name: str, relative: str) -> None:
-        nonlocal size, newest, root, has_git, in_tests, other_bare
+        nonlocal size, newest, newest_file, root, has_git, in_tests, other_bare
         if stop_requested():
             raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         digest.update(json.dumps((relative, _stamp(info))).encode())
         newest = max(newest, info.st_mtime_ns)
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            newest_file = max(newest_file, info.st_mtime_ns)
         if relative == ".":
             root = _stamp(info)
         elif stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
@@ -1135,7 +1139,7 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
             os.close(parent)
     if in_tests and other_bare:
         raise ChangedEntry(GIT_METADATA)
-    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git, in_tests)
+    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git, in_tests, newest_file)
 
 
 def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:

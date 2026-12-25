@@ -159,7 +159,7 @@ class CopyRemoverTests(unittest.TestCase):
         publish_queue_view(root / "buildlog")
         path = build / "proof/queue/topic"
         path.mkdir(parents=True)
-        _ = (path / "output").write_text("test output")
+        _ = (path / ".rustc_info.json").write_text("test output")
         worktree = copy_record.worktree_root() / "proof/queue/topic"
         worktree.parent.mkdir(parents=True)
         guard = removal_guard.read(build_top=build, names=removal_guard.KnownNames(
@@ -190,7 +190,7 @@ class CopyRemoverTests(unittest.TestCase):
         status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("the worktree still exists", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_a_task_clone_in_a_unit_folder_is_no_finished_output(self) -> None:
         path, worktree = self.finished_output()
@@ -202,7 +202,7 @@ class CopyRemoverTests(unittest.TestCase):
                 self.assertFalse(build_folders.worktree_removed(form, worktree.parents[2]))
                 status, _, errors = self.remove_as(path, "queue")
                 self.assertNotEqual(status, 0, errors)
-                self.assertTrue((path / "output").is_file())
+                self.assertTrue((path / ".rustc_info.json").is_file())
         _ = (path / copy_record.RECORD).write_text(json.dumps(
             {"task": "gate:proof", "test_hana_clone": True, "clone_path": str(path)}))
         self.assertEqual(finished_output.hand_removal_use(path), "a task clone uses this folder")
@@ -214,7 +214,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("the folder or a child holds a lease", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_remove_copy_keeps_finished_output_with_process_use(self) -> None:
         path, _ = self.finished_output()
@@ -228,7 +228,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("pid 123 works in the output folder", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_remove_copy_keeps_output_when_the_worktree_returns_during_verification(self) -> None:
         path, worktree = self.finished_output()
@@ -248,7 +248,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("no longer a finished worktree output", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_remove_copy_keeps_output_while_worktree_make_holds_the_move_lock(self) -> None:
         path, _ = self.finished_output()
@@ -256,7 +256,7 @@ class CopyRemoverTests(unittest.TestCase):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("another worktree move or make is in progress", errors)
-        self.assertTrue((path / "output").is_file())
+        self.assertTrue((path / ".rustc_info.json").is_file())
 
     def test_the_current_showrunner_of_the_unit_may_remove_its_copy(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
