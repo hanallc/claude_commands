@@ -430,6 +430,7 @@ class MovesBoardTests(unittest.TestCase):
             for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
                              replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
                              replace(other, writer_dead=True), replace(other, ended_at=now),
+                             replace(other, scope=moves.MoveScope.MEMBER),
                              replace(other, stopped=moves.StoppedGroupMove("claude2", other_end, True))):
                 with self.subTest(clock=clock, excluded=excluded.batch_id):
                     card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
@@ -884,6 +885,9 @@ class MovesBoardTests(unittest.TestCase):
             ("Another operation held this row.", moves.MoveFailureKind.OTHER, "Another task held its row."),
             ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row."),
             ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row."),
+            ("Fixture pause.", moves.MoveFailureKind.WORKER_PAUSED, "The worker is paused."),
+            ("Fixture change.", moves.MoveFailureKind.PROGRAM_CHANGE_OPEN, "Its change between Claude and Codex did not finish."),
+            ("Fixture usage.", moves.MoveFailureKind.NO_USAGE, "The account has no usage left."),
             ("No saved session was found.", "fixture future kind", ""),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -6620,6 +6624,20 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                                            prepare=ANY, hand_wait=wait)
             self.assertEqual((wait.group, wait.target, wait.initiator), ("units", "claude2", moves.MoveInitiator.CONSOLE))
             self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
+
+    def test_a_running_workers_move_blocks_no_group_move_and_a_units_move_blocks_each(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for running, expected in (("workers", accounts_page.Saved()), ("units", accounts_page.MoveInProgress())):
+            with (self.subTest(running=running), scratch_account_home(home / running, {}, clear=True),
+                  patch.object(accounts, "claude_account_dir", return_value=home / ".claude2"),
+                  patch.object(accounts, "validate_workers_move_target"),
+                  patch.object(stop_resume, "detach", return_value=home / "move.log") as detach):
+                record = replace(move_progress_fixture(), group=running)
+                moves.write_move_progress(moves.TrackedMove(record, moves.own_claim_owner(), AT))
+                self.assertTrue(moves.read_move_progress()[0].active)
+                for group, target in (("units", "claude2"), ("workers", "codex2")):
+                    self.assertEqual(accounts_page.move_group_now(group, target), expected)
+                self.assertEqual(detach.call_count, 2 if running == "workers" else 0)
 
     def test_two_detached_group_starts_refuse_the_second_before_selection(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))

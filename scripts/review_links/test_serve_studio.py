@@ -8,7 +8,7 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
-    console_paths, new_item_dialog, page_frame, question_record, receipt_alert, reply_proofs, reply_tokens, review_submissions,
+    console_paths, list_question_delivery, new_item_dialog, page_frame, question_record, receipt_alert, reply_proofs, reply_tokens, review_submissions,
     answer_sources, change_browser, change_page, console, image_store, images, list_page, review_actions,
     review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_cache, studio_page,
     test_review_page,
@@ -42,6 +42,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler
+from itertools import product
 from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -1319,6 +1320,147 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(response.count(b"HTTP/1."), 1, response)
         self.assertIn(b" 200 ", response.splitlines()[0])
         self.assertEqual(list_records.load(keeper.id, item.id).tags, (list_records.Tag("red"),))
+
+    def answer_list_question(self, keeper: staff.StaffRow, identity: str, words: str, *, minutes_later: int = 0) -> None:
+        """Ask a question of nate on the item and save its answer."""
+        _ = list_question_delivery.ask_question(
+            keeper.id, identity, list_records.PageRequest(uuid4().hex, "question", "Is it ready?"), self.server.delivery_status)
+        question = list_records.load(keeper.id, identity).questions[-1]
+        with (patch.object(staff, "caller_identity", return_value=keeper.current_session),
+              patch.object(the_list, "now", return_value=the_list.now() + timedelta(minutes=minutes_later)), redirect_stdout(StringIO())):
+            self.assertEqual(the_list.main(["answer", identity, "--keeper", keeper.id, "--question", question.question_id,
+                                            "--text", words]), 0)
+
+    def shown_answer_read(self, keeper: staff.StaffRow, identity: str) -> str:
+        """Give the read of the answers that a page shows now, as an action sends it."""
+        shown = list_page.signed_tag_request(self.root, keeper.id, identity)
+        self.assertTrue(shown["change_read"])
+        return "&" + urlencode({"answer_read": urlencode({"keeper": keeper.id, "id": identity, **shown})})
+
+    def undelivered_words(self, action: str) -> tuple[staff.StaffRow, str, str, str]:
+        """Save the words of an action whose send fails. Give the path and the form of its Retry."""
+        keeper, _unit, item, _ask, go = self.go_fixture()
+        offline = OSError("The recipient is offline.")
+        if action == "Go":
+            body = go + "&" + urlencode({"words": "Merge the changes."})
+            code, reply, _ = self.post_go(body, send_error=offline)
+            self.assertEqual(code, 200, reply)
+            return keeper, item.id, go_ledger.GO_PATH, body + "&delivery-mode=retry"
+        fields = {"keeper": keeper.id, "id": item.id, **list_page.signed_tag_request(self.root, keeper.id, item.id),
+                  "words": "Check the menu.", "until": ""}
+        with (patch.object(change_page, "send_to_staff", side_effect=offline),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            code, reply = self.post(studio_page.PAGE_PATH, urlencode({**fields, "action": "tell"}))
+        self.assertEqual(code, 200, reply)
+        return keeper, item.id, studio_page.PAGE_PATH, urlencode({**fields, "action": "retry-words"})
+
+    def test_a_retry_of_saved_words_reads_only_the_shown_answer(self) -> None:
+        for action, between in (*product(("Tell", "Go"), ("nothing", "owner status", "new answer", "failed read")), ("Go", "lost record")):
+            with self.subTest(action=action, between=between):
+                keeper, identity, path, retry = self.undelivered_words(action)
+                self.answer_list_question(keeper, identity, "The menu is ready.")
+                retry += self.shown_answer_read(keeper, identity)
+                first = list_records.unread_answer_ids(list_records.load(keeper.id, identity))
+                self.assertEqual(len(first), 1)
+                if between == "owner status":
+                    _ = the_list.update(keeper.id, identity, {"latest_status": "The tests pass."}, source="morty")
+                elif between == "new answer":
+                    self.answer_list_question(keeper, identity, "The page is ready.", minutes_later=1)
+                elif between == "lost record":
+                    for record in self.go_ledger_records():
+                        record.unlink()
+                failure = (patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked."))
+                           if between == "failed read" else nullcontext())
+                with capture_sender("send_to_staff"), failure, redirect_stderr(StringIO()) as errors:
+                    code, reply = self.post(path, retry)
+                    self.assertTrue(self.go_posts.wait_until_none_run())
+                self.assertEqual(code, 200, reply)
+                result = cast(dict[str, object], json.loads(reply))
+                saved = list_records.load(keeper.id, identity)
+                self.assertEqual([notice.words for notice in the_list.feedback_requests(saved).values()].count("Check the menu."),
+                                 int(action == "Tell"))
+                self.assertEqual(sum(isinstance(entry.what, list_records.GoGiven) for entry in saved.log), int(action == "Go"))
+                unread = list_records.unread_answer_ids(saved)
+                if between == "lost record":
+                    self.assertEqual(result, {"words_receipt": True, "words_delivery": "lost"})
+                    self.assertEqual(unread, first)
+                    self.assertEqual(list_page.recover_answer_read(self.root, path, retry.encode(), code, result), {})
+                    self.assertEqual(list_records.unread_answer_ids(list_records.load(keeper.id, identity)), first)
+                    continue
+                if between == "failed read":
+                    self.assertEqual(unread, first)
+                    self.assertIs(result["answer_unread"], True)
+                    self.assertNotIn(b"The item is locked.", reply)
+                    self.assertIn("The item is locked.", errors.getvalue())
+                    continue
+                self.assertIs(result["answer_read"], True)
+                self.assertEqual(len(unread), int(between == "new answer"))
+                self.assertFalse(unread & first)
+                state = list_page.saved_action_state(keeper.id, identity, status=self.server.delivery_status)
+                self.assertEqual(state["reply_chip"] == "answered", between == "new answer")
+
+    def test_a_server_stop_before_the_read_completes_it_without_a_second_save(self) -> None:
+        for action in ("card", "tell", "retry-words"):
+            with self.subTest(action=action), capture_sender("send_to_staff") as sent:
+                path, attempt = studio_page.PAGE_PATH, uuid4().hex
+                if action == "card":
+                    case, key, row = self.filed_studio_team_question()
+                    member = staff.snapshot().by_id(row.keeper)
+                    assert member is not None
+                    keeper, identity, path = member, row.item.id, list_page.STUDIO_CARD_PATH
+                    data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+                    shown = re.search(rb'name="revision" value="([^"]+)"', data)
+                    assert shown is not None
+                    form = case.body(key, "question", "Check the menu.") + "&" + urlencode({"revision": shown[1].decode()})
+                    with patch.object(change_page, "send_question", return_value=question_outcome()):
+                        code, reply = self.post(path, form, headers={send_hold.REPLAY_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: attempt})
+                    self.assertEqual(code, 200, reply)
+                    self.answer_list_question(keeper, identity, "The menu is ready.")
+                    form += self.shown_answer_read(keeper, identity)
+                elif action == "tell":
+                    keeper, _unit, item, _ask, _go = self.go_fixture()
+                    identity = item.id
+                    self.answer_list_question(keeper, identity, "The menu is ready.")
+                    form = urlencode({"keeper": keeper.id, "id": identity, "words": "Check the menu.", "until": "", "action": action,
+                                      **list_page.signed_tag_request(self.root, keeper.id, identity)})
+                    # The server stops after the save of the Tell and its send.
+                    with patch.object(the_list, "mark_read_after_action", side_effect=OSError("The server stops.")):
+                        list_page.deliver(list_page.submit(self.root, form, self.server.delivery_status))
+                else:
+                    keeper, identity, path, form = self.undelivered_words("Tell")
+                    code, reply = self.post(path, form)
+                    self.assertEqual(code, 200, reply)
+                    self.answer_list_question(keeper, identity, "The menu is ready.")
+                    form += self.shown_answer_read(keeper, identity)
+                self.assertTrue(list_records.unread_answer_ids(list_records.load(keeper.id, identity)))
+                hold = send_hold.new_hold_id()
+                host = f"127.0.0.1:{self.port}"
+                headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://{host}", "Host": host,
+                           review_page.SAVE_ATTEMPT_HEADER: attempt}
+                with self.server.send_holds.direct(path, headers, form.encode(), hold, token_checked=True) as stored:
+                    self.assertIsInstance(stored, send_hold.DirectSave)
+                self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+                sends = sent.call_count
+                holds = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
+                                              send_hold.replay_to(self.server.bound_address, self.port))
+                self.server.send_holds = holds
+                holds.recover()
+                result = holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse), result
+                self.assertEqual(result.status, 200, result.body)
+                self.assertIs(cast(dict[str, object], json.loads(result.body))["answer_read"], True)
+                saved = list_records.load(keeper.id, identity)
+                self.assertFalse(list_records.unread_answer_ids(saved))
+                words = ([question.words for question in saved.questions] if action == "card" else
+                         [notice.words for notice in the_list.feedback_requests(saved).values()])
+                self.assertEqual(words.count("Check the menu."), 1)
+                self.assertEqual(sent.call_count, sends)
+
+    def test_an_item_open_does_not_read_the_waiting_presses(self) -> None:
+        keeper, _unit, item, _ask, _go = self.go_fixture()
+        with patch("scripts.review_links.waiting_presses.read") as read:
+            _ = self.studio_detail(keeper.id, item)
+        read.assert_not_called()
 
     def test_direct_go_retries_with_the_same_words(self) -> None:
         keeper, unit, item, ask, body = self.go_fixture()
