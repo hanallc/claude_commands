@@ -292,6 +292,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
     raise SystemExit(101)
 if stage == os.environ.get("TEST_BLOCK_STAGE", "test"):''')
         _ = cargo.write_text(source)
+        # Lint passes on its repairs only when the writer still has a commit to make.
+        _ = (self.workspace / "sample/src/lib.rs").write_text("pub fn draft() -> u8 { 1 }\n", encoding="utf-8")
         process = self.start_verify("lint", TEST_BLOCK_STAGE="clippy", TEST_FINISH="1",
                                     TEST_REWRITE_STAGES="mend,fix,fmt", TEST_FAIL_FIRST_JUDGMENT="1")
         self.release_lint_rewrites(process)
