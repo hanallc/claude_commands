@@ -1615,7 +1615,7 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
 def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, sources: list[Path] | None = None,
                              aliases: dict[Path, list[staff.StaffId]] | None = None,
                              on_read_error: Callable[[Path, Exception], None] | None = None,
-                             on_folder_read: Callable[[Path], None] | None = None) -> list[T]:
+                             on_folder_read: Callable[[Path], None] | None = None, silent: bool = False) -> list[T]:
     found: list[T] = []
     seen: set[Path] = set()
     root = record_store.list_root()
@@ -1626,7 +1626,8 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
     except FileNotFoundError:
         return found
     except OSError as error:
-        print(f"List folders {root}: {error}", file=sys.stderr)
+        if not silent:
+            print(f"List folders {root}: {error}", file=sys.stderr)
         if on_read_error is not None:
             on_read_error(root, error)
         if isinstance(sources, record_store.RecordReadFailures):
@@ -1653,7 +1654,8 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
             items = read(keeper)
             folder_read = on_folder_read is not None and path.is_dir()
         except (OSError, ValueError) as error:
-            print(f"List folder {path}: {error}", file=sys.stderr)
+            if not silent:
+                print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
                 on_read_error(path, error)
             if isinstance(sources, record_store.RecordReadFailures):
@@ -10314,36 +10316,47 @@ def change_items_holding(keys: frozenset[str]) -> dict[str, ScannedListRow]:
         with suppress(OSError, ValueError, RecursionError):
             # A change can move to a different item during the first look.
             for _ in range(2):
-                if isinstance(items := _holders_by_link_rows(keys), dict):
+                items = _holders_by_link_rows(keys)
+                if isinstance(items, dict):
                     return items
+                if items is _UnprovedHolders.NO_FOLDERS:
+                    break
     return list_records.read_kept_items(change_item_records)
 
 
 class _UnprovedHolders(Enum):
-    CHANGED = "the List changed during the read, or a file has no link row"
+    NO_FOLDERS = "the List root or a List folder is unreadable, or the List has no folder"
+    NOT_PROVED = "a List folder is new or changed during the read, a file has no link row, or a number is in two folders"
+
+
+def _change_folder_stamps() -> dict[staff.StaffId, record_store.FileStamp] | _UnprovedHolders:
+    unread: list[Path] = []
+    keepers = _display_list_folders(lambda keeper: [keeper], on_read_error=lambda path, _: unread.append(path), silent=True)
+    stamps = {keeper: record_store.file_stamp(path) for keeper in keepers
+              if record_store.saved_path_exists(path := item_store(keeper).folder())}
+    return _UnprovedHolders.NO_FOLDERS if unread or not stamps else stamps
 
 
 def _holders_by_link_rows(keys: frozenset[str]) -> dict[str, ScannedListRow] | _UnprovedHolders:
-    unread: list[Path] = []
-    keepers = _display_list_folders(lambda keeper: [keeper], on_read_error=lambda path, _: unread.append(path))
-    folders = {keeper: path for keeper in keepers if record_store.saved_path_exists(path := item_store(keeper).folder())}
-    stamps = [record_store.file_stamp(path) for path in folders.values()]
+    stamps = _change_folder_stamps()
+    if isinstance(stamps, _UnprovedHolders):
+        return stamps
     listed: set[str] = set()
     claims: dict[str, frozenset[str]] = {}
-    for keeper, path in folders.items():
+    for keeper in stamps:
         store = item_store(keeper)
-        names = {stem for stem, suffix in map(os.path.splitext, os.listdir(path)) if suffix == ".md" and store.valid_id(stem)}
+        names = {stem for stem, suffix in map(os.path.splitext, os.listdir(store.folder())) if suffix == ".md" and store.valid_id(stem)}
         rows = {file.stem: row for file, row in _folder_index(keeper).rows.items()}
-        if unread or not names <= rows.keys() or not names.isdisjoint(listed):
-            return _UnprovedHolders.CHANGED
+        if not names <= rows.keys() or not names.isdisjoint(listed):
+            return _UnprovedHolders.NOT_PROVED
         listed |= names
         claims.update((name, held) for name, row in rows.items() if (held := keys.intersection(row.changes)))
     items = {row.item.id: row for row in list_records.scan_list_records(only_items=frozenset(claims))}
     held = {name: keys.intersection(list_records.held_change_keys(row.item)) for name, row in items.items()}
     # Each write of an item replaces its file, which changes the stamp of the folder.
-    proved = (keys == frozenset().union(*held.values())
-              or stamps == [record_store.file_stamp(path) for path in folders.values()])
-    return items if proved and all(claim <= held.get(name, frozenset()) for name, claim in claims.items()) else _UnprovedHolders.CHANGED
+    proved = keys == frozenset().union(*held.values()) or stamps == _change_folder_stamps()
+    return (items if proved and all(claim <= held.get(name, frozenset()) for name, claim in claims.items())
+            else _UnprovedHolders.NOT_PROVED)
 
 
 def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:

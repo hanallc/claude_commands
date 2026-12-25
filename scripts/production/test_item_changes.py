@@ -6,8 +6,9 @@ import json
 import os
 import shutil
 import weakref
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
@@ -16,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import cast, override
+from unittest import mock
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -202,17 +204,91 @@ class ItemWrites(ListPageFixture):
             copy.parent.mkdir(parents=True)
             _ = shutil.copyfile(path, copy)
 
-        for write, words in ((duplicate, "exists in two List folders"), (damage, other.id)):
+        root = record_store.list_root()
+
+        def make_root_unreadable() -> None:
+            _ = root.rename(root.with_name("other-state"))
+            _ = root.write_text("A file is not a folder.")
+
+        def remove_the_link_target() -> None:
+            root.unlink()
+            root.symlink_to(root.with_name("missing"))
+
+        errors = records.ListError, records.IncompleteListScan
+        for write, words in ((duplicate, "exists in two List folders"), (damage, other.id),
+                             (make_root_unreadable, "Not a directory"), (remove_the_link_target, "No such file")):
             with self.subTest(write=write.__name__):
                 write()
                 self.clear_list_memory()
-                errors = records.ListError, records.IncompleteListScan
-                with self.assertRaisesRegex(errors, words) as full:
+                with redirect_stderr(StringIO()) as full_lines, self.assertRaisesRegex(errors, words) as full:
                     _ = item_changes.index()
                 self.clear_list_memory()
-                with item_changes.named((KEY,)), self.assertRaisesRegex(errors, words) as named:
+                with (redirect_stderr(StringIO()) as named_lines, item_changes.named((KEY,)),
+                      self.assertRaisesRegex(errors, words) as named):
                     _ = item_changes.holder(KEY)
                 self.assertEqual(str(named.exception), str(full.exception))
+                self.assertEqual(named_lines.getvalue(), full_lines.getvalue())
+
+    def test_a_named_read_shows_a_write_after_its_row_check(self) -> None:
+        other = self.add("Check the other switch").id
+        next_folder = self.other_change("sdlc/C9")
+        waiting = records.item_store(MORTY.id).path(next_folder).rename(self.root / "waiting.md")
+
+        def move() -> str:
+            review.save_item_link(self.path, "C1", other, self.root)
+            return other
+
+        def add() -> str:
+            return self.other_change("sdlc/C8")
+
+        def add_in_a_new_folder() -> str:
+            path = records.item_store(OWNER.id).path(next_folder)
+            path.parent.mkdir(parents=True)
+            _ = waiting.rename(path)
+            return next_folder
+
+        for write, key in ((move, KEY), (add, "sdlc/C8"), (add_in_a_new_folder, "sdlc/C9")):
+            with self.subTest(write=write.__name__):
+                writes, holders = [write], list[str]()
+
+                def write_first(**_: object) -> object:
+                    if writes:
+                        holders.append(Context().run(writes.pop()))
+                    return cast(object, mock.DEFAULT)
+
+                self.clear_list_memory()
+                with (patch.object(records, "scan_list_records", wraps=records.scan_list_records, side_effect=write_first),
+                      item_changes.named((KEY, key))):
+                    found = self.held_change(key)
+                self.assertEqual(found, self.held_change(key))
+                self.assertEqual([] if isinstance(found, item_changes.NoChangeHolder) else [found[0]], holders)
+
+    def test_a_named_read_finds_a_change_of_an_older_projection(self) -> None:
+        """The older version of a projection has no change keys. A named read must not show its change as absent."""
+        self.assertFalse(the_list.refresh_list_projections().unindexed)
+        expected = self.held_change(KEY)
+        self.assertIsInstance(expected, tuple)
+        version = the_list._LIST_PROJECTION_VERSION  # pyright: ignore[reportPrivateUsage]
+        entry = the_list._projection_path(records.folder(MORTY.id), self.identity)  # pyright: ignore[reportPrivateUsage]
+        current = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+        shown = {name: value for name, value in cast(dict[str, str], current["studio_fields"]).items() if name != "record_details"}
+        older = zlib.compress(json.dumps({**current, "version": version - 1, "studio_fields": shown}).encode())
+
+        def leave() -> None:
+            """A page can read the List before the refresh."""
+
+        def refresh() -> None:
+            self.assertFalse(the_list.refresh_list_projections().unindexed)
+            saved = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+            self.assertEqual(saved["version"], version)
+
+        for prepare in (leave, refresh):
+            with self.subTest(prepare=prepare.__name__):
+                _ = entry.write_bytes(older)
+                self.clear_list_memory()
+                (self.root / "state/counts/list-links.json").unlink(missing_ok=True)
+                prepare()
+                self.assertEqual(self.named_changes(KEY)[0], [expected])
 
     def words(self) -> str:
         return item_changes.index().entries[self.path.name][KEY]["Change"]

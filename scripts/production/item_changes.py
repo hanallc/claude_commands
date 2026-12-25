@@ -222,7 +222,7 @@ class NoChangeHolder(Enum):
 
 
 class _ChangeRows:
-    """The changes of the given items. Only an Index has the items of the full List."""
+    """The changes of the given items. Only an Index promises the full List."""
 
     def __init__(self, items: dict[str, ScannedListRow]) -> None:
         self.items: dict[str, ScannedListRow] = items
