@@ -3028,7 +3028,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return code, output.getvalue()
 
         with ExitStack() as switch_fixture:
-            _ = switch_fixture.enter_context(patch.object(output_sweep_request, "submit_unused_folder_sweep"))
+            _ = switch_fixture.enter_context(patch.object(output_sweep_request, "submit_merged_worktree_sweep"))
             _ = switch_fixture.enter_context(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_status", return_value=reading))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_authoritative_role_map", return_value=routes))

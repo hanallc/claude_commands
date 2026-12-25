@@ -155,17 +155,22 @@ class OldAddressTests(ReviewLinksServerFixture):
                          (303, review_page.PAGE_PATH + "?" + urlencode({"item": change.key})))
 
     def assert_console_facts(self, browser: MarionetteFirefox, expected: list[object]) -> None:
-        """Read the page parameter, the open frame, its type and search, the Review entries and the error view."""
+        """Read the page parameter, the open frame, its type and search, the Review entries and the error view.
+
+        A new frame shows an empty document first. The facts count only after its page is loaded.
+        """
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        wanted = [*expected, True]
         while (facts := browser.script("""
 const frame=document.querySelector('.frame-area iframe:not([hidden])');
 const place=new URLSearchParams(frame?.contentWindow.location.hash.slice(1));
 return [new URL(location.href).searchParams.get('page'),frame?.dataset.consolePage,
  place.get('type')||'',place.get('q')||'',document.querySelectorAll('[data-page=review]').length,
- document.querySelector('#page-unavailable')?.hidden,document.querySelector('#console-down')?.open];
-""", [])) != expected and time.monotonic() < deadline:
+ document.querySelector('#page-unavailable')?.hidden,document.querySelector('#console-down')?.open,
+ frame?.contentDocument?.readyState==='complete' && frame.contentWindow.location.href!=='about:blank'];
+""", [])) != wanted and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertEqual(facts, expected)
+        self.assertEqual(facts, wanted)
 
     def test_browser_open_review_tab_and_old_review_link_change_to_studio(self) -> None:
         _, _, row = self.filed_studio_team_question()

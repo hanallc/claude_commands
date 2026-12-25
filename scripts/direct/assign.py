@@ -1177,7 +1177,7 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
         reply = staff_worker.consultation_reply(client, current.pane, source, question)
         write_text_atomic(Path(args.reply_file), reply + "\n")
         result = 0
-    except side_pane.SidePaneRefused as error:
+    except (side_pane.SidePaneRefused, worker_panes.LaunchPolicyRefused) as error:
         print(str(error), file=sys.stderr)
         result = worker_panes.ExitCode.REFUSED
     except (herdr_types.HerdrFailure, conf.Unusable, OSError, ValueError, subprocess.SubprocessError) as error:
