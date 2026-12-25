@@ -132,6 +132,12 @@ A Courier stays a unit in the roster (`message/roster.py:1654-1662`) and in a br
 | 6 | nate approves the duties. `hermes` gets `claude-delivery`. The route stays off. | Phase 5 and problem 4 | No |
 | 7 | `mercury` moves to Codex and gets `codex-delivery`. The route stays off. | Problems 2 and 3 | No |
 
+Three questions of morty about the Courier plugin (December 25), for the time before it is on:
+
+- **A send that fails after the fetch.** The fetch is no proof of a delivery, and `isDelivered` is no proof either. Only the complete input in the transcript of the recipient confirms a delivery. Without it, `cargo-courier` ends stored mail as uncertain. The body stays, the sender gets one notice, and the owner gets one alert (mercury plan, “Text of the notices”). Mail that is not stored gives its sender `PENDING` with `do not send again; ask the recipient`. So no loss is silent. The error file is only for a diagnosis. No program sends it to a person; `postmaster.py status` prints the count.
+- **Order.** The module does not keep the order of two requests that come close together. Write this in `session-roster.md` before the module is on.
+- **A machine without `cargo-courier`.** The module tries a start at most each 60 s for the life of the session, and gives one report. The tries stay: the listener then starts by itself after an installation. Phase 6 loads the module only for the Couriers, so the cost is one failed start each minute for each Courier session. Write this in `session-roster.md` too.
+
 A row gets the `mailbox` field only when both programs of the refusal are new: `session_send.py --refuse` has a member ID and a text since phase 3.
 
 Install phase 3 on both machines before a row gets a delivery duty. An older staff writer ignores the new family in the fence, and then only the check before the change protects the holder. The refusal “changes its program now” stays (iris, December 24): it is part of the family lock, because a change that continues after its fence has no other check.
