@@ -2240,13 +2240,18 @@ The guard records a violation in the module folder even when a test catches the 
 The gate reads that record as a tripwire and fails the module without a rerun.
 For directory entry changes, the guard resolves symlinks in the parent path.
 For file content writes, it also resolves the final symlink.
-For a read, the guard compares the path as the program gives it and resolves no symlink.
+For a read, the guard checks only the open of a file. A list or a stat of the live folder passes.
+It compares the path as the program gives it, without extra slashes and dot parts, and resolves no symlink.
 The error for a read says to set `CONF_DIR` or to give the test its own settings.
-A run of `module_run.py` by hand with no `CONF_DIR` reads the settings of the checkout that holds the runner.
-If that checkout is the live folder, the guard refuses the read. Run the test from a worktree.
+In a run of `module_run.py` by hand with no `CONF_DIR` or an empty one, the tests read the settings of the checkout that holds the runner.
+This is true for the launcher of the worktree and for the installed launcher in `~/.claude`.
+The startup hook of the installed launcher reads its own live settings, so the runner prepares the test process before it starts the guard.
+The runner removes `CONF_DIR` again after the tests, because the removal of its folders on the live build root fails while a test has `CONF_DIR` set.
+With a `CONF_DIR` from the caller, such a run ends with this removal error and exit 1, also when each test passes.
+If the checkout that holds the runner is the live folder, the guard refuses the read. Use the runner of a worktree.
 On an AWS test machine, the live folder is a link to the settings of the tested checkout, so a resolved path cannot show a live read.
 
-The guard covers Python file operations that emit audit events. Non-Python programs, such as shell scripts, run outside the guard.
+The guard covers the opens and the changes of files that Python reports as audit events. Non-Python programs, such as shell scripts, run outside the guard.
 All modules of one run share the settings folder of the tested checkout. The guard does not protect that folder.
 Python children can bypass the hook by replacing `PYTHONPATH` or disabling Python startup hooks.
 Writes through an already open file descriptor also fall outside the guard.

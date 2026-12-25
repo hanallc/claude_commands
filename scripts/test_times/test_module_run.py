@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
-from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
+from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_startup, copy_test_runner,
                                               direct_test_fixture_environment, without_user_test_manager)
 
 from collections.abc import Callable
@@ -695,7 +695,7 @@ config.write_text("expired")
         guard("open", (str(checkout / "console.conf"), "r", os.O_RDONLY))
         guard("open", (str(root / "protected-other"), "r", os.O_RDONLY))
         self.assertFalse((root / "violations").exists())
-        for path in (str(live), os.fsencode(live), str(root / "other/../protected/console.conf")):
+        for path in (str(live), os.fsencode(live), str(root / "other/../protected/console.conf"), f"/{live}"):
             with self.subTest(path=path), self.assertRaisesRegex(AssertionError, f"read live configuration at {live}"):
                 guard("open", (path, "r", os.O_RDONLY))
         self.assertRegex((root / "violations").read_text(), f"^read live configuration at {live}; set CONF_DIR to [^\n]+\n$")
@@ -705,21 +705,39 @@ config.write_text("expired")
         folder = root / "fixture"
         folder.mkdir()
         _ = (folder / "test_fixture.py").write_text(textwrap.dedent("""
+            import atexit
+            import os
             import unittest
             from scripts.lib import conf
 
             class Fixture(unittest.TestCase):
                 def test_settings(self):
+                    atexit.register(lambda: print("after the run:", os.environ.get("CONF_DIR")))
                     self.assertGreater(conf.read("test_times").whole("direct_test.time_limit_seconds"), 0)
                     print("settings:", conf.directory())
             """), encoding="utf-8")
         environment = direct_test_fixture_environment(root)
-        _ = environment.pop("CONF_DIR", None)
         environment["PYTHONPATH"] = str(folder)
-        result = subprocess.run([str(RUNNER.parents[1] / "lib/py"), str(RUNNER), str(folder), "test_fixture.py"], cwd=root,
-                                env=environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"settings: {RUNNER.parents[2] / 'config'}", result.stdout)
+        # Without the marks of this test process, the hook of the launcher names the live session root from its own settings.
+        for name in ("CONF_DIR", "DEVTOOLS_TEST_MESSAGE_GUARD", "DEVTOOLS_TEST_LIVE_SESSIONS"):
+            _ = environment.pop(name, None)
+        installed = root / "home/.claude"
+        copy_startup(installed)
+        _ = (root / "config").rename(installed / "config")
+        checkout = RUNNER.parents[2]
+        config = str(checkout / "config")
+        for launcher, selected in (
+            (checkout, {}), (checkout, {"CONF_DIR": ""}), (installed, {}), (installed, {"CONF_DIR": config}),
+        ):
+            with self.subTest(launcher=launcher, selected=selected):
+                result = subprocess.run(
+                    [str(launcher / "scripts/lib/py"), str(RUNNER), str(folder), "test_fixture.py"], cwd=root,
+                    env={**environment, "HOME": str(root / "home"), **selected}, capture_output=True, text=True,
+                    check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"settings: {config}\n", result.stdout)
+                # The removal of the runner's folders fails on the live build root while CONF_DIR is set.
+                self.assertIn(f"after the run: {selected.get('CONF_DIR') or None}\n", result.stdout)
 
     def test_runner_rejects_a_caught_read_in_a_python_child(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

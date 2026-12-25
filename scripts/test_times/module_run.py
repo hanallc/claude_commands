@@ -833,6 +833,8 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
     # A test machine can link the live folder to the checkout. A read is live only through this spelling.
     normalize = os.path.normpath
     read_prefix = normalize(folder).rstrip(os.sep) + os.sep
+    # normpath keeps two leading slashes, and the kernel reads them as one.
+    read_prefixes = (read_prefix, os.sep + read_prefix)
     reported = False
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
@@ -896,8 +898,8 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             if not flags & write_flags:
                 # The guards resolve a path with O_PATH, which reads no content.
                 if (isinstance(path, (str, bytes)) and not flags & path_flag
-                        and (spelled := normalize(os.fsdecode(path))).startswith(read_prefix)):
-                    refuse("read", spelled)
+                        and (spelled := normalize(os.fsdecode(path))).startswith(read_prefixes)):
+                    refuse("read", spelled.replace("//", "/"))
                 return
         elif event not in write_events:
             return
@@ -970,10 +972,12 @@ if spec is not None and spec.loader is not None:
     previous = os.environ.get("PYTHONPATH")
     os.environ["PYTHONPATH"] = (str(hook.parent) if previous is None
                                 else os.pathsep.join((str(hook.parent), previous)))
-    install_live_config_guard(str(folder), str(violation_log), str(hook))
     try:
         if used_log:
             install_used_read_log(roots, used_log)
+        # The first load prepares the test process: the hook of the installed launcher reads the live settings.
+        _ = unittest.TestLoader().loadTestsFromNames([])
+        install_live_config_guard(str(folder), str(violation_log), str(hook))
         yield
     finally:
         if previous is None:
@@ -1519,6 +1523,23 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
             run_module(log, run_root, violation_log)
 
 
+@contextmanager
+def checkout_settings() -> Generator[None]:
+    """Let the tests of a run by hand read the settings of this checkout, as in a gate run.
+
+    The runner removes its own folders later. With CONF_DIR set, that removal counts as a test on the live build root.
+    """
+    settings = Path(__file__).resolve().parents[2] / "config"
+    if os.environ.get("CONF_DIR") or not settings.is_dir():
+        yield
+        return
+    os.environ["CONF_DIR"] = str(settings)
+    try:
+        yield
+    finally:
+        _ = os.environ.pop("CONF_DIR", None)
+
+
 def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log: Path) -> None:
     start_dir, pattern, *tests = sys.argv[1:]
     output = os.environ.pop("TEST_TIMES_OUT", None)
@@ -1538,7 +1559,7 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
             # A gate rerun names the failed tests of its module.
             names = [f"{module}.{test}" for module in names for test in tests]
         # The guard reads this file, so the read audit starts after it.
-        with guard_live_config(Path.home() / ".claude" / "config", run_root, violation_log):
+        with checkout_settings(), guard_live_config(Path.home() / ".claude" / "config", run_root, violation_log):
             if isinstance(TimedRunner.destination, TimesOutput):
                 TimedRunner.scanned_folders = set()
                 TimedRunner.read_contents = set()
@@ -1739,10 +1760,6 @@ if __name__ == "__main__":
     if len(sys.argv) < 3:
         print("usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]", file=sys.stderr)
         sys.exit(2)
-    # A run by hand reads the settings of this checkout, as a gate run does.
-    checkout_settings = Path(__file__).resolve().parents[2] / "config"
-    if checkout_settings.is_dir() and not os.environ.get("CONF_DIR"):
-        os.environ["CONF_DIR"] = str(checkout_settings)
     with ExitStack() as runner_cleanup:
         from scripts.lib import build_folders
 
