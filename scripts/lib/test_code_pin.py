@@ -4,9 +4,11 @@ from __future__ import annotations
 from contextlib import redirect_stderr
 import importlib
 import io
+import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,10 +17,24 @@ import unittest
 from unittest import mock
 
 from scripts.lib import code_pin, waiting_rows
-from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE, commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import promotion
 
+# The program moves its own checkout after its first import, then pins its code and imports the other module.
+MOVED_PROGRAM = """import json, os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.lib import code_pin
+code_pin.record_run_start("moved")
+import scripts.limits
+target, descriptor = sys.argv[1:]
+subprocess.run(["git", "-C", str(code_pin.CODE_ROOT), "reset", "-q", "--hard", target], check=True)
+code_pin.pin_run()
+from scripts import reader
+print(json.dumps([os.getpid(), reader.TIER_LIMIT, sys.stdin.read(), os.read(int(descriptor), 9).decode(),
+                  code_pin.NEW_STARTS_ENV in os.environ, sys.excepthook is sys.__excepthook__]))
+"""
 OLD_LIMITS = "LIMIT = 1\n"
 NEW_LIMITS = "LIMIT = 1\nTIER_LIMIT = 2\n"
 
@@ -118,6 +134,35 @@ class CodePinTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as stderr:
             self.assertIsNone(code_pin.pin_before_move(self.checkout))
         self.assertIn("code pin: off", stderr.getvalue())
+
+    def test_a_new_start_keeps_the_process_its_input_and_its_descriptor(self) -> None:
+        checkout = self.root / "moved"
+        (checkout / "scripts/lib").mkdir(parents=True)
+        for name in ("code_pin.py", "checkout_move_lock.py", "file_lock.py"):
+            _ = shutil.copy2(Path(code_pin.__file__).with_name(name), checkout / "scripts/lib" / name)
+        _ = (checkout / ".gitignore").write_text("__pycache__/\n")
+        _ = (checkout / "scripts/program.py").write_text(MOVED_PROGRAM)
+        _ = (checkout / "scripts/limits.py").write_text(OLD_LIMITS)
+        _ = (checkout / "scripts/reader.py").write_text("from scripts.limits import LIMIT\n")
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True, timeout=TEST_HANG_GUARD_SECS)
+        old = commit_repository(checkout, "old")
+        _ = (checkout / "scripts/limits.py").write_text(NEW_LIMITS)
+        _ = (checkout / "scripts/reader.py").write_text("from scripts.limits import TIER_LIMIT\n")
+        new = commit_repository(checkout, "new")
+        _ = subprocess.run(["git", "-C", str(checkout), "reset", "-q", "--hard", old], check=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        with os.fdopen(writer, "wb") as pipe:
+            _ = pipe.write(b"inherited")
+        with subprocess.Popen([sys.executable, "-IB", str(checkout / "scripts/program.py"), new, str(reader)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, pass_fds=(reader,),
+                              env={**os.environ, "XDG_STATE_HOME": str(self.root / "state")}) as process:
+            output, errors = process.communicate("standard input", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 0, errors)
+        self.assertEqual(errors.count("the command starts again"), 1, errors)
+        self.assertEqual(cast(object, json.loads(output)), [process.pid, 2, "standard input", "inherited", False, True])
 
     def test_another_checkout_is_not_pinned(self) -> None:
         before = list(sys.meta_path)

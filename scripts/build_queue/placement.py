@@ -371,7 +371,8 @@ class PlacementDestination:
     target: str
     host: str
     scope: ClaimScope
-    slot: int = 0
+    # Programs with and without this value compare the same assignment, because the next change removes it.
+    slot: int = field(default=0, compare=False)
 
 
 def is_gate_guest_destination(destination: PlacementDestination) -> bool:

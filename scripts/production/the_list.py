@@ -89,7 +89,7 @@ from scripts.production.list_records import (
 from scripts.review_links import console_paths, item_links
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
-from scripts.lib import conf, operation_deadline, process_group
+from scripts.lib import conf, operation_deadline, process_group, stamped_rows
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_locked_atomic,
     write_rebuildable_locked_atomic, write_text_atomic,
@@ -1736,6 +1736,10 @@ class ListProjectionScan:
     link_versions: tuple[tuple[Path, ListLinkVersion], ...] = ()
 
 
+# The new item, the item with the question, the question, its answerer, whether the answerer has no staff ID, and the time.
+_StoredSource = tuple[int, int, str, str, bool, str]
+
+
 class _SavedListProjection(TypedDict):
     version: int
     stamp: record_store.FileStamp
@@ -1745,7 +1749,7 @@ class _SavedListProjection(TypedDict):
     zone: str
     has_unread_reply: bool
     news_time: str
-    sources: list[tuple[int, int, str, str, bool, str]]
+    sources: list[_StoredSource]
     closed: ClosedRowDisplay | None
     studio_fields: dict[str, str]
     studio_next_step: str
@@ -1922,12 +1926,20 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
     return kept[1]
 
 
-def _saved_sources(data: _SavedListProjection) -> tuple[tuple[int, NewItemSource], ...]:
+def _stored_sources(sources: Iterable[tuple[int, NewItemSource]]) -> list[_StoredSource]:
+    return [(target, source.number, source.question,
+             source.answerer.name if isinstance(source.answerer, list_exchange.RecordedAnswerer) else source.answerer,
+             isinstance(source.answerer, list_exchange.RecordedAnswerer),
+             source.answered.isoformat() if isinstance(source.answered, datetime) else "")
+            for target, source in sources]
+
+
+def _saved_sources(stored: Iterable[_StoredSource]) -> tuple[tuple[int, NewItemSource], ...]:
     return tuple((target, NewItemSource(
         number, question,
         list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
         datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
-        for target, number, question, answerer, recorded, answered in data["sources"])
+        for target, number, question, answerer, recorded, answered in stored)
 
 
 def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
@@ -1952,7 +1964,7 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
         work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
         work["is_question"], tags)
-    sources = _saved_sources(data)
+    sources = _saved_sources(data["sources"])
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
     return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
@@ -2060,11 +2072,6 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
         "related_to": json.dumps(item.related_to), "start_delay_hours": str(item.start_delay_hours),
         "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
     }
-    sources = [(target, source.number, source.question,
-                source.answerer.name if isinstance(source.answerer, list_exchange.RecordedAnswerer) else source.answerer,
-                isinstance(source.answerer, list_exchange.RecordedAnswerer),
-                source.answered.isoformat() if isinstance(source.answered, datetime) else "")
-               for target, source in new_item_sources(store.owner, item)]
     project_studio = cast(Callable[[staff.StaffId, ListItem, str], tuple[StudioRowFacts, ClosedRowDisplay | None]],
                          import_module("scripts.review_links.list_page").project_studio_row)
     facts, closed = project_studio(store.owner, item, revision)
@@ -2078,7 +2085,7 @@ def _build_list_projection(store: record_store.NumberedRecords, path: Path, stam
         "work": plan_state.saved_work_facts(item),
         "has_unread_reply": bool(replies),
         "news_time": time_text(_projection_news(item, replies)),
-        "sources": sources,
+        "sources": _stored_sources(new_item_sources(store.owner, item)),
         "closed": closed,
         "studio_fields": studio_fields,
         "studio_next_step": item.next_step if item.state is not ItemState.CLOSED or bool(replies) else "",
@@ -7648,13 +7655,15 @@ _LATE_QUESTION = "late"
 
 @dataclass(frozen=True)
 class QuestionHolders:
-    """The agents that had one New item question, in order. The last one has it since this time.
+    """The agents that had one New item question, in order. The last one is its present agent since this time.
 
-    The first save comes after the order to the asked agent, or when the question goes on before that order.
+    The first save comes before the first order. While the order to the present agent is not delivered,
+    order_reason has the words that say why this agent gets it. The delivery removes them.
     """
     agents: tuple[staff.StaffId, ...]
     since: datetime
     late: bool = False
+    order_reason: str = ""
 
 
 def _holders_path(receipts: Path, item_id: str, question_id: str) -> Path:
@@ -7663,25 +7672,39 @@ def _holders_path(receipts: Path, item_id: str, question_id: str) -> Path:
 
 def _read_holders(path: Path) -> QuestionHolders | None:
     try:
-        time_word, mark, *agents = path.read_text(encoding="utf-8").split()
+        state, _, order_reason = path.read_text(encoding="utf-8").partition("\n")
     except FileNotFoundError:
         return None
+    time_word, mark, *agents = state.split()
     since = _stored_moment(time_word)
     if since is None or not agents:
         raise ValueError(f"Cannot read the agents of the question in {path}.")
-    return QuestionHolders(tuple(staff.StaffId(agent) for agent in agents), since, mark == _LATE_QUESTION)
+    return QuestionHolders(tuple(staff.StaffId(agent) for agent in agents), since, mark == _LATE_QUESTION,
+                           order_reason.strip())
+
+
+@contextmanager
+def _report_file_fault(path: Path) -> Generator[None]:
+    """Report a fault in a file of a New item question, and go on. The order goes out, and its key stops a second copy."""
+    try:
+        yield
+    except OSError as error:
+        print(f"the_list: {path.name}: question reminder: {error}", file=sys.stderr)
 
 
 def _save_holders(path: Path, holders: QuestionHolders) -> None:
-    path.parent.mkdir(mode=0o700, exist_ok=True)
     mark = _LATE_QUESTION if holders.late else "waiting"
-    write_text_atomic(path, " ".join((holders.since.isoformat(), mark, *holders.agents)) + "\n", new_file_mode=0o600)
+    state = " ".join((holders.since.isoformat(), mark, *holders.agents))
+    order_reason = f"{holders.order_reason}\n" if holders.order_reason else ""
+    with _report_file_fault(path):
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        write_text_atomic(path, f"{state}\n{order_reason}", new_file_mode=0o600)
 
 
 def _native_question_late(path: Path) -> bool:
     try:
         return path.read_text(encoding="utf-8", errors="replace").split()[1:2] == [_LATE_QUESTION]
-    except FileNotFoundError:
+    except OSError:
         return False
 
 
@@ -7809,13 +7832,15 @@ def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
 def _available_for_question(member: staff.StaffRow, receipts: Path, subject: str) -> bool:
     """A stopped session must show in two checks, because an account move stops a session for a short time."""
     seen = receipts / f"{subject}-stopped-{member.id}"
-    if not _session_stopped(member):
-        seen.unlink(missing_ok=True)
-        return True
-    if seen.exists():
-        return False
-    receipts.mkdir(mode=0o700, exist_ok=True)
-    write_text_atomic(seen, now().isoformat() + "\n", new_file_mode=0o600)
+    stopped = _session_stopped(member)
+    with _report_file_fault(seen):
+        if not stopped:
+            seen.unlink(missing_ok=True)
+        elif seen.exists():
+            return False
+        else:
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            write_text_atomic(seen, now().isoformat() + "\n", new_file_mode=0o600)
     return True
 
 
@@ -7849,21 +7874,14 @@ def _holders_from_receipts(item: ListItem, native: NativeQuestion, route: tuple[
     return QuestionHolders(tuple(dict.fromkeys(agents)), max(sent for sent, _ in orders.values()), second is not None)
 
 
-@dataclass(frozen=True)
-class QuestionStep:
-    """The state of a New item question now, and the agent that gets an order for this reason."""
-    holders: QuestionHolders
-    target: staff.StaffRow | None = None
-    reason: str = ""
-
-
-def _question_step(native: NativeQuestion, saved: QuestionHolders | None, route: tuple[staff.StaffRow, ...],
-                   members: staff.StaffSnapshot, moment: datetime, available: Callable[[staff.StaffRow], bool]
-                   ) -> QuestionStep:
-    """Decide the order that is due for one question from New item.
+def _next_holders(native: NativeQuestion, saved: QuestionHolders | None, route: tuple[staff.StaffRow, ...],
+                  members: staff.StaffSnapshot, moment: datetime, available: Callable[[staff.StaffRow], bool]
+                  ) -> QuestionHolders:
+    """Return the state of one question from New item now. An order is due while this state has an order reason.
 
     The asked agent gets one order after the owner wait. The question goes on to the next agent of its route
     after the producer wait with no answer, or at once when its present agent is gone. It never goes back.
+    The wait starts at the first try of an order, and again at its delivery. So a failed send never stops the question.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
     # A question with no readable time is old, so its first order is due now.
@@ -7883,38 +7901,49 @@ def _question_step(native: NativeQuestion, saved: QuestionHolders | None, route:
             name = member.name if member is not None else "the agent before you"
             reason = (f"{name} is no longer its agent" if place is None else f"{name} is not available" if gone
                       else f"it still has no answer from {name}")
-            return QuestionStep(holders, target, reason)
-    if saved is None and waited and place is not None:
-        return QuestionStep(holders, route[place], "it has no answer")
-    return QuestionStep(holders)
+            return QuestionHolders((*holders.agents, target.id), moment, holders.late, reason)
+    if saved is None and waited:
+        return replace(holders, since=moment, order_reason="it has no answer")
+    return holders
 
 
 def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.StaffId, receipts: Path,
                           members: staff.StaffSnapshot, moment: datetime) -> None:
-    """Send the order that is due for one question from New item, then save the agents that had the question."""
+    """Save the present agent of one question from New item, then send the order that is due."""
     question_id = native.question.question_id
     route = question_route(native.asked, members, keeper)
     if not route:
         raise ListError("No agent can answer the question.")
     path = _holders_path(receipts, item.id, question_id)
-    saved = _read_holders(path)
+    try:
+        saved = _read_holders(path)
+        # One machine writes and reads this file, and an earlier run wrote it. So a later time is damage.
+        if saved is not None and saved.since > moment:
+            raise ValueError(f"The time in {path} is in the future.")
+    except (ValueError, OSError) as error:
+        # The route starts again. A second copy of an order is better than a question that stops.
+        print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
+        saved = None
     if saved is None and (saved := _holders_from_receipts(item, native, route, receipts)) is not None:
         _save_holders(path, saved)
-    step = _question_step(native, saved, route, members, moment,
-                          partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"))
-    if saved is not None and step.holders != saved:
-        # The item shows Late also when the send fails.
-        _save_holders(path, step.holders)
-    if step.target is None:
+    holders = _next_holders(native, saved, route, members, moment,
+                            partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"))
+    if saved is None and not holders.order_reason:
         return
-    text = _question_order_text(f"List item {item.number}", native.question, step.reason,
+    if holders != saved:
+        # The wait and the Late mark must not depend on the result of the send.
+        _save_holders(path, holders)
+    if not holders.order_reason:
+        return
+    target = members.by_id(holders.agents[-1])
+    if target is None:
+        raise ListError(f"The agent {holders.agents[-1]} has no staff row.")
+    text = _question_order_text(f"List item {item.number}", native.question, holders.order_reason,
                                 question_answer_command(keeper, item.id, question_id))
     since = now()
     # The key stops a second copy when the job ends between the send and the save.
-    _ = _send_assignment_notice(step.target, text, urgent=True,
-                                once_key=f"list-question-late:{path.name}:{step.target.id}")
-    agents = tuple(dict.fromkeys((*step.holders.agents, step.target.id)))
-    _save_holders(path, replace(step.holders, agents=agents, since=since))
+    _ = _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{path.name}:{target.id}")
+    _save_holders(path, replace(holders, since=since, order_reason=""))
 
 
 def _open_native_questions(store: record_store.NumberedRecords, headers: QuestionHeaders
@@ -7973,7 +8002,7 @@ def _question_answerers(keeper: staff.StaffId, item: ListItem, native: NativeQue
     route = question_route(native.asked, members, keeper)
     holders: QuestionHolders | None = None
     # An unreadable record must not stop an answer.
-    with suppress(ValueError):
+    with suppress(ValueError, OSError):
         holders = _read_holders(_holders_path(_question_receipts(folder(keeper)), item.id, native.question.question_id))
     identities = dict.fromkeys((*(row.id for row in route), *(holders.agents if holders is not None else ())))
     return tuple(row for identity in identities if (row := members.by_id(identity)) is not None)
@@ -8804,8 +8833,68 @@ class _FolderRow:
     dependencies: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class _FolderIndex:
+    """All rows of one List folder. The settings apply to each row."""
+
+    settings: stamped_rows.RowsHead
+    rows: Mapping[Path, _FolderRow]
+
+
+# Increase this number when the fields of a saved row or their meaning change.
+_LINK_ROWS_VERSION = 1
+# These settings match no others, so such an index is not saved.
+_MIXED_SETTINGS: stamped_rows.RowsHead = {}
 _after_index_lock = threading.Lock()
-_after_indexes: dict[Path, dict[Path, _FolderRow]] = {}
+_after_indexes: dict[Path, _FolderIndex] = {}
+
+
+def _link_settings(zone: ZoneInfo | None, allowance: record_store.FileStamp) -> stamped_rows.RowsHead:
+    return {"version": [_LINK_ROWS_VERSION, _LIST_PROJECTION_VERSION],
+            "zone": zone.key if zone is not None else None, "allowance_stamp": list(allowance)}
+
+
+def _link_rows_file() -> Path:
+    return record_store.state_root() / "counts" / "list-links.json"
+
+
+def _stored_link_row(row: _FolderRow) -> stamped_rows.StampedRow:
+    return stamped_rows.StampedRow(row.stamp, [row.number, row.befores, row.related, _stored_sources(row.sources),
+                                               row.tags, row.dependencies])
+
+
+def _saved_link_rows(folder: Path, settings: stamped_rows.RowsHead) -> dict[Path, _FolderRow]:
+    """Give the rows that the last server saved. The caller compares the stamp of each row with its file."""
+    rows: dict[Path, _FolderRow] = {}
+    for name, saved in stamped_rows.read_folder(_link_rows_file(), settings, folder).items():
+        try:
+            number, befores, related, sources, tags, dependencies = cast(
+                tuple[object, object, object, list[_StoredSource], object, object], saved.value)
+            if type(number) is not int:
+                raise ListError("invalid item number")
+            rows[folder / name] = _FolderRow(
+                saved.stamp, number, read_related_items(befores), read_related_items(related),
+                _saved_sources(sources), tuple(tag.text for tag in read_tags(tags)), read_related_items(dependencies))
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def save_link_rows() -> None:
+    """Save the link rows for the next start of the server.
+
+    This waits for no reader. An index goes into the dict only when it is complete.
+    """
+    zone = kept_zone()
+    if zone is None or isinstance(record_store.list_view().backup, Path):
+        return
+    settings = _link_settings(zone, _projection_allowance_stamp())
+    root = record_store.state_root()
+    stamped_rows.save(_link_rows_file(), settings, {
+        folder: {path.name: _stored_link_row(row) for path, row in index.rows.items()}
+        for folder, index in _after_indexes.copy().items()
+        # The folders of a backup have a different root.
+        if folder.parent.parent == root and index.settings == settings})
 
 
 def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: record_store.FileStamp,
@@ -8820,7 +8909,7 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
         links = read_dependencies(cast(object, json.loads(fields["blocked_by"])))
         return _FolderRow(stamp, int(fields["number"]),
                           tuple(link.number for link in links if link.condition == AFTER_CONDITION),
-                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data),
+                          read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_sources(data["sources"]),
                           tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"])))),
                           tuple(link.number for link in links))
     except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
@@ -8835,8 +8924,12 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     zone = kept_zone()
     allowance = _projection_allowance_stamp()
     limit = _projection_cache_limit()
+    settings = _link_settings(zone, allowance)
     with _after_index_lock:
-        known = _after_indexes.get(folder, {})
+        index = _after_indexes.get(folder)
+        if index is None:
+            index = _FolderIndex(settings, _saved_link_rows(folder, settings))
+        known = index.rows
         rows: dict[Path, _FolderRow] = {}
         for path in folder.glob(f"{store.prefix}*.md"):
             stamp = record_store.file_stamp(path)
@@ -8859,7 +8952,7 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
                 except (OSError, ListError, UnicodeError):
                     continue
             rows[path] = row
-        _after_indexes[folder] = rows
+        _after_indexes[folder] = _FolderIndex(settings if index.settings == settings else _MIXED_SETTINGS, rows)
     return rows.values()
 
 
@@ -13240,6 +13333,7 @@ def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, as
 class StudioCount:
     total: int
     incomplete_list: bool
+    saved: int
 
 
 @dataclass(frozen=True)
@@ -13258,23 +13352,51 @@ def studio_request_items(failures: record_store.RecordReadFailures, *,
         sources=failures, aliases=aliases)
 
 
-def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot) -> StudioCount:
-    """Count each action, each Go request and each remaining item that needs nate."""
+def _wait_answers(item: ListItem, members: staff.StaffSnapshot) -> set[str]:
+    """Name each ask and question that keeps the item in Needs me. An empty name is an answer to the item."""
+    waits = {ask.ask_id for ask in needs_me_asks(item, members)}
+    questions: set[str] = set()
+    if has_open_question_to_nate(item):
+        for exchange in displayed_exchanges(item):
+            if (exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN):
+                waits.add(exchange.source_key)
+                questions.add(exchange.question.strip())
+    sentence = separate_needs_me_sentence(item, members)
+    if not waits or ItemMark.NEEDS_ME in item.marks and sentence and sentence not in questions:
+        waits.add("")
+    return waits
+
+
+def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot, *,
+                 answers: Mapping[tuple[staff.StaffId, int], frozenset[str]] | None = None) -> StudioCount:
+    """Count each action, each Go request and each remaining item that needs nate.
+
+    `answers` names the asks of each item whose saved answer waits. `saved` counts the Go requests and items that they answer.
+    """
     folders: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
     rows = studio_request_items(failures, aliases=folders)
     aliases = {alias: names[0] for names in folders.values() for alias in names[1:]}
     stops = {(aliases.get(keeper, keeper), number) for keeper, number in questions}
+    given: dict[tuple[staff.StaffId, int], frozenset[str]] = {}
+    for (keeper, number), names in (answers or {}).items():
+        place = aliases.get(keeper, keeper), number
+        given[place] = given.get(place, frozenset()) | names
     moment = now()
-    total = open_actions
+    total, saved = open_actions, 0
     for row in rows:
         item = row.item
-        total += len(go_requests(item, members))
+        answered = given.get((row.keeper, item.number), frozenset[str]())
+        goes = go_requests(item, members)
+        total += len(goes)
+        saved += sum("" in answered or ask.ask_id in answered for ask in goes)
         if ((row.keeper, item.number) not in stops
                 and needs_nate(item, members, parked=parking_active(item.parked_until, moment),
                                asked_after_park=row.asked_after_park)):
             total += 1
-    return StudioCount(total, bool(failures.unavailable))
+            saved += bool(answered) and ("" in answered or _wait_answers(item, members) <= answered)
+    return StudioCount(total, bool(failures.unavailable), saved)
 
 
 def _waits_for_nate(item: ListItem, *, parked: bool) -> bool:
@@ -15654,6 +15776,12 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                 answer_change = cast(Callable[[list[str]], int], import_module("scripts.review_links.change_page").main)
                 return answer_change(["answer-question", "--item", change, "--question", question, "--text", text])
             native = next((native for native in native_questions(item) if native.question.question_id == question), None)
+            listed = next((row for row in item.questions if row.question_id == question), None)
+            native_saved = listed_saved = f"answered {item.id}"
+            if native is not None and listed is not None:
+                # The two questions have the same ID, so the output names the one that got the answer.
+                native_saved += f': the question from New item, "{native.question.words}"'
+                listed_saved += f': the List question, "{listed.words}"'
             native_first = (native is not None and native in waiting_native_questions(item)
                             and caller in _question_answerers(keeper, item, native, record))
             if item.conversation is not None and not native_first:
@@ -15661,7 +15789,7 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                               if message.request == f"reply/{question}"), None)
                 key = console_text.key_for_identity("reply", f"list/{keeper}/{identity}/{question}")
                 if prior is not None and prior.sender == caller.id and prior.words == console_text.saved_form(text, key):
-                    print(f"answered {item.id}")
+                    print(listed_saved)
                     return 0
             # A List question can have the same ID. An open question gets the answer. When both are open,
             # the New item question is first for an agent that can answer it. A repeat of its answer saves nothing.
@@ -15669,13 +15797,13 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             if native is not None and (native_first or not still_open
                                        or _repeats_native_answer(keeper, item, native, text, caller)):
                 answer_native_question(keeper, item, native, text, caller, record)
-                print(f"answered {item.id}" + (f". A List question with the ID {question} is still open. "
-                                               + "Answer it with the same command and other words." if still_open else ""))
+                print(native_saved + (f". A List question with the ID {question} is still open. "
+                                      + "Answer it with the same command and other words." if still_open else ""))
                 return 0
             result = question_answers.answer(ListQuestionStore(keeper, answerer=answerer), identity, question, text)
             if isinstance(result, question_answers.AnswerRefused):
                 raise ListError(_answer_refusal(item, question, result.reason))
-            print(f"answered {item.id}")
+            print(listed_saved)
             return 0
         if name == "go-result" and cast(str, args.state) == GO_NOT_STARTED:
             # The server owns the ledger, so this works from each machine and from a session that cannot write there.

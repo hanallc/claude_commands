@@ -47,7 +47,7 @@ from scripts.review_links import former_owner, image_store, images, item_links, 
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
-from scripts.review_links import picture_links, plan_panel, question_record, schedule_controls
+from scripts.review_links import picture_links, plan_panel, question_record, schedule_controls, waiting_presses
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
 from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, HeldSequenceUnlinks, SequenceUnlinkTarget
 from scripts.statusline import rebuild_row
@@ -4590,10 +4590,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""
     if needs_me or attributes["unpark-needs-me"] == "true":
-        start, waits = needs_me_items.render(entry.keeper, item, names, today,
+        start, waits, wait_asks = needs_me_items.render(entry.keeper, item, names, today,
             approval=partial(approval_form, entry, secret=secret), owner_name=partial(owner_name, names.members),
             text=item_text_html)
         attributes["wait-start"] = start
+        attributes["wait-asks"] = json.dumps(wait_asks)
         extra = f'<td colspan="{len(cells)}" data-wait-cell>{waits}</td>'
     return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra,
                            labels=RANK_HEADERS if model is list_settings.Model.NEW else HEADERS,
@@ -8395,7 +8396,7 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-toggle[aria-description],[data-feedback-form] button[value="read"][aria-description],
 [data-sequence] :is(.list-type,button[data-unlink-item],[data-sequence-add="related"])[aria-description]{position:relative}
 [data-sequence] [aria-description]{--list-tooltip-z-index:5}
-:is(.list-toggle,[data-feedback-form] button[value="read"],[data-delete-picture],
+:where(.list-toggle,[data-feedback-form] button[value="read"],[data-delete-picture],
     [data-sequence] [aria-description])[aria-description]:is(:hover,:focus-visible)::after{
  content:attr(aria-description);position:absolute;z-index:var(--list-tooltip-z-index,3);right:0;bottom:calc(100% + 6px);
  white-space:nowrap;padding:6px 8px;background:var(--card);color:var(--ink);
@@ -8529,7 +8530,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
-}''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + needs_me_items.STYLE + '''
+}''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + needs_me_items.STYLE + waiting_presses.STYLE + '''
 [data-answer-notice]{margin:8px 0 0;overflow-wrap:anywhere}
 .go-failure{color:var(--error)}
 [data-stops-now]:not([hidden]):has([data-action]:not([hidden])) + [data-waits-heading]:not([hidden])
@@ -9224,7 +9225,7 @@ def list_script_parts(definition: workflow.Definition) -> tuple[str, ...]:
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
+''' + waiting_presses.script((PAGE_PATH, studio_page.PAGE_PATH)) + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
 const newAnswerMarkup=''' + json.dumps(new_answer_html(definition)) + ''';
 const etaLines=new RegExp(''' + json.dumps("^" + ETA_LINES.pattern + "$") + r''');
 function showEtaLines(span,text){
@@ -9282,17 +9283,26 @@ function primaryMark(state,marks){
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 let stopQuestions=new Set();
+/** Find a press when the presses that wait answer each question of this row. */
+function savedRow(data){
+ if(data.needsMe!=='true' || data.waitAsks===undefined || !waitingRows.any() ||
+    isParked(data) && data.askedAfterPark!=='true') return;
+ const asks=JSON.parse(data.waitAsks).map(ask=>waitingRows.find(data.key,ask));
+ return asks.every(Boolean) ? asks[0] : undefined;
+}
 function listRowChip(data){
  if(data.state==='Closed') return data.replyChip==='answered' ? 'answered' : 'closed';
  if(data.replyChip && data.replyChip!=='needs-me') return data.replyChip;
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(parked) return 'parked';
- if(data.needsMe==='true') return 'needs-me';
+ if(data.needsMe==='true' && !savedRow(data)) return 'needs-me';
  return itemMarks(data).map(mark=>chipByMark[mark]).find(value=>value && value!=='needs-me') ?? chipByState[data.state];
 }
 // Keep the row in place, but count it under its current state.
 function listFilterMatch(data,chips,show){
  if(chips.length && data.keptShow===show) return data.keptMatch;
+ // Needs me keeps a saved row below the rows that wait, but no chip counts it.
+ if(show==='needs-me' && chips.length && !stopQuestions.has(data.key) && savedRow(data)) return show;
  return chips.includes(show) ? show : chips[0];
 }
 function keepInShow(item){
@@ -9326,7 +9336,7 @@ function listFilterChips(data){
   if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
  }
  if(data.workQuestion==='true' && !chips.includes('question')) chips.push('question');
- if(data.needsMe==='true' && chip!=='parked'){
+ if(data.needsMe==='true' && chip!=='parked' && !savedRow(data)){
   // A refusal has its own question row. A Go on the same item is a separate decision.
   if(stopQuestions.has(data.key)) return chips.filter(value=>value!=='needs-me');
   if(!chips.includes('needs-me')) chips.push('needs-me');
@@ -9399,6 +9409,28 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
+const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key),changed:ended=>{
+ tableView.apply(false);
+ markSavedAnswers();
+ if(ended) void pageRefresh.refresh(true);
+}});
+waitingRows.read(content.dataset.waitingPresses,-Infinity);
+/** Show the text in place of the buttons in the open item. */
+function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
+ for(const item of items){
+  const detail=item && recordDetails(item);
+  if(!detail) continue;
+  const find=answer=>waitingRows.any() ? waitingRows.find(item.dataset.key,answer) : undefined;
+  for(const box of detail.querySelectorAll('.list-ask[data-ask]')) showSavedAnswer(box,find(box.dataset.ask));
+  for(const form of detail.querySelectorAll('.list-ask:not([data-ask]) form[data-agent-reply]'))
+   showSavedAnswer(form.closest('.list-ask'),find(form.dataset.agentReply));
+  for(const card of detail.querySelectorAll('[data-studio-question-card]')) showSavedAnswer(card,find(card.dataset.studioQuestionCard));
+  const marked=detail.querySelector('.list-ask[data-saved-answer],[data-studio-question-card][data-saved-answer]');
+  // Nate can still write in the item, so its composer stays.
+  for(const form of detail.querySelectorAll('[data-feedback-form]'))
+   showSavedAnswer(form,marked ? undefined : find(''),line=>form.before(line));
+ }
+}
 
 // Each pending row has a position in the sorted table and the same filter data as its rendered row.
 const studioRowsURL=location.pathname+location.search;
@@ -10545,6 +10577,7 @@ function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failu
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
+  markSavedAnswers([item]);
   const old=detail.querySelector('[data-old-detail]');
   if(old) void replaceOldDetail(key,view,old);
 }
@@ -10807,6 +10840,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const replaceDetails=answersChanged || sequenceChanged || proseChanged || ''', WorkPreview(r'''
    (incoming.querySelector('[data-plan-items]') && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion) ||
    '''), r'''asks(shown)!==asks(incoming);
+  if(!replaceDetails) markSavedAnswers([item]);
 ''', WorkPreview(r'''  if(!replaceDetails && snapshot.dataset.step!==item.dataset.step){
    if('step' in snapshot.dataset) item.dataset.step=snapshot.dataset.step;
    else delete item.dataset.step;
@@ -11130,6 +11164,7 @@ async function loadStudioQuestion(item,card,view){
   card.dataset.loaded='ready';
   if(view!==tableView) nameOverlayFields(item);
   bindStudioQuestion(item,card,form,view);
+  markSavedAnswers([item]);
   if(card.hasAttribute('data-focus-pending')) focusQuestionAnswer(card);
  }catch(error){
   if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
@@ -11410,9 +11445,23 @@ function waitingPriority(active,items){
    if(item.dataset.order!==order) item.dataset.order=order;
   }
  }
- return (a,b)=>Number(a.dataset.waitStart ?? Infinity)-Number(b.dataset.waitStart ?? Infinity);
+ const rank=item=>item.dataset.waitStart===undefined ? 2 : Number(Boolean(savedRow(item.dataset)));
+ return (a,b)=>rank(a)-rank(b) || Number(a.dataset.waitStart ?? Infinity)-Number(b.dataset.waitStart ?? Infinity);
 }
 const waitsHeading=()=>content.querySelector('[data-waits-heading]');
+let markedWaitRows=false;
+/** Show the text in place of the buttons in the rows of the Needs me view. */
+function markWaitRows(items){
+ const any=waitingRows.any();
+ if(!any && !markedWaitRows) return;
+ markedWaitRows=any;
+ for(const item of items){
+  if(item.anchor || item.dataset.waitAsks===undefined) continue;
+  for(const wait of item.querySelectorAll('[data-wait-cell]>.wait-item'))
+   showSavedAnswer(wait,any ? waitingRows.find(item.dataset.key,wait.dataset.waitAsk) : undefined,
+    line=>wait.querySelector('.stop-main').append(line));
+ }
+}
 const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  openItem:link=>{
   const key=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
@@ -11535,25 +11584,39 @@ const tableView=createRecordTable({content:()=>content,
   const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
   const waiting=active.show==='needs-me';
   const table=studioTable(content);
-  const wideCount=waiting ? items.filter(item=>!item.hidden && item.dataset.waitStart &&
-   (item.anchor ?? item).parentNode===table).length : 0;
-  const byKey=stops.count() ? new Map(rows.map(row=>[row.dataset.key,row.dataset])) : new Map();
+  const wide=waiting ? items.filter(item=>!item.hidden && item.dataset.waitStart &&
+   (item.anchor ?? item).parentNode===table) : [];
+  const saved=wide.filter(item=>savedRow(item.dataset)),wideCount=wide.length-saved.length;
+  markWaitRows(items);
+  let byKey;
   const producerRow=filterControl.row(content,'producer'),typeRow=filterControl.row(content,'type');
-  function addStop(row,value){
+  function addCount(row,value,change){
    for(const button of filterControl.buttons(row)){
-    if(['all',value].includes(filterControl.value(button))) filterControl.setCount(button,Number(button.dataset.filterCount)+1);
+    if(['all',value].includes(filterControl.value(button))) filterControl.setCount(button,Number(button.dataset.filterCount)+change);
    }
   }
-  const visibleStops=stops.show(waiting,key=>{
-   const data=byKey.get(resolveListKey(content,key));
+  // Count one row in the Producer and Type chips, and tell if it passes both filters.
+  function countRow(data,change){
    const producerMatches=!active.filters.producer || active.filters.producer===decodeURIComponent(data?.producer ?? '');
    const typeMatches=!active.type || active.type===data?.itemType;
-   if(waiting && typeMatches) addStop(producerRow,data && staffChipPrefix+data.producer);
-   if(waiting && producerMatches) addStop(typeRow,data?.itemType);
+   if(change && typeMatches) addCount(producerRow,data && staffChipPrefix+data.producer,change);
+   if(change && producerMatches) addCount(typeRow,data?.itemType,change);
    return producerMatches && typeMatches;
+  }
+  if(waiting && waitingRows.any()){
+   const wider={...active,show:'all',type:'',filters:{...active.filters,producer:''}};
+   for(const row of rows)
+    if(savedRow(row.dataset) && listFilterMatch(row.dataset,listFilterChips(row.dataset),'needs-me')==='needs-me' &&
+       matches(row,wider)) countRow(row.dataset,-1);
+  }
+  const visibleStops=stops.show(waiting,(key,counted)=>{
+   byKey ??= new Map(rows.map(row=>[row.dataset.key,row.dataset]));
+   return countRow(byKey.get(resolveListKey(content,key)),Number(waiting && counted));
   });
   if(needsMe && visibleStops) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+visibleStops);
   waitsHeading().hidden=!waiting;
+  stops.placeSaved(saved.length,saved.find(item=>!item.anchor)?.querySelector('[data-wait-cell]'),table?.closest('.list-table'));
+  waitsHeading().toggleAttribute('data-none',!wideCount && Boolean(content.querySelector('[data-saved-answers]')));
   waitsHeading().querySelector('[data-waits-count]').textContent=String(wideCount);
   showQuestionChips(active.type);
   queueMicrotask(loadClosedRowsWhenShown);
@@ -12926,7 +12989,9 @@ function bindFeedbackForm(form,view=tableView){
      throw new Error(result.reason || 'HTTP '+response.status);
     }
     typedTell=action==='tell' && result?.words_receipt===true;
-    if(saved && !typedTell && (usesWords || questionRead)) clearSavedDraft(stampAtSubmit,attempt.words);
+    // After the receipt, the server keeps the words and offers a failed delivery again.
+    if(saved && !typedTell && (usesWords || questionRead) || carriesActionWords && result?.words_receipt===true)
+     clearSavedDraft(stampAtSubmit,attempt.words);
     stale=!currentRequest();
     if(!latestRequest()) return;
     delete item.dataset.undoPending;
@@ -13025,7 +13090,8 @@ function bindFeedbackForm(form,view=tableView){
     if(clearsPriority) return;
     priority?.confirm(result);
     if(staysInPlace) releaseFromShow(item);
-    if(result.words_receipt){
+    // A kept reply has no receipt, so the check reads it.
+    if(result.words_receipt || carriesActionWords && result.kept){
      void checkActionWords(item,submission,data,{check:result.delivery,typedTell,view});
     }else if(result.send_failure && carriesActionWords){
      hold.restore();
@@ -13506,7 +13572,7 @@ function bindOpenActionWordsRetries(key){
   if(item?.dataset.key===key) bindActionWordsRetries(item,view);
  }
 }
-function confirmTell(key,record){
+function clearSavedWords(key,record){
  // The saved words can name the pictures that the box shows only as pictures.
  const sent=record.data.get('words') ?? record.preview?.words;
  if(!sent) return;
@@ -13598,7 +13664,7 @@ async function restoreSavedWordsRetries(item,source,retry,view=tableView,running
       void checkActionWords(item,null,record.data,{priority:true});
      continue;
     }
-    if(record.typedTell) confirmTell(key,record);
+    if(record.typedTell) clearSavedWords(key,record);
     if(record.go){forgetGoWords(record.data);answerNotice(item,'',true,record.data.get('ask'),true);}
     records.delete(id);
    }
@@ -13744,6 +13810,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  typedTell=false,sending=false,priority=data.get('action')==='top'}={}){
  sending||=retry || typedTell;
  const key=item.dataset.key,identity=go ? goWordsId(data) : data.get('request'),ask=go ? data.get('ask') : identity;
+ const replied=Boolean(check);
  readingSavedWords.get(key)?.add(identity);
  if(go) keepGoWords(data);
  const latestKey=key+'\n'+identity,latest={};
@@ -13814,6 +13881,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const prioritySaved=priorityProof && result.priority_outcome==='saved' && result.words_receipt===true;
  const priorityDelivered=prioritySaved && result.words_delivery==='delivered';
  const saveUnconfirmed=priority && !prioritySaved && !priorityRefused;
+ // A lost reply left the words in the box. This check can prove their save.
+ if(!go && !typedTell && !replied && (priority ? prioritySaved : result.words_receipt)) clearSavedWords(key,{data});
  const message=priorityRefused ? 'The priority request did not apply.' :
   saveUnconfirmed ? 'The server has not confirmed the priority save.' :
   prioritySaved && !priorityDelivered ? (result.send_failure || 'The sender has not confirmed delivery.') :
@@ -13839,7 +13908,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  if(view.openItem!==active) bindActionWordsRetries(active,view);
  if(typedTell){
   if(!keep){
-   confirmTell(key,checking);
+   clearSavedWords(key,checking);
    refreshAfterListSave(true);
   }else{
    // followTell repeats a failed status read, so only a Retry that the server did not take shows its error.
@@ -13992,8 +14061,13 @@ function approvalState(row){
      for(const [box,place] of copies) place.replaceWith(box);
     }
     const remaining=[...waits];
-    if(remaining.length) row.dataset.waitStart=String(Math.min(...remaining.map(node=>Number(node.dataset.waitStart))));
-    else delete row.dataset.waitStart;
+    if(remaining.length){
+     row.dataset.waitStart=String(Math.min(...remaining.map(node=>Number(node.dataset.waitStart))));
+     row.dataset.waitAsks=JSON.stringify(remaining.map(node=>node.dataset.waitAsk));
+    }else{
+     delete row.dataset.waitStart;
+     delete row.dataset.waitAsks;
+    }
     if(!remaining.length || remaining.some(node=>node.parentNode)) delete row.dataset.sendHeld;
     return {needs_me:String(remaining.length>0),open_ask:String(remaining.some(node=>node.querySelector('[data-go-form]')))};
    };
@@ -14403,6 +14477,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   void sendLostGoWords(currentCard);
  }
  void checkGoWords();
+ const readPresses=()=>waitingRows.read(response.headers?.get("''' + waiting_presses.HEADER + r'''"),requestStarted);
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
   if(!item) return;
@@ -14420,10 +14495,15 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    refreshQueuedWork(item,snapshot);
    return;
   }
+  // The rows show the change after the dialog closes.
+  if(readPresses()) refreshNeeded=true;
   restoreAnswerFailures([snapshot]);
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
-   if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
+   if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion){
+    markSavedAnswers([item]);
+    return;
+   }
    try{recordDetails(snapshot).innerHTML=await readListDetail(snapshot.dataset.key,snapshot.dataset.listCardVersion);}
    catch(_){return;}
    if(!overlayCurrent() || listEditorOpen(item)) return;
@@ -14439,6 +14519,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
     rowIn(fresh,tableView.openItem.dataset.key)));
  if(held()) return newer;
  if(unchanged){
+  if(readPresses()){
+   tableView.apply(false);
+   markSavedAnswers();
+  }
   loadDraftRows();
   if(closedRowsFailed) loadClosedRowsWhenShown();
   if(content.querySelector('[data-list-review-version]')) void loadListCounts();
@@ -14482,10 +14566,12 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const facts={...pageRefreshFacts(page),...requestFacts};
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
+ readPresses();
  // The next refresh repeats a failed read of the closed row or its detail.
  const closedReadFailed=Boolean(open && open.dataset.state!=='Closed' && hasClosedRow(fresh,open.dataset.key) &&
   !recordDetails(rowIn(fresh,open.dataset.key))?.firstElementChild);
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ markSavedAnswers();
  if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
  refreshNeeded=closedReadFailed;
  resumeQuestionFocus();
@@ -15172,6 +15258,8 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}
   document.restorePastedImagePreviews?.(detail);
   // Only the row keeps the words of its open add box.
   closeSequencePicker(detail);
+  // The dialog adds its own line for a saved answer.
+  for(const line of detail.querySelectorAll('[data-saved-text]')) line.remove();
   if(!detail.querySelector('[data-list-item-content]')){
    const cached=linkedListDetails.get(source);
    detail.innerHTML=cached && cached.version===source.dataset.listCardVersion ? cached.text : '';

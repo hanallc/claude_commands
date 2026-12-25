@@ -20,10 +20,13 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 4. When cargo-berth exits 0 and has nothing to report, the hook claims nothing for a read. An older cargo-berth prints
    nothing. A newer one answers `berth.stop` false with no message. The hook gives the new changed paths to the
    earlier check, which keeps each refusal that needs no claim (a path in no files list, a lost record, a bound role).
+   An answer with a message that states `berth.foreign_held_files` gets this check too. The hook then records no new path
+   as checked, except a file that another unit protects, because cargo-berth can have claimed the path in that answer.
    It reads the board, which claims no path. A path that only another worktree holds is an overlap: the worker
    continues, both changes stay in the file, and the hook records no claim and no order. Its notice names the paths and
    the other unit, and the director decides. The next shell command checks these paths again. This is the same in each
-   repository, with or without a `default_answer` in its berth.toml.
+   repository. With a `default_answer` in its berth.toml, a `cargo-berth check` that meets another holder is clear and
+   records that the first ready checkpoint merges first. One notice names the paths and the holders, and the worker continues.
    `berth.foreign_held_files` names each changed file that another unit protects now. The hook checks such a file again,
    also when an earlier command checked it. So the worker gets a notice when another unit takes the file later. A clear
    check (the director recorded an order) ends the checks of the file until no other unit protects it.
@@ -314,6 +317,7 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
     """
     from pathlib import Path
 
+    from scripts.berth.holders import held_paths
     from scripts.hooks import berth_edit_check
     from scripts.lib import berth_board
 
@@ -328,15 +332,12 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
     asked: list[str] = []
     released: dict[str, Released] = {}
     unknown: set[str] = set()
-    held: dict[tuple[berth_board.Reservation, ...], list[str]] = {}
+    blocked: list[str] = []
     for path in paths:
         holders = [entry for entry in own if entry.covers(path)]
         active = any(entry.lifecycle == "active" for entry in holders)
-        if others := tuple(entry for entry in foreign if entry.blocks_foreign(path)):
-            if active:
-                asked.append(path)
-            else:
-                held.setdefault(others, []).append(path)
+        if any(entry.blocks_foreign(path) for entry in foreign):
+            (asked if active else blocked).append(path)
             continue
         if not holders or active:
             continue
@@ -349,19 +350,20 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
             asked.append(path)
         else:
             released[path] = state
-    overlaps = tuple(berth_edit_check.Overlap(tuple(found), "held by " + " and ".join(map(berth_edit_check.holder_name, others)))
-                     for others, found in held.items())
+    overlaps = tuple(berth_edit_check.Overlap(found, holders) for found, holders in held_paths(blocked, foreign))
     return asked, released, unknown, overlaps
 
 
 def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
-                  protected: list[str] | None = None) -> Answer | None:
+                  protected: list[str] | None = None, reported: bool = False) -> Answer | None:
     """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
 
     `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
     `_paths_to_check` go to cargo-berth, and every path gets the other refusals. An overlap with another holder
     records nothing and gives a notice. `protected` has the changed files that another unit protects now, or None when
     cargo-berth does not state them. Such a file gets a new check until one check of it is clear.
+    With `reported`, cargo-berth gave a text and can have claimed a path. The record then gets no new CHECKED path, so a
+    write after a release is checked.
     """
     from pathlib import Path
 
@@ -382,6 +384,7 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
         if checked != recorded:
             _write_record(record, checked)
         return None
+    from scripts.berth.holders import default_order_notice
     from scripts.hooks import berth_edit_check
 
     def absolute(paths: list[str]) -> list[str]:
@@ -399,12 +402,15 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
         return _legacy_stop(answer.reason)
     overlaps += answer.overlaps
     notice = _overlap_notice(overlaps) if overlaps else None
+    if recorded_order := default_order_notice(answer.default_orders):
+        notice = _with_check(recorded_order, recorded_order, notice)
     if answer.ledger_unread:
         return notice
     # The next command checks these paths again. An earlier record stays, because it shows the later write.
     later = {path for overlap in overlaps for path in (*overlap.paths, *overlap.unclaimed.paths)} | unknown
     kept = {path: state for path, state in recorded.items() if path in later and not isinstance(state, int)}
-    done = {path: CHECKED_HELD if path in held_now else CHECKED for path in new if path not in later}
+    done = {path: CHECKED_HELD if path in held_now else CHECKED for path in new
+            if path not in later and (path in held_now or not reported)}
     try:
         _write_record(record, {**checked, **kept, **done, **released})
     except OSError as fault:
@@ -600,7 +606,9 @@ def _check_command(fields: dict[str, object], cwd: str, *, whole_process: bool) 
     # After a clear that failed, there is time for the check, and its refusal stops the turn.
     if not isinstance(clear_fault, hook_limit.OutOfTime):
         silent = stop is not None or _found_no_change(result)
-        found = _run_step(lambda: _legacy_check(fields, cwd, silent=silent, protected=protected), fields, cwd, ends)
+        reported = stop is not None and bool(text)
+        found = _run_step(lambda: _legacy_check(fields, cwd, silent=silent, protected=protected, reported=reported),
+                          fields, cwd, ends)
     if stop:
         return _overlap_answer(text, _with_clear(clear_fault, found))
     return _with_check(summary, text, found) if stop is False and text else found

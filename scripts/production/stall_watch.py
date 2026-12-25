@@ -54,7 +54,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
 from scripts.lib.user_zone import user_zone
 
-from scripts.production import showrunners, staff, session_staff
+from scripts.production import duty_alert, showrunners, staff, session_staff
 from scripts.production import checkpoint_store, stranded_checkpoints, unit_lookup
 from scripts.production.delegate import DELEGATE_ASK_RULES, DELEGATE_PREFIXES, ask_prefixes, ask_rules
 from scripts.production.development_roles import is_test_kind
@@ -180,9 +180,12 @@ COMMAND_LENGTH = 90
 UNREAD_LINE_LENGTH = 120
 # notifier.sh copies each output line with this mark to the instance's fire.log.
 FIRE_LOG_MARK = "fire-log: "
+UNREAD_LAST_LINE = "the last line of the prompt is unknown"
 ESCAPE_ALREADY_SENT = "Escape already sent"
 REFUSAL_ALREADY_RECORDED = "refusal already recorded"
 FRAME = " \t│┃|╭╮╰╯─"
+# The last line of a Claude pane can be a border that holds the name of the session: "──────── unit-one ─".
+NAMED_BORDER = re.compile(r"\s*─{3,} [^─]*[^─\s] ─\s*")
 # Claude Code's warning under a command that reaches a path outside the session's folders:
 # "<path>, which is outside the allowed working directories".
 OUTSIDE_WARNING = ", which is outside the allowed working directories"
@@ -278,6 +281,8 @@ class PromptWait(TypedDict):
     last_skip: NotRequired[str]
     last_skip_at: NotRequired[float]
     last_screen: NotRequired[str]
+    # The first failed refusal of a producer or worker question.
+    refusal_failed_at: NotRequired[float]
     # Successful owner delivery stops repeats; escalation uses the prompt start.
     told: NotRequired[float]
     # Delivered alert whose case must still open, even after the prompt and alert are gone.
@@ -1169,6 +1174,8 @@ def prompt_record(path: Path) -> CurrentPrompt | LegacyPrompt | InvalidPrompt | 
                             alerted=old["alerted"] is True, tool=tool, retiring=old.get("retiring") is True)
         if "told" in old:
             prompt["told"] = finite_timestamp(old["told"])
+        if "refusal_failed_at" in old:
+            prompt["refusal_failed_at"] = finite_timestamp(old["refusal_failed_at"])
         if isinstance(screen := old.get("screen"), str):
             prompt["screen"] = screen
         if prompt["retiring"] and isinstance(next_dialog := old.get("next_dialog"), dict):
@@ -1375,7 +1382,7 @@ def unread_choices(lines: list[str], *, below_options: bool) -> str:
     The line itself is named only when it ends the pane below the options: an option can hold command text.
     """
     if below_options and not any(lines[1:]):
-        return f"the last line of the prompt is unknown: {lines[0][:UNREAD_LINE_LENGTH]}"
+        return f"{UNREAD_LAST_LINE}: {lines[0][:UNREAD_LINE_LENGTH]}"
     return "unknown text stands below the prompt" if below_options else "the options of the prompt are unknown"
 
 
@@ -1396,6 +1403,9 @@ def read_permission(pane: str, *, claude: bool) -> PermissionRead:
                    and yes.search(lines[i])), -1)
     if choice < 0:
         return PermissionRead(())
+    last = max(index for index, raw in enumerate(physical) if raw.strip())
+    if claude and NAMED_BORDER.fullmatch(physical[last]):
+        lines[last] = ""
     options: list[str] = []
     indent: int | None = None
     footer = False
@@ -1517,10 +1527,11 @@ def tool_request(pending: PendingTool) -> str | None:
 def script_description(pending: PendingTool) -> str:
     """The description of a code mode script. A Poll call waits for the newest REPL call before it."""
     arguments = pending.input
+    nothing: dict[str, object] = {}
     if pending.name == "Poll" and pending.transcript is not None:
         with suppress(OSError):
-            arguments = next((block.get("input", {}) for line in lines_from_end(pending.transcript) if b'"REPL"' in line
-                              for block in reversed(blocks_of(transcript_entry(line))) if block.get("name") == "REPL"), {})
+            arguments = next((block.get("input", nothing) for line in lines_from_end(pending.transcript) if b'"REPL"' in line
+                              for block in reversed(blocks_of(transcript_entry(line))) if block.get("name") == "REPL"), nothing)
     description = arguments.get("description")
     return " ".join(description.split()).rstrip(".") if isinstance(description, str) else ""
 
@@ -2213,6 +2224,8 @@ def refuse_permission_prompt(watch: WatchedUnit | WatchedShowrunner, prompt: Pro
         save_prompt_skip(watch, prompt, f"{error}: {failure}" if failure else str(error), now)
         return False
     prompt["escaped"] = True
+    # A dialog that stays after Escape waits a new prompt_alert_seconds.
+    _ = prompt.pop("refusal_failed_at", None)
     save_prompt(watch.prompt_path, prompt)
     log_decision(watch.name, "permission prompt", "Escape sent")
     if call is not None and call.id and call.transcript is not None:
@@ -2520,6 +2533,50 @@ def registered_prompt_work(record: staff.StaffSnapshot, observed: session_staff.
     return work
 
 
+def refusal_failure_recipient(row: staff.StaffRow, record: staff.StaffSnapshot) -> duty_alert.Recipient:
+    """Choose who hears that the watcher cannot refuse the question of this producer or worker."""
+    if row.kind == "worker":
+        if (parent := record.parent_of(row)) is None:
+            raise tunables.Unusable("the worker has no staff parent")
+        return duty_alert.Recipient(parent.id)
+    duty = staff.Duty.MISSING_AGENT_QUESTIONS
+    recipient = duty_alert.recipient(duty, record)
+    # An agent that waits at its own prompt cannot answer.
+    if recipient.staff_id == row.id:
+        recipient = duty_alert.Recipient(duty_alert.default_owner(duty, record))
+    if recipient.staff_id == row.id:
+        raise tunables.Unusable("the default owner is the producer that waits")
+    return recipient
+
+
+def queue_refusal_failure(row: staff.StaffRow, watch: WatchedUnit | WatchedShowrunner, record: staff.StaffSnapshot,
+                          now: float, zone: ZoneInfo, alert_seconds: float, pending: list[Delivery]) -> None:
+    """Send one notice when the refusal of a question still fails alert_seconds after its first failure."""
+    prompt = saved_prompt(watch.prompt_path)
+    # A skip saved in this pass means that the refusal failed in this pass.
+    if prompt is None or prompt.get("last_skip_at") != now or "told" in prompt:
+        return
+    if "refusal_failed_at" not in prompt:
+        prompt["refusal_failed_at"] = now
+        save_prompt(watch.prompt_path, prompt)
+    if now - prompt["refusal_failed_at"] < alert_seconds or not switch.allowed(PROMPT_ALERT):
+        return
+    try:
+        recipient = refusal_failure_recipient(row, record)
+    except (OSError, ValueError) as error:
+        print(f"stall-watch: {watch.name}: no recipient for the failed refusal: {error}", file=sys.stderr)
+        return
+    reason = prompt.get("last_skip", "")
+    # The unknown line itself can hold command text.
+    reason = UNREAD_LAST_LINE if reason.startswith(UNREAD_LAST_LINE) else reason
+    since = datetime.fromtimestamp(prompt["since"], zone).strftime("%H:%M %Z")
+    text = recipient.message(f"{watch.name} on {machine_name()} waits at a permission prompt since {since}. "
+                             + f"stall-watch could not refuse the prompt. Reason: {reason}.")
+    pending.append(Delivery(watch.prompt_path, "prompt-owner", session_send.send_argv(
+        "--to", recipient.address, "--from", SENDER, "--key", f"{watch.prompt_key}:owner:{prompt['created']}",
+        "--once-per-key", "--text", text, send_script=SEND, urgent=False)))
+
+
 def watch_registered_prompt(inspection: PromptInspection, watch: WatchedUnit | WatchedShowrunner,
                             record: staff.StaffSnapshot, now: float, deadline: float,
                             alert_seconds: float, grace: float, pending: list[Delivery]) -> None:
@@ -2567,7 +2624,7 @@ def watch_registered_prompt(inspection: PromptInspection, watch: WatchedUnit | W
     print(f"inspected {row.kind.removeprefix('test_')} {row.name}: permission prompt")
     alerts = row.kind in ("showrunner", "test_showrunner")
     try:
-        zone = user_zone() if alerts else ZoneInfo("UTC")
+        zone = user_zone()
     except (OSError, ValueError) as error:
         print(f"stall-watch: {row.name}: {error}", file=sys.stderr)
         zone = ZoneInfo("UTC")
@@ -2581,6 +2638,8 @@ def watch_registered_prompt(inspection: PromptInspection, watch: WatchedUnit | W
     queue_prompt(watch, recipient, pane, row.current_session, observed_at, now, zone, alert_seconds, grace,
                  pending, claude=inspection.claude, place=inspection.place, pid=inspection.pid, deadline=deadline,
                  alerts=alerts, producer=producer)
+    if row.kind in ("producer", "worker"):
+        queue_refusal_failure(row, watch, record, now, zone, alert_seconds, pending)
 
 
 class CheckpointRecipient(NamedTuple):

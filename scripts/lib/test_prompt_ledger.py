@@ -149,6 +149,7 @@ class PromptLedgerTests(unittest.TestCase):
                 "previous": prompt_ledger.GENESIS}
         console = {"item": "L923", "action": "go", "signature": "fixture"}
         for fields, valid in (({**base, "source": "typed"}, True), ({**base, "source": "queued"}, True),
+                              ({**base, "source": "script"}, True), ({**base, "source": "unproved"}, True),
                               ({**base, "source": "imported", "imported_at": base["time"]}, True),
                               ({**base, "source": "imported"}, False),
                               ({**base, "source": "typed", "imported_at": base["time"]}, False),
