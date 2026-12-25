@@ -51,7 +51,7 @@ from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
 from scripts.production import duty_alert, retired_units, staff
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
-from scripts.worktree import finished_worktrees, worktree_records, worktrees
+from scripts.worktree import finished_worktrees, settings_template, worktree_records, worktrees
 
 HOLD_LINE = ("lint sweep: a build hold is in force (hana); this sweep does not start, "
              "and the next timer sweep covers all repositories\n")
@@ -2015,6 +2015,44 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual((landed / "handoff.md").read_text(), CANARY)
         self.assertEqual(worktrees.ignored_files_check(landed),
                          worktrees.Kept(landed, "ignored files that only the worktree holds: handoff.md"))
+
+    def copy_settings_template(self) -> Path:
+        """Commit a settings template in ~/.claude and give the landed worktree a copy of it."""
+        landed = self.ignore(settings_template.SETTINGS_FILE)
+        claude = self.base / ".claude"
+        for path in (claude / settings_template.TEMPLATE_FILE, landed / settings_template.SETTINGS_FILE):
+            path.parent.mkdir(parents=True)
+            _ = path.write_text(CANARY)
+        self.git(claude, "init", "-q", "--initial-branch=main")
+        self.git(claude, "remote", "add", "origin", "https://example.invalid/claude_commands.git")
+        self.git(claude, "add", settings_template.TEMPLATE_FILE)
+        self.git(claude, "commit", "-q", "-m", "Write the template")
+        return landed
+
+    def test_a_settings_file_keeps_the_worktree_when_the_template_history_is_not_complete(self) -> None:
+        landed = self.copy_settings_template()
+        claude = self.base / ".claude"
+        head = (claude / ".git/refs/heads/main").read_text()
+        kept = worktrees.Kept(landed, f"ignored files that only the worktree holds: {settings_template.SETTINGS_FILE}")
+        self.assertIsInstance(worktrees.ignored_files_check(landed), worktrees.Clean)
+        for name, content in (("HEAD", "ref: refs/heads/absent\n"), ("shallow", head)):
+            with self.subTest(name=name):
+                settings_template.template_versions.cache_clear()
+                _ = (claude / ".git" / name).write_text(content)
+                self.assertEqual(worktrees.ignored_files_check(landed), kept)
+                self.assertIsInstance(settings_template.template_versions(claude),
+                                      settings_template.TemplateHistoryUnreadable)
+                _ = (claude / ".git/HEAD").write_text("ref: refs/heads/main\n")
+
+    def test_a_copy_of_the_settings_template_is_finished_for_the_sweep_and_not_for_make(self) -> None:
+        landed = self.copy_settings_template()
+        scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
+        for work, finished in ((finished_worktrees.OpenWork(frozenset()), (landed,)),
+                               (finished_worktrees.SKIP_OPEN_WORK, ())):
+            with self.subTest(work=work):
+                self.assertEqual(finished_worktrees.finished_unit_worktrees(
+                    self.source, landed.parent, "unit", staff.snapshot(), read_directories=lambda: scan,
+                    paths=(landed,), keep_unfinished_work=work), finished)
 
     def test_remove_mode_removes_a_worktree_with_only_regenerated_ignored_files(self) -> None:
         landed = self.ignore("__pycache__/", ".pytest_cache/", ".direnv/", "/target")
@@ -4417,6 +4455,7 @@ def git(path, *arguments):
                           text=True).stdout.strip()
 
 
+template = home / ".claude/templates/settings_local.json"
 if mode != "again":
     git(home, "init", "-q", "--bare", "--initial-branch=main", str(home / "proof.git"))
     git(source, "remote", "set-url", "origin", str(home / "proof.git"))
@@ -4424,16 +4463,31 @@ if mode != "again":
     git(source, "push", "-q", "origin", "main")
     (Path(git(source, "rev-parse", "--absolute-git-dir")) / "info/exclude").write_text(
         "handoff.md\\n.claude/settings.local.json\\n")
+    git(home / ".claude", "init", "-q", "--initial-branch=main")
+    git(home / ".claude", "remote", "add", "origin", "https://example.invalid/claude_commands.git")
+    template.parent.mkdir()
+    for text in ("older", "current"):
+        template.write_text(text)
+        git(home / ".claude", "add", str(template))
+        git(home / ".claude", "commit", "-q", "-m", f"Write the {text} template")
     for name in names:
         git(source, "worktree", "add", "-q", "-b", name, str(units / name), git(home / "proof.git", "rev-parse", "main"))
         git(units / name, "commit", "-q", "--allow-empty", "-m", f"Land the {name} work")
         git(units / name, "push", "-q", "origin", "HEAD:main", name)
     git(source, "fetch", "-q", "origin")
+    for name, text in {"older": "older", "current": "current", "settings": "{}", "extra": "current"}.items():
+        if name in names:
+            (units / name / ".claude").mkdir()
+            (units / name / ".claude/settings.local.json").write_text(text)
 if mode == "keeps":
     (units / "dirty/new.txt").write_text("keep")
     (units / "ignored/handoff.md").write_text("keep")
-    (units / "settings/.claude").mkdir()
-    (units / "settings/.claude/settings.local.json").write_text("{}")
+    (units / "extra/handoff.md").write_text("keep")
+    (units / "file-link/.claude").mkdir()
+    (units / "file-link/.claude/settings.local.json").symlink_to(template)
+    (home / "folder").mkdir()
+    (home / "folder/settings.local.json").write_text("current")
+    (units / "folder-link/.claude").symlink_to(home / "folder", target_is_directory=True)
     git(units / "ahead", "commit", "-q", "--allow-empty", "-m", "Work not on main")
     git(units / "moved", "commit", "-q", "--allow-empty", "-m", "Work of another machine")
     git(units / "moved", "push", "-q", "origin", "moved")
@@ -4459,6 +4513,19 @@ if mode == "stop":
         "from scripts.worktree import finished_worktrees\\n"
         "finished_worktrees.remove_output = lambda output: os._exit(9)\\n"
         "sweep.main(['--unused-folders'])\\n"), checkout]
+if mode == "changes":
+    # The settings file changes after all checks of finish, in the release of the reservations.
+    sweep = [sweep[0], "-c", (
+        "import sys\\n"
+        "from pathlib import Path\\n"
+        "sys.path.insert(0, sys.argv[1])\\n"
+        "from scripts.direct import phase_reservation\\n"
+        "from scripts.lint import sweep\\n"
+        "def release(path, *arguments, **options):\\n"
+        "    (Path(path) / '.claude/settings.local.json').write_text('changed')\\n"
+        "    return []\\n"
+        "phase_reservation.release_before_removal = release\\n"
+        "sys.exit(sweep.main(['--unused-folders']))\\n"), checkout]
 if mode == "keeps":
     worker = subprocess.Popen(["sleep", "80"], cwd=units / "process")
     with open(units / "locked.lock", "w") as locked, open("/build/proof/unit/lease.lock", "w") as lease:
@@ -4480,6 +4547,9 @@ KEPT_PARTS = {
     "dirty": checkout_safety.WorktreeKeepReason.DIRTY.value,
     "ignored": checkout_safety.WorktreeKeepReason.IGNORED_FILES.value,
     "settings": checkout_safety.WorktreeKeepReason.IGNORED_FILES.value,
+    "extra": checkout_safety.WorktreeKeepReason.IGNORED_FILES.value,
+    "file-link": checkout_safety.WorktreeKeepReason.IGNORED_FILES.value,
+    "folder-link": checkout_safety.WorktreeKeepReason.DIRTY.value,
     "ahead": checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value,
     "moved": "moved: ",
     "locked": checkout_safety.WorktreeKeepReason.LOCK_HELD.value,
@@ -4549,6 +4619,21 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
         self.assertEqual(sandbox.host_path(units / "dirty/new.txt").read_text(), "keep")
         self.assertEqual(sandbox.host_path(units / "ignored/handoff.md").read_text(), "keep")
         self.assertTrue((sandbox.host_path(units) / "link").is_symlink())
+
+    def test_a_worktree_with_an_unchanged_copy_of_the_settings_template_goes(self) -> None:
+        names = ("current", "older")
+        sandbox = self.sandbox(*names)
+        printed = self.run_sweep(sandbox, "remove", *names)
+        for name in names:
+            self.assertEqual(self.parts(sandbox, name), (False, False, False, False), printed)
+
+    def test_a_settings_file_that_changes_before_the_removal_keeps_all_four_parts(self) -> None:
+        sandbox = self.sandbox("current")
+        printed = self.run_sweep(sandbox, "changes", "current")
+        path = sandbox.home / "worktrees/proof/unit/current"
+        self.assertIn(f"kept {str(path)!r}: ignored files that only the worktree holds: .claude/settings.local.json", printed)
+        self.assertEqual(self.parts(sandbox, "current"), (True, True, True, True), printed)
+        self.assertEqual(sandbox.host_path(path / ".claude/settings.local.json").read_text(), "changed")
 
     def test_a_finished_worktree_without_approval_or_proof_keeps_all_four_parts(self) -> None:
         kind = removal_approval.RemovalKind.FINISHED_WORKTREE

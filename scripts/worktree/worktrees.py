@@ -46,7 +46,7 @@ from scripts.lib import (
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
-from scripts.worktree import worktree_links
+from scripts.worktree import settings_template, worktree_links
 from scripts.worktree.worktree_records import (
     FolderIdentity as FolderIdentity,
     MoveJournal as MoveJournal,
@@ -861,10 +861,13 @@ def check_origin_landing(record: WorktreeRecord, origin: CheckedOriginTip) -> Ch
 
 
 def ignored_files_check(path: Path) -> Kept | Clean:
-    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them."""
+    """Keep a checkout with ignored files that no build or tool makes again; a removal would delete them.
+
+    Only the end of a finished worktree uses this check. An unchanged copy of the settings template does not keep it.
+    """
     entries = git(path, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
                   "--untracked-files=all").stdout.split("\0")
-    kept = checkout_safety.kept_ignored_files(entries)
+    kept = checkout_safety.kept_ignored_files(entries, generated=settings_template.template_copies(path))
     return Kept(path, "ignored files that only the worktree holds: " + " ".join(kept)) if kept else Clean()
 
 

@@ -19,7 +19,7 @@ from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
 from scripts.production import production_doc, staff
-from scripts.worktree import worktree_records, worktrees
+from scripts.worktree import settings_template, worktree_records, worktrees
 
 
 def belongs_to_unit(path: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot) -> bool:
@@ -231,7 +231,10 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if isinstance(keep_unfinished_work, OpenWork) and unstarted(path):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNSTARTED))
             continue
-        if (reason := checkout_safety.checkout_keep_reason(path, read_directories=read_once)) is not None:
+        # Only the sweep ends a worktree here. A settings file still makes a worktree not idle for make.
+        generated = () if isinstance(keep_unfinished_work, SkipOpenWorkCheck) else settings_template.template_copies(path)
+        reason = checkout_safety.checkout_keep_reason(path, read_directories=read_once, generated=generated)
+        if reason is not None:
             rows.append(KeptWorktree(path, reason))
         else:
             rows.append(FinishedWorktree(path))
@@ -473,6 +476,9 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked
             # The release can take long. A commit on a detached HEAD would have no ref after the removal.
             if recheck is not None and (reason := worktrees.head_branch_change(path, branch)):
                 return worktrees.Kept(path, reason)
+            # Git removes ignored files without a check, so read them again directly before the removal.
+            if not discard and isinstance(ignored := worktrees.ignored_files_check(path), worktrees.Kept):
+                return ignored
             failed = git_remove_checkout(path, repository, discard=discard)
             if recheck is not None and not os.path.lexists(path):
                 recheck.removed()
