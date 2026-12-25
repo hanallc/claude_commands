@@ -129,6 +129,7 @@ A service that stays silent until `unreachable_limit_seconds` returns 2 with "bu
 A query holds no step and no cargo token, so its reason does not say "step stopped; cargo token given back".
 `_query` does not print a refusal. The caller prints the reason once.
 The Mac cargo gate runs this check over ssh. A failed check refuses the call with the status and the last error line of the check.
+When the check fails or gives no answer in a queued Mac step, the step goes back to the queue. See "Cargo gate without an answer" in `mac-test-offload.md`.
 The check grants no permission and records no caller version.
 
 ### cargo-berth on Mac return

@@ -13,6 +13,7 @@ import unittest
 from typing import cast
 from unittest import mock
 
+from scripts.lib import process_supervisor
 from scripts.lib.helper_tree_test_support import copy_helpers
 from scripts.lib.shell_test_support import fixture_zsh_environment
 
@@ -27,7 +28,7 @@ root = Path(os.environ["GATE_TEST_ROOT"])
 records = root / ".local/state/mac-gate/records"
 with (root / "runs").open("a") as stream:
     stream.write(json.dumps({"argv":sys.argv[1:], "path":os.environ["PATH"],
-        "record":os.environ.get("MAC_GATE_RECORD"),
+        "record":os.environ.get("MAC_GATE_RECORD"), "report":os.environ.get("MAC_GATE_REPORT"),
         "records":[path.read_text() for path in records.iterdir()]}) + "\\n")
 if sys.argv[1:] == ["child"]:
     raise SystemExit(subprocess.call([os.environ["GATE_TEST_BIN"] + "/rustc", "quoted value"]))
@@ -208,6 +209,38 @@ class CargoGateTests(unittest.TestCase):
                 if reason == "no placement":
                     self.assertFalse((root / "checks").exists())
                 self.assertEqual(list((root / ".local/state/mac-gate").glob("answer-*")), [])
+
+    def check_gate_report(self, mode: str, status: int, answer: str, *, earlier: str = "",
+                          placement: str = "episode/attempt") -> None:
+        with self.subTest(mode=mode, earlier=earlier), tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report = root / "attempt.gate"
+            if earlier:
+                _ = report.write_text(earlier + "\n")
+            environment = {**self.fixture(root), "SSH_CONNECTION": "1", "MAC_PLACEMENT": placement,
+                           "CHECK_MODE": mode, "MAC_GATE_REPORT": str(report)}
+            result = process_supervisor.run([str(GATE / "cargo")], env=environment, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+            self.assertEqual(report.read_text(), answer + "\n")
+            self.assertEqual((root / "runs").exists(), status == 0)
+            if status == 0:
+                row = cast(dict[str, object], json.loads((root / "runs").read_text()))
+                self.assertIsNone(row["report"])
+
+    def test_a_check_without_an_answer_reports_the_lost_link(self) -> None:
+        self.check_gate_report("slow", 125, "link_failed")
+        self.check_gate_report("unreachable", 125, "link_failed")
+        self.check_gate_report("silent-failure", 125, "link_failed", earlier="link_failed")
+
+    def test_a_refusal_about_the_placement_reports_no_lost_link(self) -> None:
+        self.check_gate_report("current", 125, "refused", placement="")
+        for mode in ("closed", "unknown", "linux", "broken"):
+            self.check_gate_report(mode, 125, "refused", earlier="link_failed")
+
+    def test_a_started_program_changes_the_answer_of_a_later_call(self) -> None:
+        self.check_gate_report("current", 0, "started", earlier="link_failed")
+        for earlier in ("started", "link_failed_after_start", "refused"):
+            self.check_gate_report("unreachable", 125, "link_failed_after_start", earlier=earlier)
 
     def test_a_second_mac_starts_the_program_and_a_linux_target_does_not(self) -> None:
         for mode, status in (("second", 0), ("guest", 125)):

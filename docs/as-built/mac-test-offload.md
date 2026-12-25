@@ -644,8 +644,8 @@ A busy result adds `holder`: its known job, `leftovers`, or `unreadable`.
 Verify checks the exact launch permission when a routed Mac command gives no usable result.
 The check uses the admission query timeout.
 Verify exits with status 2 if the queue consumed launch permission or cannot confirm it.
-One exception applies: the runner reported a settled refusal before any test started.
-Then no test started and no Mac cleanup is open, and Verify treats the result as a runner decline.
+One exception applies: the runner reported a settled refusal before any command started.
+Then Verify treats the result as a runner decline. The Mac claim can stay until a check proves that the Mac is clear.
 The same exit applies when the runner loses the verdict and cannot confirm Mac cleanup.
 The local Verify place becomes free when Verify exits.
 The remote claim stays available for recovery until the runner confirms cleanup.
@@ -712,6 +712,21 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The sweep checks for open files with `lsof`.
   It takes an exclusive lock before it lists a log.
   If the log writer cannot start nextest, the runner reports a setup failure with a keyed and a legacy `mac_nextest_setup=failed` marker.
+- **Cargo gate without an answer.** The runner gives the Mac cargo gate a file name in `MAC_GATE_REPORT`, one name for each attempt.
+  The gate removes the name before it starts the real program, so a program of the run cannot write the file.
+  The gate writes `started` before it starts the program and `refused` when it refuses because of the placement.
+  It writes `link_failed` when the placement check gives no answer or fails.
+  It writes `link_failed_after_start` when an earlier call of the step has a different answer in the file.
+  The reporter reads the file only after a nonzero status, and adds `mac_gate=<answer>` to the keyed verdict for the two lost link answers.
+  The runner then returns `MacGateLinkFailed` with the reason `unreachable`, and the queue places the step again. No files come back from the Mac.
+  Text or an exit status of a program cannot make this result.
+  An `invalid placement answer`, a missing placement and a closed or unknown placement stay a failure of the step.
+- **Refusal before a command starts.** The attempt keeps its own refusal reason, also when the runner cannot prove that the build folder is clear.
+  When the holder gives no reply to the clear order because the link failed, the reasons `state` and `copy` become `unreachable`.
+  The run prints one of two sentences. The claim watcher releases a kept claim, and the queue can place the step before that.
+  - The link failed: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
+  - Another cause: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
+- A lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
 - The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
   `stream_mac_run` requires the matching key for a native verdict.
   The reader gives a valid verdict priority, followed by a malformed verdict, a local SSH error, and transport loss.

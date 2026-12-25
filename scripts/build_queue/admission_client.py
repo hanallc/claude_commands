@@ -538,7 +538,7 @@ def _print_placement_permission(episode: str, attempt: str) -> int:
     """Read launch permission once within the query time limit.
 
     The service accepts a settled refusal after consumption only with proof that nothing started,
-    so `not_started` leaves no Mac cleanup to confirm.
+    so `not_started` needs no confirmed Mac cleanup. The claim watcher owns a claim that stays.
     """
     reply = _query(status_wire.PlacementStatusRequest(episode, attempt, include_permission=True))
     if isinstance(reply, status_wire.PlacementStatusReply) and isinstance(reply.status, status_wire.KnownPlacementStatus):

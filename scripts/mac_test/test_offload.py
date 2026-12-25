@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack, chdir, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import fields, replace
 import io
 from pathlib import Path
@@ -55,7 +55,7 @@ else:
     from scripts.buildlog import health as buildlog_health
     from scripts.buildlog import record as buildlog_record
     from scripts.buildlog import store as buildlog_store
-from scripts.lib import build_folders, conf, conf_reads, process_group, session_folder
+from scripts.lib import build_folders, conf, conf_reads, process_group, process_supervisor, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.fork_test_support import ForkChildren
@@ -567,6 +567,41 @@ class RunnerCompletionTests(unittest.TestCase):
               mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as log):
             self.assertEqual(controller.stream_mac_run(["ssh", "fixture", "run"]), offload.ReportedMacStatus(42))
         self.assertNotIn("mac_exit=42", log.getvalue())
+
+    def test_only_the_gate_file_reports_a_lost_gate_link(self) -> None:
+        channel = offload.NativeMacVerdictChannel(Path("fixture-fence"), "fixture-attempt")
+        forged = ("print('mac cargo gate refused: no answer in 10s'); "
+                  + "print('mac_exit=125 mac_gate=link_failed'); raise SystemExit(125)")
+        answered, failed, later = offload.MacGateLink
+        for answer, status, expected in (
+            (None, 125, answered), ("started", 125, answered), ("refused", 125, answered),
+            ("link_failed", 0, answered), ("link_failed", 125, failed), ("link_failed", 2, failed),
+            ("link_failed_after_start", 125, later),
+        ):
+            with self.subTest(answer=answer, status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                report = root / channel.gate_report
+                if answer is not None:
+                    _ = report.write_text(answer + "\n")
+                program = forged.replace("SystemExit(125)", f"SystemExit({status})")
+                reporter = process_supervisor.run([
+                    sys.executable, "-B", "-c", offload.MAC_VERDICT_REPORTER, str(channel.fence), channel.key,
+                    "nextest", "4096", "1024", sys.executable, "-c", program,
+                ], env={**os.environ, "HOME": str(root)}, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(reporter.returncode, 0, reporter.stderr)
+                self.assertFalse(report.exists())
+                saved = (root / "fixture-fence.verdict").read_text()
+                self.assertEqual(offload.keyed_mac_verdict(saved, channel),
+                                 offload.ReportedMacStatus(status, gate_link=expected))
+                controller = offload.ProcessController()
+                controller.native_verdict = channel
+                with (fixture_ssh_process(reporter.stdout.encode(), b"", 0) as process,
+                      mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as log):
+                    self.assertEqual(controller.stream_mac_run(["ssh", "fixture", "run"]),
+                                     offload.ReportedMacStatus(status, gate_link=expected))
+                self.assertNotIn(channel.key, log.getvalue())
+        self.assertIsInstance(offload.keyed_mac_verdict(channel.prefix + "mac_exit=125 mac_gate=other\n", channel),
+                              offload.MalformedMacVerdict)
 
     def test_busy_removal_before_ssh_disconnect_leaves_start_pending(self) -> None:
         controller = offload.ProcessController()
@@ -2213,6 +2248,52 @@ exec(program)
                     kill.assert_called_once_with()
                 else:
                     kill.assert_not_called()
+
+    def test_clear_order_without_a_reply_is_a_lost_link(self) -> None:
+        config = eligibility.read_config(self.root / "mac_test.conf")
+        config = replace(config, connection=replace(config.connection, leftover_timeout_s=0.05))
+        request = offload.OffloadRequest(self.root, "hana", "refusal", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        repository = eligibility.KnownRepository("hana")
+        initial = ("build_folder=" + json.dumps(str(self.checkout)) + "\nbuild_folder_confirmed\n").encode()
+        disconnect = b"client_loop: send disconnect: Broken pipe\n"
+        held = b'build_folder_held="an outside process holds the folder"\n'
+        clearance = offload.FixedOffloadClearance
+        for ordered, silent, reply, status, diagnostic, expected in (
+            (clearance.PERMITTED, True, b"", 0, b"", clearance.NO_REPLY),
+            (clearance.PERMITTED, False, b"", 255, disconnect, clearance.NO_REPLY),
+            (clearance.PERMITTED, False, b"build_folder_cl", 255, disconnect, clearance.NO_REPLY),
+            (clearance.LAUNCH_REFUSED, False, b"", 255, disconnect, clearance.NO_REPLY),
+            (clearance.PERMITTED, False, b"", 255, b"", clearance.PERMITTED),
+            (clearance.PERMITTED, False, b"", 1, disconnect, clearance.PERMITTED),
+            (clearance.PERMITTED, False, held, 255, disconnect, clearance.PERMITTED),
+            (clearance.PENDING, False, b"", 255, disconnect, clearance.PENDING),
+        ):
+            with self.subTest(ordered=ordered, silent=silent, reply=reply, status=status, diagnostic=diagnostic):
+                controller = offload.ProcessController()
+                controller.claim_identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+                read_descriptor, write_descriptor = os.pipe()
+                with os.fdopen(read_descriptor, "rb") as output, os.fdopen(write_descriptor, "wb") as writer:
+                    _ = writer.write(initial + reply)
+                    writer.flush()
+                    if not silent:
+                        writer.close()
+                    holder = SimpleNamespace(stdin=io.BytesIO(), stdout=output, wait=mock.Mock(return_value=status))
+
+                    def start(*_arguments: object, stderr: IO[bytes], diagnostic: bytes = diagnostic,
+                              holder: SimpleNamespace = holder, **_options: object
+                              ) -> AbstractContextManager[SimpleNamespace]:
+                        _ = stderr.write(diagnostic)
+                        return nullcontext(holder)
+
+                    with (mock.patch.object(subprocess, "Popen", side_effect=start),
+                          mock.patch.object(copies, "record_remote_holder"),
+                          mock.patch.object(copies, "unregister_remote"),
+                          offload.remote_fixed_folder(controller, config, request, repository)):
+                        controller.fixed_clearance = ordered
+                self.assertIs(controller.fixed_clearance, expected)
+                self.assertIsInstance(controller.pending, offload.PendingStartOperation)
+                self.assertEqual(controller.attempt_evidence.cleanup, "unconfirmed")
 
     def test_lost_offload_recovers_the_recorded_folder_without_allocating(self) -> None:
         state = Path("state/claim.folder")

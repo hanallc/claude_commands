@@ -91,3 +91,4 @@ Do not run these commands through plain SSH.
 A hand Mac command needs a producer, or a producer's permission for the Mac (`allow-machine`, List 2602).
 A run of any other staff member waits for the producer's answer. A caller with no staff row gets a refusal.
 Read the named placement and reason when the cargo gate refuses a command.
+`no answer in <n>s` or `placement check failed` names a failed link to natedev, not a fault of the command. Run the command again.

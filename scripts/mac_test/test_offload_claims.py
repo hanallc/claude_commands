@@ -2,6 +2,7 @@
 from __future__ import annotations
 from collections.abc import Sequence
 import fcntl
+import io
 import json
 import os
 import shlex
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 import unittest
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -78,6 +79,122 @@ class OffloadCommandTests(MacCommandFixture):
         claim = cast(claim_state.RunRecord, json.loads(self.claim_file.read_text()))
         self.assertTrue(claim_state.claim_pending_start(
             claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim).exists())
+
+    def refused_attempt(self, refusal: offload.DeclinedMacRun) -> AbstractContextManager[object]:
+        """Refuse the attempt before a command starts, and let the folder holder clear."""
+        def refuse(controller: offload.ProcessController, *_arguments: object) -> offload.DeclinedMacRun:
+            controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
+            return refusal
+
+        return mock.patch.object(offload, "claimed_run", side_effect=refuse)
+
+    def ssh_attempt_reason(self, call_id: str) -> object:
+        rows = [cast(dict[str, object], json.loads(line))
+                for path in (self.root / "buildlog").glob("*/*.jsonl")
+                for line in path.read_text().splitlines()]
+        attempt, = (row for row in rows if row.get("kind") == "ssh_attempt" and row.get("call_id") == call_id)
+        return attempt["reason"]
+
+    def check_lost_clear_order(self, reason: eligibility.NonBusyMacDeclineReason,
+                               expected: eligibility.NonBusyMacDeclineReason) -> None:
+        # Each reason is a separate test, so no earlier fixture placement holds the Mac scope.
+        _ = self.install_fixed_folder_ssh(drop_clearance=True, cut_link=True)
+        with self.refused_attempt(offload.DeclinedMacRun(reason, 1, "first cause")):
+            result = self.command(call_id="lost-clear-order", separate_stderr=True)
+
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("declined", expected)
+        self.assertIn("mac_test: the link to the Mac failed before a command started. "
+                      + "The Mac frees its build folder by itself.\n", result.stderr)
+        self.assertNotIn("did not confirm the end of the run", result.stdout + result.stderr)
+        self.assertEqual(self.ssh_attempt_reason("lost-clear-order"), expected)
+        self.assertTrue(self.claim_file.exists())
+
+    def test_lost_clear_order_keeps_an_unreachable_reason(self) -> None:
+        self.check_lost_clear_order("unreachable", "unreachable")
+
+    def test_lost_clear_order_gives_back_a_failed_check(self) -> None:
+        self.check_lost_clear_order("state", "unreachable")
+
+    def test_lost_clear_order_gives_back_a_failed_copy(self) -> None:
+        self.check_lost_clear_order("copy", "unreachable")
+
+    def test_lost_clear_order_keeps_a_changed_source(self) -> None:
+        self.check_lost_clear_order("source_changed", "source_changed")
+
+    def check_unconfirmed_clearance(self) -> None:
+        with self.refused_attempt(offload.DeclinedMacRun("copy", 1, "first cause")):
+            result = self.command(separate_stderr=True)
+
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("declined", "copy")
+        self.assertIn("mac_test: no command started on the Mac. "
+                      + "The claim stays until a check proves that the Mac is clear.\n", result.stderr)
+        self.assertTrue(self.claim_file.exists())
+
+    def test_unstarted_attempt_keeps_its_reason_without_a_cleared_folder(self) -> None:
+        _ = self.install_fixed_folder_ssh(drop_clearance=True)
+        self.check_unconfirmed_clearance()
+
+    def test_unstarted_attempt_keeps_its_reason_without_a_released_claim(self) -> None:
+        with self.refused_claim_release():
+            self.check_unconfirmed_clearance()
+
+    def test_lost_run_names_its_cause_and_the_kept_claim(self) -> None:
+        output = io.StringIO()
+        evidence = offload.AttemptEvidence(launch_authorized=True)
+        with redirect_stdout(output):
+            status = offload.write_result(offload.LostMacRun(1, "runner sent no final status"),
+                                          offload.ResultFile(self.result_path), target="mac", evidence=evidence)
+        self.assertEqual(status, 75)
+        self.assertEqual(output.getvalue(), "mac_test: the Mac did not confirm the end of the run: "
+                         + "runner sent no final status. The claim stays until a check proves that the Mac is clear.\n")
+
+    def check_failed_gate_link(self, answer: str, verb: eligibility.MacVerb = "nextest") -> subprocess.CompletedProcess[str]:
+        self.fixture["run_status_line"] = f"mac_exit=125 mac_gate={answer}"
+        self.sync_fixture()
+        result = self.command(call_id="failed-gate-link", separate_stderr=True, verb=verb)
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("declined", "unreachable")
+        self.assertIn("mac_test: not running on the Mac (unreachable)", result.stdout)
+        self.assertNotIn("Treat the failure as real", result.stdout + result.stderr)
+        self.assertEqual(self.ssh_attempt_reason("failed-gate-link"), "unreachable")
+        return result
+
+    def test_failed_gate_link_before_a_program_gives_the_step_back(self) -> None:
+        result = self.check_failed_gate_link("link_failed")
+        self.assertIn("mac_test: the link to the Mac failed before a command started. "
+                      + "The Mac frees its build folder by itself.\n", result.stderr)
+        self.assertFalse(self.claim_file.exists())
+
+    def test_failed_gate_link_after_a_program_does_not_say_that_none_started(self) -> None:
+        result = self.check_failed_gate_link("link_failed_after_start")
+        self.assertNotIn("before a command started", result.stderr)
+        self.assertNotIn("no command started", result.stderr)
+        self.assertFalse(self.claim_file.exists())
+
+    def test_failed_gate_link_with_a_kept_claim_names_the_check(self) -> None:
+        with self.refused_claim_release():
+            result = self.check_failed_gate_link("link_failed")
+        self.assertIn("mac_test: no command started on the Mac. "
+                      + "The claim stays until a check proves that the Mac is clear.\n", result.stderr)
+        self.assertTrue(self.claim_file.exists())
+
+    def test_failed_gate_link_brings_back_no_fix(self) -> None:
+        with mock.patch.object(offload, "return_fix") as return_fix:
+            _ = self.check_failed_gate_link("link_failed_after_start", "mend-fix")
+        return_fix.assert_not_called()
+
+    def test_cargo_status_125_stays_a_failure(self) -> None:
+        self.fixture["run_lines"] = [
+            {"stream": "stderr", "text": "mac cargo gate refused: no answer in 10s"},
+            {"stream": "stdout", "text": "mac_exit=125 mac_gate=link_failed"}]
+        self.fixture["run_status_line"] = "mac_exit=125"
+        self.sync_fixture()
+        result = self.command(separate_stderr=True)
+        self.assertEqual(result.returncode, 125, result.stdout + result.stderr)
+        self.assert_wire("failed", "")
+        self.assertIn("Treat the failure as real", result.stdout)
 
     def refused_claim_release(self) -> AbstractContextManager[object]:
         capture = offload.ProcessController.capture

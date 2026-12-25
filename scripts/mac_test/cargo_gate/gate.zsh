@@ -24,13 +24,27 @@ process_start() {
     print -r -- "${(j: :)${=stamp}}"
 }
 label=user
+# The Mac runner names a file for the gate's answer. The real program does not get the name, so it cannot write the answer.
+gate_report=${MAC_GATE_REPORT:-}
+unset MAC_GATE_REPORT
+report_gate() {
+    [[ -z $gate_report ]] || { print -r -- "$1" > "$gate_report" } 2>/dev/null || rm -f -- "$gate_report"
+}
 if (( agent_call )); then
     source ${gate_source:h}/../../lib/conf.sh
     # A refusal about the placement names the queue route; a failed check names its cause only.
     refuse() {
+        report_gate ${3:-refused}
         local refusal=$(conf_value mac_gate refusal_exit_code) || exit 2
         print -u2 -r -- "mac cargo gate refused: $1${2-; run it through mac_queue_run.py}"
         exit $refusal
+    }
+    # The check gave no answer about the placement. A later call says that the step already passed this gate.
+    refuse_link() {
+        local earlier='' answer=link_failed
+        [[ ! -r $gate_report ]] || earlier=$(< "$gate_report")
+        [[ -z $earlier || $earlier == link_failed ]] || answer=link_failed_after_start
+        refuse "$1" '' $answer
     }
     placement=${MAC_PLACEMENT:-}
     [[ $placement == ?*/?* ]] || refuse 'no placement'
@@ -86,9 +100,9 @@ if (( agent_call )); then
         error_text=$(< "$errors")
         rm -f -- "$answer" "$timed_out" "$errors"
         if ! parse_answer "$answer_text" "$check_status"; then
-            (( ! timer_fired )) || refuse "no answer in ${limit}s" ''
+            (( ! timer_fired )) || refuse_link "no answer in ${limit}s"
             (( check_status > 1 )) || refuse 'invalid placement answer' ''
-            refuse "placement check failed with status $check_status${error_text:+: ${error_text##*$newline}}" ''
+            refuse_link "placement check failed with status $check_status${error_text:+: ${error_text##*$newline}}"
         fi
         [[ -z $reason ]] || refuse "$reason"
         print -r -- "$EPOCHREALTIME"$'\t'"$placement" > "$cache_file.$$"
@@ -137,4 +151,5 @@ if (( ! recorded )); then
     mv -f -- "$state/records/$$.new" "$state/records/$$"
     export MAC_GATE_RECORD=$$
 fi
+report_gate started
 exec "$real_program" "$@"

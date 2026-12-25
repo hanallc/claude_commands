@@ -279,6 +279,14 @@ class MacFolderStateRefusal(DeclinedMacRun):
 
 
 @dataclass(frozen=True)
+class MacGateLinkFailed(DeclinedMacRun):
+    """The Mac cargo gate got no answer about the placement, so it did not start its program."""
+
+    reason: Literal["unreachable"] = field(default="unreachable", init=False)
+    program_started: bool = field(kw_only=True)
+
+
+@dataclass(frozen=True)
 class WaitClaimAdoptionDeclined(DeclinedMacRun):
     """The claim child declined adoption and supplied a diagnostic."""
 
@@ -833,7 +841,7 @@ for path in base.parent.glob("*.lock"):
                 path.unlink(missing_ok=True)
     except FileNotFoundError:
         continue
-for suffix in (".verdict", ".verdict.new"):
+for suffix in (".verdict", ".verdict.new", ".gate"):
     for path in base.parent.glob("*" + suffix):
         old_base = path.with_name(path.name.removesuffix(suffix))
         if old_base != base and not old_base.with_suffix(".lock").exists():
@@ -1034,6 +1042,14 @@ if status == "nextest":
     exit_status = nextest_log.run_logged(sys.argv[6:], limits, sys.stdout.buffer)
     status = "setup" if exit_status is None else str(exit_status)
 verdict = "mac_nextest_setup=failed" if status == "setup" else "mac_exit=" + status
+gate = (home / relative).with_suffix(".gate")
+try:
+    answer = gate.read_text(encoding="ascii").strip()
+    gate.unlink()
+except (OSError, ValueError):
+    answer = ""
+if answer in ("link_failed", "link_failed_after_start") and status not in ("setup", "0"):
+    verdict += " mac_gate=" + answer
 line = "dispatch_mac_verdict=" + key + " " + verdict + "\n"
 path = (home / relative).with_suffix(".verdict")
 try:
@@ -1056,6 +1072,11 @@ class NativeMacVerdictChannel:
     @property
     def prefix(self) -> str:
         return f"dispatch_mac_verdict={self.key} "
+
+    @property
+    def gate_report(self) -> Path:
+        """The Mac cargo gate writes its last answer here, below the remote home."""
+        return self.fence.with_suffix(".gate")
 
     def reporter(self) -> str:
         return ('"$HOME/.claude/scripts/lib/py" -B '
@@ -1313,6 +1334,14 @@ CleanupOutcome = (CleanupDone | CleanupRemovedWithoutFacts | CleanupFailed | Cle
                   | CleanupUnconfirmed | CleanupStreamTimedOut)
 
 
+class MacGateLink(StrEnum):
+    """The keyed verdict tells if the Mac cargo gate stopped the command because its placement check failed."""
+
+    ANSWERED = "answered"
+    FAILED = "link_failed"
+    FAILED_AFTER_START = "link_failed_after_start"
+
+
 @dataclass(frozen=True)
 class ReportedMacStatus:
     """The exit status reported by the remote command."""
@@ -1320,6 +1349,7 @@ class ReportedMacStatus:
     status: int
     cleanup: CleanupOutcome = CleanupUnconfirmed()
     build_target_directory: str = ""
+    gate_link: MacGateLink = MacGateLink.ANSWERED
 
 
 @dataclass(frozen=True)
@@ -1374,9 +1404,12 @@ def keyed_mac_verdict(line: str, channel: NativeMacVerdictChannel
     if suffix and not suffix[0].isspace():
         return MISSING_MAC_STATUS
     if suffix.startswith(" ") and suffix.endswith("\n"):
-        result = parse_mac_verdict(suffix[1:-1])
-        if not isinstance(result, MissingMacStatus):
+        verdict, field_name, answer = suffix[1:-1].partition(" mac_gate=")
+        result = parse_mac_verdict(verdict)
+        if not field_name and not isinstance(result, MissingMacStatus):
             return result
+        if isinstance(result, ReportedMacStatus) and answer in (MacGateLink.FAILED, MacGateLink.FAILED_AFTER_START):
+            return replace(result, gate_link=MacGateLink(answer))
     return MalformedMacVerdict()
 
 
@@ -1601,6 +1634,7 @@ class FixedOffloadClearance(Enum):
     PERMITTED = "the holder can clear the folder"
     LAUNCH_REFUSED = "the holder can check clearance after a confirmed launch refusal"
     CONFIRMED = "the holder confirmed clearance"
+    NO_REPLY = "the holder gave no reply to the clear order"
     RETAINED_AFTER_LAUNCH_REFUSAL = "the holder exited after a confirmed launch refusal and kept the folder"
 
 
@@ -1958,7 +1992,7 @@ class ProcessController(command_capture.CommandCapture):
                     "sent_bytes": len(arguments[-1].encode("utf-8")),
                     "received_bytes": received_bytes, "complete": finished_output})
         if isinstance(status, ReportedMacStatus):
-            return ReportedMacStatus(status.status, cleanup, build_target_directory)
+            return replace(status, cleanup=cleanup, build_target_directory=build_target_directory)
         if isinstance(status, MacNextestSetupFailed):
             return MacNextestSetupFailed(cleanup)
         if channel is not None and malformed_verdict:
@@ -2095,7 +2129,8 @@ def write_result(
                 and (isinstance(result, MacCleanupUnconfirmed)
                      or evidence is not None and evidence.launch_authorized and evidence.cleanup == "unconfirmed")):
             reason = "cleanup_unconfirmed"
-            print(f"mac_test: the {label} {result.detail}. Cleanup remains unconfirmed.")
+            print(f"mac_test: the {label} did not confirm the end of the run: {result.detail}. "
+                  + f"The claim stays until a check proves that the {label} is clear.")
         else:
             print(f"mac_test: the {label} {result.detail}; local fallback requires admission")
     elif isinstance(result, DeclinedMacRun) and result.reason == claim_state.MAC_HISTORY_KEY_UNAVAILABLE:
@@ -2337,6 +2372,13 @@ class MacFolderReceiptUnavailable(OSError):
     """The holder sent no complete folder receipt before transport loss or timeout."""
 
 
+def holder_link_failed(status: int, errors: IO[bytes]) -> bool:
+    """SSH ended because its connection failed, not because the folder holder ended."""
+    _ = errors.seek(0)
+    return status == 255 and any(
+        eligibility.ssh_transport_failed(line.decode(errors="replace").rstrip("\r\n")) for line in errors)
+
+
 @contextmanager
 def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
                         repository: KnownRepository) -> Generator[remote_copy_records.RemoteFixedFolder]:
@@ -2361,6 +2403,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         deadline = time.monotonic() + config.probe_timeout_s
         armed = False
         cleared = False
+        clear_ordered = False
+        reply_timed_out = False
         reply = b""
         try:
             with closing(bounded_output_lines(holder.stdout, lambda: deadline - time.monotonic())) as replies:
@@ -2394,10 +2438,7 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                         if not complete:
                             raise MacFolderReceiptUnavailable("the remote build folder receipt timed out") from error
                         raise ValueError(f"{error} (the folder holder did not exit)") from error
-                    _ = holder_errors.seek(0)
-                    if (not complete and status == 255
-                            and any(eligibility.ssh_transport_failed(diagnostic.decode(errors="replace").rstrip("\r\n"))
-                                    for diagnostic in holder_errors)):
+                    if not complete and holder_link_failed(status, holder_errors):
                         raise MacFolderReceiptUnavailable("SSH exited 255 before a valid build folder receipt") from error
                     raise ValueError(f"{error} (SSH exited {status})") from error
                 path = Path(value)
@@ -2429,23 +2470,31 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                                                       FixedOffloadClearance.LAUNCH_REFUSED)
                             and isinstance(controller.pending, SettledDispatchOperations)):
                         deadline = time.monotonic() + config.leftover_timeout_s
-                        with suppress(BrokenPipeError, TimeoutError):
+                        clear_ordered = True
+                        try:
                             _ = holder.stdin.write(b"\n")
                             holder.stdin.flush()
                             _, reply = next(replies, (RunStream.RUNNER, b""))
                             cleared = reply == b"build_folder_cleared\n"
+                        except BrokenPipeError:
+                            pass
+                        except TimeoutError:
+                            reply_timed_out = True
         finally:
             holder_reported_held = False
+            no_reply = False
             try:
                 with suppress(BrokenPipeError):
                     holder.stdin.close()
                 try:
-                    _ = holder.wait(timeout=config.leftover_timeout_s)
+                    status = holder.wait(timeout=config.leftover_timeout_s)
                 except subprocess.TimeoutExpired:
                     holder.kill()
-                    _ = holder.wait()
+                    status = holder.wait()
                 else:
                     holder_reported_held = reports_held_build_folder(reply)
+                no_reply = clear_ordered and not reply.endswith(b"\n") and (
+                    reply_timed_out or holder_link_failed(status, holder_errors))
                 _ = holder_errors.seek(0)
                 with os.fdopen(os.dup(2), "wb") as diagnostics:
                     shutil.copyfileobj(holder_errors, diagnostics)
@@ -2456,6 +2505,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                     # Claim release still has to settle the exact dispatch fence.
                     controller.fixed_clearance = FixedOffloadClearance.RETAINED_AFTER_LAUNCH_REFUSAL
                 elif armed:
+                    if no_reply:
+                        controller.fixed_clearance = FixedOffloadClearance.NO_REPLY
                     controller.pending = PendingStartOperation()
                     controller.attempt_evidence.cleanup = "unconfirmed"
 
@@ -3504,10 +3555,12 @@ def remote_test_command(
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
     mac_placement = ""
+    if native_verdict is not None:
+        mac_placement = f"MAC_GATE_REPORT={remote_home_path(str(native_verdict.gate_report))} "
     item_environment = ""
     if isinstance(request.placement, AssignedOffloadRequest):
         assignment = request.placement.assignment
-        mac_placement = f"MAC_PLACEMENT={shlex.quote(assignment.episode + '/' + assignment.attempt)} "
+        mac_placement += f"MAC_PLACEMENT={shlex.quote(assignment.episode + '/' + assignment.attempt)} "
         item = request.placement.item
         if item is not None:
             item_environment = (f"BUILDLOG_ITEM={shlex.quote(item.item or 'MISSING')} "
@@ -4164,7 +4217,7 @@ except FileNotFoundError:
     pass
 else:
     with verdict:
-        sys.stdout.buffer.write(verdict.read(128))
+        sys.stdout.buffer.write(verdict.read(256))
 print("dispatch_reconnect_end=" + base.name, flush=True)
 '''
 
@@ -4771,19 +4824,21 @@ def claimed_run(
             return LostMacRun(elapsed_seconds(started), detail)
         eligibility.linux_version_decline_path(request.target, repository.name).unlink(missing_ok=True)
         setup_failed = isinstance(remote_status, MacNextestSetupFailed)
+        gate_link = remote_status.gate_link if isinstance(remote_status, ReportedMacStatus) else MacGateLink.ANSWERED
+        has_result = not setup_failed and gate_link is MacGateLink.ANSWERED
         fetch_fence = fence_setup
         if not fetch_fence and post_fetch_cleanup and isinstance(identity, claim_state.ClaimIdentity):
             fetch_fence = dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
         if fetch_fence:
             fetch_fence += INHERIT_DISPATCH_FENCE
-        can_fetch = (isinstance(controller.mac_restart, MacRestartNotConfirmed) and not setup_failed
+        can_fetch = (isinstance(controller.mac_restart, MacRestartNotConfirmed) and has_result
                      and not controller.mac_verdict_probe_refused)
         fetched = (fetch_folder(controller, config, request, fence_setup=fetch_fence)
                    if can_fetch and isinstance(request.fetch, FetchFolder) else FetchNotRun())
         named_request = replace(request, fetch=FetchFolder(named_paths.FOLDER), call_id=f"{request.call_id}.named")
         named_result = (fetch_folder(controller, config, named_request, fence_setup=fetch_fence)
                         if can_fetch and request.named.paths else FetchNotRun())
-        if request.named.paths and not setup_failed:
+        if request.named.paths and has_result:
             return_named_paths(request.named, named_result)
         failed_fetch = fetched if isinstance(fetched, FetchFailed) else named_result
         if (isinstance(failed_fetch, FetchFailed) and fixed_folder
@@ -4868,6 +4923,11 @@ def claimed_run(
                 # A retry would run beside the Mac claim that this run still holds.
                 return MacCleanupUnconfirmed(seconds, "nextest setup failed and its cleanup did not end")
             return declined("state", started)
+        if gate_link is not MacGateLink.ANSWERED:
+            program_started = gate_link is MacGateLink.FAILED_AFTER_START
+            if not program_started:
+                evidence.execution = execution_identity.ExecutionNotStarted()
+            return MacGateLinkFailed(seconds, program_started=program_started)
         if remote_status.status == 0:
             fixed = (return_fix(controller, config, request, copied.tree_key)
                      if not recovered_pending and not controller.mac_verdict_probe_refused
@@ -5110,6 +5170,38 @@ def claim_refusal(controller: ProcessController, request: OffloadRequest, claim:
     return declined(claim.reason, started)
 
 
+def never_started(result: MacOffloadResult | ClaimReleaseConfirmed, evidence: AttemptEvidence) -> bool:
+    """The attempt declined and no command started on the Mac."""
+    return (isinstance(result, (DeclinedMacRun, BusyMacDecline)) and not isinstance(result, MacRecoveryPending)
+            and isinstance(evidence.execution, execution_identity.ExecutionNotStarted))
+
+
+def report_failed_start_link(request: OffloadRequest) -> None:
+    label = machine_label(request.target)
+    print(f"mac_test: the link to the {label} failed before a command started. "
+          + f"The {label} frees its build folder by itself.", file=sys.stderr, flush=True)
+
+
+def keep_refused_claim(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult,
+                       started: float) -> MacOffloadResult:
+    """Keep the claim for the watcher and return the refusal that stopped the attempt."""
+    controller.pending = PendingStartOperation()
+    controller.attempt_evidence.cleanup = "unconfirmed"
+    controller.attempt_evidence.unresolved_count = folder_record.UnresolvedLeftoverCount()
+    if isinstance(result, MacGateLinkFailed) and result.program_started:
+        return result
+    label = machine_label(request.target)
+    if controller.fixed_clearance is not FixedOffloadClearance.NO_REPLY:
+        print(f"mac_test: no command started on the {label}. "
+              + f"The claim stays until a check proves that the {label} is clear.", file=sys.stderr, flush=True)
+        return result
+    report_failed_start_link(request)
+    if isinstance(result, DeclinedMacRun) and result.reason in ("state", "copy"):
+        # The lost link caused this refusal, so the queue can place the step again.
+        return DeclinedMacRun("unreachable", elapsed_seconds(started), result.detail or result.reason)
+    return result
+
+
 def leased_offload(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
                    repository: KnownRepository, started: float,
                    lease: ExitStack, *,
@@ -5179,13 +5271,15 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
         if release_ready:
             released = finish_offload_claim(controller, request.target,
                 deadline=command_capture.CommandTimeLimit(config.leftover_timeout_s))
-    if process_refusal:
+    if (process_refusal or (isinstance(result, MacGateLinkFailed) or never_started(result, controller.attempt_evidence))
+            and not isinstance(controller.mac_restart, MacAttemptRestarted)):
         # A process refusal proves the command did not start.
-        # Keep any unconfirmed claim for the watcher.
+        if isinstance(released, ClaimReleaseUnconfirmed):
+            print(f"mac_test: {released.reason}", file=sys.stderr, flush=True)
         if not release_ready or isinstance(released, ClaimReleaseUnconfirmed):
-            controller.pending = PendingStartOperation()
-            controller.attempt_evidence.cleanup = "unconfirmed"
-            controller.attempt_evidence.unresolved_count = folder_record.UnresolvedLeftoverCount()
+            return keep_refused_claim(controller, request, result, started)
+        if isinstance(result, MacGateLinkFailed) and not result.program_started:
+            report_failed_start_link(request)
         return result
     if (not release_ready
             and isinstance(result, (PassedOnMac, FailedOnMac, NoTestMatchedOnMac, MacSetupFailurePendingCleanup))
@@ -5221,7 +5315,8 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
         if isinstance(result, (PassedOnMac, FailedOnMac)):
             print("mac_test: the fixed build folder clearance is unconfirmed", file=sys.stderr, flush=True)
             return result
-        return MacCleanupUnconfirmed(elapsed_seconds(started), "the fixed build folder clearance is unconfirmed")
+        return MacCleanupUnconfirmed(elapsed_seconds(started), result.detail if isinstance(result, LostMacRun)
+                                     else "the fixed build folder clearance is unconfirmed")
     if isinstance(released, ClaimReleaseUnconfirmed):
         if isinstance(result, (PassedOnMac, FailedOnMac)):
             # The claim stays. The watcher releases it after it proves that the Mac is clear.
@@ -5492,7 +5587,9 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
     evidence = controller.attempt_evidence
     provider = evidence.provider
     process_refusal = isinstance(result, BusyMacDecline) and _mirror_process_holder(result.holder)
-    path = (placement.DispatchPathSettled() if process_refusal or isinstance(controller.pending, SettledDispatchOperations)
+    path = (placement.DispatchPathSettled()
+            if (process_refusal or never_started(result, evidence)
+                or isinstance(controller.pending, SettledDispatchOperations))
             else placement.DispatchPathPending("a claim or start child remains active"))
     if direct and assigned.destination.provider == "mac" and isinstance(result, BusyMacDecline):
         _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,

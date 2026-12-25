@@ -2700,6 +2700,31 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(replacement.since, assignment.since)
                 self.assertEqual(assignment_for(fixture, request), replacement)
 
+    def test_unstarted_attempt_with_a_kept_claim_moves_to_another_machine(self) -> None:
+        for authorized in (False, True):
+            with self.subTest(authorized=authorized), PlacementFixture() as fixture:
+                request = placement_request(fixture)
+                request = replace(request, constraints=replace(request.constraints,
+                    candidates=(*request.constraints.candidates, local_candidate(fixture))))
+                if authorized:
+                    assignment = authorize_mac(fixture, request).assignment
+                else:
+                    _ = publish_candidate(fixture, request)
+                    assignment = assignment_for(fixture, request)
+                self.assertEqual(assignment.destination.provider, "mac")
+                claim = adopt_assignment(fixture, request, assignment)
+                closed, = fixture.server.handle_request(wire.ExecutionReport("lost-link", assignment, claim,
+                    execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("unreachable"),
+                    placement.DispatchPathSettled()))
+                assert isinstance(closed, wire.DispatchStatus), closed
+                self.assertEqual(closed.state, placement.ClosedAssignment("unreachable"))
+
+                replacement = assignment_for(fixture, request)
+
+                self.assertEqual(replacement.destination.provider, "local")
+                self.assertEqual((replacement.episode, replacement.since), (assignment.episode, assignment.since))
+                self.assertNotEqual(replacement.attempt, assignment.attempt)
+
     def assert_mac_busy_report_requires_fresh_evidence(self, outcome: placement.PrelaunchRefused | placement.AttemptDeclined,
                                                        path: placement.DispatchPathState) -> None:
         with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
