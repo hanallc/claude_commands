@@ -40,6 +40,7 @@ from scripts.lib import build_folders, conf, process_group, process_start, scrat
 from scripts.lib import build_copies_test_support
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.process_supervisor import run as managed_run
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
@@ -135,7 +136,8 @@ class MacLinuxRouteFixture(MacLinuxRouteBase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # The gate can set TMPDIR inside a scratch root, and a scratch root refuses the fixed build root of the guest.
+        self.root = Path(self.enterContext(shared_socket_directory()))
         self.guest_home = self.root / 'guest'
         self.guest_home.mkdir()
         (self.root / 'target-state').mkdir()
@@ -1346,7 +1348,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertIsInstance(mac_linux.settlement(episode, 23), placement.Pending)
         self.assertEqual(self.trace.read_text().splitlines(), ['fence'])
 
-        delay = conf.read('mac_test').number('unreachable_backoff_s')
+        delay = conf.read(self.registry.parent / 'mac_test.conf').number('unreachable_backoff_s')
         with patch.object(mac_linux, 'time', return_value=time.time() + delay + 1):
             mac_linux.reconcile_guest_end(episode, 23)
         self.assertEqual(mac_linux.settlement(episode, 23), placement.Settled())
@@ -1922,7 +1924,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                  'result': 'unproven', 'detail': 'The guest did not answer', 'written_at': time.time(),
                  'armed': armed.to_record()}
         _ = journal.write_text(json.dumps(saved) + '\n', encoding='utf-8')
-        delay = conf.read('mac_test').number('unreachable_backoff_s')
+        delay = conf.read(self.registry.parent / 'mac_test.conf').number('unreachable_backoff_s')
         now = time.time()
         self.assertIsInstance(mac_linux.settlement(episode, attempt), placement.Pending)
 
