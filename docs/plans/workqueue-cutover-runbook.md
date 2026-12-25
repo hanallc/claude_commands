@@ -44,10 +44,12 @@ R1 is the commit of main at the start of this row.
 1. Wait for workqueue to confirm nate's Go on the step 30 report.
 2. Wait for workqueue to confirm the change from dopey on main.
    During a stop, the page must read queue order files from the backup.
-3. Confirm that main includes `list_copy.py validate --part` and `list_copy.py compare`.
+3. Confirm that main includes `list_copy.py validate --part` and the compare rules of commit a23db51f5b8627bf3098f375efc899154f3cff01.
+   `git -C ~/.claude merge-base --is-ancestor a23db51f5b8627bf3098f375efc899154f3cff01 HEAD` must end with exit 0.
 4. Confirm that main includes `workflow_scan_job.py start` from step 28.
 5. Check each marked command against today's main before the stop. Run the scan start only in row 8.
-6. Use the approved report folder as `APPROVED`. It has one folder for each part. workqueue gives you the path.
+6. `APPROVED` is run 1 of happy on commit 392eb0f493825d6f5c5ff0ac29bd96ede4336cd4. It has one folder for each part.
+   Its start number is 6392 in all four parts (`start_numbers.json` beside the folders).
 7. Use a unit worktree whose HEAD is R1, and use its path as `W`.
    The `list_copy.py` commands stop with exit 1 in `~/.claude`. They run only from a worktree.
 8. Use your run folder as `RUN`.
@@ -58,13 +60,23 @@ Set the values. Stop if the two commits are different:
 ```sh
 R1=$(git -C ~/.claude rev-parse HEAD)
 W='<path of the worktree>'
-APPROVED='<path of the approved report>'
+APPROVED='/session/happy/task-report/full1-parts'
+APPROVED_TIME='2026-12-25T16:15:53+07:00'
 RUN='<path of your run folder>'
 git -C "$W" rev-parse HEAD
 REPORT=$(mktemp -d "$HOME/list-cutover.XXXXXXXX")
 printf '%s\n' "$R1" "$REPORT"
 cd "$W"
 ```
+
+First look for an assignment notice that still waits in the live List. The command only reads:
+
+```sh
+scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py
+echo "notices rc=$?"
+```
+
+Expect `notices rc=0`. With `rc=1`, wait one minute and look again. With `rc=2`, the command found no List: stop and tell workqueue.
 
 Start the proof of the cutover and the four parts of the validation. Each is its own detached run, and all five run at the same time.
 Do not put the parts in one run. One run with all parts reached its memory limit of 8 GiB on Dec 25.
@@ -73,9 +85,42 @@ Do not put the parts in one run. One run with all parts reached its memory limit
 # Director, check these commands on today's main before the stop.
 scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "cutover proof" -- scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
 for PART in base work plans flow; do
-  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validation/$PART" --part "$PART"
+  mkdir -p "$RUN/tmp/1A/$PART"
+  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --parent "$RUN/tmp/1A/$PART" --report "$REPORT/validation/$PART" --part "$PART"
 done
 ```
+
+About 3 minutes after the start, look in the copy of each part. A notice can come between the first look and the copy:
+
+```sh
+for PART in base work plans flow; do
+  scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$RUN/tmp/1A/$PART"
+  echo "$PART notices rc=$?"
+  grep -H . "$RUN/tmp/1A/$PART"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
+done
+```
+
+Expect `rc=0` four times. With `rc=2`, the copy is not there yet: look again after one minute.
+The `grep` prints the next List number of the two copies of each part. One copy stays unused during the run, so its number does not change.
+The unused copy has the lower number. If the two numbers are the same, use that number. Write the number of each part in the report.
+With `rc=1`, the copy took a waiting notice, and the compare of this part would show a false difference.
+Stop only that part and give the reason. Then start it again with its command from the loop:
+
+```sh
+scripts/lib/py scripts/agents/detached_runs.py stop --reason "The copy took a waiting assignment notice" <run id of the part>
+```
+
+Then save the copy times of `work` and `flow` in the report. The copies can be gone after the run:
+
+```sh
+for PART in work flow; do
+  for F in "$RUN/tmp/1A/$PART"/list-copy-*; do
+    echo "$PART $(date -Iseconds -d "$(stat -c %w "$F")")"
+  done
+done
+```
+
+The lower time of each part is its copy time. After a second start of a part, use only the folders of the new start.
 
 Each part must end with exit 0. The times and the memory of Dec 25, with a high load on natedev:
 
@@ -99,14 +144,42 @@ for PART in base work plans flow; do
 done
 ```
 
-Expect `rc=0` four times and no other line.
-This compare is not ready on Dec 25 at 16:10 +07. Two correct runs of `work` gave three differences, because a notice lists the late items of the real List.
-Wait for workqueue to confirm that the repair is on main and that `APPROVED` comes from a run after that repair.
+Expect `rc=0` four times. Then read the other lines of each part:
+
+1. "Item numbers of part …: distance N." N must be the number that you wrote for this part minus 6392. Two or more distances are wrong.
+   `base` and `work` can print "no number compared." That is correct for them.
+2. "Late notice only in approved: …" or "Late notice only in new: …" names a real producer whose late notice is in only one report.
+   Without such a producer, the compare prints "Late notices: no such producer." A real producer can correctly get or lose its last late item in one day.
+
+These lines do not change `rc`.
+
+Then find the cause of each late notice that is in only one report. Only `work` and `flow` have late notices. The commands only read.
+Set the two copy times that you saved:
+
+```sh
+TIME_WORK='<copy time of work>'
+TIME_FLOW='<copy time of flow>'
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/work" "$APPROVED_TIME" "$REPORT/validation/work" "$TIME_WORK"
+echo "work late rc=$?"
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/flow" "$APPROVED_TIME" "$REPORT/validation/flow" "$TIME_FLOW"
+echo "flow late rc=$?"
+```
+
+- `rc=0`: each notice has a cause. This counts only if the compare also gives `rc=0`.
+- `rc=1` with FAULT: stop, and tell workqueue and bashful at once.
+- `rc=1` with "ImportError: compare_reports": `W` does not have the compare rules. No notice is lost.
+- `rc=2`: bad input. Correct the paths and the times, and run it again.
+- An entry with "very near the time of a copy" is not a fault. Read it yourself.
+
+If the copies are gone and you have no copy time, give the command only the part folder. It prints the start time. Subtract 15 seconds.
+sneezy sends the lines of the compare and the result of this command to workqueue.
+A wrong distance, or a producer line without a reason, stops the start.
 
 The proof must also end with exit 0. It took 22 minutes on Dec 25. Each proof check must print PASS and its time.
 Expect no missing operations and no differences in records, outbox, work rows or page results.
 
-On a difference, give simone the new report for a new Go from nate.
+If a waiting notice caused a difference, run that part one more time and write this in the report.
+On another difference, give simone the new report for a new Go from nate.
 On a machine fault, repair it and repeat row 1A. The List still runs the old model.
 
 ## 0. Read the facts of the two Macs
@@ -172,6 +245,9 @@ Wait for workqueue to confirm that simone has the word of nate for a still main.
 The start of row 2 waits until each run of this row ends with exit 0. If the runs end after 14:00 +07, the start moves.
 Nobody makes a run shorter.
 
+Before the checkout, each run of row 1A must be complete, because the checkout changes the code of `W`.
+If a run of row 1A is still active at 13:00 +07, make no checkout and tell workqueue.
+
 Put the worktree `W` on R:
 
 ```sh
@@ -183,14 +259,41 @@ git rev-parse HEAD
 printf '%s\n' "$R"
 ```
 
-Stop if the three commits are not the same. Then start the proof and the four parts on R:
+Stop if the three commits are not the same. Look for a waiting notice with the first command of row 1A.
+With `notices rc=0`, start the proof and the four parts on R:
 
 ```sh
 scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "cutover proof" -- scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
 for PART in base work plans flow; do
-  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validation-R/$PART" --part "$PART"
+  mkdir -p "$RUN/tmp/1B/$PART"
+  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --parent "$RUN/tmp/1B/$PART" --report "$REPORT/validation-R/$PART" --part "$PART"
 done
 ```
+
+About 3 minutes after the start, look in the copy of each part. A notice can come between the first look and the copy:
+
+```sh
+for PART in base work plans flow; do
+  scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$RUN/tmp/1B/$PART"
+  echo "$PART notices rc=$?"
+  grep -H . "$RUN/tmp/1B/$PART"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
+done
+```
+
+Expect `rc=0` four times. With `rc=2`, the copy is not there yet: look again after one minute.
+With `rc=1`, stop only that part and start it again, as in row 1A.
+Write the number of the unused copy of each part in the report, as in row 1A.
+Then save the copy times of `work` and `flow` in the report. The copies can be gone after the run:
+
+```sh
+for PART in work flow; do
+  for F in "$RUN/tmp/1B/$PART"/list-copy-*; do
+    echo "$PART $(date -Iseconds -d "$(stat -c %w "$F")")"
+  done
+done
+```
+
+The lower time of each part is its copy time. After a second start of a part, use only the folders of the new start.
 
 While they run, find the files that changed after row 1A. The command only reads, and it takes about 3 minutes:
 
@@ -241,7 +344,24 @@ for PART in base work plans flow; do
 done
 ```
 
-Expect `rc=0` four times and no other line. On a difference, do not start row 2. Tell simone and workqueue.
+Expect `rc=0` four times. Read the distance and the producer lines as in row 1A.
+
+Then find the cause of each late notice that is in only one report. Only `work` and `flow` have late notices. The commands only read.
+Set the two copy times that you saved:
+
+```sh
+TIME_WORK='<copy time of work>'
+TIME_FLOW='<copy time of flow>'
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/work" "$APPROVED_TIME" "$REPORT/validation-R/work" "$TIME_WORK"
+echo "work late rc=$?"
+scripts/lib/py -B /session/worktree-43/workqueue-bashful-phase-7/late_notices.py "$APPROVED/flow" "$APPROVED_TIME" "$REPORT/validation-R/flow" "$TIME_FLOW"
+echo "flow late rc=$?"
+```
+
+Read the result as in row 1A. Send the lines of the compare and this result to workqueue.
+A wrong distance, or a producer line without a reason, stops the start.
+If a waiting notice caused a difference, run that part one more time and write this in the report.
+On another difference, do not start row 2. Tell simone and workqueue.
 
 Then read the facts and the owners:
 
@@ -429,6 +549,13 @@ Do not withdraw C4993: then nate would get three changes, not four.
 scripts/lib/py scripts/production/change_review.py edit --production workqueue --row linus/C4993 --change "The List shows the current step of an item in work" --check "On natedev, open the console List page and look at an item with the Working pill" --see "The step shows beside the pill" --image 9de971d2ed7e
 ```
 
+The command prints a new image ID. The edit copies `after.png` of picture 9de971d2ed7e to the store of the changes, and the copy gets a random ID.
+On a sealed copy on Dec 25, the two files were equal (sha256 160a809845bb…). To check the live copy, use the printed ID:
+
+```sh
+sha256sum ~/.local/share/review-links/images/9de971d2ed7e/after.png ~/.local/share/review-links/change-images/<printed ID>/image.png
+```
+
 Then add the other three changes:
 
 ```sh
@@ -454,3 +581,5 @@ Attach the correct image at once:
 ```sh
 scripts/lib/py scripts/production/change_review.py edit --production workqueue --row "$ROW" --image d8f5d799569a
 ```
+
+This command also prints a new image ID, for a copy of `after.png` of picture d8f5d799569a.
