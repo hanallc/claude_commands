@@ -1671,7 +1671,10 @@ The CLI and browser return the public filing receipt. Keep the reply command in 
 A Question, Proposal, Investigation or Bug on the List has the `the_list.py answer` command.
 A New item with no List item has the `change_page.py answer-question` command with its full key.
 The two commands use one check: an agent on the route of the New item can answer, and the first answer stays.
-The saved author is the agent that ran the command. No command needs a token.
+The saved author is the agent that ran the command, not the owner of the item. No command needs a token.
+The command finds its agent from the session ID in its environment (`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`) and the staff row of that session.
+Nothing proves that this session ID is true. An agent can set the session ID of an agent on the route. The answer then has that agent as its author. The `the_list.py answer` command for a List question has the same limit.
+The answer command cannot save an answer in the name of nate. nate sends a New item on the page or with `/new_item`. An agent can also file one for nate with `--for-nate`.
 After a follow-up, that command also has `--question <id>-2`, with the number of the wait.
 A reply code or no `--question` value in an earlier command only tells which wait the command names. The code gives no permission.
 A command that names an answered wait saves nothing.
