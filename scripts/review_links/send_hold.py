@@ -635,6 +635,11 @@ class Holds:
             raise StoreError(str(error)) from error
         return self._read_hold(refusal)
 
+    def save_failed(self, hold_id: str) -> bool:
+        """Say if the last try of this save failed. A save that waits only for its delivery did not fail."""
+        with self._lock:
+            return hold_id in self._failed_since
+
     def canonical_hold_id(self, hold_id: str, *, wait: float | None = None) -> str:
         """Return the original hold ID for a request that joined it.
 

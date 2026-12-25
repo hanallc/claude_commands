@@ -5104,7 +5104,9 @@ def _mark_read_after_action(root: Path, keeper: staff.StaffId, identity: str, sh
         item = list_records.load(keeper, identity)
         _read_list_before_lock(item)
         # Also read the answers of the linked Changes that the page showed.
-        with change_review.linked_answer_read_lock(root) if item.reviews else nullcontext():
+        # The read can start a follower. Its start notice goes out after the locks.
+        with (the_list.start_notices_after_locks(),
+              change_review.linked_answer_read_lock(root) if item.reviews else nullcontext()):
             return the_list.mark_read_after_action(
                 keeper, identity, shown, partial(prepare_item_reply_read, root, keeper, shown_read))
     except LinkedAnswerChanged:
@@ -5997,7 +5999,7 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
     elif action == "read":
         shown_read = shown_reply_read(prefix, fields.get("change_read", [""])[0])
         _read_list_before_lock(list_records.load(keeper, identity))
-        with change_review.linked_answer_read_lock(root):
+        with the_list.start_notices_after_locks(), change_review.linked_answer_read_lock(root):
             read_edit = the_list.mark_read_edit(keeper, identity, source=list_records.PAGE_SOURCE, update=prefix.seen_update,
                 page_request=list_records.PageRequest(request, "read", words),
                 signed_recipient=prefix.recipient,
@@ -6006,7 +6008,9 @@ def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | Non
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
-    read = _mark_read_after_action(root, keeper, identity, shown, shown_read) if reads else None
+    # A refused Top does not save its words, so it reads nothing. It can have started the item.
+    read = (_mark_read_after_action(root, keeper, identity, shown, shown_read)
+            if reads and delivery is not RefusedPriorityWords.NOT_SAVED else None)
     if isinstance(read, list_records.ListItem):
         changed_item = read
     if isinstance(delivery, PlanApprovalDelivery) and delivery.pending:
@@ -9528,13 +9532,16 @@ function savedRow(data){
 }
 // Each action reads the answer of its row at the press. The list from after the save shows the result.
 const answerReads=new Set();
-const answerIsRead=key=>[...answerReads].some(read=>read.key===key);
+// An action on an item with unsaved words does not take it out of Answered.
+const answerIsRead=key=>[...answerReads].some(read=>read.key===key) && !waitingRows.unsavedItems().has(key);
 function readAnswer(key){
  const read={key,saved:false};
  const redraw=()=>{if(selectedShowIs('answered')) tableView.applyAction();};
  const repeat=()=>{answerReads.add(read);redraw();};
  const undo=()=>{if(answerReads.delete(read)) redraw();};
  repeat();
+ // The action removed the reasons above the rows.
+ queueMicrotask(()=>{showUnsavedReasons();keepAnswerReadReason(key);});
  /** The reply of the action tells if the server read the answers. */
  return {repeat,undo,end(saved,result){
   const failed=Boolean(result?.answer_unread);
@@ -9542,14 +9549,19 @@ function readAnswer(key){
   if(failed || saved && result?.answer_read!==false) showAnswerRead(key,failed);
  }};
 }
+const answerReadNotice={questionKey:'answer-read',message:'The answer is still unread.'};
 /** Show the reason of a failed read above the rows until a read succeeds. No text of an action replaces it. */
-function showAnswerRead(key,failed){
+function showAnswerRead(key,failed,kind='failure'){
  const row=rowIn(content,key);
  if(!row) return;
- const notice='answer-read',message='The answer is still unread.',label='Item '+row.dataset.number;
- if(failed) tableView.showActionResult(row,undefined,label,
-  {kind:'failure',message,questionKey:notice,hiddenMessage:label+': '+message});
- else tableView.clearQuestionNotice(row,notice,message);
+ const {questionKey,message}=answerReadNotice,label='Item '+row.dataset.number;
+ if(failed) tableView.showActionResult(row,undefined,label,{kind,message,questionKey,hiddenMessage:label+': '+message});
+ else tableView.clearQuestionNotice(row,questionKey,message);
+}
+/** A new action does not end the reason of an earlier failed read. The row does not come back for it. */
+function keepAnswerReadReason(key){
+ const row=rowIn(content,key);
+ if(row && tableView.actionNotice(row,answerReadNotice.questionKey)) showAnswerRead(key,true,'success');
 }
 function releaseSavedAnswerReads(){
  for(const read of answerReads) if(read.saved) answerReads.delete(read);
@@ -9680,10 +9692,19 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key),changed:ended=>{
+ for(const [id,{key,show}] of unsavedSends){
+  const isUnsaved=waitingRows.showsUnsaved(id,key);
+  if(isUnsaved!==undefined) show(isUnsaved);
+ }
  tableView.apply(false);
- markSavedAnswers();
- if(ended) void pageRefresh.refresh(true);
+ showSavedAnswers();
+ if(ended){
+  returnRefusedWords();
+  void pageRefresh.refresh(true);
+ }
 }});
+// The page of a send brings its item back while the server has not saved the words.
+const unsavedSends=new Map();
 waitingRows.read(content.dataset.waitingPresses,-Infinity);
 /** Show the text in place of the buttons in the open item. */
 function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
@@ -9697,9 +9718,31 @@ function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) showSavedAnswer(card,find(card.dataset.studioQuestionCard));
   const marked=detail.querySelector('.list-ask[data-saved-answer],[data-studio-question-card][data-saved-answer]');
   // Nate can still write in the item, so its composer stays.
-  for(const form of detail.querySelectorAll('[data-feedback-form]'))
-   showSavedAnswer(form,marked ? undefined : find(''),line=>form.before(line));
+  const unsaved=waitingRows.unsaved(item.dataset.key);
+  for(const form of detail.querySelectorAll('[data-feedback-form]')){
+   showSavedAnswer(form,unsaved ?? (marked ? undefined : find('')),line=>form.before(line));
+   form.showUnsavedWords?.(unsaved);
+  }
  }
+}
+const unsavedReasonItems=new Set();
+/** Show the reason above the rows while the item with the unsaved words is not open. */
+function showUnsavedReasons(){
+ const items=waitingRows.unsavedItems();
+ for(const key of new Set([...unsavedReasonItems,...items])){
+  const reason=items.has(key) ? savedAnswerText(waitingRows.unsaved(key)) : undefined;
+  const row=rowIn(content,key);
+  if(!row) continue;
+  if(reason) unsavedReasonItems.add(key);
+  else unsavedReasonItems.delete(key);
+  const label='Item '+row.dataset.number;
+  tableView.showActionResult(row,undefined,label,{kind:'success',message:tableView.actionNotice(row),
+   hiddenMessage:reason && label+': '+reason});
+ }
+}
+function showSavedAnswers(){
+ markSavedAnswers();
+ showUnsavedReasons();
 }
 
 // Each pending row has a position in the sorted table and the same filter data as its rendered row.
@@ -10395,12 +10438,25 @@ function returnStudioWords([id,sent,kind],message){
  }
  if(kind==='review' || kind==='agents') restoreMissingAnswers(copies[0]);
 }
+function giveBackWords(entry,message){
+ returnStudioWords(entry,message);
+ loadDraftRows();
+ tableView.apply(false);
+}
+/** Give back the words that the server refused while no page waited for their result. */
+function returnRefusedWords(){
+ for(const {id,body,response} of saveOutbox.takeRefusals(actionPath)){
+  // These pages get the refusal from the outbox.
+  if(unsavedSends.has(id) || sentWords.some(([,sent])=>sent.requestId===id)) continue;
+  const fields=new URLSearchParams(body),key=resolveListKey(content,fields.get('keeper')+'/'+fields.get('id'));
+  void response.json().catch(()=>null).then(result=>
+   giveBackWords([key,{words:fields.get('words')},'words'],result?.reason || reviewUnreadableSave));
+ }
+}
 function restoreStudioDrafts(){
+ returnRefusedWords();
  followSentWords(sentWords,(entry,message)=>{
-  if(message===null) return;
-  returnStudioWords(entry,message);
-  loadDraftRows();
-  tableView.apply(false);
+  if(message!==null) giveBackWords(entry,message);
  });
  loadDraftRows();
 }
@@ -11756,6 +11812,22 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
   if(typeof result.item_marks==='string') row.dataset.marks=result.item_marks;
   if(typeof result.open_ask==='string') row.dataset.openAsk=result.open_ask;
  },
+ /** Read the shown answers with a Go or a No. The new list then shows the saved state. */
+ readShown:(data,listKey)=>{
+  const key=resolveListKey(content,listKey);
+  // The Go box can be newer than the List. Read only the update that the List row shows.
+  // A row that is not loaded has no signed request, so its answers stay unread.
+  const shown=shownRequest(key)?.request.match(/^[a-f0-9]{32}([a-f0-9]{64})/)?.[1];
+  if(shown) data.set('seen_update',shown);
+  else data.delete('seen_update');
+  startListSave();
+  const answer=startAnswerRead(data,key,answerRequest(key));
+  return (result,saved)=>{
+   answer.finish(result,saved);
+   saving--;
+   refreshAfterListSave(Boolean(result));
+  };
+ },
  changed:({held,questions})=>{
   stopQuestions=new Set(questions.map(key=>resolveListKey(content,key)));
   tableView.apply(false);
@@ -12598,6 +12670,25 @@ function bindFeedbackForm(form,view=tableView){
   const repairReceiver=sendReceiver(notFixed);
   const works=form.querySelector('[value="works"]'),repairActions=form.querySelector('.list-repair-actions');
   const bugVerdicts=form.hasAttribute('data-bug-verdicts');
+  // The box can show words that the server has not saved. They are not a draft, and no button sends them again.
+  let unsaved,showsSentWords=false;
+  const draftWords=()=>showsSentWords ? '' : words.value;
+  const wordsToSend=()=>words.readOnly ? '' : words.value;
+  const syncUnsavedWords=()=>{
+   if(waitingForm || words.type!=='textarea') return;
+   const latest=drafts.get(key),newer=Boolean(latest?.words?.trim());
+   const shows=Boolean(unsaved) && !newer;
+   if(shows) showWords(words,unsaved.words);
+   else if(showsSentWords) showWords(words,latest?.words ?? '');
+   showsSentWords=shows;
+   words.readOnly=shows || Boolean(unsaved?.ids.includes(latest?.requestId));
+  };
+  form.showUnsavedWords=next=>{
+   if(!next && !unsaved) return;
+   unsaved=next;
+   syncUnsavedWords();
+   syncTell();
+  };
   const syncTell=()=>{
    const closed=closedKeys.has(key);
    // An old card has no note that the item is closed.
@@ -12626,7 +12717,7 @@ function bindFeedbackForm(form,view=tableView){
     notFixed.disabled=!canReject || Boolean(form.dataset.sending) || repairRequests.sending(key);
    }
    if(!tell){
-    if(ask) ask.disabled=Boolean(form.dataset.sending) || !words.value.trim();
+    if(ask) ask.disabled=Boolean(form.dataset.sending) || !wordsToSend().trim();
     return;
    }
    const retry=matching('tell');
@@ -12640,7 +12731,7 @@ function bindFeedbackForm(form,view=tableView){
    tell.dataset.sendReceiver=name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
-   tell.disabled=Boolean(form.dataset.sending) || !words.value.trim();
+   tell.disabled=Boolean(form.dataset.sending) || !wordsToSend().trim();
    if(ask){
     if(ask.hasAttribute('data-followup')) ask.textContent=split ? 'Ask a follow-up '+askReceiver : 'Ask a follow-up';
     else ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
@@ -12682,7 +12773,7 @@ function bindFeedbackForm(form,view=tableView){
    ? bindScheduleFields(form,until,zone,draft?.schedule,edit,onParkClose) : null;
   const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>''', WorkPreview(r'''
    attempt.action==='approve-plan' ? action===attempt.action && scheduleKey===attempt.scheduleKey :
-   '''), r'''attempt.words===words.value &&
+   '''), r'''attempt.words===draftWords() &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
@@ -12716,7 +12807,7 @@ function bindFeedbackForm(form,view=tableView){
    if(latest?.stamp>draftStamp) return;
    const schedule=waitingForm ? latest?.schedule : scheduleEditor?.draft();
    if(schedule && schedule.words===latest?.schedule?.words) schedule.requestId=latest?.schedule?.requestId;
-   drafts.set(key,{error:latest?.stamp===draftStamp ? latest.error : undefined,words:waitingForm ? latest?.words ?? '' : words.value,stamp:draftStamp,unconfirmed,schedule,
+   drafts.set(key,{error:latest?.stamp===draftStamp ? latest.error : undefined,words:waitingForm ? latest?.words ?? '' : draftWords(),stamp:draftStamp,unconfirmed,schedule,
     requestId:latest?.stamp===draftStamp ? latest.requestId : undefined});
    identity(matching() ?? fresh);
   };
@@ -12727,6 +12818,7 @@ function bindFeedbackForm(form,view=tableView){
   form.restoreWords=latest=>{
    draftStamp=latest.stamp;
    showWords(words,latest.words);
+   syncUnsavedWords();
    scheduleEditor?.restore(latest.schedule);
    // An edit in one copy keeps the reason of the last refusal in the other copy.
    if(latest.error) showActionFailure(notice,latest.error);
@@ -12740,6 +12832,7 @@ function bindFeedbackForm(form,view=tableView){
   else if(closedKeys.has(key) && !itemHasWords(key) && item.dataset.replyChip!=='answered') setClosedFormButtons(form);
   syncPriorityButton(item,form);
   retain();
+  form.showUnsavedWords(waitingRows.unsaved(key));
   const persistDraft=()=>{
    try{repairRequests.rememberDraft(key,drafts.get(key));}
    catch(error){showActionFailure(notice,error.message);}
@@ -12770,7 +12863,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   form.captureWords=()=>{
    retainDraft();
-   const stamp=draftStamp,sent=words.value;
+   const stamp=draftStamp,sent=wordsToSend();
    let requestId;
    const returned=()=>{
     const latest=drafts.get(key);
@@ -12848,13 +12941,13 @@ function bindFeedbackForm(form,view=tableView){
    const rejectsRepair=action==='not works';
    const usesWords=action==='tell' || action==='question' || rejectsRepair;
    const saveAction=changesParking || action==='read' || action==='remove' || action==='works';
-   const readReceiver=questionRead && words.value.trim() ? form.dataset.readReceiver : null;
+   const readReceiver=questionRead && wordsToSend().trim() ? form.dataset.readReceiver : null;
    const receiver=readReceiver ?? sendReceiver(submitter ?? tell);
    const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
    if(rejectsRepair && repairRequests.sending(key)) return;
    let typedTell=false;
-   const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
+   const submittedWords=rejectsRepair ? normalizeRepairWords(wordsToSend()) : wordsToSend().trim();
    if((action==='tell' || asksQuestion) && !submittedWords) return;
    if(action==='tell'){
     const pending=[...(unresolvedActionWords.get(key)?.values() ?? [])].find(record=>
@@ -12900,9 +12993,10 @@ function bindFeedbackForm(form,view=tableView){
     }
    }
    if(changesParking) closeDateTimePicker(form.querySelector('[data-later-menu]'),false);
-   const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
+   const attempt=retry ?? {...fresh,action,words:wordsToSend(),until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
+   if(words.readOnly) data.set('words','');
    if(workAction) data.set('words',choice);
    if(action==='turn-into'){data.set('target',choice);data.set('words','');}
    const makesTask=action==='work-item-task' || action==='turn-into' && choice==='Task';
@@ -13155,17 +13249,24 @@ function bindFeedbackForm(form,view=tableView){
      if(releasesLink) restoreLink=view.releaseLink(key);
     };
    };
+   const takeBack=()=>{
+    answer.undo();
+    const repeatAction=undoAction();
+    return ()=>{answer.repeat();repeatAction?.();};
+   };
+   const bringsBack=['tell','question','read','works'].includes(action);
+   // This action does not hide the unsaved words of an earlier send.
+   const keepUnsavedShown=()=>{
+    if(bringsBack && waitingRows.unsaved(key)) queueMicrotask(()=>showUnsavedSend(true));
+   };
    const listedHold=listed && holdCard(listed,()=>tableView.applyAction());
    const hold=holdCard(item,hidden=>{
     if(hidden){
      view.applyAction();
      if(leaves) listedHold?.hide();
+     keepUnsavedShown();
     }else if(!saved) listedHold?.restore();
-   },{hideDuringUndo:!unparking && !rejectsRepair && !staysInPlace,undoPressed(){
-    answer.undo();
-    const repeatAction=undoAction();
-    return ()=>{answer.repeat();repeatAction?.();};
-   }});
+   },{hideDuringUndo:!unparking && !rejectsRepair && !staysInPlace,undoPressed:takeBack});
    if(action==='schedule' || action==='remove' || usesWords || carriesActionWords) bindPictures(hold,pictures);
    if(asksQuestion){
     stops.ask(key);
@@ -13173,9 +13274,10 @@ function bindFeedbackForm(form,view=tableView){
     else hold.hide();
     focusAfterAsk(key);
    }
-   let hidUnread=false,showsTask=false;
+   let hidUnread=false,showsTask=false,previewed=false;
    const previewSave=stored=>{
     if(!stored) return;
+    previewed=true;
     if(rejectsRepair) showRepair();
     else if(staysInPlace){
      if(!keepChoiceDraft) hold.preview(words);
@@ -13189,6 +13291,20 @@ function bindFeedbackForm(form,view=tableView){
      view.applyAction();
     }
     hidUnread=clearsUnread && wasVisible && item.hidden;
+    keepUnsavedShown();
+   };
+   // Bring the item back while the server has not saved its words, and take it away again after that.
+   let endUnsaved;
+   const showUnsavedSend=isUnsaved=>{
+    if(isUnsaved) hold.restore();
+    if(isUnsaved===Boolean(endUnsaved)) return;
+    if(isUnsaved){
+     endUnsaved=takeBack();
+    }else{
+     endUnsaved();
+     endUnsaved=undefined;
+     previewSave(previewed);
+    }
    };
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -13280,7 +13396,10 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    const options={method:'POST',body:data,onRequestId:id=>{
+    let sendId;
+    const options={method:'POST',body:data,keepRefusal:action==='tell' || asksQuestion,onRequestId:id=>{
+     sendId=id;
+     if(bringsBack) unsavedSends.set(id,{key,show:showUnsavedSend});
      const draft=drafts.get(key);
      if(draft?.stamp!==stampAtSubmit) return;
      if(action==='schedule' && draft.schedule) draft.schedule.requestId=id;
@@ -13292,7 +13411,13 @@ function bindFeedbackForm(form,view=tableView){
 '''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
      hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
-     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver).finally(()=>{
+     // This page has the refusal, so no later page gives the words back again.
+     returnRefusedWords();
+     unsavedSends.delete(sendId);
+    });
+    // The normal end of a save starts from the state after the press. A refusal keeps the item back.
+    if(response.ok) endUnsaved?.();
     applied=response.ok;
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
@@ -14921,7 +15046,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(unchanged){
   if(readPresses()){
    tableView.apply(false);
-   markSavedAnswers();
+   showSavedAnswers();
   }
   loadDraftRows();
   if(closedRowsFailed) loadClosedRowsWhenShown();
@@ -14971,7 +15096,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const closedReadFailed=Boolean(open && open.dataset.state!=='Closed' && hasClosedRow(fresh,open.dataset.key) &&
   !recordDetails(rowIn(fresh,open.dataset.key))?.firstElementChild);
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
- markSavedAnswers();
+ showSavedAnswers();
  if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
  refreshNeeded=closedReadFailed;
  resumeQuestionFocus();
@@ -16344,6 +16469,7 @@ const storedQuestion=recordPlaceParams().get('stored-question');
 const savedStudioTop=tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
 restoreStudioDrafts();
+showSavedAnswers();
 if(pendingStudioRows.size){
  void loadStudioRows(savedStudioTop).catch(()=>{
   if(!pendingStudioRows.size) return;
