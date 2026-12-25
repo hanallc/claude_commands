@@ -430,6 +430,40 @@ class HoldsTests(unittest.TestCase):
             self.assertEqual(named.result(TEST_HANG_GUARD_SECS), key)
             self.assertEqual(joining.result(TEST_HANG_GUARD_SECS)["hold"], key)
 
+    def test_the_first_timer_of_a_failed_direct_save_does_not_send_the_retry(self) -> None:
+        class LateTimer(Holds):
+            arrived: threading.Event = threading.Event()
+            saved: threading.Event = threading.Event()
+            ended: threading.Event = threading.Event()
+
+            @override
+            def _start_timer(self, hold_id: str, seconds: float) -> None:
+                super()._start_timer(hold_id, 600 if seconds else 0)
+
+            @override
+            def _claim_direct(self, key: str) -> bool:
+                return self.arrived.wait(TEST_HANG_GUARD_SECS) and super()._claim_direct(key)
+
+            @override
+            def _release_admitted(self, hold_id: str, *, after_stop: bool = False) -> None:
+                self.arrived.set()
+                try:
+                    if self.saved.wait(TEST_HANG_GUARD_SECS):
+                        super()._release_admitted(hold_id, after_stop=after_stop)
+                finally:
+                    self.ended.set()
+
+        replays = Replays()
+        holds = LateTimer(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        with holds.direct("/review", {}, b"words", send_hold.new_hold_id()) as action:
+            # The handler gives no result, so the save waits for its retry time.
+            self.assertIsInstance(action, send_hold.DirectSave)
+        holds.saved.set()
+        self.assertTrue(holds.ended.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(replays.sent, [])
+        self.assertTrue(holds.stop_if_idle())
+
     def test_fixture_request_can_read_holds_during_a_write(self) -> None:
         for operation in ("replay", "approval"):
             fixture = threading.Lock()

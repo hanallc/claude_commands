@@ -1124,22 +1124,27 @@ class Holds:
         except Exception as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
             with self._lock:
-                if self._stopping or hold_id not in self._timers or hold_id in self._waiting_for_list:
+                if not self._may_release(hold_id) or hold_id in self._waiting_for_list:
                     return
                 self._recovering.discard(hold_id)
                 self._retry_later(hold_id)
                 self._finish_release(hold_id)
                 self._lock.notify_all()
 
+    def _may_release(self, hold_id: str) -> bool:
+        """Check that this thread can still release the hold. The caller has `_lock`.
+
+        A direct save can cancel this timer and start a retry timer while this thread waits.
+        """
+        caller = threading.current_thread()
+        timer = self._timers.get(hold_id)
+        return not self._stopping and timer is not None and (not isinstance(caller, threading.Timer) or timer is caller)
+
     def _try_release(self, hold_id: str) -> None:
         """Wait outside List admission so a stop can drain active writers."""
         with self._lock:
-            # A cancelled timer can still wait for the lock while a direct save schedules its retry.
-            caller = threading.current_thread()
-            if isinstance(caller, threading.Timer) and self._timers.get(hold_id) is not caller:
-                return
-            _ = self._lock.wait_for(lambda: self._stopping or hold_id not in self._timers or self._may_start(hold_id))
-            if self._stopping or hold_id not in self._timers:
+            _ = self._lock.wait_for(lambda: not self._may_release(hold_id) or self._may_start(hold_id))
+            if not self._may_release(hold_id):
                 return
             if hold_id in self._waiting_for_list:
                 return
@@ -1152,7 +1157,7 @@ class Holds:
                 self._release_admitted(hold_id)
                 return
             with self._lock:
-                if self._stopping or hold_id not in self._timers:
+                if not self._may_release(hold_id):
                     return
                 if not self._waiting_for_list:
                     self._retry_list(admission.poll_seconds())
@@ -1207,8 +1212,10 @@ class Holds:
                 self._retry_list(0)
 
     def _release_admitted(self, hold_id: str, *, after_stop: bool = False) -> None:
-        with self._turn(hold_id), self._lock:
-            if not after_stop and hold_id in self._waiting_for_list:
+        with self._lock:
+            # Wait for a running change, but take no turn. A turn would keep a server from its stop.
+            _ = self._lock.wait_for(lambda: hold_id not in self._turns)
+            if not after_stop and (hold_id in self._waiting_for_list or not self._may_release(hold_id)):
                 return
             if self._stopping or hold_id not in self._timers:
                 return
