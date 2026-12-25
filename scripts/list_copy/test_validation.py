@@ -546,6 +546,9 @@ class RunTests(unittest.TestCase):
             write_text_atomic(record, "after the fault")
 
     def test_a_failed_notice_goes_out_before_the_operation_ends(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pending = list_records.PageFeedback("start", "Start the item.", action="follower-start")
         sent = replace(pending, state="sent")
@@ -554,14 +557,14 @@ class RunTests(unittest.TestCase):
                                       ("no notice", [sent], {}),
                                       ("only a start of the server repeats", [replace(pending, action="owner-assignment")], {})):
             with (self.subTest(name=name), temporary_run(Path(tempfile.mkdtemp(dir=root))) as run,
+                  patch.object(staff, "list_keeper_id", return_value=test_the_list.MORTY.id),
                   patch.object(ScriptedRole, "tool", return_value=done),
-                  patch.object(the_list, "feedback_requests", side_effect=[{"start": notice} for notice in saved]),
                   patch.object(validation, "work_read", return_value={})):
-                list_records.item_store(RUNNER.id).folder().mkdir(parents=True)
-                save_item(41, "Task", OTHER.id)
-                run.items["task"] = Item(RUNNER.id, "L41")
-                run.names.items[41] = "task"
-                result = run.run(Operation("fire", ("task",), FailedSend(Tool(OTHER.name, ("fire",)))), validation.START)
+                item = fixture.add("Task", changes={"item_type": list_records.ItemType.TASK})
+                run.items["task"] = Item(test_the_list.MORTY.id, item.id)
+                run.names.items[item.number] = "task"
+                with patch.object(the_list, "feedback_requests", side_effect=[{"start": notice} for notice in saved]):
+                    result = run.run(Operation("fire", ("task",), FailedSend(Tool(OTHER.name, ("fire",)))), validation.START)
                 self.assertEqual(result.failures, ())
                 self.assertEqual(cast(dict[str, object], result.pages).get("action", {}), expected)
 
