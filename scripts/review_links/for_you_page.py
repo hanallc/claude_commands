@@ -706,7 +706,7 @@ function createStopsNow({section,openItem,itemKey=key=>key,itemRoot,dialog,secon
  function drawSaved(rows){
   const kept=new Set();
   rows.forEach(([card,press],index)=>{
-   const key=card.dataset.action,version=card.dataset.cardRevision+' '+press.action;
+   const key=card.dataset.action,version=card.dataset.cardRevision+' '+savedAnswerText(press);
    let saved=savedCopies.get(key);
    if(saved?.version!==version){
     saved?.copy.remove();

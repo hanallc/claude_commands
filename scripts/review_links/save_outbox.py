@@ -145,12 +145,14 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return keys.filter(key=>key.startsWith(prefix)).map(read)
    .filter(entry=>entry?.stored && !entry.final && entry.pressedAt);
  }
- function lastPress(){
-  // Only the open page keeps a press that the browser cannot store.
-  // The words of a confirmed press arrived. Only its pictures can still wait.
+ // Only the open page keeps a press that the browser cannot store.
+ // The words of a confirmed press arrived. Only its pictures can still wait.
+ function unconfirmed(){
   return [...active.values()].filter(entry=>!entry.stored && !entry.final && entry.pressedAt)
-   .concat(waiting()).filter(entry=>!entry.confirmed)
-   .sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
+   .concat(waiting()).filter(entry=>!entry.confirmed);
+ }
+ function lastPress(){
+  return unconfirmed().sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
  // Only the open page that made the press can take its pictures back.
  function returnPictures(entry){
@@ -180,6 +182,15 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(!entry.stored || read(entry.key)===unavailable) return;
   try{localStorage.removeItem(entry.key);changed();}catch{}
  }
+ // Each window reads this reason: 'save_failed' from the server, 'server_error', 'no_answer' or none.
+ function mark(entry,unsavedReason){
+  // A different window can write its own reason, so compare also with the stored entry.
+  const saved=entry.stored ? read(entry.key) : null;
+  if(entry.unsavedReason===unsavedReason && (!saved || saved===unavailable || saved.unsavedReason===unsavedReason)) return;
+  entry.unsavedReason=unsavedReason;
+  update(entry);
+  changed();
+ }
  function failed(entry,code){
   entry.failedAt??=Date.now();
   if(code==='console_down') entry.code=code;
@@ -200,7 +211,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   // The browser completes a keepalive request after its frame closes, but its answer never arrives here.
   const closedFrame=options.keepalive && left && new Promise((_,reject)=>left.addEventListener('abort',()=>reject(left.reason),{once:true}));
   if(closedFrame) closedFrame.catch(()=>{});
-  let olderFailures=0;
+  let drops=0,olderFailures=0;
   for(let attempt=0;;attempt++){
    if(stage==='picture' && triesEnded(entry)) return;
    const older=stage==='post' ? olderSaves(entry) : [];
@@ -210,12 +221,14 @@ SCRIPT = r'''window.saveOutbox || (() => {
     const accepted=await sendOlder(older).catch(async()=>await serverRuns(entry.timeout) ? false : null);
     if(accepted===false) olderFailures++;
     if(accepted===null || !accepted && olderFailures<=olderTries){
+     // A reload also drops these requests one time, as below.
+     if(accepted===false || drops++) mark(entry,accepted===null ? 'no_answer' : 'server_error');
      failed(entry);
      await retryAfter(delays[Math.min(attempt,delays.length-1)]);
      continue;
     }
    }
-   let code,signal,closed=false;
+   let code,signal,errorReply=false,closed=false,firstDrop=false;
    const frame=frameSignals.get(entry);
    const keepalive=!attempt && Boolean(options.keepalive);
    const answered=answer=>keepalive && closedFrame ? Promise.race([answer,closedFrame]) : answer;
@@ -242,6 +255,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
      const json=stage==='picture' || state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
      const reply=json && response.status!==204 ? JSON.parse(body) : null;
      code=reply?.code;
+     errorReply=Boolean(reply);
      if(stage==='post' && response.status===403 && code==='stale_token' &&
         ['/console/review/new-item','/console/studio/new-item'].includes(entry.path)){
       const draft=JSON.parse(entry.body);
@@ -264,21 +278,32 @@ SCRIPT = r'''window.saveOutbox || (() => {
      if(stage==='picture'){
       if(response.status===200 && ['stored','unreadable'].includes(reply?.result)) return response;
      }else if(response.status<500){
-      if(stage==='result' && state==='pending' && response.status===202) return response;
-      if(stage==='post' && state==='held') return response;
+      if(stage==='result' && state==='pending' && response.status===202){
+       mark(entry,reply.save_failed ? 'save_failed' : undefined);
+       return response;
+      }
+      if(stage==='post' && state==='held'){mark(entry);return response;}
       if(response.status!==202 && (stage!=='result' ||
          ['result','confirmed','missing','undone'].includes(outcome))) return response;
       if(response.status===202){
+       mark(entry);
        await retryAfter(delays[Math.min(attempt,delays.length-1)]);
        continue;
       }
      }
     }
    }catch{
+    errorReply=false;
+    firstDrop=signal?.reason?.name!=='TimeoutError' && !drops++;
     // A page that closes stops its request. This is not a failed send, so it gives no outage time.
     closed=signal?.aborted && signal.reason?.name==='AbortError' || keepalive && Boolean(frame?.aborted);
    }
-   if(stage!=='picture' && !closed) failed(entry,code);
+   if(stage!=='picture' && !closed){
+    // A reload also drops its request one time. Only a second drop shows an outage.
+    // Only this server sends an error with a JSON body.
+    if(stage!=='confirm' && !firstDrop) mark(entry,errorReply ? 'server_error' : 'no_answer');
+    failed(entry,code);
+   }
    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
   }
  }
@@ -326,6 +351,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(response.headers.get('X-Send-Hold')==='held'){
    entry.hold=(await response.clone().json()).hold;
    update(entry);
+   // The server has the press now, so each window can say that it is saved.
+   changed();
   }
   return response;
  }
@@ -354,7 +381,15 @@ SCRIPT = r'''window.saveOutbox || (() => {
   try{
    const entry=JSON.parse(event.newValue);
    if(entry.final) remember(event.key,entry.final);
+   else if(entry.leftAt && !document.hidden && window===window.top && !active.has(event.key)) void send(entry);
   }catch{}
+ });
+ // A window that closes writes to its entries. A visible window then continues their retries with the same request IDs.
+ addEventListener('pagehide',()=>{
+  for(const entry of active.values()){
+   const saved=entry.stored && !entry.final ? read(entry.key) : null;
+   if(saved && saved!==unavailable && !saved.final) write({...saved,leftAt:Date.now()});
+  }
  });
  function saved(entry){
   const reply=entry.final || read(entry.key)?.final || replies.get(entry.key);
@@ -380,6 +415,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
   if(outcome==='confirmed'){
+   mark(entry);
    const reply=saved(entry);
    if(!entry.pictures?.length) remove(entry);
    else{
@@ -404,7 +440,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   entry.final={status:response.status,headers:[...response.headers],
    body:response.body===null ? null : await response.clone().text()};
   remember(entry.key,entry.final);
-  if(entry.keepRefusal && !response.ok) storeRefusal(entry);
+  if(entry.keepRefusal && !response.ok && outcome!=='undone') storeRefusal(entry);
   update(entry);
   void confirm(entry,returned);
   return response;
@@ -428,6 +464,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
      return reply;
     }
     if(entry.body===undefined){remove(entry);return response;}
+    // The server lost this press, so no window can say that it is saved.
+    delete entry.hold;
+    update(entry);
+    changed();
     if(missing) await retryAfter(delays[Math.min(missing-1,delays.length-1)]);
     missing++;
     const again=await post(entry);
@@ -554,7 +594,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,takeRefusals,active,lastPress,waiting,unconfirmed,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();

@@ -777,6 +777,9 @@ When neither group shows a row, the empty result returns without a reload.
 A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
 Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+Until the server has the answer, the text is "Your answer is not saved yet. The page tries again."
+If the server has the answer but cannot save it, the text is "Your answer is not saved yet. The server tries again."
+The text of a row follows the state of the answer without a reload.
 An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
 `waiting_presses.py` joins two sources:
 
@@ -786,6 +789,7 @@ An open item shows the same text in the ask and hides its buttons. The item keep
 The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
+The words of a Tell or an Ask that the server has not saved show in the box of their item, not as a saved answer.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
@@ -3998,6 +4002,20 @@ Words that the action does not send also keep the row. A row that stays keeps it
   If the page closes before that Undo time ends, the answer stays unread.
   Words in the row do not keep it in Answered. The draft stays saved.
   Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
+  A Tell or an Ask brings its row back while the server has not saved its words, also after a reload.
+  The item then shows one of these texts above its box:
+  - The server cannot save the words: "Your words are not saved yet. The server tries again."
+  - The server does not reply: "The server does not answer. Your words are still here. The page tries again."
+  - The server replies with an error, so it does not have the words: "Your answer is not saved yet. The page tries again."
+
+  While the item is not open, the text shows above the rows, with the item number.
+  The box shows the words read-only, and Tell and Ask are off. The words are not a draft.
+  Other presses on the item, for example a Go, do not send these words.
+  A newer draft stays in the box, with the text above it.
+  A later action on the item does not remove the text above the rows. After Tell, Ask, Mark read and Works, the row also stays.
+  When the save succeeds, the text goes away and the row leaves Answered. The box is empty, or it keeps the newer draft.
+  A refusal gives the words back one time, with the reason, also in a new tab after the first tab closed.
+  A save that only waits for a delivery shows none of these texts, and its row stays away.
   A list from before the save does not bring the row back. The first list after the save shows the result.
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
   The item stays in its place under each other filter until the save result arrives. The priority button stays available.
@@ -6191,6 +6209,7 @@ A collapsed card also shows its new detail at once. The upload continues, and th
 A card and its dialog show the same draft. The dialog shows only the saved pictures of the card. **Tell** in the dialog also takes the pictures that the card uploads.
 The user can collapse the row and open it again to edit the words.
 After a reload, the form follows the original request ID until the outbox receives the result.
+While the server has not saved the words, the form shows them read-only with the reason.
 A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.
 The duty holder receives the alert. The card omits the alert text.
 If the action no longer applies, the server keeps the words on the item.
@@ -6304,6 +6323,7 @@ A failed Undo says "Undo failed. The send can still leave."
 The toast still reads the result and shows any delivery failure.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
+The reply has `save_failed` while the last try did not save the action. It has no `save_failed` while only a delivery waits.
 It then gives the saved response, so each page shows its normal result.
 The outbox stores each request in localStorage under `console-save:<id>` before the first POST.
 All callers with the same ID share the entry and the promise of its reply.
@@ -6334,8 +6354,17 @@ After an outage, the delays between the tries can be longer.
 The page shows the result of a newer press at once. Only the request waits.
 The page uses `onStored` to check storage before it clears the words.
 The entry contains the request ID, path, query, headers, body, item, button and first press time.
+Its `unsavedReason` is `save_failed` after a pending reply with `save_failed`.
+It is `server_error` after an error reply (500 or more) with a JSON body.
+It is `no_answer` after a time-out, an error from a proxy or two dropped connections in sequence. A reload drops one connection, so one drop does not count.
+A save that waits for an older save of its group gets `server_error` while the server runs, and `no_answer` while the server is down.
+The next normal reply removes the reason. Each change sends `console-save-changed`, so each window of the browser shows the same state.
+The `hold` of an entry shows that the server has the press. The outbox removes it if the server lost the press.
 The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
+When a window closes, it writes `leftAt` to its entries. A visible window of the console then continues the retries.
+A window that ends without `pagehide`, for example after a crash, writes nothing. The retries continue when a console window becomes visible or loads.
+With `keepRefusal`, the outbox stores a refusal under `console-refused:<id>` until a page takes it. The Accounts page, Tell and Ask use it.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
 While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.

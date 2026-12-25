@@ -115,6 +115,14 @@ function waitingPress(entry){
  }
  return item && typeof answer==='string' ? {item,answer,action:entry.button} : null;
 }
+/** Read the words of a Tell or an Ask. */
+function tellOrAsk(entry){
+ if(!entry.path || typeof entry.body!=='string') return;
+ const fields=new URLSearchParams(entry.body);
+ if(!waitingPressPaths.list.includes(new URL(entry.path,location.origin).pathname) ||
+    !['tell','question'].includes(fields.get('action')) || !fields.get('words')) return;
+ return {id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),words:fields.get('words')};
+}
 /** Keep the presses that wait: the list of the server and the saves of this browser. */
 function createWaitingPresses({resolve,changed}){
  // The saves of all frames of one tab share the outbox of the top page.
@@ -125,31 +133,46 @@ function createWaitingPresses({resolve,changed}){
  function join(){
   const known=[...saves.values()].filter(save=>save.press);
   // The page of a press shows it in its own way, so its own press never counts here.
-  const own=known.filter(save=>save.own).map(save=>save.press);
-  presses=[...server.filter(press=>!own.some(other=>other.answer===press.answer && resolve(other.item)===resolve(press.item))),
-   ...known.filter(save=>!save.own).map(save=>save.press)];
+  // Unsaved words show in the box of their item, so their press does not count here also.
+  const own=known.filter(save=>save.own || save.sent).map(save=>save.press);
+  const others=known.filter(save=>!save.own && !save.sent).map(save=>save.press);
+  // The server knows if it has a press that this browser still sends.
+  presses=[...others.filter(press=>press.unsavedReason==='save_failed'),
+   ...server.filter(press=>!own.some(other=>other.answer===press.answer && resolve(other.item)===resolve(press.item))),
+   ...others.filter(press=>press.unsavedReason!=='save_failed')];
  }
  function scan(){
-  const entries=new Map((window.saveOutbox?.waiting?.() ?? []).filter(entry=>!entry.confirmed).map(entry=>[entry.key,entry]));
-  let other=false,ended=false;
+  const entries=new Map((window.saveOutbox?.unconfirmed?.() ?? []).map(entry=>[entry.key,entry]));
+  let other=false,ended=false,marked=false;
   for(const [key,entry] of entries){
-   if(saves.has(key)) continue;
-   const press=waitingPress(entry);
-   const own=window.saveOutbox.active.has(key) && entry.pressedAt>=performance.timeOrigin;
-   saves.set(key,{press,own});
-   if(press && !own) other=true;
+   let save=saves.get(key);
+   if(!save){
+    const press=waitingPress(entry);
+    const own=window.saveOutbox.active.has(key) && entry.pressedAt>=performance.timeOrigin;
+    saves.set(key,save={id:entry.id,press,own,words:tellOrAsk(entry)});
+    if(press && !own) other=true;
+   }
+   const sent=entry.unsavedReason && save.words ? {...save.words,unsavedReason:entry.unsavedReason} : undefined;
+   // A press with a hold ID is on the server.
+   const unsavedReason=entry.unsavedReason==='save_failed' ? 'save_failed' : entry.hold ? undefined : 'not_confirmed';
+   if(sent?.unsavedReason!==save.sent?.unsavedReason ||
+      save.press && !save.own && unsavedReason!==save.press.unsavedReason) marked=true;
+   save.sent=sent;
+   if(save.press) save.press.unsavedReason=unsavedReason;
   }
   for(const [key,save] of saves){
    if(entries.has(key) || save.ended!==undefined) continue;
    save.ended=performance.now();
-   if(save.press && !save.own) ended=true;
+   if((save.press || save.words) && !save.own) ended=true;
+   if(save.sent) marked=true;
+   save.sent=undefined;
   }
   join();
-  return {other,ended};
+  return {other,ended,marked};
  }
  function check(){
-  const {other,ended}=scan();
-  if(other || ended) changed(ended);
+  const {other,ended,marked}=scan();
+  if(other || ended || marked) changed(ended);
  }
  owner.addEventListener('console-save-changed',check);
  addEventListener('pagehide',()=>owner.removeEventListener('console-save-changed',check));
@@ -171,6 +194,17 @@ function createWaitingPresses({resolve,changed}){
    return JSON.stringify(presses)!==before;
   },
   any:()=>presses.length>0,
+  /** Read the words on this item that the server has not saved. */
+  unsaved(item){
+   const sent=[...saves.values()].map(save=>save.sent).filter(sent=>sent && resolve(sent.item)===item);
+   if(sent.length) return {ids:sent.map(({id})=>id),words:sent.map(({words})=>words).join('\n\n'),unsavedReason:sent[0].unsavedReason};
+  },
+  unsavedItems:()=>new Set([...saves.values()].filter(save=>save.sent).map(save=>resolve(save.sent.item))),
+  /** Say if this item has unsaved words during this send. A send with its final reply gives undefined. */
+  showsUnsaved(id,item){
+   const save=[...saves.values()].find(save=>save.id===id && save.ended===undefined);
+   return save && Boolean(this.unsaved(item));
+  },
   find:(item,answer)=>presses.find(press=>(!press.answer || press.answer===answer) && resolve(press.item)===item),
  };
 }
@@ -182,7 +216,13 @@ function nameSavedAsk(box,saved){
  const [from,to]=saved ? ['Needs your ','Your '] : ['Your ','Needs your '];
  if(title.textContent.startsWith(from)) title.textContent=to+title.textContent.slice(from.length);
 }
-/** Show in one box that its answer is saved and waits. */
+function savedAnswerText({action,words,unsavedReason}){
+ if(unsavedReason==='no_answer') return 'The server does not answer. Your words are still here. The page tries again.';
+ if(unsavedReason==='save_failed') return 'Your '+(words ? 'words are' : 'answer is')+' not saved yet. The server tries again.';
+ if(unsavedReason) return 'Your answer is not saved yet. The page tries again.';
+ return 'You pressed '+action+'. Your answer is saved and waits. You do not need to do anything.';
+}
+/** Show in one box that its answer waits, or that the server has not saved it. */
 function showSavedAnswer(box,press,put=line=>box.append(line)){
  let line=savedAnswerLines.get(box);
  if(box.hasAttribute('data-saved-answer')!==Boolean(press)) nameSavedAsk(box,Boolean(press));
@@ -195,9 +235,10 @@ function showSavedAnswer(box,press,put=line=>box.append(line)){
  if(!line){
   line=document.createElement('p');
   line.dataset.savedText='';
+  line.setAttribute('role','status');
   savedAnswerLines.set(box,line);
  }
- const text='You pressed '+press.action+'. Your answer is saved and waits. You do not need to do anything.';
+ const text=savedAnswerText(press);
  if(line.textContent!==text) line.textContent=text;
  if(!line.parentNode) put(line);
 }

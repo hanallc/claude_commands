@@ -7980,6 +7980,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links Review hold {hold_id}: {error}", file=sys.stderr)
             if preview and (progress := server.pause_actions.status(hold_id)):
                 saved = dict(progress)
+            if server.send_holds.save_failed(hold_id):
+                saved = {**saved, "save_failed": True}
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
         elif result is send_hold.HoldState.CONFIRMED:
             self.confirmed_reply()
