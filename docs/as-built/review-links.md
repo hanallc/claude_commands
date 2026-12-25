@@ -2048,6 +2048,7 @@ A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
+A group move that does not start or does not finish is not in this watch. It sends alert 82 to the `move-faults` duty holder.
 The first alert requires a continuous fault for `fault_bug.after_minutes` minutes.
 If the usage service is busy, refuses the read, or the read fails, the watch also requires a later failed attempt.
 A read in progress keeps the hold but does not confirm another failure.
@@ -2418,7 +2419,7 @@ On the Mac, the page shows the data of the Mac:
 
 - **left** uses the newest valid weekly reading for the same login from the Mac usage store or the shared account note.
   No Mac job reads account use. Only a command that you type can save a Mac reading.
-- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
+- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes readings to that file.
 - Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
 - The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
 
@@ -2528,6 +2529,12 @@ If the step is gone, the add box opens in the last step.
 A linked card that opens as a copy of the open row starts with a closed, empty add box.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
+The line also gives the load of the machine.
+After a read that finds the item, the line gives the seconds and the CPU seconds of each step, in order (`item_details.py`).
+The other lines have no steps. A step with little CPU time waited.
+A high CPU time of the other threads shows that the read possibly waited for them. "Before the read" is the time until the read starts. If the read starts again, this time includes the earlier read, and the line gives only the steps of the last read.
+"After the read" is the time from the end of the read to this line. For a request that continues a read, it can include the time until the browser asks again.
+A short request that continues a slow read also writes this line.
 A read gets the kept page while these inputs stay the same.
 - Studio checks the stamps of the files and folders that the render reads.
   For the state root, Studio compares the names of owners with List folders. It ignores temporary files in the root.
@@ -4558,6 +4565,7 @@ The right end of each Scheduled row shows the start time or the repeat rule and 
 The chart hides empty parts. An unreadable order file stops only that owner's queue from opening.
 
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
+  New answer shows one time, in the color of `list_page.MARK_TONES`, also when it is the state mark.
 - A blue bar runs along the left side of the whole open queue.
 - A Working row shows its ETA. Marks show with the row in its saved queue part.
 - In the new model, a Queued Plan follows the other Queued rows. It has no grip or place.

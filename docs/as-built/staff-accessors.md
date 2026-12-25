@@ -80,6 +80,7 @@ Review retries if neither recipient can receive the alert.
 | `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
 | `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
 | `account-faults` | Accounts fault alert 75 |
+| `move-faults` | Move fault alert 82 |
 | `save-faults` | Review and Studio save and load alert 79 |
 | `kept-branches` | `worktrees.py finish` exit 3: the line names the holder, who decides about a pushed branch that is not on main (List 3016). The build folder sweep sends the saved commits of a retired unit to the holder when no live producer is on record. |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
@@ -352,6 +353,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/accounts/account_colors.py` | read | `StaffRow` supplies the role for the color. |
 | `scripts/accounts/account_faults.py` | read | `duty_alert.recipient` with `Duty.ACCOUNT_FAULTS` |
 | `scripts/accounts/accounts.py` | read | `local_snapshot`, `initial_snapshot`, and `authority_snapshot` supply staff rows for account operations. |
+| `scripts/accounts/move_faults.py` | read | `duty_alert.recipient` with `Duty.MOVE_FAULTS` |
 | `scripts/accounts/move_test_support.py` | read | StaffId (fixture type) |
 | `scripts/accounts/moves.py` | read | native_id checks a saved move member reference |
 | `scripts/accounts/pane_moves.py` | read | local_snapshot, WorkerName.parse |
@@ -548,7 +550,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
-| `scripts/production/producer_wakeup.py` | read | snapshot and active select the current producers. StaffId identifies the recipient and the saved time. |
+| `scripts/production/producer_wakeup.py` | read | snapshot and active select the current producers. StaffId identifies the recipient and the saved time. `Duty.MESSAGE_OWNER_NOTICES` selects the receiver of the failure notice through `duty_alert.recipient`. |
 | `scripts/production/plan_write.py` | read | `snapshot`, `rows_by_id` and `active` check that a producer started the job, and find the recipient of a message. |
 | `scripts/production/plan_approval.py` | read | `snapshot` and `resolve_member_reference` find the owner that a plan line names. |
 | `scripts/production/plan_press.py` | read | StaffId identifies the List keeper for the approved text and the latest Plan press. |
