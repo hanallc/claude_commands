@@ -749,9 +749,9 @@ def checkout_publication_names(checkout: Path, *outputs: Path,
 
 @contextmanager
 def hold_checkout_publication(*checkouts: Path) -> Generator[None]:
-    """Hold each checkout and its assigned output before changing either."""
+    """Hold each checkout and its assigned output before changing either. Wait for a held name with the lock limit."""
     names = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
-    with hold_publication_names(names):
+    with hold_publication_names(names, wait=True):
         current = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
         if current != names:
             raise ValueError("a checkout's output changed during publication lock acquisition")
@@ -1967,6 +1967,10 @@ def _rust_checkouts(rust: Path) -> list[Path]:
     return [entry for entry in entries if not entry.is_symlink() and (entry / ".git").is_dir()]
 
 
+TOOLS_REPOSITORY = "claude"
+"""The repo word of the checkout that holds these tools."""
+
+
 def verified_main_checkouts() -> dict[str, Path]:
     """Read the repo words and registered main checkouts on this host."""
     prefix = "main_checkout."
@@ -1984,7 +1988,7 @@ def verified_main_checkouts() -> dict[str, Path]:
     # A repo word with no key for this host has its main checkout at ~/rust/<word>.
     rust = Path.home() / "rust"
     sources = {entry.name: str(entry) for entry in _rust_checkouts(rust)}
-    sources["claude"] = str(Path.home() / ".claude")
+    sources[TOOLS_REPOSITORY] = str(Path.home() / ".claude")
     sources.update((key.removeprefix(prefix), value)
                    for key, value in configured.items() if value)
     verified: dict[str, Path] = {}
@@ -2278,7 +2282,10 @@ def _refuse_numbered_copy_removal(path: Path) -> None:
 
 
 def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
-    """Check that the output's worktree is gone and its repository folder exists."""
+    """Check that the output's worktree is gone and its repository folder exists.
+
+    A task clone has the same path form. Its task record decides when it ends, so it is never such an output.
+    """
     from scripts.lib import removal_guard
 
     repository = workspace / form.repo
@@ -2287,7 +2294,8 @@ def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
     try:
         _ = (repository / form.unit / form.short_name).lstat()
     except (FileNotFoundError, NotADirectoryError):
-        return True
+        # An unreadable record also keeps the folder.
+        return not os.path.lexists(output_path(form.repo, form.unit, form.short_name) / _copy_records().RECORD)
     except OSError:
         return False
     return False
@@ -5074,15 +5082,20 @@ def _shared_gate_mount(path: Path) -> Path | None:
     return root
 
 
-class _CopyRecordRoot(Protocol):
+class _CopyRecords(Protocol):
+    RECORD: str
+
     def root(self) -> Path: ...
 
 
-def _is_configured_scratch_root(path: Path) -> bool:
+def _copy_records() -> _CopyRecords:
     # Load the reader here because copy_record imports build_folders.
-    copy_record = cast(_CopyRecordRoot, cast(object, import_module("scripts.lib.copy_record")))
+    return cast(_CopyRecords, cast(object, import_module("scripts.lib.copy_record")))
+
+
+def _is_configured_scratch_root(path: Path) -> bool:
     try:
-        return path == copy_record.root().absolute()
+        return path == _copy_records().root().absolute()
     except (OSError, Unusable, RuntimeError):
         return False
 
@@ -7723,7 +7736,7 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
 
 
 def _stage_paths(root: Path) -> Iterator[Path]:
-    """Inspect the build root and one level of real folders. Never enter a removal stage."""
+    """Inspect the build root, the real folders in it and the main output of these tools. Never enter a stage."""
     def scan(parent: Path, directory: int) -> Iterator[Path]:
         stages: set[str] = set()
         for name in os.listdir(directory):
@@ -7744,6 +7757,8 @@ def _stage_paths(root: Path) -> Iterator[Path]:
             children = sorted(entry.name for entry in entries
                               if not _HIDDEN_REMOVAL.fullmatch(entry.name) and not excluded(entry.name)
                               and entry.is_dir(follow_symlinks=False))
+        if TOOLS_REPOSITORY in children:
+            children.append(f"{TOOLS_REPOSITORY}/main")
         for name in children:
             try:
                 child = os.open(name, flags, dir_fd=directory)
@@ -7772,7 +7787,7 @@ def finish_removal(stage: ReadyStage) -> StageRemoved | StageMetadataKept | Stag
     """Check the listed identity and all removal conditions again under the stage lock."""
     root = build_root()
     path = stage.path
-    if (not _HIDDEN_REMOVAL.fullmatch(path.name) or path.parent != root and
+    if (not _HIDDEN_REMOVAL.fullmatch(path.name) or path.parent not in (root, root / TOOLS_REPOSITORY / "main") and
             (path.parent.parent != root or _HIDDEN_REMOVAL.fullmatch(path.parent.name))):
         return StageKept("the stage is outside the sweep area")
     try:
@@ -7899,9 +7914,11 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
 
     A folder whose lock is free and whose lease names an ended process is a stopped run's leftover:
     it is removed and its name reused. Any other folder is passed over.
+    When another run holds a parent name, wait for it with the limit of a lock wait.
     """
     root = parent if parent is not None else inherited_temporary_parent()
     number = 1
+    deadline: float | None = None
     while True:
         spec = BuildFolderSpec(kind="tool", parent=root, purpose=tool, suffix=f"-{number}" if number > 1 else "",
                                suffix_length=0, owner_pid=owner_pid)
@@ -7911,10 +7928,19 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
             raise
         except PublicationNameHeld as error:
             path = build_folder_path(spec)
-            names = path_change_names((path, removal_stage_path(path)))
-            if not any(folder_publication.verify_publication_name(name).key.contains(error.key) for name in names):
+            keys = publication_keys(path_change_names((path, removal_stage_path(path))))
+            if any(key.contains(error.key) for key in keys):
+                number += 1
+                continue
+            timing = folder_publication.probe_timing()
+            if deadline is None:
+                deadline = time.monotonic() + timing.wait_seconds
+            outer = folder_publication.publication_hold.get()
+            # Never wait for another name while a caller holds a prefix.
+            if (outer is not None and outer.descriptors or time.monotonic() >= deadline
+                    or not any(error.key.contains(key) for key in keys)):
                 raise
-            number += 1
+            time.sleep(timing.retry_seconds)
         except BlockingIOError:
             number += 1
         except FileExistsError:
