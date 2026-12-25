@@ -517,6 +517,10 @@ def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[
     return tile
 
 
+def _run_cost(card: aws_spend.CardSpend) -> Decimal:
+    return card.used + card.booked + card.outside
+
+
 def spend_per_run(total: Decimal, runs: int) -> str:
     return f'${total / runs:.3f}' if runs else ''
 
@@ -541,11 +545,12 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     card = unrounded.rounded()
     tile = card_tile(label, card, f'UTC {day}, {of_limit}. {runs}', outside.words)
     total_runs = max(found.runs, outside.runs)
+    tile['usd'] = f'${card.used + card.booked:.2f}'
     tile['inside'] = 'inside the daily limit'
     tile['period'] = day
     tile['readout'] = {'kind': 'day', 'inside_runs': total_runs - outside.runs, 'outside_runs': outside.runs,
-                       'runs': total_runs, 'total_usd': f'${card.total():.2f}',
-                       'per_run': spend_per_run(unrounded.total(), total_runs)}
+                       'runs': total_runs, 'total_usd': f'${_run_cost(card):.2f}',
+                       'per_run': spend_per_run(_run_cost(unrounded), total_runs)}
     return tile
 
 
@@ -634,8 +639,9 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
                      + 'The monthly limit counts both amounts.', words, month_total=month.to_date)
     runs = sum(max(day.runs, day.outside_daily_limit.runs) for day in month_days)
     tile['period'] = period
-    unrounded = sum((aws_spend.day_card(day, bill_so_far=day.day < today_key).total() for day in month_days), Decimal(0))
-    tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': tile['usd'],
+    unrounded = sum((_run_cost(aws_spend.day_card(day, bill_so_far=day.day < today_key))
+                     for day in month_days), Decimal(0))
+    tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': f'${_run_cost(month.card):.2f}',
                        'per_run': spend_per_run(unrounded, runs)}
     points = [(0, Decimal(0))]
     accrued = Decimal(0)
