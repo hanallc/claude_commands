@@ -3374,6 +3374,11 @@ def permission_key(member_id: str, machine: str, named_id: str = "") -> str:
     return key if named_id in ("", member_id) else f"{key}\t{named_id}"
 
 
+def _permission_owner(permission: wire.MachinePermission) -> wire.RunIdentity | wire.NoRun:
+    """The run that took the permission, or else the run that it pinned, or NO_RUN. That run can have ended."""
+    return permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+
+
 def permission_covers(permission: wire.MachinePermission, member_id: str, staff_id: str) -> bool:
     """True when the permission covers the caller: a worker's permission does not change the runs of the other workers (L3152)."""
     return bool(member_id) and permission.member_id == member_id and permission.named_id in ("", member_id, staff_id)
@@ -11676,7 +11681,7 @@ done
         The end time does not change the owner (fusion 17:50 +07 Dec 18). No other run gets the permission while the owner lives.
         The caller lives, because it asks.
         """
-        run = permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+        run = _permission_owner(permission)
         return run if isinstance(run, wire.RunIdentity) and (run == caller or self._run_alive(run)) else wire.NO_RUN
 
     def _untaken_permission(self, member_id: str, staff_id: str, request: wire.PlacementRequest) -> str:
@@ -11768,9 +11773,10 @@ done
             print(f"memory admission: cannot send the permission notice: {error}", file=sys.stderr)
 
     def _machine_pin(self, request: wire.MachinePinRequest, connection: Connection | NoConnection) -> wire.MachinePin:
-        """The machine of the caller's waiting permission; the question takes nothing.
+        """The machine of the permission that the caller's run holds, or of an unused one; the question takes nothing.
 
-        verify.sh asks at each verify call, so a run can ask after a grant that found it in line. That run gets no pin (L3152).
+        verify.sh asks at each verify call, so a later step of a run reads the permission that the first step took.
+        The end time does not change that answer. A run that was in line at the grant gets no pin (L3152).
         """
         if isinstance(connection, NoConnection) or not self.machine_permissions:
             return wire.MachinePin("")
@@ -11779,15 +11785,15 @@ done
             return wire.MachinePin("")
         now, run = self.clock.now(), request.run
         older = records.run_owner(run.pid, run.start_time) if isinstance(run, wire.RunIdentity) else ""
-        waiting = [permission for permission in self.machine_permissions.values()
-                   if permission_covers(permission, role.member_id, role.staff_id)
-                   and not isinstance(permission.run, wire.RunIdentity)
-                   and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
-                        else now < permission.until and (not older or older not in permission.older))]
-        if not waiting:
+        readable = [permission for permission in self.machine_permissions.values()
+                    if permission_covers(permission, role.member_id, role.staff_id)
+                    and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
+                         else not isinstance(permission.run, wire.RunIdentity) and now < permission.until
+                         and (not older or older not in permission.older))]
+        if not readable:
             return wire.MachinePin("")
-        # A run that a permission pinned keeps that one; it does not read an older unused permission.
-        pin = next((permission for permission in waiting if permission.pinned == run), waiting[0])
+        # A run that has a permission reads that one, not an older unused permission.
+        pin = next((permission for permission in readable if _permission_owner(permission) == run), readable[0])
         return wire.MachinePin(pin.machine, pin.producer, pin.words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,

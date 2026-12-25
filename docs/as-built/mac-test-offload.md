@@ -826,7 +826,7 @@ Each target gets at most one recovery probe per waiting pass interval.
 A Mac-only call never runs on natedev, takes a local build token, enters memory admission, or starts a copy watcher.
 TERM, INT and HUP end the wait and record the caller's signal.
 
-`--env NAME` and `--fetch <folder>` require `--mac`. These flags can appear anywhere after the verb.
+`--env NAME` and `--fetch <folder>` need a run that a producer pinned to the Mac. These flags can appear anywhere after the verb.
 Verify removes these flags before constructing Cargo arguments and call records.
 Test verdict keys include each `--env` value. Build keys exclude these values.
 Variable names must be valid and exported by the caller. Empty values are allowed.
