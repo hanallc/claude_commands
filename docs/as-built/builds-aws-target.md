@@ -1936,7 +1936,13 @@ Settled bills supply the charges for counted gates that have no reserve or recon
 The launch alert reads request and fallback rows from the newest good launch on.
 It looks up earlier requests for the fallback attempts. Without a good launch, all recorded requests can affect the alert.
 The regular publish, Read now, and quota Save use these reads.
-The AWS page can update the existing launch index. Other reports read it without writing to the state directory.
+The AWS page can update the existing launch index.
+The cost report of the Builds page can create or update the index.
+Other reports read it without writing to the state directory.
+The `report_rows` table in the index stores the fields of each journal row that the cost report uses.
+The cost report reads only missing or damaged rows from the journal and saves them in this table.
+It skips the save if the index lock is busy or the journal changed during the read.
+It reads the full journal if the index cannot supply the rows.
 The index selects recent rows by time and matches outcomes to launches by attempt ID.
 The index keeps one database row for each journal row, with its time, attempt, first launch and capacity fields.
 A read selects only the rows of its time window or its attempts through SQL.

@@ -42,7 +42,7 @@ from scripts.build_targets import target_config
 from scripts.buildlog import aws_costs, store
 from scripts.lib import atomic_file, conf, process_stop
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, sync_folder, write_text_atomic
-from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
+from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send
 from scripts.production import duty_alert, staff
@@ -8204,6 +8204,267 @@ class SpotPriceEvidenceTests(CostFixture):
                 history = self.cold_history(reader.read_launch_history, len(rows), len(rows))
                 self.assertEqual(history.records.store.has_outcomes(), current)
                 self.assert_outcomes_match_the_journal(history, opens_journal=True)
+
+    # Rows out of time order, repeated launches, an early finish, and times that the report skips.
+    REPORT_ROWS: tuple[dict[str, object], ...] = (
+        {'time': 40, 'attempt': 'late', 'result': 'launched', 'unit': 'builds', 'mode': 'gate', 'notes': ['not saved'],
+         'gate_job': {'unit': 'builds', 'step': 'test-all', 'kind': 'StepJob'}, 'instance_type': 'm7a.4xlarge'},
+        {'time': 10, 'attempt': 'late', 'result': 'launched', 'instance_type': 'c7a.4xlarge'},
+        {'time': '12.50', 'attempt': 'early', 'result': 'finished', 'gate_s': 3},
+        {'time': 11, 'attempt': 'early', 'result': 'launched', 'region': 'us-east-2', 'availability_zone': 'us-east-2a'},
+        {'time': 41.5, 'attempt': 'late', 'result': 'finished', 'reason': 'finish reason'},
+        {'time': 20, 'attempt': 'lost', 'result': 'fallback', 'reason': 'lost reply', 'gate_job': {'step': '', 'unit': 'tools'}},
+        {'time': 21, 'attempt': 'lost', 'result': 'fallback', 'reason': 'no unit', 'gate_job': {'step': '', 'unit': ''}},
+        {'time': 22, 'attempt': 'lost', 'result': 'fallback', 'gate_job': None},
+        {'attempt': 'no-time', 'result': 'refused', 'reason': 'no time'},
+        {'time': None, 'attempt': 'late', 'result': 'finished', 'reason': 'null time'},
+        {'time': 'nan', 'attempt': 'late', 'result': 'launched', 'reason': 'nan launch'},
+        {'time': 'nan', 'attempt': 'early', 'result': 'finished', 'reason': 'nan finish'},
+        {'time': 'inf', 'attempt': 'early', 'result': 'finished', 'reason': 'inf finish'},
+        {'time': float('inf'), 'attempt': 'refused', 'result': 'refused', 'reason': 'inf refusal'},
+        {'time': -5, 'attempt': 'early', 'result': 'finished', 'reason': 'old finish'},
+        {'time': 30, 'result': 'launched'},
+        {'time': 31, 'attempt': 7, 'result': 'finished', 'reason': {'text': 'number attempt', 'codes': [1, 2.5]}},
+        {'time': 32, 'attempt': 'refused', 'result': 'refused'},
+    )
+
+    def report_book(self, name: str, rows: Sequence[dict[str, object]]) -> ledger.CostLedger:
+        directory = self.state / name
+        directory.mkdir()
+        book = ledger.CostLedger(directory)
+        _ = book.launch_history_path.write_bytes(self.journal_lines(rows))
+        return book
+
+    @staticmethod
+    def journal_lines(rows: Sequence[dict[str, object]]) -> bytes:
+        return b''.join(json.dumps(row).encode() + b'\n' for row in rows)
+
+    def append_journal(self, book: ledger.CostLedger, rows: Sequence[dict[str, object]]) -> None:
+        with book.launch_history_path.open('ab') as stream:
+            _ = stream.write(self.journal_lines(rows))
+
+    @staticmethod
+    def expected_report(rows: Sequence[dict[str, object]], since: float = 0) -> str:
+        """Select from the full rows. JSON text also compares the key order."""
+        return json.dumps(ledger._select_report_rows(((True, row) for row in rows), since))  # pyright: ignore[reportPrivateUsage]
+
+    @staticmethod
+    def read_report(book: ledger.CostLedger, since: float = 0, during: Callable[[], None] = lambda: None
+                    ) -> tuple[str, bytes]:
+        """Read with a new ledger in a new thread. Return the report and the journal lines that the read decoded."""
+        lines: list[bytes] = []
+        decode = ledger._journal_row  # pyright: ignore[reportPrivateUsage]
+
+        def record(line: bytes) -> dict[str, object]:
+            during()
+            lines.append(line)
+            return decode(line)
+
+        with mock.patch.object(ledger, '_journal_row', record), ThreadPoolExecutor(max_workers=1) as pool:
+            report = pool.submit(ledger.CostLedger(book.directory).report_launch_rows, since).result()
+        return json.dumps(report), b''.join(lines)
+
+    @staticmethod
+    def report_index(book: ledger.CostLedger) -> Path:
+        return book.launch_history_path.with_suffix('.index.sqlite')
+
+    def saved_report_positions(self, book: ledger.CostLedger) -> list[int]:
+        """Return no position when the index or its report table is missing."""
+        if not self.report_index(book).exists():
+            return []
+        with closing(sqlite3.connect(self.report_index(book).resolve())) as connection:
+            try:
+                return [position for position, in cast(Iterable[tuple[int]], connection.execute(
+                    'SELECT position FROM report_rows ORDER BY position'))]
+            except sqlite3.OperationalError:
+                return []
+
+    def test_report_launch_rows_match_the_selection_from_the_full_journal(self) -> None:
+        rows = self.REPORT_ROWS
+        # The index refuses a first launch with the time nan, so that read uses the full journal.
+        refused: dict[str, object] = {'time': 'nan', 'attempt': 'new', 'result': 'launched'}
+        cases: tuple[tuple[str, tuple[dict[str, object], ...], int], ...] = (
+            ('empty', (), 0), ('rows', rows, len(rows)), ('nan-launch', (*rows, refused), 0))
+        for name, journal, saved in cases:
+            book = self.report_book(name, journal)
+            for since in (-10, 0, 20, 41.5, float('inf')):
+                for read in ('first', 'second'):
+                    with self.subTest(journal=name, since=since, read=read):
+                        self.assertEqual(self.read_report(book, since)[0], self.expected_report(journal, since))
+            self.assertEqual(self.saved_report_positions(book), list(range(saved)))
+        self.assertEqual(ledger.CostLedger(self.state / 'missing').report_launch_rows(0), ())
+        self.assertFalse((self.state / 'missing').exists())
+
+    def test_report_launch_rows_read_only_new_journal_rows_after_the_first_call(self) -> None:
+        rows = self.REPORT_ROWS
+        new: dict[str, object] = {'time': 50, 'attempt': 'next', 'result': 'launched', 'reason': 'new row'}
+        book = self.report_book('append', rows)
+        self.assertEqual(self.read_report(book)[0], self.expected_report(rows))
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), b''))
+        with mock.patch.object(ledger, '_journal_row', side_effect=AssertionError('journal row')):
+            self.assertEqual(json.dumps(book.report_launch_rows(0)), self.expected_report(rows))
+
+        # Make the first row unreadable. A read of the old part then fails.
+        with book.launch_history_path.open('r+b') as stream:
+            _ = stream.write(b'damaged')
+        self.append_journal(book, (new,))
+        report, lines = self.read_report(book)
+        self.assertEqual(report, self.expected_report((*rows, new)))
+        self.assertEqual(set(lines.splitlines(keepends=True)), {self.journal_lines((new,))})
+        self.assertEqual(self.read_report(book), (report, b''))
+
+    def test_report_rows_heal_after_an_older_program_adds_index_rows(self) -> None:
+        rows = self.REPORT_ROWS
+        book = self.report_book('behind', rows[:3])
+        _ = self.read_report(book)
+        self.append_journal(book, rows[3:])
+        # An index update by a pricing read leaves the report table behind, as in an older program.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            _ = pool.submit(ledger.GateSpendingReader(book.directory).read_pricing_launch_history).result()
+        self.assertEqual(self.saved_report_positions(book), [0, 1, 2])
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), self.journal_lines(rows[3:])))
+        self.assertEqual(self.saved_report_positions(book), list(range(len(rows))))
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), b''))
+
+    def test_a_report_index_update_keeps_the_outcome_table_current_for_the_page(self) -> None:
+        rows = self.REPORT_ROWS
+        book = self.report_book('page', rows[:3])
+        _ = self.read_report(book)
+        database = self.report_index(book).resolve()
+        self.append_journal(book, rows[3:])
+        _ = self.read_report(book)
+        reader = ledger.GateSpendingReader(book.directory)
+        history = self.cold_history(reader.read_page_launch_history, len(rows), len(rows))
+        self.assertTrue(history.records.store.has_outcomes())
+        # A page read rebuilds the index in a new file when the outcome table is behind.
+        self.assertEqual(self.report_index(book).resolve(), database)
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), b''))
+
+    def test_report_rows_heal_after_damage_to_their_table(self) -> None:
+        rows = self.REPORT_ROWS
+        expected = self.expected_report(rows)
+        for name, change, read in (
+                ('no-table', 'DROP TABLE report_rows', rows),
+                ('missing-row', 'DELETE FROM report_rows WHERE position = 1', rows[1:2]),
+                ('damaged-body', "UPDATE report_rows SET body = '{}' WHERE position = 1", rows[1:2])):
+            with self.subTest(change=name):
+                book = self.report_book(name, rows)
+                _ = self.read_report(book)
+                with closing(sqlite3.connect(self.report_index(book).resolve())) as connection, connection:
+                    connection.execute(change).close()
+                self.assertEqual(self.read_report(book), (expected, self.journal_lines(read)))
+                self.assertEqual(self.read_report(book), (expected, b''))
+
+    def check_report_table_rebuild(self, book: ledger.CostLedger, database: Path) -> None:
+        """Check that one call replaces the index, the next call fills the table, and later calls use it."""
+        rows = self.REPORT_ROWS
+        full_read = self.expected_report(rows), self.journal_lines(rows)
+        self.assertEqual(self.read_report(book), full_read)
+        self.assertNotEqual(self.report_index(book).resolve(), database)
+        self.assertEqual(self.saved_report_positions(book), [])
+        self.assertEqual(self.read_report(book), full_read)
+        self.assertEqual(self.saved_report_positions(book), list(range(len(rows))))
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), b''))
+
+    def test_report_rows_heal_after_damage_to_a_page_of_their_table(self) -> None:
+        book = self.report_book('damaged-page', self.REPORT_ROWS)
+        _ = self.read_report(book)
+        database = self.report_index(book).resolve()
+        with closing(sqlite3.connect(database)) as connection:
+            # Move all saved pages from the WAL to the database file before the damage.
+            connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').close()
+            size, = cast(tuple[int], connection.execute('PRAGMA page_size').fetchone())
+            page, = cast(tuple[int], connection.execute(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'report_rows'").fetchone())
+        with database.open('r+b') as stream:
+            _ = stream.seek((page - 1) * size)
+            _ = stream.write(b'\xff' * size)
+        self.check_report_table_rebuild(book, database)
+
+    def test_report_rows_heal_after_a_change_of_their_table_columns(self) -> None:
+        for name, columns in (('one-column', 'position INTEGER PRIMARY KEY'),
+                              ('other-name', 'position INTEGER PRIMARY KEY, stop INTEGER, body TEXT, digest INTEGER')):
+            with self.subTest(columns=name):
+                book = self.report_book(name, self.REPORT_ROWS)
+                _ = self.read_report(book)
+                database = self.report_index(book).resolve()
+                with closing(sqlite3.connect(database)) as connection, connection:
+                    connection.execute('DROP TABLE report_rows').close()
+                    connection.execute(f'CREATE TABLE report_rows ({columns})').close()
+                self.check_report_table_rebuild(book, database)
+
+    def test_a_change_of_the_report_field_list_reads_all_old_rows_again(self) -> None:
+        rows = self.REPORT_ROWS
+        book = self.report_book('field-list', rows)
+        _ = self.read_report(book)
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), b''))
+        with mock.patch.object(ledger, '_REPORT_ROW_FIELDS_TEXT', 'changed field list'):
+            self.assertEqual(self.read_report(book), (self.expected_report(rows), self.journal_lines(rows)))
+            self.assertEqual(self.read_report(book), (self.expected_report(rows), b''))
+
+    def test_report_launch_rows_survive_a_damaged_index(self) -> None:
+        rows = self.REPORT_ROWS
+        book = self.report_book('damaged-index', rows)
+        _ = self.read_report(book)
+        with closing(sqlite3.connect(self.report_index(book).resolve())) as connection, connection:
+            connection.execute('DELETE FROM report_rows WHERE position = 1').close()
+            connection.execute('UPDATE rows SET digest = digest + 1 WHERE position = 1').close()
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), self.journal_lines(rows)))
+        _ = self.report_index(book).resolve().write_bytes(b'damaged launch index')
+        self.assertEqual(self.read_report(book)[0], self.expected_report(rows))
+        self.assertEqual(self.read_report(book), (self.expected_report(rows), b''))
+
+    def test_report_launch_rows_save_nothing_while_a_lock_is_busy(self) -> None:
+        rows = self.REPORT_ROWS
+        cold, warm = self.report_book('cold', rows), self.report_book('warm', rows[:3])
+        _ = self.read_report(warm)
+        self.append_journal(warm, rows[3:])
+        for book, saved in ((cold, []), (warm, [0, 1, 2])):
+            with self.subTest(book=book.directory.name):
+                with book.launch_history_path.with_suffix('.index.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    self.assertEqual(self.read_report(book)[0], self.expected_report(rows))
+                    self.assertEqual(self.saved_report_positions(book), saved)
+                _ = self.read_report(book)
+                self.assertEqual(self.saved_report_positions(book), list(range(len(rows))))
+
+        # A caller with the ledger lock does not wait for the save.
+        locked = self.report_book('locked', rows)
+        with locked.locked_snapshot():
+            self.assertEqual(json.dumps(locked.report_launch_rows(0)), self.expected_report(rows))
+        self.assertEqual(self.saved_report_positions(locked), [])
+
+    def test_a_report_row_fill_holds_no_lock_and_saves_nothing_after_a_journal_change(self) -> None:
+        rows = self.REPORT_ROWS
+        new: dict[str, object] = {'time': 50, 'attempt': 'next', 'result': 'launched'}
+        book = self.report_book('fill', rows)
+        _ = ledger.GateSpendingReader(book.directory).read_pricing_launch_history()
+        reads = 0
+
+        def append_during_the_fill() -> None:
+            nonlocal reads
+            with exclusive(book.launch_history_path.with_suffix('.index.lock'), wait=False) as lock:
+                self.assertIs(lock, LockResult.ACQUIRED)
+            if not reads:
+                self.append_journal(book, (new,))
+            reads += 1
+
+        self.assertEqual(self.read_report(book, during=append_during_the_fill),
+                         (self.expected_report(rows), self.journal_lines(rows)))
+        self.assertEqual(self.saved_report_positions(book), [])
+        self.assertEqual(self.read_report(book)[0], self.expected_report((*rows, new)))
+        self.assertEqual(self.saved_report_positions(book), list(range(len(rows) + 1)))
+
+    def test_an_unreadable_new_row_fails_the_report_read_as_a_full_read(self) -> None:
+        book = self.report_book('unreadable', self.REPORT_ROWS)
+        _ = self.read_report(book)
+        with book.launch_history_path.open('a') as stream:
+            _ = stream.write('not json\n')
+        with self.assertRaises(ValueError) as full:
+            _ = book.launches()
+        with self.assertRaises(ValueError) as report:
+            _ = book.report_launch_rows(0)
+        self.assertEqual((type(report.exception), str(report.exception)), (type(full.exception), str(full.exception)))
 
     def test_pricing_cache_detects_a_launch_time_rewritten_as_a_boolean(self) -> None:
         book = ledger.CostLedger(self.state)
