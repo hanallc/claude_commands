@@ -86,8 +86,10 @@ Item 191 B3 will keep the Mac claim at the unreachable bound until the guest pro
 | Worktree | `~/worktrees/<repo>/<unit>/<short-name>` | `target` links to the worktree output. |
 | Worktree output | `/build/<repo>/<unit>/<short-name>` | The folder holds intermediate and final output. |
 | Numbered copy | `/build/<repo>/<unit>/<number>` | The copy holds the fixed source and a real `target` folder. |
+| Task clone | `/build/<repo>/<unit>/<word>-<suffix>` | The clone holds its source and a real `target` folder. |
 | Fixed repository folder | `~/build/<repo>/<machine>` | The folder holds the source and a real `target` folder. |
 | Main output | `/build/<repo>/main` | Local main checkouts link `target` here. The Hana guest creates no main checkout `target` link. |
+| Source folder of a copy run | `/build/claude/main/copies-source`, `copies-source-2` and so on | The folder holds the frozen source, not Cargo output. |
 | CI | `/build/<repo>/ci/<number>` | Each number has a runner folder that also holds the runner's home. |
 
 The main checkouts stay at `~/rust/<repo>` and `~/.claude`. A `main_checkout.<repo>` setting in `build_folders.conf` selects another main checkout, with a `.<machine>` override: `nixos` is at `/etc/nixos` on natedev and at `~/nixos` on the Mac. Only a lower-case repo word with no dot can have the setting. `worktrees.py migrate` also scans each configured main checkout whose origin gives its repo word. The repo word is the last part of the Git origin path without the `.git` suffix. The local alias for `claude_commands` is `claude`. The path has no showrunner component.
@@ -96,6 +98,16 @@ The Hana guest stores its shell cache under `<build root>/hana/main/shells`.
 The Mac Linux guest stores its affected-module fact cache under `<build root>/claude/main/gate/affected-module-facts.sqlite` and holds the main output lease during use.
 The guest copies the cache through the default gate state folder in the run. It skips the cache when `GATE_STATE_DIR` is set.
 Each numbered copy uses its own real `target` directory.
+A task clone has the path form of a worktree output. Its task record (`.scratch.json`) makes the difference.
+`copy_record.is_build_clone` reads that record, and the record must name the exact path.
+A clone counts as no finished worktree output, and only its task or its owner ends it.
+A unit rename leaves the clone in place. It also leaves a folder with `.git` at its top, with or without a record.
+A clone and a worktree cannot take the same name: each one refuses the name of the other.
+A clone from a unit uses the unit's current name. A clone without an owner uses the unit word `.clone`.
+The repo word is the upstream name, also for a source with a local origin. A source without a usable origin uses the repo word `clones`.
+An older clone directly in `/build` has the owner in its name (`clone-<owner>.<word>-<suffix>`) or no owner. The same commands list and remove it.
+`copies.py run` puts its source folder beside the `test-runs` folder of the main output.
+It waits up to `locks.probe_wait_seconds` while another program holds the main output name. A checkout change waits with the same limit.
 Each `r*` test run folder lives in `test-runs` in the checkout's build output, for example `/build/claude/main/test-runs` for `~/.claude` on natedev; a checkout without a model output uses `$TMPDIR/test-runs` (see `merge-gate-and-test-speed.md`).
 A style test with a repository or ledger fixture also makes one `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm` (`scripts/style/fixture_storage_test_support.py`).
 
@@ -352,8 +364,11 @@ Only the `copies-source` snapshot of `copies.py` uses it, so the run ends withou
 On other platforms and in test runs, the caller removes the folder in its own process.
 `RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
 
-On Linux, the full unused-folder sweep checks unfinished removals in the build root, in each repository folder and in each unit folder.
-In a unit folder, it completes only a stopped removal of worktree output. The removal of a numbered copy completes the stage of that copy.
+On Linux, the full unused-folder sweep checks unfinished removals in the build root, in each repository folder, in each unit folder and in `/build/claude/main`.
+It looks in no other `main` folder and in no `ci` folder. It also looks in no unit folder with a name that starts with a dot or has the form `p-<suffix>` (a temporary build).
+In `/build/claude/main`, it completes the stopped removal of a source folder. The Git data of the source does not keep the stage.
+In a unit folder, it completes a stopped removal of worktree output. The removal of a numbered copy completes the stage of that copy.
+In such a unit folder, the stage of a task clone gets the same Git check. With Git data it stays, and its own removal (`scratch.finish_removal`) completes it. Without Git data, the sweep completes it.
 A stage in a unit folder that holds `tmp/cargo-berth-templates` and no other Git data is of the kind `cargo-berth-output` (the rule is below). It waits for the approval and the proof record of that kind.
 A stage in a unit folder with other Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 It lists each ready stage before it removes anything.
@@ -518,7 +533,7 @@ In remove mode, the sweep also records guard refusals that occur during removal.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
-An open worktree is a real folder with `.git` at that place. On Linux, the sweep lists its output when no build used it for `folders.unused_days` (`build_folders.unused_output_worktrees` accepts the folder form, and `finished_output.unused_output_keep` holds the complete check, List 6356).
+An open worktree is a real folder with `.git` at that place. A task clone is never such an output, also when an open worktree has the same unit and short name. On Linux, the sweep lists its output when no build used it for `folders.unused_days` (`build_folders.unused_output_worktrees` accepts the folder form, and `finished_output.unused_output_keep` holds the complete check, List 6356).
 Without test repositories of cargo-berth, the row has the reason `unused output of an open worktree` and the kind `idle-worktree-output`. Only the output goes. The worktree, its commits and its changed files stay.
 A commit outside `origin/main` or a changed file does not keep the output. An active staff home does not keep it. Cargo makes the output again at the next build.
 These checks run when the sweep lists the output and again before the removal, under the folder locks:

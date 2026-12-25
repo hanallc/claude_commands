@@ -200,7 +200,7 @@ with patch.object(subprocess, 'run', pause_clone):
                     _, error = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.fail(f"The clone maker exited before Git started: {error.decode(errors='replace')}")
                 checkout = Path(line)
-                self.assertEqual(checkout.parent, self.base / "build")
+                self.assertEqual(checkout.parent, self.base / "build/checkout/.clone")
                 process.kill()
                 _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -737,7 +737,7 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(result.returncode, 0, result.stderr)
         checkout = Path(result.stdout.strip())
         self.assertFalse(checkout.is_relative_to(alias))
-        self.assertEqual(checkout.parent, self.base / "build")
+        self.assertEqual(checkout.parent, self.base / "build/checkout/copy-owner")
         self.assertEqual(checkout, checkout.resolve())
         self.assertEqual(self.git(checkout, "rev-parse", "--absolute-git-dir"),
                          str((checkout / ".git").resolve()))
@@ -1081,6 +1081,16 @@ with patch.object(subprocess, 'run', pause_clone):
         resolved = self.git(self.source, "remote", "get-url", "origin")
         self.assertEqual(resolved, "ssh://preferred.invalid/team/project.git")
         self.assertEqual(copies.origin_url(self.source), resolved)
+
+    def test_clone_folder_uses_the_upstream_name_of_a_local_origin(self) -> None:
+        reload = self.base / "reload"
+        _ = self.git(self.base, "clone", "-q", str(self.source), str(reload))
+        _ = self.git(self.source, "remote", "set-url", "origin", "git@example.invalid:team/project.git")
+        clone = copies.clone(reload, "gate:upstream", owner="copy-owner")
+        self.assertEqual(clone.parent, copy_record.build_root() / "project/copy-owner")
+        record = scratch.task_of(clone)
+        assert isinstance(record, copy_record.Registered)
+        self.assertEqual(record.fields["clone_repository"], "project")
 
     def test_repository_without_origin_uses_main_checkout_name(self) -> None:
         _ = self.git(self.source, "remote", "remove", "origin")

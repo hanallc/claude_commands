@@ -4010,6 +4010,8 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
             outputs.append(MacBuildOutput(unit / "target", repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
             continue
         for folder in mac_child_directories(unit):
+            if copy_record.is_build_clone(folder):
+                continue
             form = build_folders.parse_resolved_form(folder, build)
             if isinstance(form, build_folders.WorktreeOutput):
                 outputs.append(MacBuildOutput(folder, repo.name, MacOutputLocation.BUILD, build))
