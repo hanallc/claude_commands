@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from threading import Barrier, Event
 from typing import cast, override
@@ -2754,11 +2755,14 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                                        operation="a" * 32, idle_account=accounts.IdleWorkerAccount.SAVE)
         self.assertEqual(moved, accounts.SessionIdlePaneClosed(row.id))
 
+    def end_session(self, row: staff.StaffRow) -> str:
+        """End the session of a worker and keep its pane. Give the pane."""
+        [pane] = [name for name, place in self.fixture.world.locations.items() if place["label"] == row.name]
+        self.fixture.world.end_agent(pane)
+        return pane
+
     def close_pane(self, row: staff.StaffRow) -> None:
-        world = self.fixture.world
-        [pane] = [name for name, place in world.locations.items() if place["label"] == row.name]
-        world.end_agent(pane)
-        _ = world.locations.pop(pane)
+        _ = self.fixture.world.locations.pop(self.end_session(row))
 
     @contextmanager
     def after_admission(self, action: Callable[[], object]) -> Generator[None]:
@@ -2824,12 +2828,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     case.assert_account_saved(row, "claude2")
 
     def test_an_account_save_of_a_worker_that_resumes_saves_the_account_and_starts_nothing(self) -> None:
-        for hold in HOLDS:
-            with self.subTest(hold=hold), ExitStack() as scope:
+        for hold, end in product(HOLDS, (WorkerSwitchCommandTests.close_pane, WorkerSwitchCommandTests.end_session)):
+            with self.subTest(hold=hold, end=end.__name__), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
                 row = case.worker("claude", open_task=False)
                 with case.connected(row):
-                    case.close_pane(row)
+                    _ = end(case, row)
                     _ = staff.set_hold(row.id, hold)
                     with case.after_admission(partial(staff.set_hold, row.id, NO_HOLD)):
                         case.save_idle_account(row, "claude2")

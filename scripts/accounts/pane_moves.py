@@ -469,7 +469,8 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         if idle and source == move.target:
             return accounts.SessionMoveRefused(move.row.id, f"already on {move.target}", 0)
     if held:
-        return accounts.KeepWorkerStopped(source, live=isinstance(state, worker_panes.OpenWorker), idle=closed_idle)
+        live = isinstance(state, worker_panes.OpenWorker)
+        return accounts.KeepWorkerStopped(source, live=live, idle=without_work and not live)
     close_check: worker_panes.CloseAllowed | worker_panes.Kept = worker_panes.CloseAllowed()
     # A live run needs an immediate resume to receive its result.
     if ((isinstance(state, worker_panes.OpenWorker) and not detached
