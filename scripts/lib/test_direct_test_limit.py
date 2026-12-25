@@ -34,7 +34,7 @@ DIRECT_TEST_STARTUP = STANDALONE_TEST_STARTUP + """
 import os
 
 startup = sys.modules["_devtools_python_startup"]
-startup._direct_lock_root = lambda: os.path.join(os.environ["HOME"], "locks")
+startup._direct_lock_folder = lambda: os.path.join(os.environ["HOME"], "locks", os.environ.get("CODEX_THREAD_ID", ""))
 startup._is_agent = lambda pid: False
 if sys.platform == "linux":
     inherited_cgroup = startup.runtime_test_proof.process_cgroup(os.getpid())
@@ -254,6 +254,29 @@ runner.run(Example("test_second"))
         fresh = self.invoke(sys.executable, "-m", "unittest", second, cwd=checkout)
         self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
         self.assertTrue(marker.exists())
+
+    def test_the_lock_is_in_the_temporary_folder_of_the_session(self) -> None:
+        sessions = self.root / "sessions"
+        (sessions / ".id").mkdir(parents=True)
+        (sessions / "verify").mkdir()
+        (sessions / ".id/known").symlink_to("verify")
+        for session, folder in (("known", sessions / "verify/unit/tmp"), ("unknown", self.root), ("", self.root)):
+            with self.subTest(session=session), mock.patch.dict(os.environ, {
+                    "DEVTOOLS_TEST_LIVE_SESSIONS": str(sessions), "CODEX_THREAD_ID": "",
+                    "CLAUDE_CODE_SESSION_ID": session, "TMPDIR": str(self.root)}):
+                self.assertEqual(startup._direct_lock_folder(), str(folder / "direct-test"))  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_held_lock_refuses_the_second_claim_and_adds_no_file(self) -> None:
+        folder = self.root / "tmp/direct-test"
+        with mock.patch.object(startup, "_agent_command", return_value=None):
+            for _ in range(2):
+                held = startup._claim_direct_test(str(folder))  # pyright: ignore[reportPrivateUsage]
+                try:
+                    with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                        _ = startup._claim_direct_test(str(folder))  # pyright: ignore[reportPrivateUsage]
+                finally:
+                    os.close(held)
+                self.assertEqual({path.name for path in folder.iterdir()}, {"CACHEDIR.TAG", "lock"})
 
     def holding_test(self) -> subprocess.Popen[str]:
         _ = (self.root / "holder.py").write_text("""
