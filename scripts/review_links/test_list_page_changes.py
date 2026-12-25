@@ -3837,6 +3837,26 @@ class ListPageTests(ListPageFixture):
  check(item.hidden,'The Answered filter hides the item.');
 """)
 
+        parked = self.add("Which width fits?", list_records.ItemState.WORKING, item_type=list_records.ItemType.QUESTION)
+        _ = the_list.save_message(
+            MORTY.id, parked.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+            words="Does the width fit?", request="browser-parked-ask", recipient=DWIGHT.id)
+        asked = the_list.park(MORTY.id, parked.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
+        assert asked.conversation is not None
+        _ = the_list.save_message(
+            MORTY.id, parked.id, sender=DWIGHT.id, action=list_exchange.ConversationAction.REPLY,
+            words="It fits.", request="browser-parked-reply", reply_to=asked.conversation.first)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.studio_review_check(r"""
+ document.querySelector('[data-list]').dataset.undoSeconds='0';
+ const item=row(2),pill=()=>item.querySelector('.list-state')?.textContent;
+ check(!item.hidden && pill()==='Answered','The parked item with an unread answer shows Answered.');
+ (await openRow(item)).querySelector('[value="read"]').click();
+ await until(()=>item.dataset.unreadAnswer==='false');
+ check(item.hidden && pill()==='Parked','The read answer leaves the Parked pill.');
+""")
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answered_lead_card_replaces_latest_status(self) -> None:
         pending = self.studio_team_question()

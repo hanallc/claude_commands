@@ -2860,6 +2860,8 @@ A closed item returns to Closed after Mark read clears its replies.
 The closed detail shows each unread List reply and each unread reply from a linked Change.
 Mark read clears its unread List and linked Change replies.
 A parked question item shows under Parked, unless it has an unread answer.
+Its pill is Answered while an answer is unread. After the read, its pill is Parked, also when the saved state is Answered or Delivered (List 6448).
+An open ask keeps its own pill. An open question to nate keeps its own pill when the item has a saved conversation.
 The row shows one pill for the question item or open ask when neither Blocked nor Paused applies.
 State sort and search use the reply pill when it appears. They use the visible mark when it hides the reply pill.
 The Needs me mark does not select a question chip. The open question or ask replaces the Needs me box.

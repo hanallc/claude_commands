@@ -13436,7 +13436,7 @@ def reply_chip(*, open_question: bool = False, open_followup: bool = False, unre
         return ListChip.ANSWERED
     if open_question and not parked:
         return ListChip.ANSWERING
-    if question_state is NoQuestionItem.ORDINARY or question_state in (ItemState.ANSWERED, ItemState.DELIVERED):
+    if question_state is NoQuestionItem.ORDINARY or not parked and question_state in (ItemState.ANSWERED, ItemState.DELIVERED):
         return OrdinaryStateChip.FROM_ITEM_STATE
     return ListChip.PARKED if parked else ListChip.ANSWERING
 

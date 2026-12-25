@@ -380,7 +380,9 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
         question_state = list_records.NoQuestionItem.ORDINARY
     elif membership is not None:
         chip = ListChip.PARKED if parked and not unread_reply and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
-        pill = ListChip.NEEDS_ME if open_ask else ListChip(membership)
+        # The pill of an answered turn is the chip: Answered while an answer is unread, and Parked after the read.
+        turn_pill = chip if membership is list_exchange.ConversationMembership.ANSWERED else ListChip(membership)
+        pill = ListChip.NEEDS_ME if open_ask else turn_pill
         return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
@@ -391,7 +393,8 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
         question_to_nate=agent_question, question_state=question_state,
     )
     answered = unread_reply and (parked or not open_followup)
-    return ListReply(ListChip.ANSWERED if answered else state_reply, reply_pill(item, state_reply))
+    pill = ListChip.ANSWERED if answered and state_reply is ListChip.PARKED else state_reply
+    return ListReply(ListChip.ANSWERED if answered else state_reply, reply_pill(item, pill))
 
 
 def reply_pill(item: list_records.ListItem, chip: the_list.ReplyChip) -> ListChip | None:

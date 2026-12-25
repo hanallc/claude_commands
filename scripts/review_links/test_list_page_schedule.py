@@ -1743,8 +1743,8 @@ document.body.append(result);
     def test_browser_unread_answers_take_priority_over_both_park_kinds(self) -> None:
         root = self.root / "reviews"
         parking = (NOW + timedelta(days=7), list_records.ParkUntilDelivered.DELIVERED)
-        items = [the_list.park(MORTY.id, self.add("Check the parked item", number=number).id, until, source="nate")
-                 for number, until in enumerate(parking, start=1)]
+        items = [the_list.park(MORTY.id, self.add("Check the parked item", number=number, item_type=list_records.ItemType.QUESTION).id,
+                               until, source="nate") for number, until in enumerate(parking, start=1)]
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             for item in items:
@@ -1772,6 +1772,7 @@ document.body.append(result);
             assert state is not None
             read_responses.append(state)
             self.assertEqual((state.get("unread_answer"), state["parked"]), ("false", "true"))
+            self.assertEqual((state["reply_chip"], state["reply_pill"]), ("parked", "parked"))
             self.assertEqual(list_records.load(MORTY.id, item.id).parked_until, until)
         self.assertFalse(list_page.waiting_updates(console.NewsRequest(root)))
         check_counts(self.render_card_fixture(root, include_counts=False).decode(), 0, 0, 2)
@@ -1780,6 +1781,7 @@ document.body.append(result);
  const item=number=>document.querySelector('[data-number="'+number+'"]');
  const count=chip=>document.getElementById('filter-show-'+chip).dataset.filterCount;
  const receipts=READ_RESPONSES;
+ const pill=number=>item(number).querySelector('.list-state')?.textContent;
  const parkNote=number=>item(number).querySelector('[data-parked-note]').textContent;
  const parks=[parkNote(1),parkNote(2)];
  check(count('answering')==='2' && count('parked')==='0','Both questions start in Answering.');
@@ -1795,6 +1797,7 @@ document.body.append(result);
   const detail=recordDetails(item(number));
   check(detail.querySelector('.question-unread')?.textContent==='Unread','The answer is unread.');
   check(item(number).querySelector('[data-new-answer]')?.textContent==='New answer','The row marks the new answer.');
+  check(pill(number)==='Answered','The unread answer has the Answered pill.');
   submit('read',detail.querySelector('[data-feedback-form]'));
   finishPost(receipts[number-1]);
   await flush();
@@ -1802,6 +1805,7 @@ document.body.append(result);
    'Mark read returns the item to the Parked count.');
   check(parkNote(number)===parks[number-1],'Mark read keeps the original parking condition.');
   check(!item(number).querySelector('[data-new-answer]'),'Mark read removes the mark from the row.');
+  check(pill(number)==='Parked','Mark read changes the pill to Parked with no reload.');
  }
  show('parked');
  check(!item(1).hidden && !item(2).hidden,'Both items appear in Parked after Mark read.');
@@ -1812,7 +1816,7 @@ document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_parking_clears_existing_answers_and_keeps_newer_answers(self) -> None:
         root = self.root / "reviews"
-        items = [self.add("Check the answer") for _ in range(2)]
+        items = [self.add("Check the answer", item_type=list_records.ItemType.QUESTION) for _ in range(2)]
         choices = ("delivered", "2026-12-03")
 
         def answer(question: str) -> None:
@@ -1832,6 +1836,7 @@ document.body.append(result);
             for state in states:
                 assert state is not None
                 self.assertEqual((state["parked"], state.get("unread_answer")), ("true", "false"))
+                self.assertEqual((state["reply_chip"], state["reply_pill"]), ("parked", "parked"))
             parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
             controls = parked.split(' data-filter-row="show">', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "2", "0"])
@@ -1854,6 +1859,7 @@ document.body.append(result);
  const item=number=>document.querySelector('[data-number="'+number+'"]');
  const count=chip=>document.getElementById('filter-show-'+chip).dataset.filterCount;
  const states=PARK_STATES,choices=PARK_CHOICES;
+ const pill=number=>item(number).querySelector('.list-state')?.textContent;
  show('answered');
  for(const number of [1,2]){
   const row=item(number);
@@ -1865,6 +1871,7 @@ document.body.append(result);
   check(requests.at(-1).get('until')===choices[number-1],'The form posts the selected park.');
   finishPost(states[number-1]);await flush();
   check(row.hidden && !row.querySelector('[data-new-answer]'),'Park removes the answer mark and hides the row.');
+  check(pill(number)==='Parked','Park reads the answer, so the pill is Parked.');
   check(count('answered')===String(2-number) && count('parked')===String(number),'Park updates both chip counts.');
  }
  show('parked');
@@ -1875,6 +1882,7 @@ document.body.append(result);
  check([1,2].every(number=>!item(number).hidden && item(number).querySelector('[data-new-answer]')),
   'Newer answers return both items to Answered.');
  check(count('answered')==='2' && count('parked')==='0','Newer answers update both chip counts.');
+ check(pill(1)==='Answered' && pill(2)==='Answered','A second unread answer has the Answered pill.');
 '''.replace('PARK_STATES', json.dumps(states).replace('<', r'\u003c')).replace(
             'PARK_CHOICES', json.dumps(choices)).replace('ANSWERED_PAGE', json.dumps(answered).replace('<', r'\u003c'))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
@@ -5819,6 +5827,24 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
                 self.assertIs(chip(state), chips.DELIVERED)
         self.assertIs(chip(states.CLOSED), chips.CLOSED)
         self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
+        # List 6448: a parked item shows no Answered pill after nate reads the answer.
+        base = self.add("Which layout fits?", item_type=list_records.ItemType.QUESTION)
+        answered = list_exchange.Conversation(
+            list_exchange.ConversationOrigin.FROM_NATE, "first", list_exchange.ConversationTurn.NATE,
+            (list_exchange.Message("first", list_exchange.Nate.USER, "Which layout fits?", NOW, recipient=DWIGHT.id),
+             list_exchange.Message("reply", DWIGHT.id, "The wide layout.", NOW, reply_to="first",
+                                   action=list_exchange.ConversationAction.REPLY)))
+        # An open ask keeps the Needs me pill. The chip of a saved conversation stays Parked.
+        for conversation, ask_chip in ((None, chips.NEEDS_ME), (answered, chips.PARKED)):
+            for state in (states.WORKING, states.ANSWERED, states.DELIVERED):
+                item = replace(base, state=state, conversation=conversation)
+                for unread, open_ask, reply_chip, pill in (
+                        (False, False, chips.PARKED, chips.PARKED), (True, False, chips.ANSWERED, chips.ANSWERED),
+                        (False, True, ask_chip, chips.NEEDS_ME)):
+                    with self.subTest("parked", saved=conversation is not None, state=state, unread=unread, open_ask=open_ask):
+                        reply = list_page.item_reply(item, parked=True, unread_reply=unread, open_question=False,
+                                                     open_ask=open_ask, agent_question=False)
+                        self.assertEqual(reply, list_page.ListReply(reply_chip, pill))
 
     def test_an_open_approval_keeps_the_owner_turn_under_answering(self) -> None:
         root = self.root / 'reviews'
