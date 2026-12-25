@@ -887,7 +887,19 @@ def repeats_question(value: object, asked: frozenset[str]) -> bool:
 # List 1678: words that only say that an answer came; they add no fact to a status.
 ANSWER_REPORT_WORDS = frozenset({"a", "an", "the", "and", "is", "was", "it", "this", "that", "to", "of", "for",
                                  "answer", "answers", "answered", "question", "says", "said", "specifies",
-                                 "specified", "chose", "chosen", "nate", "by", "with", "from"})
+                                 "specified", "chose", "chosen", "by", "with", "from"})
+# A sentence start that only says who answered and when. It matches the form, so each answerer fits.
+ANSWER_REPORT = re.compile(r"""
+    (?:^|(?<=[.!?]\s))
+    (?: (?!(?:[Tt]he\ [\w/-]+\ )?(?:not|never|nobody)\b)              # a negation is a fact, not a person
+        (?:[Tt]he\ (?:[a-z][\w/-]*\ ){1,2}|(?:You|[a-z][\w/-]*)\ )(?:has\ )?  # the person, then what the person did
+        (?: (?:answered|replied)(?:\ (?:the|your)\ question)?
+          | said|says|chose|specified|specifies
+          | (?:gave|put|wrote|sent)\ (?:the|an)\ (?:answer|reply)(?:\ on\ the\ item)? )
+      | (?:[Aa]nswered\ by|[Tt]he\ (?:answer|reply)\ (?:from|of|by))\ (?:the\ )?[a-z][\w/-]* )\b
+    (?: ,?(?:\ (?:on|at|about))*                                       # the date and the clock time
+        \ (?: [A-Z][a-z]{2}\ \d{1,2}(?:,\ \d{4})? | \d{1,2}:\d{2}(?:\ (?:[A-Z]{3,4}|\+\d{2}))? )\b )*
+    """, re.VERBOSE)
 
 
 def status_words(text: str) -> frozenset[str]:
@@ -895,8 +907,8 @@ def status_words(text: str) -> frozenset[str]:
 
 
 def repeats_answer(value: str, answers: tuple[str, ...]) -> bool:
-    """List 1678: a status repeats an answer when each word it adds is in the question or the answer."""
-    added = status_words(value) - ANSWER_REPORT_WORDS
+    """List 1678: a status repeats an answer when it adds only who answered, when, or words of the question or answer."""
+    added = status_words(ANSWER_REPORT.sub(" ", value)) - ANSWER_REPORT_WORDS
     return bool(answers) and bool(value.strip()) and added <= status_words(" ".join(answers))
 
 

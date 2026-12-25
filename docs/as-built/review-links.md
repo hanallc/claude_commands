@@ -4743,6 +4743,8 @@ The question card shows the question, so the body omits a description with the s
 A latest status that is empty or repeats the question shows `Answered by <name>.` or nothing.
 When the lead question card shows an answer, the item omits a written Latest status that only repeats it (List 1678).
 A status repeats the answer when each word it adds, except words such as "answer" or "specifies", is in the question or the answer.
+A sentence start that only says who answered and when, such as "`<name>` gave the answer on Nov 29 at 16:40 EST", adds no word.
+The rule matches the form of the sentence and has no list of names.
 A status with new facts stays.
 The log omits each field whose value is the question or its start.
 The open item uses the row for the State box (List 1030).
