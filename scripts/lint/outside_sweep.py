@@ -22,7 +22,7 @@ A path stays when one of these checks fails:
    No entry is a link into /nix. Such a link can keep a built system in the Nix store.
    No program accepts connections on a socket in it. A connection to each socket shows this.
 6. No process of this user that the scan can read uses it, and no process names it in its command line. The check does not
-   find a relative path, a variable other than HOME, or a pattern in a command line.
+   find a relative path, a variable other than HOME, a pattern, or a path with a space in the text of a shell command.
 
 Checks 2, 3 and 6 compare files, not names, because one folder can have two names (/session).
 
@@ -346,7 +346,7 @@ def judge(path: Path, newest_ns: int, protected: Protected, reviewed: Mapping[Fi
 def command_line_paths() -> Iterator[tuple[Path, str]]:
     """The paths in the command line of each process. A program can use such a path later, with no file open in it now.
 
-    The text does not show what a relative path, a variable or a pattern names.
+    The text does not show what a relative path, a variable, a pattern or a quoted path with a space in a longer text names.
     """
     for process in Path(tmp_sweep.PROC_DIR).iterdir():
         if not process.name.isdecimal():
@@ -356,12 +356,13 @@ def command_line_paths() -> Iterator[tuple[Path, str]]:
         except (FileNotFoundError, ProcessLookupError):
             continue
         for argument in arguments:
-            text = HOME_FORM.sub(lambda _match: str(Path.home()), argument)
-            found = cast(list[str], NAMED_PATH.findall(text))
-            whole = [text] if text.startswith("/") else []
-            # A path can be the end of a sentence.
-            for name in (*whole, *found, *(name.rstrip(".") for name in found if name.endswith("."))):
-                yield Path(name), f"pid {process.name} names it in its command line"
+            # A folder name can also hold ~ or $HOME itself.
+            for text in {argument, HOME_FORM.sub(lambda _match: str(Path.home()), argument)}:
+                found = cast(list[str], NAMED_PATH.findall(text))
+                whole = [text] if text.startswith("/") else []
+                # A path can be the end of a sentence.
+                for name in (*whole, *found, *(name.rstrip(".") for name in found if name.endswith("."))):
+                    yield Path(name), f"pid {process.name} names it in its command line"
 
 
 def used_files() -> dict[FileId, str]:

@@ -149,7 +149,7 @@ class OutsideSweepTests(unittest.TestCase):
     def test_a_command_line_that_names_a_path_keeps_it(self) -> None:
         """A shell can make a folder below the path later. It has no file open in the path now."""
         texts = {"text": 'T="{}/later"; run "$T"', "with a space": "{}", "list": "[{}]", "sentence": "Read {}.",
-                 "tilde": "ls ~/tilde", "variable": "ls $HOME/variable/x", "braces": "ls ${HOME}/braces"}
+                 "tilde": "ls ~/tilde", "old~": "ls {}/file", "variable": "ls $HOME/variable/x", "braces": "ls ${HOME}/braces"}
         folders = {name: self.folder(name) for name in texts}
         free = self.folder("free")
         command = [sys.executable, "-c", "import sys; _ = sys.stdin.read()",
