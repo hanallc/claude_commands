@@ -53,7 +53,7 @@ from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.transcripts import open_transcript, transcript_stems
-from scripts.lib.script_envelope import script_prompt
+from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START, script_prompt
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -3837,8 +3837,8 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertNotIn("resume", self.fixture.world.requests[-1][1])
         compaction.assert_not_called()
         self.assertEqual(self.agent.compactions, [])
-        self.assertTrue(line.startswith("Read the unchanged prompt file "), line)
-        self.assertEqual(worker.dispatch_receipt(current, delivery.line, delivery.completion_id, run=self.run_dir), earlier)
+        self.assertTrue(line.startswith(f"{SCRIPT_ENVELOPE_START}\nRead the unchanged prompt file "), line)
+        self.assertEqual(worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=self.run_dir), earlier)
 
     def test_a_new_run_prompts_a_claude_worker_that_has_a_stopped_pass(self) -> None:
         self.use_claude_workers()
@@ -3933,7 +3933,7 @@ class WorkerCommandTests(unittest.TestCase):
         """The last prompt names an extract of the given session. Return the row that got the prompt."""
         pane, line = self.agent.submitted[-1]
         extract = worker_admission.handoff_path(self.run_dir, row)
-        self.assertTrue(line.startswith(f"Read the transcript extract: {extract}.\n"), line)
+        self.assertTrue(line.startswith(f"{SCRIPT_ENVELOPE_START}\nRead the transcript extract: {extract}.\n"), line)
         self.assertIn(str(row.current_session), extract.read_text().splitlines()[0])
         current = self.agent.row(pane)
         self.assertEqual(current.id, row.id)
@@ -4023,7 +4023,7 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_a_repair_keeps_the_extract_after_a_stopped_family_change(self) -> None:
         line, extract = self.assign_after_a_stopped_family_change("8")
-        self.assertTrue(line.startswith(f"Read the transcript extract: {extract}.\n"), line)
+        self.assertTrue(line.startswith(f"{SCRIPT_ENVELOPE_START}\nRead the transcript extract: {extract}.\n"), line)
 
     def test_new_work_gets_no_extract_after_a_stopped_family_change(self) -> None:
         line, _ = self.assign_after_a_stopped_family_change("9")

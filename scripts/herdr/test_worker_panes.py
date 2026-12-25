@@ -419,7 +419,7 @@ class PaneWorld(herdr.Herdr):
                   ) -> herdr.PromptSubmitOutcome | herdr.PromptSubmissionNotRequired:
             del claude_pane
             launched = self.launch(session, destination, prepared, family, arguments, prompt, timeout,
-                                   agent=agent, agent_name=agent_name)
+                                   agent=agent, agent_name=agent_name, configured=configured)
             if launched.pane != pane:
                 raise AssertionError(f"fixture started {launched.pane}; expected {pane}")
             return launched.outcome
@@ -430,8 +430,10 @@ class PaneWorld(herdr.Herdr):
             return LAUNCH_PREPARED_AGENT(name, destination, prepared, kind, agent_arguments, opening, timeout_ms,
                 agent=agent, reported_unknown=reported_unknown, agent_name=agent_name, configured=configured)
 
-    def fresh_identity(self, server_name: str) -> str:
-        """Give a launch without a session a native ID that no staff row has."""
+    def fresh_identity(self, server_name: str, configured: LaunchConfiguration) -> str:
+        """Give a launch without a session a native ID. A staff launch gets an ID that no staff row has."""
+        if isinstance(configured, member_launch.LaunchWithoutStaff):
+            return fixture_runtime_id(f"backend-{server_name}")
         while True:
             number = self.fresh_launches.setdefault(server_name, 1)
             identity = fixture_runtime_id(f"backend-{server_name}" + (f"#{number}" if number > 1 else ""))
@@ -445,7 +447,7 @@ class PaneWorld(herdr.Herdr):
                reported_unknown: str = "",
                agent_name: str | herdr.AgentNameSource = herdr.AgentNameSource.MEMBER_REFERENCE,
                configured: LaunchConfiguration = member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
-        del name, opening, reported_unknown, configured
+        del name, opening, reported_unknown
         if isinstance(destination, herdr.NewTab):
             raise AssertionError("a worker must not create a tab")
         server_name = agent_name if isinstance(agent_name, str) else agent
@@ -471,7 +473,7 @@ class PaneWorld(herdr.Herdr):
             self.interrupt = ""
             raise OSError("interrupted after split")
         identity = next((agent_arguments[index + 1] for index, argument in enumerate(agent_arguments[:-1])
-                         if argument in ("--resume", "resume", "--session-id")), "") or self.fresh_identity(server_name)
+                         if argument in ("--resume", "resume", "--session-id")), "") or self.fresh_identity(server_name, configured)
         self.activate(identity, pane, cast(Literal["claude", "codex"], kind))
         pid, family, _ = self.foreground[pane]
         identity = self.processes[pid].identity.id
