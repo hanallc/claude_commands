@@ -1,6 +1,6 @@
 ---
 description: Show, pause, exit, resume, clone, retire, rename, move, reboot, restart, or stop sessions. Remove strays, transfer sessions, add producers, and set models.
-argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] [--duty-to STAFF] | duty list | duty move DUTY --to STAFF | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | restart-one STAFF_ID --why REASON | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME | cast SESSION producer [NAME] [--job TEXT] [--dry-run] | cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run] | promote UNIT [NEW_NAME] [--doc PATH] [--log PATH] [--dry-run] | demote SHOWRUNNER [--plan PATH] [--port N] [--unit-type direct|merge|style] [--dry-run] | add-producer NAME [--job TEXT] | set-model ROLE MODEL [EFFORT]'
+argument-hint: 'help | status [ACCOUNT] [--json] [--here] | pause NAME [--finish-step] [--keep-workers] --why TEXT | exit NAME [--finish-step] --why TEXT | pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT | resume NAME [--why TEXT] [--to ACCOUNT] | resume PRODUCER --resend-opening-prompt | resume --production SHOWRUNNER | clone NAME NEW_NAME | retire NAME [--to PRODUCER] [--duty-to STAFF | --duty-to DUTY=STAFF ...] | duty list | duty move DUTY --to STAFF | delivery check | rename OLD NEW [--to-doc PATH] [--to-branch NAME] | move SESSION_OR_GROUP ACCOUNT [--dry-run] [--why TEXT] | stop-move GROUP | reboot [--dry-run] | restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here] | restart-one STAFF_ID --why REASON | stop SESSION [--dry-run] | stop --all [--dry-run] [--only ID[,ID...]] [--account ACCOUNT] | remove-stray NAME SESSION | transfer NAME | cast SESSION producer [NAME] [--job TEXT] [--dry-run] | cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run] | promote UNIT [NEW_NAME] [--doc PATH] [--log PATH] [--dry-run] | demote SHOWRUNNER [--plan PATH] [--port N] [--unit-type direct|merge|style] [--dry-run] | add-producer NAME [--job TEXT] | set-model ROLE MODEL [EFFORT]'
 ---
 
 Use the `agents` program.
@@ -37,9 +37,19 @@ Use the `agents` program.
   It stops the showrunner's workers and removes their records. It keeps the document and merge branch.
 - Use `agents retire STAFF_ID` to remove an old retired unit record. The command checks each branch tip and keeps the Git refs and folders.
 - Use `agents duty list` to show the holder of each duty.
-- Use `agents duty move DUTY --to STAFF` to assign a duty to an active unit, showrunner, or producer. Only a showrunner can hold `sample-alert-message-agent`.
+- Use `agents duty move DUTY --to STAFF` to assign a duty to an active unit, showrunner, or producer. Only a showrunner can hold `sample-alert-message-agent`. Only a producer can hold `missing-agent-questions`.
+  Only a unit on Claude can hold `claude-delivery`. Only a unit on Codex can hold `codex-delivery`.
+  The holder keeps its family. `set-model` refuses a model of the other family for the holder, and a role change leaves it out.
+  `agents exit` of the holder prints that urgent mail waits.
   Supply a staff ID or unique name. An exited member cannot receive duties.
-  Use `--duty-to STAFF` when you retire a holder.
+  Use `--duty-to STAFF` when you retire a holder. That member gets all its duties.
+  Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. No duty moves if one recipient is refused.
+- Use `agents delivery check` on natedev to check the holders of `claude-delivery` and `codex-delivery`.
+  For Claude, it proves the holder, its family, its live process and its listener. `cargo-courier listen --check` proves the listener.
+  The present `cargo-courier` does not have this command yet, so Claude is "not ready".
+  For Codex, it proves the holder, its family and its live process. It does not prove a listener.
+  It prints one line for each family, and the repair command when there is one. It exits 0 only when both families pass.
+  If the staff record is not valid, for example with two holders of one duty, it prints only that fault and exits 2.
 - Run `agents reboot [--dry-run]` from a terminal outside Herdr. See Reboot below.
 - `agents restart [ACCOUNT] [--all] [--dry-run] [--only ID[,ID...]] [--here]`: restore saved rows or restart local live rows with `--all`.
 - Use `agents restart-one STAFF_ID --why REASON` to restart one idle local agent in its current pane.

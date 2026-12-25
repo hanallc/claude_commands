@@ -157,7 +157,8 @@ def terminate_owned_process_group() -> None:
 
 
 def run_process_group(command: Sequence[str], *, timeout: float,
-                      env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                      env: Mapping[str, str] | None = None,
+                      pass_fds: Sequence[int] = ()) -> subprocess.CompletedProcess[str]:
     """Run a command in its own group and stop the whole group when it exits, fails or times out.
 
     A browser leaves helper processes after its own exit or a timeout.
@@ -165,7 +166,8 @@ def run_process_group(command: Sequence[str], *, timeout: float,
     """
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         # No context manager: its exit waits for the leader with no time limit.
-        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env, start_new_session=True,
+                                   pass_fds=pass_fds)
         try:
             wait_for_group_leader_exit(process, timeout)
             timed_out = False

@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 from scripts.production import list_settings, staff, the_list
 from scripts.production.list_settings import Family
 from scripts.review_links import (
-    family_routes, for_you, item_links, page_frame, record_table, review_actions, review_items, review_page,
+    console_paths, family_routes, for_you, item_links, page_frame, record_table, review_actions, review_items, review_page,
 )
 from scripts.review_links.review_items import ReviewType
 
@@ -214,10 +214,12 @@ def destination(root: Path, page: str, query: str, fragment: str, snapshot: revi
     selected = first(fields, *SELECTION)
     links = [(name, key) for name in LINKS for key in fields.get(name, [])]
     if not selected and not links:
+        if kind == "for-you":
+            return Studio(page_frame.STUDIO_PAGE_PATH + "#show=needs-me")
         if kind in TYPES:
             if TYPES[kind][0] not in moved:
                 return NoChange()
-        elif len(moved) != len(Family) or kind == "for-you":
+        elif len(moved) != len(Family):
             return NoChange()
     result = filters(fields, kind, snapshot.members)
     unfiled: dict[tuple[str, str], Card | Studio] = {}
@@ -247,6 +249,18 @@ def destination(root: Path, page: str, query: str, fragment: str, snapshot: revi
                 return unfiled[pair]
         return failure
     return Studio(page_frame.STUDIO_PAGE_PATH + ("#" + urlencode(result) if result else ""))
+
+
+def wrapped_place(path: str, query: str) -> str:
+    """Give the place of a console address whose page has no menu entry."""
+    if path != "/console/":
+        return ""
+    fields = parse_qs(query)
+    page = first(fields, "page")
+    place = urlsplit(first(fields, "at." + page))
+    if not place.netloc and not place.scheme and place.path in PAGES.values():
+        return place.geturl()
+    return console_paths.console_place_url("studio", page_frame.STUDIO_PAGE_PATH)
 
 
 def moved_families() -> set[Family]:

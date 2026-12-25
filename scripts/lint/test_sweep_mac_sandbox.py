@@ -11,9 +11,9 @@ import unittest
 
 from scripts.lib import removal_guard
 from scripts.lib.atomic_file import write_bytes_atomic
-from scripts.lib.removal_bwrap_test_support import RemovalSandbox
+from scripts.lib.removal_bwrap_test_support import RemovalSandbox, set_removal_mode
 from scripts.lint import sweep, test_removal_bwrap
-from scripts.lint.test_sweep_finished import OLD, cargo_profile, output, set_removal_mode, write_fixed_folder_claim
+from scripts.lint.test_sweep_finished import OLD, cargo_profile, output, write_fixed_folder_claim
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires macOS sandbox-exec")

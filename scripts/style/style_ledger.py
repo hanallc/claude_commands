@@ -59,7 +59,7 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
 from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
-from scripts.style.live_proposals import ProposalFiles, named_proposals
+from scripts.style.live_proposals import ProposalFiles, ProposalReader, named_proposals
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, ApprovedRename, BindingProof, BindingRename, FileRename, Folder, MissingFile,
@@ -5694,9 +5694,10 @@ class Ledger:
                 edit = style_reader.json_object(reply["edit"])
                 rules = edit["decision_rules"]
                 if rules is not None:
-                    for path, rule in style_reader.json_object(rules).items():
-                        issue = Path(path)
-                        if proposal_issue.read_proposal(issue).value("style_rule") != rule:
+                    expected = {Path(path): rule for path, rule in style_reader.json_object(rules).items()}
+                    decisions = ProposalReader(expected)
+                    for issue, rule in expected.items():
+                        if decisions.read(issue).value("style_rule") != rule:
                             raise ChangedBeforeLock(f"{id}: the decision changed before release")
                 self._rust_ticket_edit(ticket, "refuse", _now(), edit)
             self._binding_proofs = {key: proof for key, proof in self._binding_proofs.items() if key[0] != id}
@@ -5769,8 +5770,10 @@ class Ledger:
                     raise LedgerError(f"{identity}: finding does not belong to ticket {id}")
             if keep_decisions:
                 remaining = self.named_held(tuple(identity for identity in ticket["finding_ids"] if identity not in pending))
-                for issue in self.ticket_proposals(id):
-                    rule = proposal_issue.read_proposal(issue).value("style_rule")
+                issues = self.ticket_proposals(id)
+                decisions = ProposalReader(issues)
+                for issue in issues:
+                    rule = decisions.read(issue).value("style_rule")
                     if not any(isinstance(finding.state, Filed) and finding.state.proposal == issue
                                and base_rule(finding.rule) == rule for finding in remaining):
                         raise LedgerError(f"{id}: refusal leaves issue {issue} without a finding of its rule {rule}")

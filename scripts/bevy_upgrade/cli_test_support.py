@@ -230,7 +230,7 @@ class CliFixture(unittest.TestCase):
 
 
     def retire_arguments(self) -> list[str]:
-        return ["retire", "--to", f"session:{CURRENT_ID}", "--from", "bevy-upgrade", "--key", f"bevy-upgrade-{OWNER_ID}"]
+        return ["retire", "--to", f"staff:{OWNER_ID}", "--from", "bevy-upgrade", "--key", f"bevy-upgrade-{OWNER_ID}"]
 
 
     def clear_calls(self) -> None:

@@ -130,8 +130,12 @@ def clone_policy() -> ClonePolicy:
 
 def is_clone(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> bool:
     """Use the clone maker's record to identify a test clone, including a partial clone."""
-    if path.parent == copy_record.build_root():
-        return copy_record.is_build_clone(path)
+    if copy_record.is_build_clone(path):
+        return True
+    # A person or an owner finishes a stopped removal there. A scratch root in the build root keeps its own rule.
+    if (path.parent == copy_record.build_root()
+            or path.parent != copy_record.root().resolve() and scratch.pending_build_clone(path)):
+        return False
     record = scratch.task_of(path, scratch_settings=scratch_settings)
     return (isinstance(record, copy_record.Registered) and record.fields.get("test_hana_clone") is True
             and record.fields.get("clone_path") == str(path.resolve()))
@@ -742,7 +746,12 @@ def audit(rust: Path, temps: list[Path], expected: frozenset[str] | None, now: f
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
     if clone_roots is None:
-        clone_roots = [copy_record.root(), copy_record.build_root()]
+        build = copy_record.build_root()
+        clone_roots = [copy_record.root(), build]
+        # The unit list reads the build root. An unsafe root must stop the audit first.
+        _ = checked_scan_roots((rust, rust / RUST_SCRATCH_NAME, *temps, *clone_roots))
+        units = build_folders.copy_unit_folders(build, exclude_root_child=build_folders.copy_exclusions())
+        clone_roots.extend(unit for unit in units if isinstance(unit, Path))
     discovered = candidates(rust, temps, expected, clone_roots=clone_roots,
                             scratch_settings=scratch_settings)
     if removing:

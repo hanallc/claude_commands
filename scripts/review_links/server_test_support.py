@@ -70,6 +70,13 @@ class ReviewLinksTestServer(EndReadsAtClose, serve.ReviewLinksServer):
     daemon_threads: bool = False
 
     @override
+    def server_close(self) -> None:
+        super().server_close()
+        # A send thread is not a request thread. It can write until the send holds stop.
+        if not self.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS):
+            raise AssertionError("The send holds did not stop.")
+
+    @override
     def service_actions(self) -> None:
         """Let tests control when server maintenance runs."""
 

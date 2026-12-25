@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from scripts.lib import cancellation
+from scripts.lib import cancellation, conf
 from scripts.list_copy import base
 from scripts.list_copy.manifest import CopySettings, Store, with_productions
 
@@ -41,6 +41,7 @@ OUTBOX = SEALED / "work/outbox.jsonl"
 SEND_OUTCOME = SEALED / "work/send-outcome"
 LIBRARY = SEALED / "work/library"
 REPORT = SEALED / "work/report"
+CONFIG = SEALED / "work/config"
 REAL_CODE = SEALED / "code"
 BOX_ADDRESS = "127.0.0.1"
 STAND_INS = Path(__file__).resolve().parent / "stand_ins"
@@ -111,9 +112,13 @@ class SealedCopy:
                 "--remount-ro", "/", *variables, "--chdir", str(HOME), "--", *arguments]
 
     def validation_command(self, arguments: Sequence[str], start: datetime) -> list[str]:
-        """Start the validation clock for this command and its children."""
+        """Start the validation clock for this command and its children. They read a configuration that they can change."""
         set_clock(self.work / CLOCK_OFFSET.name, start)
-        return self.command(arguments, environment={"PYTHONPATH": str(SEALED / "stand_ins/clock")})
+        _ = shutil.copytree(self.code / "config", self.work / CONFIG.name, dirs_exist_ok=True)
+        return self.command(arguments, environment={
+            "PYTHONPATH": str(SEALED / "stand_ins/clock"), "CONF_DIR": str(CONFIG),
+            # A key that is not in a changed file has the value of the repository, as in the live folder.
+            conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "1"})
 
     def run(self, arguments: Sequence[str], *, timeout: float, environment: Mapping[str, str] | None = None
             ) -> subprocess.CompletedProcess[str]:
@@ -191,6 +196,31 @@ def make_checkouts(copy: SealedCopy, settings: CopySettings) -> None:
             result = copy.run(command, timeout=60)
             if result.returncode:
                 raise RuntimeError(f"{' '.join(command)} failed in the box: {result.stderr.strip()}")
+
+
+@contextmanager
+def same_start(copy: SealedCopy) -> Generator[SealedCopy]:
+    """Give one more unused copy of the same starting records. Call it before the first run on `copy`.
+
+    It reads only the copy, so a later change of the real List makes no difference.
+    """
+    run = ExitStack()
+    try:
+        name = run.enter_context(tempfile.TemporaryDirectory(prefix="list-copy-", dir=copy.folder.parent))
+        folder = Path(name)
+        layers = tuple(Layer(layer.shared, folder / layer.upper.relative_to(copy.folder),
+                             folder / layer.work.relative_to(copy.folder)) for layer in copy.layers)
+        pairs = [(copy.folder / part, folder / part) for part in ("root", "work", "tmp", "outside-home")]
+        for source, target in (*pairs, *((old.upper, new.upper) for old, new in zip(copy.layers, layers, strict=True))):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _ = subprocess.run(["cp", "-a", "--reflink=auto", str(source), str(target)], check=True)
+        for layer in layers:
+            layer.work.mkdir(mode=0o700)
+        yield replace(copy, folder=folder, layers=layers)
+    finally:
+        # A stop that comes during the removal takes effect after it.
+        with cancellation.deferred_stops():
+            run.close()
 
 
 @contextmanager

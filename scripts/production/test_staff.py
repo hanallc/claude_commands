@@ -20,7 +20,7 @@ from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from contextvars import Context, ContextVar
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from multiprocessing.connection import Connection
@@ -869,6 +869,52 @@ class StaffKindTests(StaffTestCase):
                     else:
                         _ = staff.set_worktree(unit.id, location, expected=unit.worktree, unit_process=process)
                 self.assertEqual(staff.local_snapshot().by_id(unit.id), replace(unit, current_session=replacement))
+
+    def test_a_live_codex_start_records_its_owner_and_can_switch_program(self) -> None:
+        from scripts.lib import models_registry
+
+        machine, started = remote.local_machine(), datetime.now(timezone.utc)
+        runner = fixture_member("showrunner", name="live-runner")
+        worktree = staff.PresentWorktree(machine, self.root / "live-unit")
+        members = (fixture_member("producer", name="live-producer"), runner,
+                   fixture_member("unit", name="live-unit", parent=runner.id, worktree=worktree))
+        for member in members:
+            with self.subTest(kind=member.kind):
+                before = self.staff_file.read_bytes()
+                self.assertEqual(staff.publish_owner(member, member.current_session, "claude", machine, started_at=started), member)
+                self.assertEqual(self.staff_file.read_bytes(), before)
+
+                process = staff.UnitProcess(199101, 123, local_probe=lambda: True) if member.kind == "unit" else None
+                saved = staff.publish_owner(member, member.current_session, "codex", machine,
+                                            started_at=started, unit_process=process)
+                self.assertEqual(saved, replace(member, ownership=staff.RecordedOwnership(1, "codex", machine)))
+                self.assertEqual(staff.publish_owner(saved, saved.current_session, "codex", machine,
+                                                     started_at=started, unit_process=process), saved)
+                self.assertEqual(models_registry.member_family(saved), "codex")
+                self.assertEqual(staff.resolve_owner(staff.local_snapshot(), saved.id), staff.LegacyOwner(saved))
+
+                replacement = staff.native_id(fixture_runtime_id(f"{member.name}-codex"))
+                changed = staff.update_current_session(saved.current_session, replacement, expected_owner=saved,
+                                                       owner_start=staff.NativeOwnerStart("codex", machine, started))
+                self.assertEqual(changed.ownership, staff.RecordedOwnership(2, "codex", machine))
+                saved = changed
+
+                fenced = staff.fence_switch_owner(staff.record_switch_source(saved, "codex", machine, started_at=started))
+                session = staff.native_id(fixture_runtime_id(f"{member.name}-claude"))
+                switched = staff.publish_switch_owner(fenced, session, staff.NativeOwnerStart("claude", machine, started),
+                                                      home=staff.SessionHome(self.root / ".claude2"))
+                ended = staff.end_live_switch(switched)
+                self.assertEqual((ended.current_session, ended.ownership), (session, staff.LegacyOwnership()))
+                self.assertEqual(models_registry.member_family(ended), "claude")
+
+    def test_a_live_worker_start_on_codex_records_no_owner(self) -> None:
+        machine, started = remote.local_machine(), datetime.now(timezone.utc)
+        runner = fixture_member("showrunner", name="live-runner")
+        unit = fixture_member("unit", name="live-parent", parent=runner.id)
+        worker = fixture_member("worker", name="live-worker", parent=unit.id)
+        before = self.staff_file.read_bytes()
+        self.assertEqual(staff.publish_owner(worker, worker.current_session, "codex", machine, started_at=started), worker)
+        self.assertEqual(self.staff_file.read_bytes(), before)
 
     def test_unit_owner_publication_rechecks_after_admission(self) -> None:
         runner = fixture_member("test_showrunner", name="pending-process-owner")
@@ -1833,7 +1879,7 @@ class StaffDutyTests(StaffCommandTestCase):
         refusal = "cleaner holds duties unknown to this copy: 'future-duty'. Run retirement from a current copy."
 
         with self.assertRaises(staff.StaffRefused) as handover_error:
-            _ = staff.hand_over_retirement_duties(record, row, recipient.id)
+            _ = staff.hand_over_retirement_duties(record, row, (recipient.id,))
         self.assertEqual(str(handover_error.exception), refusal)
         with (mock.patch.object(staff, "require_stopped"),
               self.assertRaises(staff.StaffRefused) as retire_error):
@@ -1882,7 +1928,7 @@ class StaffDutyTests(StaffCommandTestCase):
                 self.assertIn("choose an active unit, showrunner, or producer", result.stderr)
                 self.assertEqual(self.staff_file.read_bytes(), before)
         with self.assertRaises(staff.StaffRefused) as handover:
-            _ = staff.hand_over_retirement_duties(record, replace(unit, duties=(duty,)), None)
+            _ = staff.hand_over_retirement_duties(record, replace(unit, duties=(duty,)))
         self.assertIn(f"--duty-to {runner.id}", str(handover.exception))
         for test_member in (test_runner, test_unit, test_producer):
             self.assertNotIn(test_member.name, str(handover.exception))
@@ -2757,6 +2803,50 @@ class StaffTests(StaffCommandTestCase):
                 self.assertIsNotNone(row)
                 self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
                 self.assertEqual(admit(), row)
+                self.assertEqual(build_folders.publication_removal_use(names), "")
+
+    def test_new_location_settles_only_the_finished_publications_of_other_changes(self) -> None:
+        machine = remote.local_machine()
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+        cancel = cast(Callable[[staff.StaffPublication], None], getattr(staff, "_cancel_publication"))
+
+        for outcome in ("committed", "cancelled", "absent", "different"):
+            with self.subTest(outcome=outcome):
+                path = build_folders.build_root() / "project" / "unit" / outcome
+                names = build_folders.checkout_publication_names(path)
+
+                def lose_reply(*args: object, **kwargs: object) -> None:
+                    if outcome == "committed":
+                        store(*args, **kwargs)
+                    raise staff.StaffUnreadable("the owner reply was lost")
+
+                with (mock.patch.object(staff, "_store", side_effect=lose_reply),
+                      self.assertRaisesRegex(staff.StaffUnreadable, "the owner reply was lost")):
+                    _ = staff.create_session(f"first-{outcome}", fixture_runtime_id(f"first-{outcome}"),
+                                             staff.SessionLaunchFolder(machine, path), staff.SessionHome(self.root / "account"))
+                self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+                with build_folders.hold_publication_names(names):
+                    [pending] = build_folders.held_publications()
+                if outcome in ("cancelled", "different"):
+                    cancel(staff.StaffPublication(pending.operation, pending.purpose if outcome == "cancelled" else "other"))
+
+                def admit() -> staff.StaffRow:
+                    return staff.create_session(f"next-{outcome}", fixture_runtime_id(f"next-{outcome}"),
+                                                staff.SessionLaunchFolder(machine, path), staff.SessionHome(self.root / "account"))
+
+                if outcome in ("absent", "different"):
+                    with self.assertRaisesRegex(ValueError, "remains unresolved"):
+                        _ = admit()
+                    self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+                    continue
+                with ThreadPoolExecutor(1) as pool:
+                    free = copy_context()
+                    with build_folders.hold_publication_names(names):
+                        second = pool.submit(free.run, admit)
+                        with self.assertRaises(TimeoutError):
+                            _ = second.result(0.2)
+                        self.assertEqual(build_folders.held_publications(), (pending,))
+                    self.assertEqual(second.result(TEST_HANG_GUARD_SECS).name, f"next-{outcome}")
                 self.assertEqual(build_folders.publication_removal_use(names), "")
 
     def test_native_id_migration_refuses_location_bearing_additions(self) -> None:

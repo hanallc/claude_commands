@@ -12,10 +12,11 @@ try:
 except FileNotFoundError:
     pass
 
+import os
 import sys
 from pathlib import Path
 
-from scripts.direct import recorder_state, work_names
+from scripts.direct import recorder_state, work_names, work_record
 from scripts.direct.work_names import phase_directory_name as phase_directory_name
 from scripts.lib import session_folder, unit_runs
 
@@ -44,14 +45,50 @@ def run_directory(directory: Path) -> Path:
     """Return the run folder that holds a phase folder. The run folder of a unit with no run level gives itself."""
     if session_folder.is_unit_folder(directory):
         return directory
-    root = session_folder.session_root()
-    if root is not None and directory.is_relative_to(root):
+    root = session_folder.configured_root()
+    if directory.is_relative_to(root):
         match directory.relative_to(root).parts:
             case (unit, name) | (unit, name, _) if name not in (session_folder.RUN, session_folder.UNIT, PHASES_DIR):
                 return root / unit / session_folder.UNIT
             case _:
                 pass
     return directory.parent.parent
+
+
+def live_phase_run(path: Path) -> Path | None:
+    """Return the live run folder of a path in the run folder or in a phase folder beside it."""
+    if run := session_folder.live_run(path):
+        return run
+    root = session_folder.live_root()
+    if root is None:
+        return None
+    # A phase folder can be a link to a place outside the session root, so test the path before its links too.
+    for place in (path.resolve(), Path(os.path.abspath(path))):
+        match place.relative_to(root).parts if place.is_relative_to(root) else ():
+            case (unit, name, *rest) if name not in (session_folder.RUN, session_folder.UNIT):
+                run = root / unit / session_folder.UNIT
+                if _is_phase_folder(run, Path(name, *rest)):
+                    return run
+            case _:
+                pass
+    return None
+
+
+def _is_phase_folder(run: Path, folder: Path) -> bool:
+    """Tell if a folder beside a run folder is a phase folder. Tools make temporary folders there too.
+
+    phase_directory() gives a saved name or the name of unnamed work, so a new phase has one of these names.
+    A folder keeps its work record when the recorder replaces its saved name. A temporary folder has no such record.
+    """
+    name = folder.parts[0]
+    if (work_names.base_name(work_names.unnamed_work(name)) == name
+            or (run.parent / name / work_record.FILE).is_file()):
+        return True
+    try:
+        return any(folder.is_relative_to(saved) for saved in recorder_state.work_names(run).values())
+    except (OSError, ValueError, recorder_state.OldRecorderState):
+        # The state cannot show that this is a temporary folder.
+        return True
 
 
 def phase_name(directory: Path) -> str:

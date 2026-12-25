@@ -261,7 +261,7 @@ def register_copy(path: Path, *, task: str, owner_unit: str, source_path: str, s
                   land_target: str = "", run_dir: str = "", phase_id: str = "", crate_run: str = "",
                   repository_identity: str = "") -> None:
     scratch_settings = conf.read("scratch")
-    if not copy_record.is_legacy_copy_slot(path.resolve()) or path.is_symlink() or not path.is_dir():
+    if not copy_record.is_legacy_copy_path(path.resolve()) or path.is_symlink() or not path.is_dir():
         raise ScratchError(f"{path}: a copy must be a folder at {copy_record.copies_root()}/<pair>/<copy>")
     def registered(record: copy_record.Registered | copy_record.NotRegistered | copy_record.UnreadableRecord) -> dict[str, object]:
         fields: dict[str, object] = dict(owner_unit=owner_unit, source_path=source_path,
@@ -874,7 +874,7 @@ def update_record(path: Path, change: Callable[[copy_record.Registered | copy_re
         if parent is None:
             legacy_copy = copy_record.copy_folder(path) == location
         else:
-            legacy_copy = _checked_legacy_slot(location) and (
+            legacy_copy = _checked_legacy_path(location) and (
                 parent.contains(removal_mark(path).name)
                 or not isinstance(_checked_source_record(path, parent), copy_record.NotRegistered))
         pending = pending_removal(path, scratch_settings=scratch_settings) if legacy_copy else copy_record.NotRegistered()
@@ -1287,7 +1287,7 @@ def pending_removal(path: Path, *,
     return copy_record.NotRegistered()
 
 
-def _checked_legacy_slot(location: Path) -> bool:
+def _checked_legacy_path(location: Path) -> bool:
     return location.parent.parent in (copy_record.copies_root(), copy_record.FORMER_COPIES_ROOT.resolve())
 
 
@@ -1302,7 +1302,7 @@ def checked_removal(path: Path) -> copy_record.Registered | copy_record.NotRegis
         return copy_record.UnreadableRecord(f"repair removal record {removal_mark(path)}: unsupported removal version")
     location = path.resolve() if parent is None else parent.canonical(path)
     if version is None:
-        legacy_copy = copy_record.copy_folder(path) == location if parent is None else _checked_legacy_slot(location)
+        legacy_copy = copy_record.copy_folder(path) == location if parent is None else _checked_legacy_path(location)
         if not legacy_copy:
             return record
     if record.fields.get("copy_path") != str(location):
@@ -1371,9 +1371,7 @@ def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseCon
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)
                     or location.is_relative_to(build / "session") or copy_record.is_build_clone(location)):
-                if not recover_removal or location.parent != build:
-                    return True
-                if not pending_build_clone(location):
+                if not recover_removal or not pending_build_clone(location):
                     return True
         if location.is_relative_to(workspace):
             parts = location.relative_to(workspace).parts
@@ -3244,7 +3242,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 known_identities = ()
             task_request = TaskRemoval(request.expected.task, request.now) if isinstance(request, SelectedCopyRemoval) else request
             canonical = path.resolve() if parent is None else parent.canonical(path)
-            legacy = copy_record.copy_folder(path) == canonical if parent is None else _checked_legacy_slot(canonical)
+            legacy = copy_record.copy_folder(path) == canonical if parent is None else _checked_legacy_path(canonical)
             copy = isinstance(record, copy_record.Registered) and (legacy or record.fields.get("test_hana_clone") is True)
             if isinstance(task_request, TaskRemoval) and isinstance(record, copy_record.Registered):
                 if (copy and record.task == task_request.task and not dry_run and isinstance(pending, copy_record.NotRegistered)

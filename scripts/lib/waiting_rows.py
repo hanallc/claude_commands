@@ -25,6 +25,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, index_move, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.checkout_move_lock import journal_path as journal_path
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
@@ -160,11 +161,6 @@ class WaitingChangeRecord(TypedDict):
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
     return stem, conf.current_setting_key(stem, key.lower())
-
-
-def journal_path() -> Path:
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
-    return Path(state) / "live-settings" / "waiting.json"
 
 
 @dataclass(frozen=True)

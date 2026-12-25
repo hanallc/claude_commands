@@ -13,6 +13,7 @@ import unittest
 import zoneinfo
 
 from scripts.build_queue.admission_records import ItemRecord
+from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.production import (
     change_review, checkpoint_gate, checkpoint_run_test_support, delivery_store, land_queue, land_runs,
@@ -110,7 +111,16 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
 
     def test_direct_batch_claims_earlier_compatible_rows_in_line_order(self) -> None:
         alpha, beta = self.row("alpha", 1), self.row("beta", 2)
-        invocation = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", TRIAL,
+        # The recorder prints the line of alpha with unknown counts.
+        session = self.start_history_run("unknown-counts", self.unit)
+        run = ("--session-dir", str(session))
+        _ = self.record_history("start-phase", *run, "--phase-id", "2", "--phase-title", "Second")
+        for label in ("Subagent review", "UX review"):
+            _ = self.record_history("start-activity", *run, "--label", label, "--activity", "judging the change")
+            _ = self.record_history("finish-activity", *run, "--result", "approve with fixes")
+        printed = invoke_recorder(["review-trial", *run], self.env, self.unit, check=True).stdout.strip()
+        self.assertIn("ux unknown findings, code unknown findings,", printed)
+        invocation = shlex.join((alpha.unit, "2", alpha.commit, "--started", STARTED, "--review-trial", printed,
                                  "--delivers", DELIVERS, "--scratch", str(self.state)))
         with patch.dict(os.environ, {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             land_queue.add("alpha 2", invocation=invocation, destination="example", branch="production", policy="all",
@@ -124,6 +134,9 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.assertEqual([(member.row.commit, member.item) for member in self.group().members],
                          [(alpha.commit, alpha.item), (beta.commit, beta.item)])
         self.assert_group_entries(alpha, beta)
+        added = {words[words.index("--unit") + 1]: {"--ux-findings", "--code-findings"}.intersection(words)
+                 for words in self.events("review_regime.py")}
+        self.assertEqual(added, {"alpha": set(), "beta": {"--ux-findings", "--code-findings"}})
 
     def test_direct_batch_lands_the_other_rows_after_returning_a_bad_review_trial(self) -> None:
         alpha, beta, delta = self.row("alpha", 1), self.row("beta", 2), self.row("delta", 3)

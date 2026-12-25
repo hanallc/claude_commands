@@ -12,9 +12,8 @@ from pathlib import Path
 import os
 import tempfile
 import unittest
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
-from importlib import import_module
 from typing import cast, override
 from unittest import mock
 
@@ -26,12 +25,11 @@ from scripts.lib import relaunch
 from scripts.lib import resume_message
 from scripts.production import session_staff, staff
 from scripts.agents import pane_record
-from scripts.hooks import conversation_pause
+from scripts.hooks import conversation_pause, prompt_steps
 
 PUSH: silence.KeptPush = {"source": "build", "priority": "0", "title": "Build done",
                           "message": "The build passed.", "detail": "", "key": "", "text_id": ""}
 START = 1_000_000.0
-HOOK = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
 LOOP_TICK = "# Autonomous loop tick (dynamic pacing)\n\nRun the autonomous check using the loop instructions."
 
 
@@ -297,7 +295,6 @@ class AutoSilenceTests(unittest.TestCase):
     def test_a_typed_prompt_in_a_producer_tab_ends_auto_silence(self) -> None:
         """The prompt hook sends nate's typed prompt from a session with no director role."""
         self.silence_on()
-        record = cast(Callable[[str, str, str, staff.StaffSnapshot], None], getattr(HOOK, "_record_activity"))
         spawned: list[list[str]] = []
 
         def spawn(_path: str, command: list[str], _environment: object, **_options: object) -> int:
@@ -306,7 +303,7 @@ class AutoSilenceTests(unittest.TestCase):
 
         with (mock.patch.dict(os.environ, {"AUTO_SILENCE_COMMAND": "auto-silence-fixture"}),
               mock.patch("os.posix_spawnp", new=spawn)):
-            record("morty-session", "UserTypedPrompt", "fix it", staff.StaffSnapshot(()))
+            prompt_steps.record_activity("morty-session", "UserTypedPrompt", "fix it", staff.StaffSnapshot(()))
         [argv] = spawned
         self.assertEqual(argv[:2], ["auto-silence-fixture", "active"])
         with redirect_stdout(io.StringIO()):
@@ -319,8 +316,7 @@ class AutoSilenceTests(unittest.TestCase):
         self.silence_on()
         before = auto_silence.config_file().read_bytes()
         source = conversation_pause.prompt_source(LOOP_TICK, frozenset, tuple, lambda _text: False)
-        activity_name = cast(Callable[[conversation_pause.PromptSource, str], str], getattr(HOOK, "activity_name"))
-        name = activity_name(source, LOOP_TICK)
+        name = prompt_steps.activity_name(source, LOOP_TICK)
         _ = self.main("active", "--source", name, "--session-id", "report-session")
         self.assertIsNotNone(silence.read_state())
         self.assertEqual(auto_silence.config_file().read_bytes(), before)

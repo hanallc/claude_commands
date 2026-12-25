@@ -22,6 +22,7 @@ from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_records as records, first_step, placement
 from scripts.build_queue.admission_wire import RunIdentity
+from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.build_targets import gate_targets as gate_target_rules
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -155,6 +156,7 @@ class CopyRemoverTests(unittest.TestCase):
             **configuration.environment, "HOME": str(home), "BUILDLOG_DIR": str(root / "buildlog"),
             "WORKTREES_STATE_DIR": str(root / "worktree-state"),
         })))
+        publish_queue_view(root / "buildlog")
         path = build / "proof/queue/topic"
         path.mkdir(parents=True)
         _ = (path / "output").write_text("test output")
@@ -189,6 +191,21 @@ class CopyRemoverTests(unittest.TestCase):
         self.assertNotEqual(status, 0)
         self.assertIn("the worktree still exists", errors)
         self.assertTrue((path / "output").is_file())
+
+    def test_a_task_clone_in_a_unit_folder_is_no_finished_output(self) -> None:
+        path, worktree = self.finished_output()
+        form = build_folders.WorktreeOutput("proof", "queue", "topic")
+        self.assertTrue(build_folders.worktree_removed(form, worktree.parents[2]))
+        for record in ({"task": "gate:proof", "test_hana_clone": True, "clone_path": str(path)}, "unreadable"):
+            with self.subTest(record=record):
+                _ = (path / copy_record.RECORD).write_text(json.dumps(record))
+                self.assertFalse(build_folders.worktree_removed(form, worktree.parents[2]))
+                status, _, errors = self.remove_as(path, "queue")
+                self.assertNotEqual(status, 0, errors)
+                self.assertTrue((path / "output").is_file())
+        _ = (path / copy_record.RECORD).write_text(json.dumps(
+            {"task": "gate:proof", "test_hana_clone": True, "clone_path": str(path)}))
+        self.assertEqual(finished_output.hand_removal_use(path), "a task clone uses this folder")
 
     def test_remove_copy_keeps_finished_output_with_a_held_lease(self) -> None:
         path, _ = self.finished_output()

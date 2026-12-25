@@ -27,10 +27,11 @@ def _usage() -> str:
   agents resume PRODUCER --resend-opening-prompt
   agents resume --production SHOWRUNNER
   agents clone NAME NEW_NAME
-  agents retire NAME [--to PRODUCER] [--duty-to STAFF]
+  agents retire NAME [--to PRODUCER] [--duty-to STAFF | --duty-to DUTY=STAFF ...]
   agents prune-test-state
   agents duty list
   agents duty move DUTY --to STAFF
+  agents delivery check
   agents rename OLD NEW [--to-doc PATH] [--to-branch NAME]
   agents move SESSION_OR_GROUP ACCOUNT_OR_GROUP [--dry-run] [--why TEXT]
   agents reboot [--dry-run]
@@ -199,7 +200,8 @@ class CommandLine(argparse.Namespace):
     batch: str = ""
     account: str | None = None
     to: str | None = None
-    duty_to: str | None = None
+    # argparse copies this list before it appends a value.
+    duty_to: list[str] = []
     duty_action: str = ""
     duty: str = ""
     why: str = "resumed by name"
@@ -664,8 +666,7 @@ def _paused_resume_needs_message(row: staff.StaffRow) -> bool:
     remote = (_worktree_is_remote(row) if not isinstance(row.worktree, staff.WorktreeUnfilled) else
               isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and not unit_retirement.unit_machine_is_local(row.doc.machine))
     return isinstance(row.paused, staff.Paused) and (remote or isinstance(
-        stop_resume.running_on_account(str(row.current_session), "",
-            kind="codex" if isinstance(staff.backend(row), staff.CodexBackend) else "claude"),
+        stop_resume.running_on_account(str(row.current_session), "", kind=models_registry.conversation_family(row)),
         stop_resume.ClaudeUp))
 
 
@@ -1055,6 +1056,8 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
         else:
             _ = _message(row, review_hold.PAUSE_NOTICE)
         print(f"{row.name}: {'exited' if isinstance(held.exited, staff.Exited) else 'paused'}")
+        for lock in staff.delivery_locks(held) if isinstance(held.exited, staff.Exited) else ():
+            print(lock.exited)
     return code
 
 
@@ -1149,7 +1152,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = commands.add_parser("retire")
     _ = command.add_argument("session")
     _ = command.add_argument("--to")
-    _ = command.add_argument("--duty-to", metavar="STAFF")
+    _ = command.add_argument("--duty-to", metavar="[DUTY=]STAFF", action="append", default=[])
     _ = commands.add_parser("prune-test-state", help="Finish test showrunner retirements and remove unused test overrides and pins.")
     command = commands.add_parser("duty")
     duty_commands = command.add_subparsers(dest="duty_action", required=True)
@@ -1157,6 +1160,8 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     command = duty_commands.add_parser("move", help="Assign a duty to a staff member.")
     _ = command.add_argument("duty", metavar="DUTY", choices=tuple(staff.Duty))
     _ = command.add_argument("--to", required=True, metavar="STAFF", dest="target")
+    delivery_commands = commands.add_parser("delivery").add_subparsers(required=True)
+    _ = delivery_commands.add_parser("check", help="Check the holder of each delivery duty and, for Claude, its listener.")
     command = commands.add_parser("rename")
     _ = command.add_argument("old")
     _ = command.add_argument("new")
@@ -1402,6 +1407,20 @@ def main(argv: list[str] | None = None) -> int:
     if arguments[:1] == ["_retire-production"] and (
             len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
         return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
+    if arguments[:1] == [RENAME_UNIT_RECORDS] and len(arguments) == 4:
+        try:
+            rename_unit_records(staff.native_id(arguments[1]), arguments[2], arguments[3], staff.snapshot())
+            return 0
+        except (Refusal, staff.StaffRefused, staff.StaffUnreadable, OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
+    if arguments[:1] == [RENAME_REVIEW_LIST] and (len(arguments) == 3 or arguments[3:] == ["--check"]):
+        try:
+            _ = rename_review_list(arguments[1], arguments[2], check=len(arguments) == 4)
+            return 0
+        except (Refusal, OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
     if arguments[:1] == ["_retire-list-owner"] and (len(arguments) == 3 or arguments[3:] == ["--check"]):
         try:
             identity, owner = map(staff.native_id, arguments[1:3])
@@ -1503,7 +1522,7 @@ def main(argv: list[str] | None = None) -> int:
                 return promote_showrunner.main(arguments[1:])
             from scripts.production import demote_showrunner
 
-            return demote_showrunner.main(arguments[1:])
+            return staff.record_command(__file__, arguments, lambda values: demote_showrunner.main(values[1:]))
         except herdr.RebootLockBusy as error:
             print(error, file=sys.stderr)
             return 1
@@ -1613,6 +1632,10 @@ def main(argv: list[str] | None = None) -> int:
             previous, destination = staff.move_duty(duty, options.target)
             print(f"{duty}: {previous} -> {destination}")
             return 0
+        if options.command == "delivery":
+            from scripts.agents import delivery_check
+
+            return delivery_check.check()
         if options.command in ("pause", "exit", "resume"):
             with _pause_tree_lock(options):
                 return _lifecycle(options)
@@ -1634,6 +1657,9 @@ def main(argv: list[str] | None = None) -> int:
 SCRIPTS = Path(__file__).resolve().parent.parent
 
 DETACHED_RUNS = "detached_runs"
+# The commands that the Mac runs on natedev during a rename.
+RENAME_UNIT_RECORDS = "_rename-unit-records"
+RENAME_REVIEW_LIST = "_rename-review-list"
 
 MAC_CLAIMS = Path.home() / ".local/state/mac-test/claims"
 
@@ -2592,11 +2618,33 @@ def retirement_release_reservations(unit: unit_retirement.RetiringUnit, *, setti
             print(f"When the work is on {reservation.target.removeprefix('refs/heads/')}, end it on {remote.local_machine()} with: {command}")
 
 
+BERTH_COMMAND = r"`(?:cargo-berth|git) [^`]*`"
+# These sentences tell a person to do work in the checkout.
+BERTH_ACTION = re.compile(r"(?:\d+\. )?(?:Abandon|Compare|Confirm|Correct|Create|Install|Integrate|On a new branch|"
+                          + r"Put|Register|Restore|Run|Separate)\b")
+# This text and the rest of its line only introduce the numbered commands on the next lines.
+BERTH_STEPS_INTRODUCTION = re.compile(r"\bRun the commands\b.*")
+# A period inside a command or a file name does not end a sentence. A step number belongs to its step.
+BERTH_SENTENCE = re.compile(rf"(?:\d+\. )?(?=\S)(?:{BERTH_COMMAND}|.)+?(?:(?<=\.)(?=\s)|$)", re.MULTILINE)
+BERTH_COMMAND_NOTE = re.compile(r"(?:This|That|The) command\b|.*\bthe command\.$")
+
+
 def retirement_open_reason(result: subprocess.CompletedProcess[str]) -> str:
-    """Berth's reason without its next step: that step needs the checkout that the retire removes."""
+    """Berth's reason without its next steps: they need the checkout that the retire removes.
+
+    Drop each sentence that gives a command or an action, the next sentence when it only explains that command,
+    and the introduction of numbered commands."""
     message = berth_release.read_reply(result.stdout).get("message")
     reason = message if isinstance(message, str) and message else unit_retirement.retirement_failure(result)
-    return " ".join(re.sub(r"(?:Restore access|Run `[^`]*`)[^.`]*\.", "", reason).split())
+    kept: list[str] = []
+    after_command = False
+    for sentence in cast(list[str], BERTH_SENTENCE.findall(BERTH_STEPS_INTRODUCTION.sub("", reason))):
+        gives_command = re.search(BERTH_COMMAND, sentence) is not None
+        if not (gives_command or BERTH_ACTION.match(sentence)
+                or after_command and BERTH_COMMAND_NOTE.match(sentence)):
+            kept.append(sentence)
+        after_command = gives_command
+    return " ".join(" ".join(kept).split())
 
 
 def retirement_resolve_command(folder: Path, reservation: berth_board.Reservation, *, settings: conf.ConfigRead) -> str:
@@ -4548,7 +4596,7 @@ def showrunner_retirement_machine(row: staff.StaffRow) -> str:
     return machine
 
 
-def retire_showrunner_here(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
+def retire_showrunner_here(row: staff.StaffRow, *, duty_to: Sequence[str] = ()) -> int:
     machine = showrunner_retirement_machine(row)
     if not unit_retirement.unit_machine_is_local(machine):
         raise ValueError(f"{row.name}: the showrunner belongs to {machine}")
@@ -4560,7 +4608,7 @@ def retire_showrunner_here(row: staff.StaffRow, *, duty_to: str | None = None) -
                 raise staff.StaffRefused(f"{row.name}: the showrunner changed before retirement")
             staff.require_showrunner_retirable(row, authority.rows)
             if staff.hand_over_retirement_duties(authority, row, duty_to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
                 authority = staff.authority_snapshot()
             workers = authority.children(row.id, "worker")
             record = authority
@@ -4713,7 +4761,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     return True
 
 
-def retire_showrunner(row: staff.StaffRow, *, duty_to: str | None = None) -> int:
+def retire_showrunner(row: staff.StaffRow, *, duty_to: Sequence[str] = ()) -> int:
     try:
         record = staff.authority_snapshot()
         if record.by_id(row.id) is not None:
@@ -4724,7 +4772,7 @@ def retire_showrunner(row: staff.StaffRow, *, duty_to: str | None = None) -> int
         require_showrunner_retirement_route(machine)
         with staff.slot_operation(row.id, row.name):
             if staff.hand_over_retirement_duties(record, row, duty_to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
             save_showrunner_retirement(ForwardedShowrunnerRetirement(row))
             code = request_remote_showrunner_retirement(row.id, machine, ["_retire-showrunner"],
                                                         stdin=json.dumps(row.to_json()))
@@ -4923,7 +4971,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     return None
 
 
-def retire_named_unit(name: str, *, duty_to: str | None = None) -> int:
+def retire_named_unit(name: str, *, duty_to: Sequence[str] = ()) -> int:
     def apply() -> int:
         try:
             try:
@@ -4958,7 +5006,7 @@ def retire_named_unit(name: str, *, duty_to: str | None = None) -> int:
                 return 0
             try:
                 if staff.hand_over_retirement_duties(record, row, duty_to):
-                    row = replace(row, duties=())
+                    row = staff.without_duties(row)
                     record = staff.authority_snapshot()
                 unit = retirement_find_unit(unit_production_name(row, record), str(row.id), record=record)
                 return retirement_retire(unit, settings=settings, record=record)
@@ -5047,7 +5095,7 @@ def rename_member(old: str, new: str, record: staff.StaffSnapshot) -> staff.Staf
         if row is not None:
             return row
     rows = [row for row in record.rows if base_kind(row.kind) in {"showrunner", "unit", "worker"}]
-    caller = record.by_current_session(os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    caller = record.by_current_session(staff.lead_identity(record=record))
     local = ([row for row in rows if row.id == caller.id or row.parent == staff.ReportsTo(caller.id)]
              if caller is not None and base_kind(caller.kind) in {"showrunner", "unit"} else [])
     for scope in (local, rows):
@@ -5543,50 +5591,61 @@ def _test_profile_rename(row: staff.StaffRow, record: staff.StaffSnapshot) -> bo
                                                 if base_kind(child.kind) == "unit" and child.parent == staff.ReportsTo(row.id))))
 
 
+def rename_review_list(old: str, new: str, *, check: bool = False) -> bool:
+    """Rename the change list on natedev, or check that it can have the new name. Return false when a check finds no list."""
+    if not staff.is_owner():
+        if staff.record_command(__file__, [RENAME_REVIEW_LIST, old, new, *(["--check"] if check else [])], main):
+            raise RenameRefused(f"natedev did not {'check' if check else 'rename'} the change list of {old}. "
+                                + "Run the rename again.")
+        return True
+    from scripts.production import change_review, change_routing
+
+    try:
+        if not check:
+            change_review.rename_list(old, new, lambda: None)
+            return True
+        folder = change_routing.lists_directory_if_configured()
+        if folder is None or not folder.is_dir():
+            return False
+        source = change_review.list_file(old)
+        if not source.exists() and not source.is_symlink():
+            return False
+        _ = change_review.join_lists(old, new, dry_run=True)
+        return True
+    except change_review.ChangeReviewError as error:
+        raise RenameRefused(str(error)) from error
+
+
 def _review_rename_path(identity: staff.StaffId) -> Path:
     return rename_notice_path(identity).with_name("rename-review.json")
 
 
 @admitted
-def _finish_test_review_rename(row: staff.StaffRow) -> bool:
-    from scripts.production import change_review
-
+def _finish_review_rename(row: staff.StaffRow) -> bool:
     receipt = _review_rename_path(row.id)
     if not receipt.exists():
         return False
     saved = unit_move.json_object(read_json(receipt))
     old, new = saved.get("old"), saved.get("new")
-    if row.kind != "test_showrunner" or not isinstance(old, str) or not isinstance(new, str):
+    if staff.is_owner() and row.kind != "test_showrunner" or not isinstance(old, str) or not isinstance(new, str):
         raise RenameRefused(f"{receipt}: expected a test showrunner and a valid new name")
     staff.validate_name(row.kind, new)
     if row.name == old:
         return False
     if row.name != new:
         raise RenameRefused(f"{receipt}: the review rename does not match {row.name}")
-    try:
-        change_review.rename_list(old, new, lambda: None)
-    except change_review.ChangeReviewError as error:
-        raise RenameRefused(str(error)) from error
+    _ = rename_review_list(old, new)
     receipt.unlink()
     sync_folder(receipt.parent)
     return True
 
 
-def _prepare_test_review_rename(row: staff.StaffRow, new: str) -> None:
+def _prepare_review_rename(row: staff.StaffRow, new: str) -> None:
     """Save the review list names before the staff name changes."""
-    from scripts.production import change_review, change_routing
-
-    folder = change_routing.lists_directory_if_configured()
-    if folder is not None and folder.is_dir():
-        source = change_review.list_file(row.name)
-        if source.exists() or source.is_symlink():
-            try:
-                _ = change_review.join_lists(row.name, new, dry_run=True)
-            except change_review.ChangeReviewError as error:
-                raise RenameRefused(str(error)) from error
-            receipt = _review_rename_path(row.id)
-            receipt.parent.mkdir(parents=True, exist_ok=True)
-            write_json(receipt, {"old": row.name, "new": new})
+    if rename_review_list(row.name, new, check=True):
+        receipt = _review_rename_path(row.id)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        write_json(receipt, {"old": row.name, "new": new})
 
 
 def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
@@ -5601,12 +5660,12 @@ def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
         raise RenameRefused(f"{previous.name}: run rename on {previous.doc.machine}")
 
     with staff.operation():
-        _prepare_test_review_rename(previous, new)
+        _prepare_review_rename(previous, new)
         recovered = staff.recover_profile_rename(identity, new)
         current = staff.by_id(identity)
         if current is not None and current.name == new:
             _finish_renamed_log(previous, current)
-            _ = _finish_test_review_rename(current)
+            _ = _finish_review_rename(current)
         return recovered
 
 
@@ -5640,17 +5699,19 @@ def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -
         changed = row.name != request.name or recovered is not None
         if not changed:
             changed = rename_qualified_workers(row)
-        if move_profile:
-            changed = _finish_test_review_rename(row) or changed
+        # The staff rename and the change list rename are two steps when natedev holds the list.
+        two_steps = move_profile or not staff.is_owner()
+        if two_steps:
+            changed = _finish_review_rename(row) or changed
         if row.name != request.name:
             from scripts.production import change_review
 
             previous = row
             try:
-                if move_profile:
-                    _prepare_test_review_rename(row, request.name)
+                if two_steps:
+                    _prepare_review_rename(row, request.name)
                     row = rename_owner(row, request.name)
-                    _ = _finish_test_review_rename(row)
+                    _ = _finish_review_rename(row)
                 else:
                     row = change_review.rename_list(previous.name, request.name, lambda: rename_owner(previous, request.name))
             except change_review.ChangeReviewError as error:
@@ -5801,8 +5862,6 @@ def rename_prepare_notice(row: staff.StaffRow, name: str) -> None:
 
 def repair_unit_name_references(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
     """Repair saved unit names before clearing the rename notice."""
-    from scripts.production import the_list, unit_queue
-
     path = rename_notice_path(row.id)
     if not path.exists():
         return False
@@ -5810,18 +5869,34 @@ def repair_unit_name_references(row: staff.StaffRow, record: staff.StaffSnapshot
     old = fields.get("old_name")
     if not isinstance(old, str) or fields.get("name") != row.name:
         return False
-    unique = not any(member.id != row.id and member.name == old for member in record.rows)
+    unique = _only_named(row.id, old, record)
     parent = record.parent_of(row)
     names: set[str] = {f"{parent.name}/{old}"} if parent is not None else set()
     if unique:
         names.add(old)
     rename_queued_unit_addresses(row.id, names, old)
-    _ = the_list.rename_unit_references(row.id, old, row.name, unique=unique)
-    if unique:
-        _ = unit_queue.rename_dependencies(row.id, old, row.name)
+    # The notice keeps the old name until natedev has the new one, so the next rename run can finish.
+    if staff.is_owner():
+        rename_unit_records(row.id, old, row.name, record)
+    elif staff.record_command(__file__, [RENAME_UNIT_RECORDS, row.id, old, row.name], main):
+        raise RenameRefused(f"natedev did not rename {old} in the List and the queues. Run the rename again.")
     del fields["old_name"], fields["name"]
     write_json(path, fields)
     return True
+
+
+def _only_named(identity: staff.StaffId, name: str, record: staff.StaffSnapshot) -> bool:
+    return not any(member.id != identity and member.name == name for member in record.rows)
+
+
+def rename_unit_records(identity: staff.StaffId, old: str, new: str, record: staff.StaffSnapshot) -> None:
+    """Change the unit name in the List and in the old queues of natedev."""
+    from scripts.production import the_list, unit_queue
+
+    unique = _only_named(identity, old, record)
+    _ = the_list.rename_unit_references(identity, old, new, unique=unique)
+    if unique:
+        _ = unit_queue.rename_dependencies(identity, old, new)
 
 
 def rename_queued_unit_addresses(identity: staff.StaffId, names: set[str], old: str) -> None:

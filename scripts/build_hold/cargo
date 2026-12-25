@@ -275,12 +275,118 @@ cargo_git_config_current() {
        ! "$git_dir/config.worktree" -nt "$stamp" ]]
 }
 
-cargo_output_fast_path() {
-    [[ ! ${CARGO_HOME+x} ]] || return 1
-    if (( ! in_build_scope )); then
-        [[ ! ${CARGO_TARGET_DIR+x} && ! ${CARGO_BUILD_TARGET_DIR+x} &&
-           ! ${CARGO_BUILD_BUILD_DIR+x} ]] || return 1
+# Succeed when the mark shows that this call can use the output. The assignment text is proof from cargo_folder.py.
+# An empty mark comes from verify_target.py or the unused-folder sweep and proves nothing. A call in a build scope
+# starts with or without proof, so it accepts each mark only to refresh it. It empties a mark that is no current proof:
+# the Git config is newer, or the text names another path, as after a rename. The use is true, and the next call
+# outside a scope writes a new proof.
+cargo_stamp_accepted() {
+    local checkout=$1 stamp=$2 assignment proof_current=0
+    # Check the time before the text. Another call can empty an old proof between the two steps. The time is then new.
+    if cargo_git_config_current "$checkout" "$stamp"; then proof_current=1; fi
+    { ! IFS= LC_ALL=C read -r -d '' assignment &&
+      [[ "$assignment" == "$checkout"$'\n' ]]; } < "$stamp" || proof_current=0
+    (( proof_current )) || { (( in_build_scope )) && : > "$stamp"; }
+}
+
+# Succeed when the output is the assigned build folder of the checkout. The folder can be missing.
+cargo_output_assigned() {
+    local checkout=$1 output=$2 parent=${2%/*} physical suffix repo unit short
+    local build_root workspace_root claude_repo_word=
+    cargo_output_roots || return 1
+    [[ "$output" == "$build_root/"* && ! -L "$output" ]] || return 1
+    physical=$(cd -- "$parent" 2>/dev/null && pwd -P) || return 1
+    [[ "$parent" == "$physical" ]] || return 1
+    suffix=${output#"$build_root/"}
+    local metadata='\.(lock|lease\.json(\.[0-9a-f]{16}\.tmp)?)(/|$)'
+    [[ ! "$suffix" =~ $metadata ]] || return 1
+    if [[ "$suffix" == */main && "$suffix" != */*/* ]]; then
+        [[ -d "$checkout/.git" && ! -L "$checkout/.git" ]] || return 1
+        if [[ "$checkout" == "$HOME/.claude" ]]; then
+            repo=$claude_repo_word
+        else
+            [[ "$checkout" == "$HOME/rust/"* ]] || return 1
+            repo=${checkout#"$HOME/rust/"}
+        fi
+        [[ -n "$repo" && "$suffix" == "$repo/main" ]] || return 1
+    else
+        [[ "$suffix" =~ ^[^/]+/[^/]+/[^/]+$ && "$checkout" == "$workspace_root/$suffix" ]] || return 1
+        unit=${suffix#*/}
+        unit=${unit%/*}
+        short=${suffix##*/}
+        case "$unit:$short" in
+            main:*|ci:*) return 1 ;;
+        esac
+        [[ "$short" == *[!0-9]* ]] || return 1
     fi
+}
+
+# Make a file that is not there. The noclobber option makes the file or fails; it never follows a link or changes a
+# file of another call.
+cargo_make_missing_file() {
+    [[ ! -e "$1" && ! -L "$1" ]] || return 0
+    ( umask 077; set -o noclobber; printf '%s' "$2" > "$1" ) 2>/dev/null || true
+}
+
+# Make the missing output folder and its missing mark. The caller holds the shared folder lock. The mark is empty, so
+# it proves nothing. The command mkdir does not follow a link.
+cargo_make_missing_output() {
+    [[ -d "$1" ]] || mkdir -- "$1" 2>/dev/null || true
+    [[ ! -d "$1" || -L "$1" ]] || cargo_make_missing_file "$1/.lint-sweep-used" ''
+}
+
+# Give the present time to an existing mark that this call can use. Make no file. Another process can remove the output
+# during these steps when this call does not hold the lock, so an error gives no text.
+cargo_refresh_stamp() {
+    local checkout=$1 output=$2 stamp="$2/.lint-sweep-used"
+    [[ -d "$output" && ! -L "$output" && -f "$stamp" && ! -L "$stamp" && -r "$stamp" ]] &&
+        cargo_one_link "$stamp" && cargo_stamp_accepted "$checkout" "$stamp" && touch -c -h -- "$stamp"
+} 2>/dev/null
+
+# Hold the shared lock of the assigned output and refresh its mark. Cargo and its child processes inherit the lock. A
+# call in a build scope first makes what is missing. The sweep holds the exclusive lock while it examines or removes the
+# output. Such a call then makes nothing, but it refreshes the mark. The sweep reads the mark again directly before it
+# renames the output, and keeps an output with a new use. Only a use after that read comes too late.
+cargo_hold_output() {
+    local checkout=$1 output=$2 lock="$2.lock"
+    # The text is the lock mark of build_folder_lock.py.
+    (( ! in_build_scope )) || cargo_make_missing_file "$lock" $'build-folder-lock\n'
+    [[ -f "$lock" && ! -L "$lock" ]] || return 1
+    { exec {cargo_output_fd}<> "$lock"; } 2>/dev/null || return 1
+    if ! flock -sn "$cargo_output_fd"; then
+        (( ! in_build_scope )) || cargo_refresh_stamp "$checkout" "$output" || true
+    elif [[ -f "$lock" && ! -L "$lock" && "$lock" -ef "/dev/fd/$cargo_output_fd" ]] &&
+       [[ $(readlink -- "$checkout/target") == "$output" ]] && cargo_one_link "$lock" &&
+       { (( ! in_build_scope )) || cargo_make_missing_output "$output"; } &&
+       cargo_refresh_stamp "$checkout" "$output"; then
+        return 0
+    fi
+    exec {cargo_output_fd}<&-
+    return 1
+}
+
+# Record the use of the output that the target link of this checkout names, for a call in a build scope. A removal
+# takes the folder and its lock file, and real Cargo cannot use a target link with no folder. This step reads no
+# Cargo config and no argument: a mark that is too new only keeps the folder longer. The checkout is that of the current
+# folder, so a call with the --manifest-path of another worktree marks the output of the current one.
+cargo_use_output_in_scope() {
+    local checkout output
+    checkout=$(pwd -P) || return 1
+    while [[ -n "$checkout" && ! -e "$checkout/.git" ]]; do checkout=${checkout%/*}; done
+    [[ -n "$checkout" && -L "$checkout/target" ]] || return 1
+    output=$(readlink -- "$checkout/target") || return 1
+    # A source checkout gets no mark, as in build_folders.in_source_checkout.
+    [[ "$output" == /* && "${CARGO_TARGET_DIR-$output}" == "$output" &&
+       "${CARGO_BUILD_TARGET_DIR-$output}" == "$output" &&
+       ! -e "$output/.git" && ! -e "${output%/*}/.git" ]] || return 1
+    command -v flock >/dev/null 2>&1 && cargo_output_assigned "$checkout" "$output" &&
+        cargo_hold_output "$checkout" "$output"
+}
+
+# Hold the output of a call outside a build scope, when the shell can prove that Cargo uses the assigned output.
+cargo_output_fast_path() {
+    [[ ! ${CARGO_HOME+x} && ! ${CARGO_TARGET_DIR+x} && ! ${CARGO_BUILD_TARGET_DIR+x} &&
+       ! ${CARGO_BUILD_BUILD_DIR+x} ]] || return 1
     local arg
     for arg in "$@"; do
         case "$arg" in
@@ -289,7 +395,7 @@ cargo_output_fast_path() {
         esac
     done
     command -v flock >/dev/null 2>&1 || return 1
-    local here manifest= checkout= output physical suffix repo stamp lock unit short line assignment
+    local here manifest= checkout= output line
     here=$(pwd -P) || return 1
     while :; do
         if [[ -e "$here/.cargo/config" || -L "$here/.cargo/config" ||
@@ -319,52 +425,8 @@ cargo_output_fast_path() {
        ! -e "$HOME/.cargo/config.toml" && ! -L "$HOME/.cargo/config.toml" ]] || return 1
     output=$(readlink -- "$checkout/target") || return 1
     [[ "$output" == /* && -d "$output" ]] || return 1
-    [[ "${CARGO_TARGET_DIR-$output}" == "$output" && "${CARGO_BUILD_TARGET_DIR-$output}" == "$output" &&
-       "${CARGO_BUILD_BUILD_DIR-$output}" == "$output" && "${CARGO_BUILD_BUILD_DIR-}" != *'{'* ]] || return 1
-    local build_root workspace_root claude_repo_word=
-    cargo_output_roots || return 1
-    [[ "$output" == "$build_root/"* ]] || return 1
-    physical=$(cd -- "$output" && pwd -P) || return 1
-    [[ "$output" == "$physical" ]] || return 1
-    suffix=${output#"$build_root/"}
-    local metadata='\.(lock|lease\.json(\.[0-9a-f]{16}\.tmp)?)(/|$)'
-    [[ ! "$suffix" =~ $metadata ]] || return 1
-    if [[ "$suffix" == */main && "$suffix" != */*/* ]]; then
-        [[ -d "$checkout/.git" && ! -L "$checkout/.git" ]] || return 1
-        if [[ "$checkout" == "$HOME/.claude" ]]; then
-            repo=$claude_repo_word
-        else
-            [[ "$checkout" == "$HOME/rust/"* ]] || return 1
-            repo=${checkout#"$HOME/rust/"}
-        fi
-        [[ -n "$repo" && "$suffix" == "$repo/main" ]] || return 1
-    else
-        [[ "$suffix" =~ ^[^/]+/[^/]+/[^/]+$ && "$checkout" == "$workspace_root/$suffix" ]] || return 1
-        unit=${suffix#*/}
-        unit=${unit%/*}
-        short=${suffix##*/}
-        case "$unit:$short" in
-            main:*|ci:*) return 1 ;;
-        esac
-        [[ "$short" == *[!0-9]* ]] || return 1
-    fi
-    lock="$output.lock"
-    stamp="$output/.lint-sweep-used"
-    [[ -f "$lock" && ! -L "$lock" ]] || return 1
-    exec {cargo_output_fd}<> "$lock" || return 1
-    if flock -sn "$cargo_output_fd" &&
-       [[ -f "$lock" && ! -L "$lock" && "$lock" -ef "/dev/fd/$cargo_output_fd" &&
-          -d "$output" && ! -L "$output" && -f "$stamp" && ! -L "$stamp" && -r "$stamp" ]] &&
-       [[ $(readlink -- "$checkout/target") == "$output" ]] &&
-       cargo_one_link "$lock" && cargo_one_link "$stamp" &&
-       cargo_git_config_current "$checkout" "$stamp" &&
-       { ! IFS= LC_ALL=C read -r -d '' assignment &&
-         [[ "$assignment" == "$checkout"$'\n' ]]; } < "$stamp" &&
-       touch -h -- "$stamp"; then
-        return 0
-    fi
-    exec {cargo_output_fd}<&-
-    return 1
+    cargo_output_assigned "$checkout" "$output" || return 1
+    cargo_hold_output "$checkout" "$output"
 }
 
 wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}") || {
@@ -394,10 +456,21 @@ share_sccache_keys() {
 }
 share_sccache_keys "$@"
 
+# Nix gives each linked file a run path into the worktree of the shell. A proc macro is a linked file, and its content
+# is a part of the sccache key of each crate that uses it. The folder never exists, so the run path has no use.
+remove_worktree_run_path() {
+    local flags=${NIX_LDFLAGS-} run_path='-rpath [^[:space:]]*/outputs/out/lib([[:space:]]|$)'
+    while [[ "$flags" =~ $run_path ]]; do
+        flags=${flags/"${BASH_REMATCH[0]}"/ }
+        export NIX_LDFLAGS=$flags
+    done
+}
+remove_worktree_run_path
+
 if (( in_build_scope )); then
-    # A fast-path miss must not start Python or send this step to the queue.
+    # Cargo starts with or without the mark. This step must not start Python or go to the queue.
     if [[ "$subcommand" != install ]]; then
-        cargo_output_fast_path "$@" || true
+        cargo_use_output_in_scope || true
     fi
     exec "$real_cargo" "$@"
 fi

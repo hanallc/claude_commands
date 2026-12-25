@@ -55,6 +55,7 @@ class WaiterPlace:
     run: wire.RunIdentity | wire.NoRun = field(default=wire.NO_RUN, kw_only=True)
     # The saved job start keeps the place of a CI step through a service restart.
     ci_job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
+    github_run: records.CiGitHubRun = field(default=records.GITHUB_RUN_NOT_RECORDED, kw_only=True)
     lost_launch_at: float | NoLostLaunch = field(default=NoLostLaunch(), kw_only=True)
     item: records.ItemRecord | None = field(default=None, kw_only=True)
     run_kind: placement.RunKind = field(default=placement.STANDARD_RUN, kw_only=True)
@@ -157,6 +158,8 @@ class ReservationRecord:
     plan: records.StepPlan | records.NoStepPlan = records.NoStepPlan()
     plan_ended: bool = False
     landing_merge: bool = field(default=False, kw_only=True)
+    # Empty for a step that is not a test, and for a reservation saved before this field.
+    cargo_profile: str = field(default="", kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -293,7 +296,7 @@ class NoMacOffReading:
 
 @dataclass(frozen=True)
 class MacOffReading:
-    """The last probe of the physical Mac while its switch was off."""
+    """The last probe of a Mac while its switch was off."""
 
     host: str
     finished_at: float
@@ -332,7 +335,7 @@ class ServiceState:
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (producer 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)
     pending_guest_cleanup_actions: tuple[str, ...] = field(default=(), kw_only=True)
-    mac_off_reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading, kw_only=True)
+    mac_off_readings: dict[str, MacOffReading] = field(default_factory=dict, kw_only=True)
     guest_reconcile_starts: dict[str, float] = field(default_factory=dict, kw_only=True)
 
 
