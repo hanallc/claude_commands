@@ -371,6 +371,13 @@ const take=path=>saveOutbox.takeRefusals(path).map(row=>[row.body,row.response.s
 return [take('/console'),take('/answer?item=7'),take('/answer?item=7'),localStorage.length];
 """, []), [[], [["words=These+words+must+survive.", 400]], [], 0])
 
+    def test_an_open_page_gets_its_refusal_one_time(self) -> None:
+        self.faults = 1
+        self.open_sender(send=SEND.replace("itemName:", "keepRefusal:true,itemName:"))
+        self.assertTrue(self.confirmed.wait(20))
+        self.until("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+        self.assertEqual(self.browser.script("return [saveOutbox.takeRefusals('/answer?item=7').length,localStorage.length];", []), [0, 0])
+
     def test_closing_the_frame_retries_the_lost_request(self) -> None:
         self.block_first = True
         for denied in (False, True):

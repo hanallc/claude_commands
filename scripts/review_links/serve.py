@@ -2523,7 +2523,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return True
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             reason = f"The Mac cannot connect to {staff.OWNER_MACHINE}. Nothing was sent. Your words stay on this page."
-            self.json_response(503, {"reason": reason, "error": reason})
+            self.json_response(503, {"reason": reason, "error": reason}, fault=save_fault.SaveFault.NO_ANSWER)
             return True
         # A held answer has the time to the end of Undo, and not the setting.
         if post and status == 200 and (route.path == settings_page.PAGE_PATH or hold and route.path.endswith("/undo")):
@@ -8504,6 +8504,9 @@ class MacSendHolds(StudioSendHolds):
                 # natedev has the press now. The hold that it names has the result.
                 held = str(cast(dict[str, object], json.loads(result.body)).get("hold", hold_id))
                 result, hold, _ = self._ask("GET", urlsplit(f"{send_hold.HOLD_PATH}/{held}"), [], b"")
+                if hold and cast(dict[str, object], json.loads(result.body)).get("save_applied") is True:
+                    with self._lock:
+                        self._applied.add(hold_id)
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
             return self._keep(hold_id, f"No answer from {staff.OWNER_MACHINE}.")
         if hold or result.needs_retry():

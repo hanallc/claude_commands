@@ -783,16 +783,17 @@ When neither group shows a row, the empty result returns without a reload.
 A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
 Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
+For a press that gives no answer, such as Close, the text says "Your action is saved and waits".
 If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
 For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
-Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
+Go, No, Works, Not fixed, Tell, Ask, the answer to a question and **Later** give an answer. Each other press gives no answer. Without words, its text starts with "Your action is not saved yet".
 If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
 `save_fault.py` has one text for each reason:
 
 | Cause | Reason in the text |
 | --- | --- |
 | The browser has no network. | "because this device has no network" |
-| The server does not reply. | "because the Studio does not answer" |
+| The server does not reply, or natedev does not reply to the Mac. | "because the Studio does not answer" |
 | An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
 | The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
 | The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
@@ -819,10 +820,16 @@ This applies to these presses, under each filter:
 - Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
 - Tell, Ask, the answer to a question and **Later**
 - **Start now**, **Schedule**, the end of a schedule and **Clear**
+- **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a plan approval, a sequence change and **Send words**
+- A mockup choice, the removal of a picture, and a change of the title, the description or a tag
+- Works, Does not work and the feedback on a linked change
 
-A failed save of **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a mockup choice or a tag edit shows no such text.
+`waitingPress` in `waiting_presses.py` is the one place that reads a stored save as a press. A new List action shows the text without more code.
+An item with no message box shows the text at its status line.
+A move in the queue of the Org view shows the text only in the List view.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
+After a reload, the item shows the reason of the refusal, also for a press without words. Only the first page that reads the refusal shows it.
 The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.

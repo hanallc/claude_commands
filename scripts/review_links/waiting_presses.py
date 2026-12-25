@@ -5,7 +5,7 @@ import html
 import json
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 from urllib.parse import parse_qs
 
 from scripts.review_links import for_you_page, go_ledger, new_item_dialog, save_fault, unapplied_saves
@@ -14,11 +14,14 @@ HEADER = "X-Waiting-Presses"
 
 # These List actions answer the item. An other action answers no request.
 ITEM_ANSWERS = frozenset(("tell", "works", "not works", "remove"))
-# The page brings its item back when the save of one of these List actions fails.
-ITEM_PRESSES = ITEM_ANSWERS | {"answer-question", "question", "read", "park", "schedule", "unpark", "unschedule",
-                               "start-now"}
-# These presses give no answer, so their text names an action.
-ACTIONS = frozenset(("read", "remove", "park", "schedule", "unpark", "unschedule", "start-now"))
+# These List presses give an answer. The text of each other press names an action.
+ANSWERS = (ITEM_ANSWERS - {"remove"}) | {"answer-question", "question"}
+# These List actions send words of nate. The field `words` of a different action holds a value of the page.
+WITH_WORDS = ANSWERS | {"remove", "read", "park", "schedule", "unpark", "unschedule", "unpause", "start-now", "top"}
+# These List actions send the text before the edit and the new text.
+EDITS = frozenset(("edit-title", "edit-description"))
+# The page sends this List action without a press.
+PAGE_ACTIONS = frozenset(("read-shown",))
 
 
 class ActiveBodies(Protocol):
@@ -31,6 +34,7 @@ class WaitingPress:
     item: str
     answer: str
     action: str
+    kind: Literal["answer", "action"] = "answer"
 
 
 def _press(path: str, body: bytes) -> WaitingPress | None:
@@ -49,6 +53,8 @@ def _press(path: str, body: bytes) -> WaitingPress | None:
             return None
         item = f"{fields['keeper'][0]}/{fields['id'][0]}"
         answer = fields["question_id"][0] if action == "answer-question" else ""
+        if action not in ANSWERS:
+            return WaitingPress(item, answer, unapplied_saves.button_name(path, fields), "action")
     return WaitingPress(item, answer, unapplied_saves.button_name(path, fields))
 
 
@@ -98,13 +104,15 @@ def script(list_paths: Iterable[str]) -> str:
     """Join the presses that the server holds with the presses that this browser holds."""
     paths = {"go": (go_ledger.GO_PATH, go_ledger.GO_NO_PATH), "card": new_item_dialog.STUDIO_CARD_PATH,
              "clear": for_you_page.CLEAR_PATH, "list": sorted(list_paths), "itemAnswers": sorted(ITEM_ANSWERS),
-             "itemPresses": sorted(ITEM_PRESSES), "actions": sorted(ACTIONS)}
+             "answers": sorted(ANSWERS), "withWords": sorted(WITH_WORDS), "edits": sorted(EDITS),
+             "pageActions": sorted(PAGE_ACTIONS)}
     return "const waitingPressPaths=" + json.dumps(paths) + ";\n" + save_fault.SCRIPT + _SCRIPT
 
 
 _SCRIPT = r'''
 /**
- * Read one stored save as a press. The server reads the item and the answer in the same way.
+ * Read one stored save as a press. This is the one place that knows each press on an item.
+ * The server reads the item and the answer in the same way.
  * `waits` is true for a press that the server also lists. The composer shows the words of its own presses.
  * `message` is true for a Tell and an Ask. `kind` names what the text says about a press without words.
  */
@@ -114,21 +122,26 @@ function waitingPress(entry){
  const press={id:entry.id,item:fields.get('keeper')+'/'+fields.get('id'),answer:'',action:entry.button,
   words:fields.get('words') || fields.get('schedule_words') || '',kind:'answer',stored:entry.stored,waits:true,composer:false,message:false,failed:false};
  if(waitingPressPaths.go.includes(path)){
-  if(fields.has('delivery-mode')) return null;
-  return {...press,answer:fields.get('ask'),composer:true};
+  const mode=fields.get('delivery-mode');
+  if(mode===null) return {...press,answer:fields.get('ask'),composer:true};
+  // This body sends the words of an earlier answer again, or it reads their state only.
+  return mode==='status' ? null : {...press,words:mode==='retry' ? '' : press.words,kind:'action',waits:false};
  }
  if(path===waitingPressPaths.card){
-  const outcome=fields.get('outcome');
-  if(!['answer','question','later'].includes(outcome)) return null;
+  const outcome=fields.get('outcome'),onQuestion=['answer','question','later'].includes(outcome);
+  // A press on a linked change has no box for its text, so the composer shows its words.
   return {...press,item:fields.get('studio_item') || fields.get('list_item') || '',answer:fields.get('row'),
-   words:fields.get('feedback') ?? '',waits:outcome==='answer',message:outcome==='question'};
+   words:fields.get('feedback') ?? '',kind:onQuestion ? 'answer' : 'action',composer:!onQuestion,
+   waits:outcome==='answer',message:outcome==='question'};
  }
  // A row of the section at the top can have no item, so its own ID names it.
  if(path===waitingPressPaths.clear) return {...press,item:'',answer:fields.get('card'),kind:'action',waits:false};
  const action=fields.get('action');
- if(!waitingPressPaths.list.includes(path) || !waitingPressPaths.itemPresses.includes(action)) return null;
- const answer=['answer-question','question'].includes(action) && fields.get('question_id') || '';
- return {...press,answer,kind:waitingPressPaths.actions.includes(action) ? 'action' : 'answer',composer:!answer,message:action==='tell' || action==='question',
+ if(!waitingPressPaths.list.includes(path) || !action || waitingPressPaths.pageActions.includes(action)) return null;
+ const answer=['answer-question','question'].includes(action) && fields.get('question_id') || '',edits=waitingPressPaths.edits.includes(action);
+ return {...press,item:fields.has('id') ? press.item : '',answer,
+  words:edits ? JSON.parse(press.words)[1] : waitingPressPaths.withWords.includes(action) ? press.words : '',
+  kind:waitingPressPaths.answers.includes(action) ? 'answer' : 'action',composer:!answer && !edits,message:action==='tell' || action==='question',
   waits:action==='answer-question' || waitingPressPaths.itemAnswers.includes(action),
   // The button that sends this press again.
   value:{schedule:'park',unschedule:'unpark'}[action] ?? action};
@@ -242,7 +255,7 @@ function nameSavedAsk(box,saved){
  if(title.textContent.startsWith(from)) title.textContent=to+title.textContent.slice(from.length);
 }
 function savedAnswerText({action,kind,unsavedReason,fault,stored}){
- if(!unsavedReason) return 'You pressed '+action+'. Your answer is saved and waits. You do not need to do anything.';
+ if(!unsavedReason) return 'You pressed '+action+'. Your '+(kind==='action' ? 'action' : 'answer')+' is saved and waits. You do not need to do anything.';
  // The save of a press with the reason 'not_confirmed' did not fail. It is on its way.
  // The outbox of an older page gives no cause.
  const cause=unsavedReason==='not_confirmed' ? undefined : fault ?? (unsavedReason==='no_answer' ? 'no_answer' : 'other');

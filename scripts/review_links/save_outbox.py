@@ -15,6 +15,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  const active=new Map(),running=new WeakMap(),slots=new Map(),undoInThisWindow=new WeakSet();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
+ // The open page that sent one of these entries gets its reply.
+ const awaited=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
  const unavailable=Symbol('storage unavailable');
@@ -413,7 +415,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return reply ? new Response(reply.body,reply) :
    Response.json({state:'saved',kept:true,applied:true,detail_unavailable:true});
  }
- // The page that shows this refusal can be closed. Only the first window that reads the refusal keeps it.
+ // The page of this press is closed, so the next page that reads the refusal shows it. Only the first window gets it.
  function storeRefusal(entry){
   const stored=read(entry.key);
   if(!entry.stored || !stored || stored===unavailable || stored.final) return;
@@ -426,7 +428,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const refused=read(key);
    if(refused?.path!==path) return [];
    localStorage.removeItem(key);
-   return [{id:key.slice(refusedPrefix.length),body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
+   return [{id:key.slice(refusedPrefix.length),path:refused.path,body:refused.body,response:new Response(refused.reply.body,refused.reply)}];
   });
  }
  async function finish(entry,response){
@@ -457,7 +459,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   entry.final={status:response.status,headers:[...response.headers],
    body:response.body===null ? null : await response.clone().text()};
   remember(entry.key,entry.final);
-  if(entry.keepRefusal && !response.ok && outcome!=='undone') storeRefusal(entry);
+  if(entry.keepRefusal && !awaited.has(entry) && !response.ok && outcome!=='undone') storeRefusal(entry);
   update(entry);
   void confirm(entry,returned);
   return response;
@@ -570,6 +572,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function send(entry,options,onHeld,onPending,view){
   entry=active.get(entry.key) ?? entry;
   let promise=running.get(entry);
+  if(view) awaited.add(entry);
   if(!promise){
    active.set(entry.key,entry);
    if(view && view!==window){
@@ -578,7 +581,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     // Its requests never settle either, so stop them. The next attempt uses this window.
     const closing=new AbortController();
     frameSignals.set(entry,closing.signal);
-    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);returns.delete(entry);closing.abort();done();},{once:true}));
+    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{awaited.delete(entry);senders.delete(entry);returns.delete(entry);closing.abort();done();},{once:true}));
     const heldView=onHeld,pendingView=onPending;
     onHeld=heldView && (reply=>Promise.race([heldView(reply),closed]));
     onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>'closed')]));

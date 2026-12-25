@@ -9458,7 +9458,7 @@ async function saveListTag(key,edit,draft,undo,answer){
   request=freshListRequest(signed.request);
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   if(reads) body.set('change_read',signed.change_read);
-  result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
+  result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,keepRefusal:true,
    slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
   reply=result;
   if(result.applied===false){answer?.end(false);return false;}
@@ -9781,7 +9781,7 @@ const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key)
  markSavedAnswers();
  for(const [id,send] of unsavedSends) if(waitingRows.isFailed(id)) holdRefresh(send,false);
  if(ended){
-  returnRefusedWords();
+  returnRefusals();
   void pageRefresh.refresh(true);
  }
 }});
@@ -9798,24 +9798,27 @@ function followSend(item,send,show,showsOthers=false){
   if(!press.holdsRefresh){holdRefresh(press,true);refreshAfterListSave(true);}
   press.saveEnded=true;
  }).finally(()=>{
-  // This page has the refusal, so no later page gives the words back again.
-  returnRefusedWords();
   holdRefresh(press,true);
   unsavedSends.delete(sendId);
  });
 }
 function followHold(item,hold,show,showsOthers){
  const post=hold.post;
+ // The form ends its List save when the server has the press and only the delivery waits.
+ const endsSave=(onPending,endSave)=>onPending && (async reply=>{
+  const isSaved=await onPending(reply);
+  if(isSaved) endSave();
+  return isSaved;
+ });
  hold.post=(url,options,...args)=>followSend(item,(follow,endSave)=>post(url,{...options,onRequestId(id){
   follow(id);
   options.onRequestId?.(id);
- },
- // The form ends its List save when the server has the press and only the delivery waits.
- onPending:options.onPending && (async reply=>{
-  const isSaved=await options.onPending(reply);
-  if(isSaved) endSave();
-  return isSaved;
- })},...args),show,showsOthers);
+ },onPending:endsSave(options.onPending,endSave)},...args),show,showsOthers);
+ // Continue a send of an earlier page.
+ hold.resume=(id,options)=>followSend(item,(follow,endSave)=>{
+  follow(id);
+  return heldFetch.resume(id,{...options,onPending:endsSave(options.onPending,endSave)});
+ },show,showsOthers);
 }
 /** A failed save can take minutes, so it does not stop the refresh of the other rows. Its own row waits for its result. */
 function holdRefresh(send,holds){
@@ -9852,10 +9855,14 @@ function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
   const marked=detail.querySelector('.list-ask[data-saved-answer],[data-studio-question-card][data-saved-answer]');
   // Nate can still write in the item, so its composer stays. It names each unsaved press that has no box.
   const unsaved=waitingRows.unsaved(key,shown);
-  for(const form of detail.querySelectorAll('[data-feedback-form]')){
-   showSavedAnswer(form,unsaved ?? (marked ? undefined : find('')),line=>form.before(line));
+  const full=unsaved ?? (marked ? undefined : find('')),forms=detail.querySelectorAll('[data-feedback-form]');
+  for(const form of forms){
+   showSavedAnswer(form,full,line=>form.before(line));
    form.showUnsavedPresses?.(waitingRows.unsaved(key));
   }
+  // An item with no composer shows the text at its status line.
+  const status=!forms.length && actionNoticeStatus(item);
+  if(status) showSavedAnswer(status,full,line=>status.before(line));
  }
 }
 /** Say above the rows why a press is not saved, while its item is not open. */
@@ -10566,18 +10573,28 @@ function giveBackWords(entry,message){
  loadDraftRows();
  tableView.apply(false);
 }
-/** Give back the words that the server refused while no page waited for their result. */
-function returnRefusedWords(){
- for(const {id,body,response} of saveOutbox.takeRefusals(actionPath)){
-  // These pages get the refusal from the outbox.
-  if(unsavedSends.has(id) || sentWords.some(([,sent])=>sent.requestId===id)) continue;
-  const fields=new URLSearchParams(body),key=resolveListKey(content,fields.get('keeper')+'/'+fields.get('id'));
-  void response.json().catch(()=>null).then(result=>
-   giveBackWords([key,{words:fields.get('words')},'words'],result?.reason || reviewUnreadableSave));
+const refusedPressPaths=[...waitingPressPaths.list,...waitingPressPaths.go,waitingPressPaths.card];
+/** Show each refusal that came while no page waited for its result, and give its words back. */
+function returnRefusals(){
+ for(const refusal of refusedPressPaths.flatMap(path=>saveOutbox.takeRefusals(path))){
+  const press=waitingPress(refusal);
+  // This page gets the refusal of its sent words from the outbox.
+  if(!press?.item || sentWords.some(([,sent])=>sent.requestId===refusal.id)) continue;
+  void refusal.response.json().catch(()=>null).then(result=>showRefusal(press,refusal,result?.reason || reviewUnreadableSave));
  }
 }
+function showRefusal(press,{path,body},reason){
+ const key=resolveListKey(content,press.item),words=press.words.trim(),isGo=waitingPressPaths.go.includes(path);
+ // The browser keeps the words of a Go until they arrive, so their notice shows this reason.
+ const kept=isGo && unresolvedActionWords.get(key)?.get(goWordsId(new URLSearchParams(body)));
+ if(kept){kept.refused=reason;return;}
+ if(words && press.composer && !isGo){giveBackWords([key,{words:press.words},'words'],reason);return;}
+ const number=key.split('/L').at(-1),label='Item '+number,message=reason+(words ? ' You wrote: “'+words+'”' : '');
+ const item=rowIn(content,key) ?? {dataset:{key,number},querySelector:()=>null};
+ tableView.showActionResult(item,undefined,label,{kind:'failure',message,questionKey:!isGo && press.answer || undefined,hiddenMessage:label+': '+message});
+}
 function restoreStudioDrafts(){
- returnRefusedWords();
+ returnRefusals();
  followSentWords(sentWords,(entry,message)=>{
   if(message!==null) giveBackWords(entry,message);
  });
@@ -10709,7 +10726,7 @@ const repairRequests=(()=>{
     let missing=false;
     if(!record.finished){
      try{
-      const previous=await heldFetch.resume(holdId,{
+      const previous=await hold.resume(holdId,{
        requestTimeoutSeconds:listRequestSeconds(),configuredUndoSeconds:Number(content.dataset.undoSeconds),
        onPending:pending});
       const outcome=await reply(previous);
@@ -13567,7 +13584,7 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    const options={method:'POST',body:data,keepRefusal:action==='tell' || asksQuestion,onRequestId:id=>{
+    const options={method:'POST',body:data,keepRefusal:true,onRequestId:id=>{
      const draft=drafts.get(key);
      if(draft?.stamp!==stampAtSubmit) return;
      if(action==='schedule' && draft.schedule) draft.schedule.requestId=id;
@@ -14380,7 +14397,7 @@ async function sendLostGoWords(item,pressed=false){
   let refused=false,result;
   try{
    const response=await heldFetch(record.path,{method:'POST',body,signal:listRequestSignal(),keepalive:false,
-    allowUndo:false,itemName:listItemName(key),buttonName:'Send words',requestTimeoutSeconds:listRequestSeconds()});
+    allowUndo:false,keepRefusal:true,itemName:listItemName(key),buttonName:'Send words',requestTimeoutSeconds:listRequestSeconds()});
    refused=response.status>=400 && response.status<500;
    result=await response.json().catch(()=>null);
    const reason=response.ok ? '' : result?.reason || 'HTTP '+response.status;
@@ -16444,7 +16461,7 @@ document.addEventListener('keydown',event=>{
 });
 
 async function postListAction(body,options){
- const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,
+ const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,keepRefusal:true,
   itemName:listItemName(body.get('keeper')+'/'+body.get('id')),requestTimeoutSeconds:listRequestSeconds(),...options});
  return {response,result:await response.json()};
 }
@@ -16484,7 +16501,7 @@ function deleteListPicture(button){
  const signed=editRequest(key,row.parentElement.dataset);
  const body=new URLSearchParams({...signed,keeper,id,request:freshListRequest(signed.request),
   action:'delete-picture',words:picture,until:''});
- void finishPictureDelete(key,picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
+ void finishPictureDelete(key,picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,keepRefusal:true,
   itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),hasWords:false,headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);

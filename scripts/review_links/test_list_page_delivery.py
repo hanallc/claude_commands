@@ -4592,13 +4592,16 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_refusal_after_a_failure_shows_one_text(self) -> None:
-        for action in ("go", "read"):
-            with self.subTest(action=action):
+        for action, reloads in (("go", False), ("read", False), ("go", True), ("read", True)):
+            with self.subTest(action=action, reloads=reloads):
                 item, press = self.item_to_press(action)
                 with self.failing_saves() as (origin, errors, _, _):
                     self.open_studio_review_fixture(origin, "#show=answered")
                     self.press_on(item.number, press)
                     self.wait_for_press(item.number, press, count=1, line=press_not_saved(action))
+                    if reloads:
+                        self.reload_item(item.number)
+                        self.wait_for_press(item.number, press, count=1, line=press_not_saved(action))
                     errors.append(list_records.ListError("The test refuses this press."))
                     self.wait_for_press(item.number, press, count=1, line="", active=1)
                     self.studio_wait("document.body.innerText.split('The test refuses this press.').length===2")
