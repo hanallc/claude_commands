@@ -110,7 +110,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.assertIn("mac_test: the link to the Mac failed before a command started. "
                       + "The Mac frees its build folder by itself.\n", result.stderr)
         self.assertNotIn("did not confirm the end of the run", result.stdout + result.stderr)
-        self.assertEqual(self.ssh_attempt_reason("lost-clear-order"), expected)
+        self.assertEqual(self.ssh_attempt_reason("lost-clear-order"), "first cause")
         self.assertTrue(self.claim_file.exists())
 
     def test_lost_clear_order_keeps_an_unreachable_reason(self) -> None:
@@ -126,7 +126,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.check_lost_clear_order("source_changed", "source_changed")
 
     def check_unconfirmed_clearance(self) -> None:
-        with self.refused_attempt(offload.DeclinedMacRun("copy", 1, "first cause")):
+        with self.refused_attempt(offload.DeclinedMacRun("copy", 1)):
             result = self.command(separate_stderr=True)
 
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
@@ -158,7 +158,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.sync_fixture()
         result = self.command(call_id="failed-gate-link", separate_stderr=True, verb=verb)
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-        self.assert_wire("declined", "unreachable")
+        self.assert_wire("declined", "unreachable", fix=verb == "mend-fix")
         self.assertIn("mac_test: not running on the Mac (unreachable)", result.stdout)
         self.assertNotIn("Treat the failure as real", result.stdout + result.stderr)
         self.assertEqual(self.ssh_attempt_reason("failed-gate-link"), "unreachable")

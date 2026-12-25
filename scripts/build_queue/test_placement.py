@@ -2719,13 +2719,14 @@ class PlacementTests(unittest.TestCase):
                 assert isinstance(closed, wire.DispatchStatus), closed
                 self.assertEqual(closed.state, placement.ClosedAssignment("unreachable"))
 
-                replacement = assignment_for(fixture, request)
-
+                granted, = fixture.server.handle_request(request)
+                assert isinstance(granted, wire.LocalPlacementGranted), granted
+                replacement = granted.assignment
                 self.assertEqual(replacement.destination.provider, "local")
                 self.assertEqual((replacement.episode, replacement.since), (assignment.episode, assignment.since))
                 self.assertNotEqual(replacement.attempt, assignment.attempt)
 
-                # The kept claim holds the Mac for every other step until the claim goes.
+                # The live holder of the kept claim holds the Mac for every other step.
                 evidence = fixture.provider_evidence[fixture.server.host_evidence_key(request, assignment.destination)]
                 assert isinstance(evidence, placement.FreshHostEvidence), evidence
                 self.assertEqual([held.reference for held in evidence.claims], [claim])
@@ -2738,6 +2739,35 @@ class PlacementTests(unittest.TestCase):
                 fixture.clock.advance(1)
                 _ = publish_candidate(fixture, peer)
                 self.assertEqual(assignment_for(fixture, peer).destination, assignment.destination)
+
+    def test_a_mac_only_step_takes_over_the_claim_of_its_lost_link(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            reference = adopt_assignment(fixture, request, assignment)
+            runner = fixture.proc.spawn()
+            holder = placement.ClaimHolderIdentity(fixture.server.host, runner.pid, runner.start_time)
+            kept = placement.AdoptedProviderClaim(reference, holder, assignment.session, assignment.destination.host, "")
+            _ = fixture.server.handle_request(wire.ExecutionReport("lost-link", assignment, reference,
+                execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("unreachable"),
+                placement.DispatchPathSettled()))
+            config = fixture.server.last_usable_configuration
+            assert isinstance(config, records.MemoryConfig)
+            fixture.clock.advance(config.remote_decline_wait_seconds)
+
+            _ = publish_candidate(fixture, request, claims=(kept,))
+            waiting, = fixture.server.handle_request(request)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+
+            # The claim stays. Its runner ended, so the same step can clean the Mac.
+            fixture.proc.kill(runner)
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, request, claims=(kept,))
+            replacement = assignment_for(fixture, request)
+            self.assertEqual(replacement.destination, assignment.destination)
+            self.assertNotEqual(replacement.attempt, assignment.attempt)
 
     def assert_mac_busy_report_requires_fresh_evidence(self, outcome: placement.PrelaunchRefused | placement.AttemptDeclined,
                                                        path: placement.DispatchPathState) -> None:

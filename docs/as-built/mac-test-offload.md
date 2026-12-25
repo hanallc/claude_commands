@@ -727,7 +727,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   The reporter reads the file only after a nonzero status, and adds `mac_gate=<answer>` to the keyed verdict for the two lost link answers.
   The runner then returns `MacGateLinkFailed` with the reason `unreachable`, and no files come back from the Mac.
   It reports that nothing of the step runs. The queue closes the attempt at once and places the step again from its start.
-  A kept claim holds only the Mac, so a step that permits another machine moves there. A Mac-only step waits in the queue until the claim goes.
+  A kept claim holds only the Mac, so a step that permits another machine moves there. A Mac-only step waits for `remote_decline_wait_seconds` and for a new Mac reading. Then the queue places it on the Mac, and it takes over the claim and cleans it.
   Text or an exit status of a program cannot make this result.
   An `invalid placement answer`, a missing placement and a closed or unknown placement stay a failure of the step.
 - **Refusal before a command starts.** The attempt keeps its own refusal reason, also when the runner cannot prove that the build folder is clear.
@@ -735,7 +735,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   A link that fails before the folder confirmation, or a time limit there, also gives `unreachable`, because the runner sends a command only after it.
   Each other missing or wrong confirmation is a lost run.
   When the claim stays, or when the link of the gate failed before a command started, the run prints one of two sentences.
-  The claim watcher releases a kept claim, and the queue can place the step before that.
+  The claim watcher or the next step for the Mac releases a kept claim. The queue can place the step before that.
   - The clear order got no reply, or the gate link failed and the claim is released: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
   - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
   When the link of the gate failed after an earlier Cargo command ended with success, the run prints this sentence in place of the two: `mac_test: the link to the Mac failed before the next Cargo command of the step started. The step runs again from its start.`

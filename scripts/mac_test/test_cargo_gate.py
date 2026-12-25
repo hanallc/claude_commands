@@ -345,11 +345,12 @@ class CargoGateTests(unittest.TestCase):
 
     def test_a_failed_scope_check_is_a_failed_command(self) -> None:
         scope = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "lint/scope.py")])
-        for real_status, status, answer in ((0, 0, "passed"), (101, 1, "failed")):
+        # The metadata of the fixture has no package, so only the fallback after a failure prints flags.
+        for real_status, status, answer, flags in ((0, 0, "passed", ""), (101, 1, "failed", "--workspace\n")):
             with self.subTest(real_status=real_status):
                 output = self.check_step("with_gate_report " + scope, status, answer,
                                          ["metadata --no-deps --format-version 1"], real_status=real_status)
-                self.assertEqual(output, "--workspace\n")
+                self.assertEqual(output, flags)
 
     def test_a_second_mac_starts_the_program_and_a_linux_target_does_not(self) -> None:
         for mode, status in (("second", 0), ("guest", 125)):

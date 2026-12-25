@@ -2462,10 +2462,10 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                     if not confirmation.endswith(b"\n"):
                         # The runner sends no command before the confirmation, so a time limit is a lost link.
                         try:
-                            status = holder.wait(timeout=max(0, deadline - time.monotonic()))
+                            _ = holder.wait(timeout=max(0, deadline - time.monotonic()))
                         except subprocess.TimeoutExpired as error:
                             raise MacFolderReceiptUnavailable("the remote build folder confirmation timed out") from error
-                        if holder_link_failed(status, holder_errors):
+                        if holder_link_failed(holder.returncode, holder_errors):
                             raise MacFolderReceiptUnavailable("SSH exited 255 before the build folder confirmation")
                     raise ValueError("the remote host did not confirm the build folder lease")
                 # An old holder reads each byte as an order.
@@ -2500,14 +2500,14 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 with suppress(BrokenPipeError):
                     holder.stdin.close()
                 try:
-                    status = holder.wait(timeout=config.leftover_timeout_s)
+                    _ = holder.wait(timeout=config.leftover_timeout_s)
                 except subprocess.TimeoutExpired:
                     holder.kill()
-                    status = holder.wait()
+                    _ = holder.wait()
                 else:
                     holder_reported_held = reports_held_build_folder(reply)
                 no_reply = clear_ordered and not reply.endswith(b"\n") and (
-                    reply_timed_out or holder_link_failed(status, holder_errors))
+                    reply_timed_out or holder_link_failed(holder.returncode, holder_errors))
                 _ = holder_errors.seek(0)
                 with os.fdopen(os.dup(2), "wb") as diagnostics:
                     shutil.copyfileobj(holder_errors, diagnostics)
