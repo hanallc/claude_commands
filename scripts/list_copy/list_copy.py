@@ -99,6 +99,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
     validate = commands.add_parser("validate", help="run the fixed List operations on a fresh copy")
     _ = validate.add_argument("--report", type=Path, required=True)
     _ = validate.add_argument("--parent", type=Path)
+    _ = validate.add_argument("--part", choices=validation.PART_NAMES, default=validation.ALL_PARTS, help="run only this part")
+    _ = validate.add_argument("--first", type=int, default=validation.ALL_OPERATIONS,
+                              help="run only this number of operations from the start of each part; 0 runs all of them")
     compare = commands.add_parser("compare", help="print each change between two validation reports")
     _ = compare.add_argument("approved", type=Path)
     _ = compare.add_argument("new", type=Path)
@@ -123,7 +126,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
           fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
                      new_base=cast(bool, options.new_base)) as copy):
         if command == "validate":
-            return validation.validate(copy, cast(Path, options.report))
+            return validation.validate(copy, cast(Path, options.report), part=cast(str, options.part),
+                                       first=cast(int, options.first))
         if command == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,
                                   check=False).returncode
