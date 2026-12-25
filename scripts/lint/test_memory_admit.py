@@ -1900,7 +1900,8 @@ class FreshTestPromiseTests(unittest.TestCase):
             self.assertEqual(fresh.profile.peak.bytes, 2 * GIB)
             _ = (self.state / 'target-deletes.json').write_text(json.dumps({str(configured): (NOW - timedelta(seconds=30)).timestamp()}))
             swept = step_estimator.step_estimate(arguments, str(self.worktree), admission_records.INFER_FROM_ARGV, NOW, self.root, admission_policy_fixture(), first_peak_bytes=admission_configuration_fixture().program_first_peaks["cargo"])
-            self.assertEqual(swept.profile.peak.bytes, 10 * GIB)
+            # The compile promise of the package is 10 GiB. The full run need of Hana is larger.
+            self.assertEqual(swept.profile.peak.bytes, 12 * GIB)
 
 
 class RepositoryHistoryTests(unittest.TestCase):
@@ -4772,6 +4773,40 @@ class ProgressKeepAsideTests(unittest.TestCase):
                     progress.ProgressCounter("test:1", 80, 100), profile, admission_policy_fixture())
                 self.assertEqual(gate.reservation_need(row, adjusted), expected)
                 self.assertEqual(adjusted.peak_history, admission_records.TestPhaseStarted(90, peak, baseline))
+
+    def test_a_hana_test_step_keeps_its_need_until_the_test_start(self) -> None:
+        before = admission_records.MeasuredMemory(4 * GIB, anonymous=admission_records.AnonymousRunUse(GIB))
+        stored = admission_records.TestPhaseNeed(8 * GIB, 5, 8, 8, "same_width", margin=1.25)
+        no_width, no_history = gate.NoTestPhaseNeed("no_width"), gate.NoTestPhaseNeed("no_history")
+        for step, repository, fresh, phase, test_need, expected in (
+            ("nextest", "hana", False, "build:1", stored, 15 * GIB),
+            ("nextest", "hana", False, "test:1", stored, 15 * GIB // 4),
+            ("nextest", "hana", False, "build:2", stored, 15 * GIB),
+            ("nextest", "hana", False, "build:1", no_width, 15 * GIB),
+            ("nextest", "hana", False, "test:1", no_width, 3 * GIB),
+            ("nextest", "hana", False, "build:2", no_width, 15 * GIB),
+            ("nextest", "hana", False, "build:1", no_history, 15 * GIB),
+            ("nextest", "hana", False, "test:1", no_history, 3 * GIB),
+            ("nextest", "hana", False, "build:2", no_history, 15 * GIB),
+            ("test", "hana", False, "build:1", no_width, 15 * GIB),
+            ("nextest", "hana", True, "build:1", stored, 3 * GIB),
+            ("nextest", "cargo-liner", False, "build:1", stored, 3 * GIB),
+            ("check", "hana", False, "build:1", no_width, 3 * GIB),
+            ("clippy", "hana", False, "build:1", no_width, 3 * GIB),
+            ("build", "hana", False, "build:1", no_width, 3 * GIB),
+        ):
+            with self.subTest(step=step, repository=repository, fresh=fresh, phase=phase, test_need=test_need):
+                row = self.reservation(step, need=15 * GIB)
+                row["repo"] = repository
+                row["queue_waiter"] = {"pid": 100, "start_time": "100", "need": row["need"], "since": 0, "fresh_test": fresh}
+                row["test_phase_need"] = gate.test_phase_need_record(test_need)
+                observed = (buildlog_record.UnobservedTestPhase() if phase == "build:1"
+                            else buildlog_record.ObservedTestPhase(2 * GIB, 90))
+                reading = replace(before, peak_history=gate.test_phase_history(row, before, observed))
+                adjusted = gate.progress_memory(row, reading, gate.AttributedStepUse(reading.anonymous, True),
+                    progress.ProgressCounter(phase, 50, 100), self.profile(phase, 3 * GIB), admission_policy_fixture())
+                self.assertEqual(gate.reservation_need(row, adjusted), expected)
+                self.assertEqual("full need: the step can still compile" in gate.progress_text(adjusted), expected == 15 * GIB)
 
     def test_test_phase_reset_and_missing_counter_restore_the_frozen_baseline_and_margin(self) -> None:
         row = self.reservation("nextest", need=20 * GIB)
