@@ -438,7 +438,9 @@ Use these steps directly before row 2 and directly before the release in row 7. 
 If a config commit arrives while the run of row 2 is active, the run continues. It accepts a revision that differs from R only in `config/`.
 The section "Programs" of `report.md` shows the checkout and the loaded revision. If one is not R, look at the changed files before the release.
 For this, do the steps above. They also find `config/user_zone.conf` and `config/producer_map.conf`, which the run accepts.
-A commit with any other file still ends the run with "has a different revision". Then the run restores the old data and opens the List. Wait for a new "start on commit <hash>" of simone.
+A commit with any other file ends the run with "has a different revision" if it arrives before the compare in the step "Switch and restart".
+Then the run restores the old data and opens the List. Wait for a new "start on commit <hash>" of simone.
+After that compare, the run ends with status 0. The compare of main with R before the release then finds the commit.
 
 ### Without that word
 
