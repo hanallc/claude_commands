@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from base64 import b64encode
 from collections import defaultdict
-from collections.abc import Collection, Generator, Iterator
+from collections.abc import Collection, Generator, Iterable, Iterator
 from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import dataclass
@@ -21,7 +21,7 @@ from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
 from scripts.build_queue.scheduled_run_texts import TIMER_TEXT
-from scripts.lib import background_read, conf, machines
+from scripts.lib import background_read, conf, journal_files, machines
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
 from scripts.production import land_runs, staff, list_records
@@ -396,12 +396,14 @@ class MarkWindow:
 
 BOUNDARY_FIELDS = "USER_UNIT,USER_INVOCATION_ID,MESSAGE_ID"
 
+type Invocations = dict[str, RunningInvocation | CompletedInvocation]
+
 
 class ScheduledRuns:
     """Keep recent boundaries and read new records on each refresh."""
 
     def __init__(self) -> None:
-        self.invocations: dict[str, RunningInvocation | CompletedInvocation] = {}
+        self.invocations: Invocations = {}
         self.read_at: float | None = None
         self.services: frozenset[str] = frozenset()
 
@@ -416,7 +418,7 @@ class ScheduledRuns:
         if new:
             self.read_history(new, oneshot, cutoff, at)
         if retained and self.read_at is not None:
-            self.read_history(retained, oneshot, max(cutoff, self.read_at), at)
+            self.read_new_history(retained, oneshot, max(cutoff, self.read_at), at)
         self.read_at, self.services = at, services
         windows = {service: (MarkWindow(at - DAY_SECONDS, DAY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)),
                              MarkWindow(cutoff, HISTORY_SECONDS, bytearray((MARK_COLUMNS + 3) // 4)))
@@ -449,36 +451,61 @@ class ScheduledRuns:
         return timeline
 
     def read_history(self, services: Collection[str], oneshot: Collection[str], since: float, until: float) -> None:
-        names = {service: service for service in services}
-        units = [f"USER_UNIT={service}" for service in sorted(names)]
-        args = journal_command(BOUNDARY_FIELDS, "--since", journal_time(round(since * 1_000_000)),
-                               "--until", journal_time(round(until * 1_000_000)), *units,
-                               f"MESSAGE_ID={STARTED}", f"MESSAGE_ID={ACTIVATED}",
-                               f"MESSAGE_ID={DEACTIVATED}", f"MESSAGE_ID={FAILED}")
-        with closing(journal_lines(*args)) as lines:
-            for line in lines:
-                if not line:
-                    continue
-                row = json_object(cast(object, json.loads(line.decode("utf-8", errors="replace"))))
-                kind = text(row, "MESSAGE_ID")
-                service = names.get(text(row, "USER_UNIT"))
-                identity = text(row, "USER_INVOCATION_ID")
-                at = unix_seconds(row.get("__REALTIME_TIMESTAMP"))
-                if (at is None or not since <= at <= until or service is None
-                        or INVOCATION_ID.fullmatch(identity) is None):
-                    continue
-                if kind == STARTED or (service not in oneshot and kind == ACTIVATED):
-                    _ = self.invocations.setdefault(identity, RunningInvocation(service, at))
-                elif (kind in (ACTIVATED if service in oneshot else DEACTIVATED, FAILED)
-                      and isinstance(run := self.invocations.get(identity), RunningInvocation)
-                      and run.service == service and run.start <= at):
-                    self.invocations[identity] = CompletedInvocation(service, run.start, at,
-                                                                     "failed" if kind == FAILED else "passed")
+        """Stream the boundaries from all journal files."""
+        with closing(journal_lines(*boundary_command(services, since, until))) as lines:
+            add_boundaries(self.invocations, lines, services, oneshot, since, until)
+
+    def read_new_history(self, services: Collection[str], oneshot: Collection[str], since: float,
+                         until: float) -> None:
+        """Stream the boundaries since the last refresh from the journal files that can hold them.
+
+        Each read fills its own copy of the invocations, so a failed read adds no boundary.
+        """
+        args = boundary_command(services, since, until)
+
+        def read(files: list[str]) -> Invocations:
+            invocations = self.invocations.copy()
+            with closing(journal_lines(*args, *files)) as lines:
+                add_boundaries(invocations, lines, services, oneshot, since, until)
+            return invocations
+
+        self.invocations = journal_files.read_since(since, read, owner=f"user-{os.getuid()}")
+
+
+def add_boundaries(invocations: Invocations, lines: Iterable[bytes], services: Collection[str],
+                   oneshot: Collection[str], since: float, until: float) -> None:
+    names = {service: service for service in services}
+    for line in lines:
+        if not line:
+            continue
+        row = json_object(cast(object, json.loads(line.decode("utf-8", errors="replace"))))
+        kind = text(row, "MESSAGE_ID")
+        service = names.get(text(row, "USER_UNIT"))
+        identity = text(row, "USER_INVOCATION_ID")
+        at = unix_seconds(row.get("__REALTIME_TIMESTAMP"))
+        if (at is None or not since <= at <= until or service is None
+                or INVOCATION_ID.fullmatch(identity) is None):
+            continue
+        if kind == STARTED or (service not in oneshot and kind == ACTIVATED):
+            _ = invocations.setdefault(identity, RunningInvocation(service, at))
+        elif (kind in (ACTIVATED if service in oneshot else DEACTIVATED, FAILED)
+              and isinstance(run := invocations.get(identity), RunningInvocation)
+              and run.service == service and run.start <= at):
+            invocations[identity] = CompletedInvocation(service, run.start, at,
+                                                        "failed" if kind == FAILED else "passed")
 
 
 def start_refresh(reader: ScheduledRuns, now: datetime) -> Future[Timeline]:
     """Read journal history without delaying the live memory feed."""
     return background_read.start(bound(reader.refresh, now), "scheduled-runs-refresh")
+
+
+def boundary_command(services: Collection[str], since: float, until: float) -> tuple[str, ...]:
+    return journal_command(BOUNDARY_FIELDS, "--since", journal_time(round(since * 1_000_000)),
+                           "--until", journal_time(round(until * 1_000_000)),
+                           *(f"USER_UNIT={service}" for service in sorted(services)),
+                           f"MESSAGE_ID={STARTED}", f"MESSAGE_ID={ACTIVATED}",
+                           f"MESSAGE_ID={DEACTIVATED}", f"MESSAGE_ID={FAILED}")
 
 
 def journal_time(microseconds: int) -> str:

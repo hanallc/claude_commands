@@ -2628,9 +2628,47 @@ def _pending_integration(data: dict[str, object]) -> bool:
             and all(isinstance(path, str) and path.strip() for path in cast(list[object], paths)))
 
 
-def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
+def _saved_without_paths(data: dict[str, object]) -> bool:
+    """Whether Berth saved the commit and named no pending path: it found none, or it could not list them."""
+    status = data.get("status")
+    return (status in ("checkpointed", "resnapshotted") and data.get("pending_paths") == []
+            or status in ("checkpointed_pending_paths_unavailable", "resnapshotted_pending_paths_unavailable"))
+
+
+def _judged_not_integrated(payload: dict[str, object]) -> bool:
+    """Whether Berth judged the open reservation and found its work absent from the target."""
+    data = _object(payload.get("data"))
+    return (payload.get("reservation_state") == "open" and data.get("status") == "evidence_revalidated"
+            and _object(data.get("evidence")).get("status") == "not_integrated")
+
+
+@dataclass(frozen=True)
+class Discard:
+    """The decision to drop the work of a checkout."""
+
+    reason: str
+    # Save one commit under a hidden ref and return its restore line. Raise `Refused` when it is not saved.
+    save_commit: Callable[[str], str]
+
+
+def _save_protected_tip(checkout: Path, reservation: str, discard: Discard) -> None:
+    """Save the commit that Berth protects when the branch does not have it. The discard saves only the branch tips."""
+    tip = _string(_lifecycle(checkout, reservation).get("protected_tip"))
+    if not tip:
+        raise StateRefused(f"reservation {reservation}: the board names no protected commit to save")
+    if _is_ancestor(checkout, tip, "HEAD"):
+        return
+    try:
+        restore = discard.save_commit(tip)
+    except (worktree_records.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+        raise StateRefused(f"reservation {reservation}: cannot save protected commit {tip}: {error}") from error
+    print(f"Saved protected commit {tip} of reservation {reservation}, which the branch does not have.\n{restore}")
+
+
+def _release_holder(checkout: Path, reservation: str, discard: Discard | None) -> bool:
     """Return True only when Berth confirms abandonment."""
     options: list[str] = []
+    judged_again = False
     while True:
         try:
             result = subprocess.run(["cargo-berth", "release", *options, reservation, "--json"], cwd=checkout,
@@ -2652,10 +2690,15 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
                     return True
                 if status != "released" or disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
                     return False
-            if (outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options
-                    and _pending_integration(data)):
-                options = ["--abandon", "--why", discard]
-                continue
+            if outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options:
+                if _judged_not_integrated(payload) or _pending_integration(data):
+                    _save_protected_tip(checkout, reservation, discard)
+                    options = ["--abandon", "--why", discard.reason]
+                    continue
+                if _saved_without_paths(data) and not judged_again:
+                    # This answer only saved the commit. The next release judges it.
+                    judged_again = True
+                    continue
         detail = _string(reply.get("message")) or result.stderr.strip() or status or "Berth did not confirm release"
         raise StateRefused(f"reservation {reservation}: {detail}")
 
@@ -2679,7 +2722,7 @@ def _removal_reservations(root: Path) -> tuple[berth_board.Reservation, ...]:
 
 
 def release_before_removal(checkout: Path, repository: Path, snapshot: staff.StaffSnapshot, *,
-                           discard: str = "") -> list[str]:
+                           discard: Discard | None = None) -> list[str]:
     """Release the checkout's holds while Berth can still inspect its files."""
     checkout = checkout.resolve()
     released: list[str] = []
@@ -3332,7 +3375,7 @@ def _phase_target(root: Path, phase: OpenPhase, recorded: str) -> str:
     """The branch that this phase merges into, or empty when no source names one.
 
     The recorded reservation names it, also after its release. Then the reservations that this worktree holds
-    name it when they agree. A phase with no reservation uses the merge branch of its production.
+    name it when they agree. A phase with no reservation uses the claim target of its production.
     The text is empty when the board is not available: a reservation can name another branch.
     """
     board = berth_board.read_board(root)
@@ -3345,7 +3388,7 @@ def _phase_target(root: Path, phase: OpenPhase, recorded: str) -> str:
 
 
 def _recorded_target(root: Path, directory: Path, recorded: str, board: berth_board.Board) -> str:
-    """The branch that the recorded reservation names, or the merge branch of the unit's production.
+    """The branch that the recorded reservation names, or the claim target of the unit's production.
 
     `root` can be a surviving checkout of other work, so the reservations that it holds name no target here.
     """
@@ -3405,9 +3448,10 @@ def _worktree_work_name(phase: OpenPhase) -> str:
 def _print_default_order(root: Path, scopes: list[str], answer: CheckAnswer) -> None:
     """Tell the unit director of each order that this check or claim recorded without a request."""
     if orders := default_orders(root, scopes, answered=answer.answered, after=answer.after):
-        print("phase reservation: " + default_order_notice(
+        print(default_order_notice(
             orders, "Continue your work. Decide the order if this is wrong. "
-            + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder."))
+            + "Use `cargo-berth claim --reservation`, with `--replace` for an order after a holder.",
+            prefix="phase reservation:"))
 
 
 def _record_active_command(args: argparse.Namespace) -> int:
@@ -3703,7 +3747,26 @@ def _uses_explicit_claim(phase: OpenPhase, key: str, owner: staff.StaffRow | Non
     return key in _allocated_work_names(_unit_work_names(unit))
 
 
+def _parent_merge_branch(root: Path, lines: list[str]) -> str:
+    """The branch of a parent that merges the units of this child production.
+
+    The text is empty for a style production, and when "Branch point" names no local branch.
+    """
+    from scripts.production.production_doc import FieldPresent, cell_value, optional_field
+
+    if optional_field(lines, "Kind") == FieldPresent("style"):
+        return ""
+    branch_point = optional_field(lines, "Branch point")
+    branch = cell_value(branch_point.text).removeprefix("refs/heads/") if isinstance(branch_point, FieldPresent) else ""
+    if not branch:
+        return ""
+    local = subprocess.run(["git", "-C", str(root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                           capture_output=True, check=False, stdin=subprocess.DEVNULL)
+    return "" if local.returncode else branch
+
+
 def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot) -> list[str]:
+    """The Berth arguments that name the branch that receives the unit's work, or none when Berth selects it."""
     from scripts.production import production_doc, session_staff
 
     if isinstance(unit.parent, staff.StaffRoot):
@@ -3718,7 +3781,7 @@ def _claim_target(root: Path, unit: staff.StaffRow, record: staff.StaffSnapshot)
         edited = _git_common_directory(root)
         target = _git_common_directory(merge.folder)
         if not (edited.returncode or target.returncode) and edited.stdout == target.stdout:
-            return ["--target", merge.branch]
+            return ["--target", _parent_merge_branch(root, lines) or merge.branch]
     except (OSError, ValueError, production_doc.Refusal):
         pass
     return []
@@ -3963,13 +4026,17 @@ def _adhoc_edit_phase(run: Path, root: Path) -> OpenPhase:
     return OpenPhase(name, phase_directory(run, name), KnownPhaseWorktree(root))
 
 
-def _adhoc_files_are_clean(root: Path, directory: Path) -> bool:
+def _adhoc_files(directory: Path) -> list[str]:
     files = _read_phase_files(directory)
     if not files:
         raise StateRefused(f"{directory}: the ad hoc file list is empty")
+    return files
+
+
+def _adhoc_files_are_clean(root: Path, directory: Path) -> bool:
     status = subprocess.run(
         ["git", "--literal-pathspecs", "-C", str(root), "status", "--porcelain=v1", "-z",
-         "--untracked-files=all", "--no-renames", "--", *files],
+         "--untracked-files=all", "--no-renames", "--", *_adhoc_files(directory)],
         capture_output=True, check=False,
     )
     if status.returncode:
@@ -3977,6 +4044,24 @@ def _adhoc_files_are_clean(root: Path, directory: Path) -> bool:
     if status.stdout:
         changed = [repr(os.fsdecode(entry[3:])) for entry in status.stdout.split(b"\0") if entry]
         print(f"{root}: ad hoc files have uncommitted changes: {', '.join(changed)}", file=sys.stderr)
+        return False
+    return True
+
+
+def _adhoc_commits_are_protected(root: Path, directory: Path, reservation: str, tip: str, checkpoint: str) -> bool:
+    """Whether no commit of this branch after `tip` changes the ad hoc files. Merged work does not count."""
+    later = subprocess.run(
+        ["git", "--literal-pathspecs", "-C", str(root), "rev-list", "--first-parent", "--no-merges",
+         f"{tip}..{checkpoint}", "--", *_adhoc_files(directory)],
+        capture_output=True, text=True, check=False,
+    )
+    if later.returncode:
+        raise StateRefused(f"{root}: Git cannot list the later ad hoc commits: {later.stderr.strip()}")
+    if commits := later.stdout.split():
+        # Berth moves the tip only from the worktree of the holder.
+        command = f"cd {shlex.quote(str(root))} && {shlex.join(['cargo-berth', 'release', reservation])}"
+        print(f"{root}: Berth protects {tip}, but later commits change the ad hoc files: "
+              + f"{', '.join(commits)}. Run `{command}`. Then retry once.", file=sys.stderr)
         return False
     return True
 
@@ -4023,11 +4108,26 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             raise StateRefused(f"{path}: the ad hoc reservation is unavailable")
         board, detail = read_board(reservation)
         # Berth removes the session mapping when it releases the reservation.
-        if board.get("status") in RELEASED_LIFECYCLES:
+        released = board.get("status") in RELEASED_LIFECYCLES
+        if not released:
+            _require_adhoc_head(root, checkpoint)
+            if board.get("status") == "outstanding":
+                # Berth keeps the reservation open and protects the work at its tip until the merge.
+                tip = _string(board.get("protected_tip"))
+                if not tip:
+                    raise StateRefused(f"{path}: Berth has no commit for reservation {reservation}")
+                if not _is_ancestor(root, tip, checkpoint):
+                    raise StateRefused(f"{path}: Berth protects {tip}, which HEAD does not contain")
+                if not _adhoc_files_are_clean(root, phase.directory):
+                    return ""
+                _require_adhoc_head(root, checkpoint)
+                if not _adhoc_commits_are_protected(root, phase.directory, reservation, tip, checkpoint):
+                    return ""
+                released = True
+        if released:
             _forget_released_work_name(phase.directory)
             _remove_released_edit(phase.directory)
             return reservation
-        _require_adhoc_head(root, checkpoint)
         if kind == ACTIVE:
             _validate_acquisition_fields(path, fields)
             if session_reservation(root, key) != (reservation, fields["coordination_run_id"]):
@@ -4397,7 +4497,7 @@ def main(argv: list[str]) -> int:
                 raise StateRefused(f"{repo}: Git cannot read the checkpoint checkout")
             reservation = release_adhoc_edit(Path(cast(str, args.session_dir)), root, cast(str, args.commit))
             if reservation:
-                print(f"released ad hoc reservation {reservation}")
+                print(f"ended the record of ad hoc reservation {reservation}")
             return 0
         if command == "migrate-work-names":
             staff_file = cast(Path | None, args.staff_file)
