@@ -275,6 +275,28 @@ cargo_git_config_current() {
        ! "$git_dir/config.worktree" -nt "$stamp" ]]
 }
 
+# Succeed when the mark shows that this call can use the output. The assignment text is proof from cargo_folder.py.
+# An empty mark comes from verify_target.py or the unused-folder sweep and proves nothing. A call in a build scope
+# starts with or without proof, so it accepts an empty mark only to refresh it. When the Git config is newer than
+# the proof, that call empties the mark: the use is true, and the next call outside a scope writes a new proof.
+cargo_stamp_accepted() {
+    local checkout=$1 stamp=$2 assignment proof_current=0
+    # Check the time before the text. Another call can empty an old proof between the two steps. The time is then new.
+    # A call in a build scope looks for an empty mark after the text read, so it also accepts a mark emptied meanwhile.
+    if cargo_git_config_current "$checkout" "$stamp"; then proof_current=1; fi
+    { ! IFS= LC_ALL=C read -r -d '' assignment &&
+      [[ "$assignment" == "$checkout"$'\n' ]]; } < "$stamp" ||
+        { (( in_build_scope )) && [[ ! -s "$stamp" ]]; return; }
+    (( proof_current )) || { (( in_build_scope )) && : > "$stamp"; }
+}
+
+# Make a missing mark in a build scope. The caller holds the shared folder lock. The mark is empty, so it proves
+# nothing. The noclobber option makes the file or fails; it never follows a link or changes a mark of another call.
+cargo_make_missing_stamp() {
+    (( in_build_scope )) && [[ ! -e "$1" && ! -L "$1" ]] || return 0
+    ( umask 077; set -o noclobber; : > "$1" ) 2>/dev/null || true
+}
+
 cargo_output_fast_path() {
     [[ ! ${CARGO_HOME+x} ]] || return 1
     if (( ! in_build_scope )); then
@@ -289,7 +311,7 @@ cargo_output_fast_path() {
         esac
     done
     command -v flock >/dev/null 2>&1 || return 1
-    local here manifest= checkout= output physical suffix repo stamp lock unit short line assignment
+    local here manifest= checkout= output physical suffix repo stamp lock unit short line
     here=$(pwd -P) || return 1
     while :; do
         if [[ -e "$here/.cargo/config" || -L "$here/.cargo/config" ||
@@ -350,16 +372,17 @@ cargo_output_fast_path() {
     fi
     lock="$output.lock"
     stamp="$output/.lint-sweep-used"
+    # A call in a build scope makes no mark in a source checkout, as build_folders.in_source_checkout does.
+    (( ! in_build_scope )) || [[ ! -e "$output/.git" && ! -e "${output%/*}/.git" ]] || return 1
     [[ -f "$lock" && ! -L "$lock" ]] || return 1
     exec {cargo_output_fd}<> "$lock" || return 1
     if flock -sn "$cargo_output_fd" &&
        [[ -f "$lock" && ! -L "$lock" && "$lock" -ef "/dev/fd/$cargo_output_fd" &&
-          -d "$output" && ! -L "$output" && -f "$stamp" && ! -L "$stamp" && -r "$stamp" ]] &&
+          -d "$output" && ! -L "$output" ]] &&
        [[ $(readlink -- "$checkout/target") == "$output" ]] &&
-       cargo_one_link "$lock" && cargo_one_link "$stamp" &&
-       cargo_git_config_current "$checkout" "$stamp" &&
-       { ! IFS= LC_ALL=C read -r -d '' assignment &&
-         [[ "$assignment" == "$checkout"$'\n' ]]; } < "$stamp" &&
+       cargo_one_link "$lock" && cargo_make_missing_stamp "$stamp" &&
+       [[ -f "$stamp" && ! -L "$stamp" && -r "$stamp" ]] && cargo_one_link "$stamp" &&
+       cargo_stamp_accepted "$checkout" "$stamp" &&
        touch -h -- "$stamp"; then
         return 0
     fi
@@ -393,6 +416,17 @@ share_sccache_keys() {
     done
 }
 share_sccache_keys "$@"
+
+# Nix gives each linked file a run path into the worktree of the shell. A proc macro is a linked file, and its content
+# is a part of the sccache key of each crate that uses it. The folder never exists, so the run path has no use.
+remove_worktree_run_path() {
+    local flags=${NIX_LDFLAGS-} run_path='-rpath [^[:space:]]*/outputs/out/lib([[:space:]]|$)'
+    while [[ "$flags" =~ $run_path ]]; do
+        flags=${flags/"${BASH_REMATCH[0]}"/ }
+        export NIX_LDFLAGS=$flags
+    done
+}
+remove_worktree_run_path
 
 if (( in_build_scope )); then
     # A fast-path miss must not start Python or send this step to the queue.

@@ -23,7 +23,7 @@ from xml.etree import ElementTree
 from typing import TypedDict, cast
 from scripts.accounts import account_colors
 from scripts.lint import memory_admit as gate
-from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
+from scripts.build_queue import memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
 from scripts.build_queue import queue_snapshot, scheduled_runs, test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
@@ -639,56 +639,6 @@ class MemoryHoverTests(unittest.TestCase):
             "logRequests": [2, 1, 1, 1], "shown": ["newest output", "fixture log 0", "fixture log 1", "fixture log 2"],
             "fixed": True, "row": "4 runs · 3 failed · Running", "count": "Running. Showing 4 of 4 runs.",
         })
-
-    def test_build_limits_move_names_and_wait_reasons_to_hover(self) -> None:
-        wait = limits_view.WaitGroup(limits_view.WaitWords("1 run waits for space.", "{count} runs wait for space."),
-                                     ["Test <one>", "Test two"])
-        waits = {"disk": wait}
-        cell = limits_view.Cell(limit=2, used=1, runs=["Build <one>"], waits=waits)
-        disk = limits_view.Metric("disk", 20, 31, "GiB", "minimum", waits)
-        machine = limits_view.MachineLimits("In use", (disk,), waits)
-        empty = limits_view.MachineLimits("", (), {})
-        mac = limits_view.MachineLimits("On", (), {}, 1, "A Mac claim has no repository name that this page can show.")
-        hana = limits_view.Cell(limit=2, used=2, gpu=limits_view.Metric("gpu", 0, 2), verify_used=2)
-        section = limits_view.BuildLimits(machine, mac, empty,
-            (limits_view.RepositoryRow("repo:example", natedev=cell),
-             limits_view.RepositoryRow("hana", natedev=hana, mac=limits_view.Cell(waits=waits))), False, {})
-        keys = ("limit:cell:natedev:repo:example", "limit:machine:natedev", "limit:metric:natedev:disk",
-                "limit:cell:natedev:hana", "limit:machine:mac", "limit:cell:mac:hana",
-                "limit:gpu:natedev:hana GPU tests")
-        rendered, tooltip, heading, metric, hana_tip, mac_tip, mac_wait_tip, gpu_tip = cast(list[str], self.page_expression("""(() => {
-            renderBuildLimits(data.build_limits);
-            return [$('build-limits-content').innerHTML, ...data.keys.map(key => pageTooltipHtml(key, data))];
-        })()""", {"build_limits": snapshot_codec.snapshot_value(section), "keys": keys}, limits=True))
-        table = ElementTree.fromstring(f"<root>{rendered}</root>")
-        detail = table.find(f".//td[@data-tip='{keys[0]}']/span")
-        assert detail is not None
-        self.assertIsNotNone(detail.find(".//span[@data-lane-mark='run']/{http://www.w3.org/2000/svg}svg"))
-        self.assertEqual(detail.findtext(".//span[@class='build-limit-value']"), "2")
-        self.assertEqual(len(detail.findall(".//button[@disabled]")), 2)
-        self.assertNotIn("Test two", rendered)
-        self.assertNotIn("wait for space", rendered)
-        pending = table.find(f".//td[@data-tip='{keys[5]}']/span/span[@data-wait-count='2']")
-        assert pending is not None
-        self.assertEqual(pending.findtext("span"), "2")
-        self.assertEqual([icon.get("class") for icon in pending.findall("{http://www.w3.org/2000/svg}svg")],
-                         ["lucide lucide-hourglass"])
-        gpu = table.find(f".//td[@data-tip='{keys[6]}']")
-        assert gpu is not None
-        self.assertEqual(gpu.findtext(".//span[@class='build-limit-value']"), "2")
-        self.assertIsNotNone(table.find(".//th[@data-tip='limit:machine:mac']"))
-        for value in (tooltip, heading, metric, mac_wait_tip):
-            column = ElementTree.fromstring(value)
-            self.assertEqual(column.tag, "dl")
-            self.assertIn("Waiting", [row.text for row in column.findall("dt")])
-            self.assertIn("Because", [row.text for row in column.findall("dt")])
-            self.assertIn("Test <one>, Test two", [row.text for row in column.findall("dd")])
-            self.assertIn("2 runs wait for space.", [row.text for row in column.findall("dd")])
-        self.assertIn("Build &lt;one&gt;", tooltip)
-        self.assertNotIn("Build &lt;one&gt;", rendered)
-        self.assertIn("Verify runs", hana_tip)
-        self.assertIn("The GPU limit applies to tests for this repository on natedev.", gpu_tip)
-        self.assertIn("A Mac claim has no repository name that this page can show.", mac_tip)
 
     def test_decoded_work_names_match_the_table_chart_and_hover(self) -> None:
         fixture = test_memory_feed.MemoryFeedTests()
@@ -4135,8 +4085,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             period(Array(3).fill("1.004"),0.01), period(Array(7).fill("1.004"),0),
             period(Array(3).fill("0.014"),0), period(Array(7).fill("-1.004"),0)];
         })()""", {}, walk=True)
-        self.assertEqual(result, [[[0], "$0.01"], [[0], "$0.01"], [[301, 1], "$3.01"],
-                                  [[703], "$7.00"], [[4], "$0.03"], [[-703], "$-7.00"]])
+        self.assertEqual(result, [[[0], "$0.00"], [[0], "$0.00"], [[301, 1], "$3.02"],
+                                  [[703], "$7.03"], [[4], "$0.04"], [[-703], "$-7.03"]])
 
     def test_aws_bill_half_cents_match_python_and_expanded_charges(self) -> None:
         from decimal import Decimal
@@ -4152,7 +4102,9 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                 day = aws_bill_categories.category_day(bill)
                 self.assertEqual(day["categories"][0]["amount_usd"], raw)
                 self.assertEqual(day["amount_usd"], raw)
-                self.assertEqual(aws_bill_categories.history_amount(usd), daily)
+                shown = self.page_expression("awsAmount(awsSum([data]))",
+                                             {"state": "final", "runs": 0, "amount_usd": aws_bill_categories.history_amount(usd)}, walk=True)
+                self.assertEqual(shown, "$" + daily)
                 result = self.page_expression("""(() => {
                   const measure = n => {
                     const [group] = awsBillGroups(Array(n).fill(data.bill));
@@ -4162,20 +4114,48 @@ document.querySelector('#result').textContent = JSON.stringify(results);
                 })()""", {"bill": day, "count": count}, walk=True)
                 self.assertEqual(result, [[int(Decimal(daily) * 100)] * 2, [period, period]])
 
-    def test_aws_bill_shares_use_saved_charges_and_keep_the_history_estimate(self) -> None:
-        day, month = cast(list[str], self.page_expression("""(() => {
+    def test_aws_bill_bars_history_and_total_agree_when_rounded_days_do_not(self) -> None:
+        from decimal import Decimal
+        from scripts.build_queue import aws_bill_categories
+
+        days: list[dict[str, object]] = []
+        bills: dict[str, dict[str, object]] = {}
+        for date in ("2026-11-03", "2026-11-02", "2026-11-01"):
+            # Three rounded days add up to $3.00. The exact sum is 3.012.
+            bills[date] = {"state": "final", "amount_usd": "1.004", "categories": [
+                {"name": "Disks", "detail": "charge", "amount_usd": "1.004",
+                 "parts": [{"name": "EBS:Disk", "location": "us-east-1", "amount_usd": "1.004"}]}]}
+            days.append({"day": date, "state": "final", "runs": 0, "amount_usd": aws_bill_categories.history_amount(Decimal("1.004"))})
+        shown = cast(list[str], self.page_expression("""["month","year"].flatMap(period => {
+          const [row] = awsPeriods(period, data.days);
+          return [awsAmount(row), awsPeriodDetail(row, data.bills, awsNewPeriodView())];
+        })""", {"days": days, "bills": bills}, walk=True, history=True))
+        month, month_detail, year, year_detail = shown
+        self.assertEqual((month, year), ("$3.01", "$3.01"))
+        for detail in (month_detail, year_detail):
+            self.assertIn('Total</td><td class="num">$3.01', detail)
+        self.assertIn("2026-11-02 · $1.00", month_detail)
+        self.assertIn("November 2026 · $3.01", year_detail)
+
+    def test_aws_bill_total_is_the_row_sum_and_the_estimate_has_its_own_line(self) -> None:
+        low, day, month = cast(list[str], self.page_expression("""(() => {
           const bill = {state:"final", amount_usd:"12.00", categories:[{name:"Disks", detail:"charge",
             parts:[{name:"EBS:Disk", location:"us-east-1", amount_usd:"12.00"}]}]};
-          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"4.00"};
-          const days = [day, {...day, day:"2026-11-02", amount_usd:"12.00"}];
-          return [awsDayRuns(day, {groupBy:"bill", openGroups:new Set()}, bill),
+          const day = {day:"2026-11-01", state:"estimate", runs:0, amount_usd:"12.18"};
+          const days = [day, {...day, day:"2026-11-02", amount_usd:"4.00"}];
+          const view = {groupBy:"bill", openGroups:new Set()};
+          return [awsDayRuns({...day, amount_usd:"4.00"}, view, bill), awsDayRuns(day, view, bill),
             awsPeriodDetail(awsPeriods("month", days)[0], {[day.day]:bill}, awsNewPeriodView())];
         })()""", {}, walk=True, history=True))
-        for table, total in ((day, "~$4.00"), (month, "~$16.00")):
+        for table, estimate in ((low, None), (day, "~$0.18"), (month, "~$4.18")):
             self.assertIn('Disks</button></td><td class="num">$12.00</td><td class="num">100.0%</td>', table)
-            self.assertIn(f'Total</td><td class="num">{total}</td>', table)
+            self.assertIn('Total</td><td class="num">$12.00</td><td class="num">100%</td>', table)
+            if estimate is None:
+                self.assertNotIn("Not in the AWS bill yet", table)
+            else:
+                self.assertIn(f'Not in the AWS bill yet, estimate</td><td class="num">{estimate}</td>', table)
 
-    def test_aws_bill_small_charges_keep_the_history_total(self) -> None:
+    def test_aws_bill_small_charges_add_up_to_the_total(self) -> None:
         result = self.page_expression("""(() => {
           const categories = ["Machines","Disks"].map(name => ({name, detail:"charge",
             parts:[{name, location:"here", amount_usd:"0.004"}]}));
@@ -4188,7 +4168,8 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         cents, html = cast(tuple[list[int], str], result)
         self.assertEqual(cents, [11, 11])
         self.assertEqual(html.count("$0.11"), 4)
-        self.assertIn('Total</td><td class="num">$0.28', html)
+        self.assertIn('Total</td><td class="num">$0.22', html)
+        self.assertNotIn("Not in the AWS bill yet", html)
         self.assertNotIn("adjustment", html)
 
     def test_aws_bill_unknown_charges_expand_separately(self) -> None:
@@ -4233,12 +4214,14 @@ document.querySelector('#result').textContent = JSON.stringify(results);
               awsPeriodDetail(awsPeriods(period, data.days)[0], data.bill_days, awsNewPeriodView()))];
         })()""", aws_cost_fixture(), walk=True, history=True))
         self.assertIn("Billed, not final", day)
-        self.assertIn('Total</td><td class="num">~$2.53', day)
+        self.assertIn('Total</td><td class="num">$2.53', day)
+        self.assertNotIn("Not in the AWS bill yet", day)
         self.assertNotIn("no amount", day)
         for detail, bars in ((week, 7), (month, 30), (year, 12)):
             self.assertEqual(detail.count('class="aws-bill-slot"'), bars)
             self.assertIn("Bill categories", detail)
-            self.assertIn('Total</td><td class="num">~$', detail)
+            self.assertIn('Total</td><td class="num">$5.59', detail)
+            self.assertIn('Not in the AWS bill yet, estimate</td><td class="num">~$', detail)
         self.assertIn("2026-11-17 · $2.53", week)
         self.assertIn("November 2026 · $5.59", year)
 
@@ -4434,7 +4417,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
         self.assertEqual([row for row in tips[1] if row["label"] == "PID"], [])
 
     def page_expression(self, expression: str, data: object, *, walk: bool = False, swap: bool = False,
-                        limits: bool = False, queue_move: bool = False, history: bool = False) -> object:
+                        queue_move: bool = False, history: bool = False) -> object:
         html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         html = html.replace("__RUNNING_TABLE_RULE__", json.dumps(memory_feed.RUNNING_TABLE_RULE))
         functions = html[html.index("function field("):html.index("const tip =")]
@@ -4445,10 +4428,7 @@ document.querySelector('#result').textContent = JSON.stringify(results);
             functions += html[html.index("function rowAdd("):html.index("const queueMovePath =")]
             start = html.index("const RUN_COST_FORMAT")
             functions += html[start:html.index("document.addEventListener('click'", start)]
-        if limits:
-            functions += html[html.index("function limitMarks("):html.index('$("build-limits").addEventListener')]
-            constants += f"const buildLimitIcons = {json.dumps(memory_feed.build_limit_icons())};\n"
-        if walk or limits or history:
+        if walk or history:
             functions += html[html.index("function esc(s)"):html.index("const consoleHidden =")]
             constants += """
 const elements = new Map();

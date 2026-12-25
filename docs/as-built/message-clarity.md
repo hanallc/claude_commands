@@ -148,6 +148,8 @@ The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If no single member holds `MESSAGE_OWNER_NOTICES`, the holder of `UNROUTED_ALERTS` gets the notice.
 This rule applies to each notice that `send.py` gives to the holder of `MESSAGE_OWNER_NOTICES`.
+If a staff row names an unknown mailbox owner, `session_send.py` refuses the send and gives that holder one notice for each wrong value.
+If cargo-courier owns the mailbox and its program is absent, `session_send.py` refuses the send and gives that holder one notice each day (UTC) for each machine and program name.
 If the late group belongs to that holder, the holder of `UNROUTED_ALERTS` gets the late notice.
 If no other single member holds `UNROUTED_ALERTS`, the worker checks again on the next retry.
 If a reader refuses a saved notice, the notice goes one time to the holder of the other duty.
@@ -205,9 +207,20 @@ The worker reads the transcript once and ignores each message that arrived after
 The new process holds those messages in its own queue.
 The worker then saves the restart time in `queue/<mailbox>.recovered`.
 A later recovery of that session skips the messages and the damage from before this time.
+The same file holds a start position for each transcript file of that session: a byte offset, a line number and a mark.
+The mark is the length and the hash of the last bytes, at most 4096, of the line directly before the position.
+The position is the start of the first message record from the restart time or later. Without such a record, it is the end of the read.
+If the last record has no line end, the position is the start of that record.
+A later recovery of that session starts its read there, so it reads only the new part of the transcript.
+The path, the device and the inode identify the transcript file.
+A replaced file or a missing or damaged position causes a full read.
+Before a scan of a plain file continues at a position, the worker compares the mark with the bytes in the file.
+This check applies to a start position and to the saved position of a scan that timed out. A difference causes a full read.
+After such a difference, the full read keeps the messages that an earlier try found.
+The check does not find a rewrite that has the same bytes directly before the position.
+The worker does not compare a compressed transcript, because nothing rewrites it.
 Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
 Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
-A restart of all staff sessions together takes about 90 seconds of reading.
 A Codex restart uses the program change below.
 
 If a later session also does not read the message, the first line stays the same.
@@ -229,8 +242,11 @@ The worker processes notices before scans. Each notice has its own time limit wi
 The worker removes the notice only after it saves the message and the delivery request for the pending reader.
 A refusal can still stop delivery after this transfer.
 The worker checks its deadline during directory searches and between transcript records.
-After a timeout, it saves the byte position and peer records for each transcript.
-The next worker resumes the scan. A compressed transcript requires decoding from the start.
+After a timeout, it saves the position with its mark and the peer records for each transcript.
+It also saves the start of the first message record from the restart time or later, if there is one.
+The next worker resumes the scan. A timeout does not count as a failure if the scan advanced and the worker saved its position.
+When the request is older than `session_batch_minutes`, each timeout counts.
+Thus a scan that does not finish still gives a notice. A compressed transcript requires decoding from the start.
 An incomplete account search requires a retry even when another account has a transcript.
 A missing folder does not make the search incomplete.
 After all processes exit, a complete search without a transcript counts as a failed attempt.
@@ -248,7 +264,7 @@ If the queue read fails, the change continues and prints one anomaly line.
 If the messages cannot be kept, they stay in the journal for a repeat of the command.
 Text typed into a Codex pane without a daemon has no queue. The new session does not get it if its turn did not start.
 
-One release worker serves the timers and kept messages on each machine.
+One release worker serves the timers and kept messages on each machine. At a change of worker, two can run for a short time.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
 At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
@@ -264,11 +280,21 @@ The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
 A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
+At `release_worker_max_seconds`, a worker with open deliveries starts its successor at once.
+The successor takes the new requests. The first worker finishes its deliveries, then gives its retries to the successor.
+If the successor does not start, the first worker continues and tries again after its deliveries.
+Only one of the two workers runs the requests of a recipient at a time. The other worker waits, and the request stays on disk.
+At its limit, the first worker also runs its saved scan tasks. The mailbox lock and the conversation locks still permit only one delivery.
 The director release waits for the shared message lock before it takes the conversation locks.
-Director and producer releases try the shared lock without a wait while they hold a conversation lock.
-If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
+A due director or producer release waits up to `release_state_wait_seconds` for the shared lock while it holds a conversation lock.
+The deadline of the caller also limits this wait. A release for a stopped session does not wait there.
+A sender that takes the conversation lock first releases the marked director groups. That release also does not wait there.
+If the shared lock stays busy, the worker releases the conversation locks before it waits again for the shared lock.
 The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
 If the release finds the shared lock busy again, the worker pauses before the next lock check.
+The first attempt reports the late messages of a director group. The repeated attempts do not report them again.
+If the last attempt finds a busy lock, the worker reports the late messages of each director conversation one more time.
+The worker keeps up to one second of the retry time for this report.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
@@ -282,16 +308,25 @@ Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 A scan of all records copies only the records that it can change.
 Send includes all changes in each full write of `keys.json`.
-With `APPEND_KEY_CHANGES` off, Send always writes the full file.
-With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
-Send appends one line under the shared lock.
+Send writes the full file when the base is smaller than `LARGE_KEY_FILE` or has all keys on one line.
+For a base with one key on each line at or above `LARGE_KEY_FILE`, Send appends one line to `keys.changes` under the shared lock.
+This rule also applies after a full read and when a delivery mark changes.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
+All threads of a process share one copy of a base with one key on each line at or above `LARGE_KEY_FILE`. A reader uses this copy while the base stays the same.
+The threads also share the parsed changes. A reader parses only the lines that a writer added since the last read.
 If the base changes during a read, the reader tries again up to three reads in total.
 If the base changes during all three reads, the reader takes the shared lock and reads one more time.
+The files in `notice-recovery` use the same shared lock as the main files.
 Readers ignore an incomplete final line. The next writer removes that part.
-A strict reader reports damage to a complete line.
-When the changes reach the limit, Send combines both files.
+If a complete line is damaged, the reader tries again, because a writer can replace that line during the read.
+A line that stays damaged stops no read and no write. The reader ignores it and applies all other lines.
+The next writer moves the damaged line to `keys.damaged` and joins the other lines with the base.
+The next send gives one notice to the holder of the message notices. It then renames the file and gives the new path in the notice.
+A message with a key in the damaged line can arrive twice or not at all.
+When the changes reach the limit, Send joins both files.
+The join reads the current base again, because an earlier step under the same lock can replace it.
+If that join fails after the append, Send reports a warning. The next write tries the join again.
 Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
 The same rules apply in `notice-recovery`.
 
@@ -299,6 +334,7 @@ Send uses the caller’s clock to check for old event keys.
 The modification time of the empty file `keys.pruned` beside `keys.json` records the last check.
 Send checks when this file is missing, its time is at least 24 hours old or its time is in the future.
 Send converts large files with the old layout even when the check is not due.
+If Send cannot read the time of `keys.pruned` for another reason, it skips the check and the conversion.
 Only keys with the prefixes `worker-completion:`, `producer-batch:`, `detached-run:` and `switched-input:` can expire.
 Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
 Send permits `pending` only when it contains an empty object. It keeps even resolved entries in `pending`.
@@ -309,7 +345,7 @@ It replaces the file only if it can take the lock immediately and the original f
 Send retries on the next call if the lock is busy or the file changes during the check.
 Send records a completed check even if no key expires or the data is unreadable.
 It leaves `keys.json` intact unless it removes a key or converts the layout.
-The normal reader reports damaged data. Readers still use the latest edit in `keys.changes`.
+A strict reader reports a damaged `keys.json`. Readers still use the latest edit in `keys.changes`.
 
 For an immediate release, Send saves the urgent producer message and releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
@@ -569,6 +605,7 @@ The same rule for late group messages prevents repeated attempts.
 The command `send.py received NAME HH:MM` prints again a message that the calling Claude session read.
 It reads the transcript of that session and changes nothing. For a group, it prints only the entry of that sender.
 The Sent time has no date, so the first line of each result gives the date and time when the session read it.
+If the transcript has no usable time, the result has no such line.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
 It releases both locks before it prints the messages.
@@ -1043,6 +1080,8 @@ New escalate holds retain their registered template and values.
 - `scripts/notify/push_texts_reviewed.json` has the form `{text_id: {example_name: {sha256, time, reviewer, objections?}}}`:
   - It is read only through `review.text_approvals()`.
   - `texts --approve` writes approvals for examples that pass review or have a current user approval.
+    After the reviews, it reads the file again under `text-approvals.lock` and changes only the entries of this run.
+    Thus two runs at the same time keep the approvals of both.
   - `texts --ask --id X` saves one request per pane under `text-asks` in the notify state folder.
     The command saves the request before it shows the examples. If the save fails, the command clears the request for the pane.
   - `text_asks.answer()` accepts a typed approval from the focused pane and session that made the request.
@@ -1256,6 +1295,7 @@ If the operating system kills the owner, the file can remain until the next owne
 | `pushover.jsonl` (fixed path) | Each post or refusal: time, source, priority, title, posted message, outcome and detail |
 | `review.jsonl` | Each review verdict |
 | `review.lock` | Hold state lock |
+| `text-approvals.lock` | Lock for writes to `push_texts_reviewed.json` |
 | `review_off` | The user's switch |
 | `held/` (`.json`, `.sending`, `.cancel`, `.held`, `bad/`, `delivered/`) | Legacy holds |
 | `failed/<session_id>.json`, `failed/.lock` | Fallback markers |

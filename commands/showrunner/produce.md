@@ -22,8 +22,8 @@ Send the producer no message for this update.
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.
-Send no worker work to a unit in this mode; treat its direct work as normal phase work.
-The director writes the code, runs the tests, and does the reviews directly.
+Send no worker work to a unit in this mode; treat the work of its subagents as normal phase work.
+Subagents write the code and do the reviews. The director runs the tests. In the Hana repository, the director does the work itself.
 Follow <NoWorkerMode/> in `commands/unit/direct.md` for the phase gates and the next-phase assign rule.
 Merge unit directors follow `commands/unit/merge.md`; they wait for workers when capacity is absent.
 
@@ -689,6 +689,7 @@ For each distinct user-visible result:
    several results, pass `--separate-result` for every row. A row on hana's
    list uses the bare `C<n>` as its feature-log ID.
    Other feature-log IDs retain the list name, such as `<list>/C3`.
+   A name that starts with `change/` is the full feature-log ID.
    The displayed review ID names the responsible showrunner and can differ from the feature-log ID.
 
 Several results get several rows. Internal-only work gets none; write
@@ -1067,6 +1068,7 @@ Use `cargo-berth sequence` for merge order.
       action of "A wait for a word only the user can type in your tab".
       For a Go request, have the item's producer open the ask with
       `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+      Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
       As the owner, open a choice with
       `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
       Send no `session.needs_go` and no <Notify/> `blocked` alert for a refusal.

@@ -250,7 +250,8 @@ A live agent in the holder list causes an immediate refusal.
 The `no foreground agent` refusal lists each blocking command and its position relative to the shell tree.
 The default reason is `resumed by name`.
 
-The shared resume path keeps the conversation ID, folder and options such as Code Mode.
+The shared resume path keeps the conversation ID and folder.
+The one exception is a unit or showrunner that changes to Code Mode: it starts a new conversation on the same staff row.
 `member_launch.configured_launch` reads the model and effort from `config/models.conf`.
 A showrunner or unit director keeps the program of its conversation, also when its role default names the other program.
 If its model rows have no model for that program, `saved_launch_settings` supplies the model and effort of the saved launch.
@@ -279,6 +280,8 @@ The command changes to the saved folder before the account launch.
 The pane receives one opening message after identity confirmation.
 
 Resume, restart and account moves start a session in its own pane.
+Each start of a producer, a showrunner or a unit on Codex sets `STAFF_ID` for the process. This includes a resume that a member runs in its own pane, and a program change.
+The first start of a new member does not set it, because the staff row takes its id from the thread that the start makes. `agents cast --attach` does not set it before the next start.
 The own pane is a pane that runs the member, else the newest pane whose launch record names the member and no other member runs in.
 `herdr.saved_row_tab` waits within `own_pane_shell_seconds` (`config/shutdown.conf`) for that pane to reach the shell, then reuses it.
 When the wait ends first, the start is refused with one line.
@@ -335,12 +338,12 @@ It can retire a prompt observed before the stop and preserves a prompt first obs
 Stall-watch retries a failed retirement.
 A move reuses the prepared launch and pane when they identify the same live unit.
 Before launch, Herdr checks that the selected pane contains its empty shell.
-Herdr resets the keyboard mode on the shell terminal before each Ctrl-G.
-It writes the reset and a random title together.
+Before each Ctrl-G, Herdr turns off both extended key modes on the shell terminal: the Kitty keyboard protocol and xterm `modifyOtherKeys`.
+It writes both resets and a random title together.
 It waits for the pane to report that title, then restores the printable characters of the previous title.
 If the terminal lookup or write fails, Herdr prints a warning and sends Ctrl-G.
 Ctrl-G clears unfinished shell input.
-If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
+If the last line ends in `3;5u` or `103~`, Herdr repeats the reset and Ctrl-G.
 For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
 If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
 The error names the missing step.
@@ -348,9 +351,11 @@ A selected caller hands off the batch before any signal.
 Linux uses a user systemd service.
 macOS uses a detached process.
 An optional warning lasts for the requested duration.
-The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
+The detached batch clears `CODEX_THREAD_ID` and `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
 The shutdown state folder's `logs` directory stores one final line per member.
 
+A move changes an ordinary conversation of a unit or showrunner on Claude to Code Mode, as a restart does.
+It starts a new conversation on the target account, and the opening names the old session and its transcript.
 A move checks for a pending Code Mode takeover for each director, regardless of pause state.
 If the replacement is live and the source is stopped, the resume uses the replacement on its current account.
 The source stays stopped.
@@ -649,6 +654,10 @@ Supply the staff ID or unique name of an active unit, showrunner, or producer. A
 Use `agents retire NAME --duty-to STAFF` to retire a holder.
 Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
 Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
+Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.
+A change of the staff between this check and a later move can still refuse that move. The earlier duties then stay with their new holders.
+If no member can hold all duties, the text lists the eligible staff for each duty.
 For producer retirement, `--to PRODUCER` selects the recipient of open List items.
 
 Retirement reads process facts on the worktree host.
@@ -726,7 +735,7 @@ Live units keep their build and workspace folders.
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
-Before removal, the command saves the retired unit's current and former names in its retirement record.
+Before removal, the command saves the retired unit's current and former names and the staff ID of its showrunner in its retirement record.
 The staff row and the copy cleanup receipt protect the names during removal.
 An old journal alone contains no unit names. If no proof exists, the command reports this and keeps the build folders.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
@@ -850,7 +859,7 @@ The next `agents resume` changes the program from the stopped session and closes
 
 `restart.source_code_mode` reads the Code Mode of the source: the mark, the running process, or the saved launch or transcript of a stopped session.
 If a showrunner or unit director runs in Code Mode, step 8 also writes its `code_mode` mark. The mark has no effect on Codex.
-A later change to Claude starts in Code Mode from this mark. The way back starts the old session in its own mode.
+A later change to Claude starts in Code Mode from this mark or from the role setting. The way back starts the old session in its own mode.
 
 ### Program change of a worker
 
@@ -1558,6 +1567,7 @@ The launch boundary follows the last complete newline.
 A malformed Codex record with a newline makes the transcript unreadable.
 A Claude transcript missing from the current read also makes the transcript unreadable.
 A matching user turn followed by an assistant turn or tool call confirms resumed work.
+A slash command matches in the form that Claude saves: its command name and its arguments.
 All checked directors share one deadline.
 The check ends as soon as every director resumes.
 After the deadline, the report names each director whose check failed.
@@ -1603,10 +1613,17 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
-- A director row marked `code_mode` converts on its first `agents restart` or `agents resume` if its saved conversation uses ordinary tools. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally. An unavailable transcript prevents the takeover. The `accounts.py exec` command and terminal relaunch use plain resume.
-  A marked director on Codex needs no takeover and keeps its conversation.
+- `code_mode.role_mode()` gives the mode of a unit or showrunner: Code Mode, unless `[code_mode]` in `config/models.conf` has `false` for its role. The `code_mode` mark of a staff row gives Code Mode also with `false`.
+- An ordinary conversation of such a row changes to Code Mode at its next `agents restart`, `agents resume` or account move. The row needs no mark. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally, also when the role has `false`.
+  The change costs one full read of the old transcript and the takeover opening of the new conversation. The read of a conversation in Code Mode stops at its last mode entry, near the end of the file.
+  Claude writes `left` in the mode entry when a Code Mode conversation starts one time without Code Mode. That conversation stays ordinary, so `transcript_mode()` reads it as ordinary and its next restart starts a new Code Mode session.
+  An unavailable transcript keeps the conversation and prints one anomaly line. The start continues.
+  The `accounts.py exec` command and terminal relaunch use plain resume.
+  A director on Codex needs no takeover and keeps its conversation.
+  A cast, a promote, a demote and a repeat of a saved start keep their conversation. The session and its staff row keep the mode of the conversation. An ordinary conversation changes to Code Mode at its next restart or account move.
+  A clone of a Claude session keeps the mode of its source.
   The `set-code-mode` and `clear-code-mode` verbs of `staff.py` set and remove the mark.
-- The SessionStart hook saves the mode of each Claude session in its launch record: `1` with Code Mode, `0` without it. A resume or a move reads the transcript for the mode only when the record has no value. The value `0` never reaches the Claude process. In a pane that restores its conversation, the mode that the start selects replaces the saved mode.
+- The SessionStart hook saves the mode of each Claude session in its launch record: `1` with Code Mode, `0` without it. A resume or a move reads the transcript for the mode only when the staff row has no mark and the record has no value. The value `0` never reaches the Claude process. In a pane that restores its conversation, the mode that the start selects replaces the saved mode.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.

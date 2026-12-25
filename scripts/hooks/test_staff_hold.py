@@ -10,7 +10,7 @@ from functools import cached_property
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.hooks import conversation_pause
+from scripts.hooks import conversation_pause, prompt_steps
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
@@ -50,8 +50,8 @@ class StaffHoldTests(StaffTestCase):
         for source in conversation_pause.PromptSource:
             with (self.subTest(source=source),
                   mock.patch.object(conversation_pause, "prompt_source", return_value=source),
-                  mock.patch.object(hook, "_record_typed_prompt"),
-                  mock.patch.object(hook, "_record_activity"),
+                  mock.patch.object(prompt_steps, "record_typed_prompt"),
+                  mock.patch.object(prompt_steps, "record_activity"),
                   mock.patch("sys.stdin", io.StringIO(payload)), redirect_stdout(io.StringIO()) as output):
                 cast(Callable[[], None], hook.main)()
             self.assertTrue(output.getvalue(), source)
@@ -64,7 +64,7 @@ class StaffHoldTests(StaffTestCase):
 
         _ = staff.resume(str(self.row.id))
         with (mock.patch.object(conversation_pause, "prompt_source", return_value=conversation_pause.PromptSource.PEER),
-              mock.patch.object(hook, "_record_activity"),
+              mock.patch.object(prompt_steps, "record_activity"),
               mock.patch("sys.stdin", io.StringIO(payload)), redirect_stdout(io.StringIO()) as output):
             cast(Callable[[], None], hook.main)()
         self.assertEqual(output.getvalue(), "")

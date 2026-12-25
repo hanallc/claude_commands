@@ -11,10 +11,11 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Literal, NamedTuple
 
-from scripts.production import session_staff, showrunners, staff
+from scripts.production import session_pane, session_staff, showrunners, staff
 from scripts.production import unit_lookup
 from scripts.accounts import session_state
 from scripts.herdr import herdr
+from scripts.herdr.herdr_types import HerdrFailure
 
 
 class LiveUnit(NamedTuple):
@@ -26,10 +27,12 @@ class LiveUnit(NamedTuple):
     machine: str = ""
     owner: session_staff.UnitOwner = session_staff.ProvedAbsentUnit()
     lifecycle: session_state.StaffState = "active"
+    # The state of the Codex agent in the unit's pane; a Claude owner has its own activity.
+    codex_activity: Literal["busy", "idle", "unknown"] = "unknown"
 
     @property
     def name(self) -> str:
-        """The unit's session name now; empty when no Claude is known to run in it."""
+        """The unit's session name now; empty when no program is known to run in it."""
         if isinstance(self.owner, session_staff.ProvedLiveUnit):
             owner = self.owner.owner
             claude = owner.claude if isinstance(owner, unit_lookup.LabeledSession) else owner
@@ -37,8 +40,7 @@ class LiveUnit(NamedTuple):
                 return claude.name
             if (isinstance(owner, unit_lookup.LabeledSession)
                     and isinstance(owner.process, session_staff.ProvedCodexPaneProcess)
-                    and isinstance(self.member, staff.StaffRow)
-                    and isinstance(self.member.ownership, staff.RecordedOwnership)):
+                    and isinstance(self.member, staff.StaffRow)):
                 return self.member.name
         return ""
 
@@ -85,6 +87,17 @@ def units_of(production_name: str) -> list[LiveUnit]:
     return listing.units
 
 
+def _codex_activity(place: unit_lookup.Place) -> Literal["busy", "idle", "unknown"]:
+    """Read the state of the Codex agent in the pane."""
+    try:
+        state = session_pane.agent_status(place)
+    except (OSError, HerdrFailure):
+        return "unknown"
+    if state is herdr.AgentStatus.UNKNOWN:
+        return "unknown"
+    return "busy" if state is herdr.AgentStatus.WORKING else "idle"
+
+
 def _with_status(production_name: str, every: unit_lookup.LabeledProductions, *,
                  record: staff.StaffSnapshot, owner_of: Callable[[str, str], session_staff.UnitOwner]) -> list[LiveUnit]:
     names = every.members.get(production_name, ())
@@ -100,11 +113,16 @@ def _with_status(production_name: str, every: unit_lookup.LabeledProductions, *,
         observed = panes.get(name)
         owner = owner_of(production_name, name)
         activity: session_state.LiveActivity | session_state.NoLiveSession
+        codex_activity: Literal["busy", "idle", "unknown"] = "unknown"
         match owner:
             case session_staff.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
                     claude=unit_lookup.LiveClaude(activity=state))) | session_staff.ProvedLiveUnit(
                         owner=unit_lookup.LiveClaude(activity=state)):
                 activity = session_state.LiveActivity(state)
+            case session_staff.ProvedLiveUnit(owner=unit_lookup.LabeledSession(
+                    process=session_staff.ProvedCodexPaneProcess(), place=place)):
+                codex_activity = _codex_activity(place)
+                activity = session_state.LiveActivity(codex_activity)
             case session_staff.ProvedLiveUnit():
                 activity = session_state.LiveActivity("idle")
             case session_staff.ProvedAbsentUnit() | session_staff.UnknownUnit():
@@ -122,7 +140,7 @@ def _with_status(production_name: str, every: unit_lookup.LabeledProductions, *,
             reach = reach.owner
         if isinstance(reach, staff.StaffOwner):
             machine = reach.host
-        result.append(LiveUnit(name, observed, state, member, machine, owner, lifecycle))
+        result.append(LiveUnit(name, observed, state, member, machine, owner, lifecycle, codex_activity))
     return result
 
 
@@ -130,7 +148,8 @@ def units_in(production_name: str, every: unit_lookup.LabeledProductions) -> lis
     """Join the named production to the caller's session snapshot."""
     if not every.members.get(production_name):
         return []
-    return _with_status(production_name, every, record=staff.snapshot(), owner_of=every.checked_unit)
+    with herdr.observation_snapshot():
+        return _with_status(production_name, every, record=staff.snapshot(), owner_of=every.checked_unit)
 
 
 def listing_in(production_name: str, every: unit_lookup.LabeledProductions) -> UnitListing:

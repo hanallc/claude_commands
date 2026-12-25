@@ -44,7 +44,7 @@ from scripts.whoami import account
 
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
-from scripts.production import staff, staff_sources, unit_config
+from scripts.production import session_staff, staff, staff_sources, unit_config
 from scripts.production.fake_unit_host import process, private_process_registry
 
 CHILD_PREFLIGHT = add_showrunner.checked
@@ -114,6 +114,26 @@ class PromoteShowrunnerTests(unittest.TestCase):
                     binding.assert_called_once_with(member)
                 else:
                     binding.assert_not_called()
+
+    def test_promotion_accepts_a_live_unit_on_codex(self) -> None:
+        unit = self.staff_unit()
+        home = self.root / ".codex1"
+        record = staff.snapshot()
+        parent = record.parent_of(unit)
+        assert parent is not None
+        self.marked["demo"] = replace(self.marked["demo"], claude=unit_lookup.ClaudeNotRunning(),
+                                      process=session_staff.ProvedCodexPaneProcess(PID, "codex"),
+                                      identity=unit_lookup.LiveSession(SESSION))
+        legacy = replace(unit, home=staff.SessionHome(home))
+        for member in (legacy, replace(legacy, ownership=staff.RecordedOwnership(1, "codex", "natedev"))):
+            with (self.subTest(ownership=member.ownership), mock.patch.object(promote_showrunner, "check_director") as check,
+                  mock.patch.object(add_showrunner, "checked") as child):
+                promotion = promote_showrunner.checked(unit.name, "child", self.child_doc, parent_name="parent",
+                                                        record=staff.StaffSnapshot((parent, member)),
+                                                        log=staff.ShowrunnerLog(Path("child-log.md")))
+                self.assertEqual(promotion.native, promote_showrunner.BoundCodexDirector("demo", SESSION, PID, home))
+                self.assertEqual(check.call_args.kwargs["retained_run"], staff.NoRun())
+                self.assertEqual(child.call_args.kwargs["config_dir"], home)
 
     def test_promotion_closes_other_workers_after_one_native_lookup_fails(self) -> None:
         from scripts.herdr import pane_launch
@@ -800,13 +820,14 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         profile: models_registry.ResolvedProfile | None,
                         bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None],
                         before_type: Callable[[], None],
-                        opening_receipt: herdr.PromptSubmitted | None,
+                        opening_receipt: herdr.PromptSubmitted | None, continues: bool, kept: bool,
                          mode: staff.CodeMode | staff.NoCodeMode,
                          receipt_caller: str) -> herdr.PromptSubmitted:
             _ = configuration, profile, bind_recipient, before_type
             self.assertEqual(mode, staff.NoCodeMode())
             self.assertIsNone(opening_receipt)
             self.assertEqual(receipt_caller, "parent")
+            self.assertEqual((continues, kept), (False, False))
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))

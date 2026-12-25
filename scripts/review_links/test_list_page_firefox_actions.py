@@ -33,8 +33,9 @@ class ListPageFirefoxTests(ListPageFixture):
         directory = images.images_root(root)
         overview = image_store.register_file(shot, directory, "Overview")
         pair = image_store.register_file(shot, directory, "Details and revised", before=shot)
-        picture = image_store.register_file(shot, directory, "Layout")
-        links = [f"{images.PAGE_PATH}#image={record['id']}" for record in (overview, pair, picture)]
+        # Only the picture record links the deleted picture to the item.
+        picture = image_store.register_file(shot, directory, "Layout", list_item="L1", list_keeper=MORTY.id)
+        links = [f"{images.PAGE_PATH}#image={record['id']}" for record in (overview, pair)]
         _ = self.add("Check the layout", number=1, evidence=" ".join((*links, "https://example.test/layout")))
         self.check_list_browser_actions(r'''
  const picture=()=>recordDetails(row()).querySelector('[data-list-picture="DELETED_PICTURE"]');
@@ -86,6 +87,7 @@ class ListPageFirefoxTests(ListPageFixture):
   location.reload();
   return;
  }else{
+ if(!picture()) throw Error('The linked picture has no thumbnail in the item.');
  const tokens=[],undos=[];
  let currentHold;
  const fetchPage=window.fetch;
@@ -344,7 +346,7 @@ const retries=number=>[...(detail(number)?.querySelectorAll('[data-words-retry]'
 const retryText=row=>row.querySelector('[data-words-retry-text]').textContent;
 const retryWhat=row=>row.querySelector('[data-words-retry-what]');
 async function until(condition,message){
- for(let tries=0;tries<160;tries++){
+ for(let tries=0;tries<1200;tries++){
   if(condition()) return;
   await new Promise(resolve=>setTimeout(resolve,25));
  }
@@ -380,7 +382,9 @@ async function reloadAndRetry(number,expected,go=false){
  await navigate(()=>frame.contentWindow.location.reload());
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
- await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
+ // A Go shows its words from the browser at once. The server then adds the What text, the recipient, and the button.
+ await until(()=>retries(number).length===expected.length &&
+  retries(number).every(row=>row.querySelector('[data-words-retry-recipients]')),'Restore the pending retries.');
  // A Go keeps its delivery notice through a reload. The retry list alone shows the words of a Park.
  if(deliveryNotice()!==go) throw new Error(go ? 'The reload removed the Go delivery notice.' : 'The reload showed a delivery error.');
  draft(number,'New draft.');

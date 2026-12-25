@@ -42,6 +42,7 @@ from zoneinfo import ZoneInfo
 from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_queue import admission_records
+from scripts.herdr import herdr
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
@@ -304,7 +305,7 @@ class SweepCase(unittest.TestCase):
             "BUILD_HOLD_DIR": str(state / "hold"),
             copy_record.ROOT_ENV: str(state / "scratch"),
         })))
-        # A run inside a build slot carries that slot's Cargo cache; a test gate must lease its own.
+        # A run inside a build folder carries the Cargo cache of that folder; a test gate must lease its own.
         _ = os.environ.pop("CARGO_BUILD_BUILD_DIR", None)
         _ = self.enterContext(mock.patch.object(staff, "snapshot",
             return_value=staff.StaffSnapshot((FLOOR_HOLDER, OUTAGE_HOLDER))))
@@ -621,7 +622,8 @@ class MacSweepProofTests(unittest.TestCase):
     def test_proof_enables_the_configured_removal_mode(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-sweep-proof-")))
         environment = config_environment(root)
-        with mock.patch.dict(os.environ, {**environment, "HOME": str(root), "LINT_SWEEP_STATE_DIR": str(root)}):
+        with mock.patch.dict(os.environ, {**environment, "HOME": str(root), "LINT_SWEEP_STATE_DIR": str(root),
+                                          "BUILD_HOLD_DIR": str(root / "holders")}):
             proof = sweep.mac_sweep_proof_path()
             for record, mode, report_only, remove in (
                 (None, "remove", True, False),
@@ -2953,6 +2955,43 @@ class FloorTests(SweepCase):
         self.assertTrue(own.exists())
         self.assertTrue(copy.exists())
 
+    def test_checkout_held_by_a_codex_session_protects_both_output_roots(self) -> None:
+        base = self.base()
+        mapping, _, _ = self.paired_output(base)
+        self.write_build_hold(base, time.time())
+        proc = base / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cwd").symlink_to(mapping.workspace_root, target_is_directory=True)
+        roots = [str(mapping.target_directory), str(mapping.build_directory)]
+        holder = staff.StaffRow(staff.StaffId("holder-session"), "unit", "build-speed", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("thread-now"), home=staff.SessionHome(base / ".codex2"))
+        for observed in (herdr.LiveConversation("codex", (4242,)), herdr.UnknownConversation("not proved")):
+            with (self.subTest(observed=observed),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+                  mock.patch.object(herdr, "read_conversation", return_value=observed) as read,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(set(sweep.build_hold_targets(roots, {}, proc=str(proc))), set(roots))
+                read.assert_called_once_with("thread-now", "codex")
+
+    def test_a_claude_holder_is_found_by_its_current_session_without_a_codex_read(self) -> None:
+        base = self.base()
+        mapping, _, _ = self.paired_output(base)
+        self.write_build_hold(base, time.time() + 86400)
+        proc = base / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242" / "cwd").symlink_to(mapping.workspace_root, target_is_directory=True)
+        holder = staff.StaffRow(staff.StaffId("holder-session"), "unit", "build-speed", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("session-now"), home=staff.SessionHome(base / ".claude2"))
+        roots = [str(mapping.target_directory), str(mapping.build_directory)]
+        live = [{"pid": 4242, "sessionId": "session-now"}]
+        for records, expected in ((live, set(roots)), ([], set[str]())):
+            with (self.subTest(records=records),
+                  mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((holder,))),
+                  mock.patch.object(sessions, "live_sessions", return_value=records),
+                  mock.patch.object(herdr, "read_conversation") as read, redirect_stdout(io.StringIO())):
+                self.assertEqual(set(sweep.build_hold_targets(roots, {}, proc=str(proc))), expected)
+                read.assert_not_called()
+
     def test_pair_recovery_waits_for_a_process_and_keeps_the_artifact(self) -> None:
         process_uses = sweep.process_uses
         base = self.base()
@@ -4329,6 +4368,7 @@ class FloorTests(SweepCase):
         create_step_index(build_index.index_path())
         _ = enter(mock.patch.object(sweep, "output_device", return_value=base.stat().st_dev))
         _ = enter(mock.patch.object(sessions, "live_sessions", return_value=[]))
+        _ = enter(mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()))
         _ = enter(mock.patch.object(sweep, "process_uses", return_value={}))
         _ = write_config_fixture(conf.path("lint"),
                                  FLOOR_TEST_SETTINGS + f"sweep_ci_targets={base / 'ci-1'} {base / 'ci-2'}\n"
@@ -8382,6 +8422,61 @@ class MacCullTests(SweepCase):
         self.assertTrue(recent.parent.is_dir())
         self.assertTrue(payload.is_file())
 
+    def test_the_floor_only_lists_a_fixed_checkout_that_nate_has_not_approved(self) -> None:
+        now = time.time()
+        build = self.build_home / "build"
+        tree, payload = cargo_target(build / "hana", "mac", DEMO, now - 5 * DAY)
+        checkout = tree.parents[1]
+        (checkout / "crates").mkdir()
+        _ = (checkout / "crates/lib.rs").write_text("// source")
+        _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+        self.date_output(tree.parent, now - 5 * DAY)
+        mirror, _ = self.output("hana", now - 5 * DAY)
+        other, _ = self.output("other", now - 4 * DAY)
+        _ = write_config_fixture(conf.path("mac_test"), "delete_build_output=on\n")
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            outcome = self.cull(lambda _: 0)
+        self.assertEqual(outcome.status, 0)
+        self.assertIn(f"lint sweep: the floor lists {tree.parent}, last used ", printed.getvalue())
+        self.assertIn(", waits for nate's approval\n", printed.getvalue())
+        self.assertNotIn(str(checkout / "crates"), printed.getvalue())
+        self.assertTrue(payload.is_file())
+        self.assertTrue(mirror.parent.is_dir())
+        self.assertFalse(other.parent.exists())
+
+    def test_a_fixed_checkout_made_after_the_scan_keeps_its_repository(self) -> None:
+        now = time.time()
+        for repository, built in (("hana", True), ("source", False)):
+            with self.subTest(built=built):
+                mirror, payload = self.output(repository, now - 4 * DAY)
+                checkout = self.build_home / f"build/{repository}/mac"
+
+                def free(_home: str, checkout: Path = checkout, built: bool = built) -> int:
+                    if not checkout.exists():
+                        if built:
+                            _tree, _payload = cargo_target(checkout.parent, "mac", DEMO, now - 4 * DAY)
+                        else:
+                            (checkout / "crates").mkdir(parents=True)
+                        _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+                    return 0
+
+                self.assertEqual(self.cull(free).status, 0)
+                self.assertTrue(mirror.parent.is_dir())
+                self.assertTrue(payload.is_file())
+
+    def test_a_fixed_checkout_with_no_target_folder_keeps_its_repository(self) -> None:
+        now = time.time()
+        checkout = self.build_home / "build/hana/mac"
+        (checkout / "crates").mkdir(parents=True)
+        _ = (checkout / floor_claims.MIRROR_MARK).write_text("")
+        mirror, payload = self.output("hana", now - 5 * DAY)
+        other, _ = self.output("other", now - 4 * DAY)
+        self.assertEqual(self.cull(lambda _: 0).status, 0)
+        self.assertTrue(mirror.parent.is_dir())
+        self.assertTrue(payload.is_file())
+        self.assertFalse(other.parent.exists())
+
     def test_file_reads_do_not_renew_the_repository_age(self) -> None:
         now = time.time()
         tree, payload = self.output("sample", now - 4 * DAY)
@@ -9265,6 +9360,25 @@ class MacFloorTests(SweepCase):
         self.assertIsInstance(cast(object, take.call_args.kwargs["policy"]), sweep.MacFloor)
         bulk_leases.assert_not_called()
         tmp.assert_not_called()
+
+    def test_the_mac_floor_only_lists_while_the_switch_of_this_mac_is_off(self) -> None:
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(conf.path("build_targets"),
+            "targets=mac,second\nplatform.mac=macos\nplatform.second=macos\nsettings.second=second.conf\n"
+            + "sync.hosts.mac=first-host\nsync.hosts.second=second-host\n")
+        _ = write_config_fixture(conf.path("mac_test"), "free_floor_gib=100\nsweep_floor_gib=101\n")
+        _ = (config / "second.conf").write_text("delete_build_output=off\n")
+        claims = floor_claims.ClaimSnapshot(frozenset())
+        for host, dry_run in (("first-host", False), ("second-host", True), ("unknown-host", True)):
+            output = io.StringIO()
+            with (self.subTest(host=host), redirect_stdout(output),
+                  mock.patch.object(store, "host_name", return_value=host),
+                  mock.patch.object(floor_claims, "read_claims", return_value=claims),
+                  mock.patch.object(sweep, "hold_floor", return_value=0) as take,
+                  mock.patch.object(tmp_sweep, "run_if_due")):
+                self.assertEqual(sweep.main(["--floor-only", "--host", "mac"]), 0)
+            self.assertEqual(take.call_args.args, (101 * GIB, dry_run))
+            self.assertEqual("delete_build_output is off for this Mac" in output.getvalue(), dry_run)
 
     def test_standalone_mac_sweep_skips_a_held_floor_lock(self) -> None:
         base = self.output_fixture()

@@ -151,16 +151,15 @@ class PageIndex:
                       upper_epoch=through.timestamp(), legacy_hosts=aliases)
         database = sqlite3.connect(":memory:")
         try:
-            columns = ("id,target,host,step,duration_s,mem_wait_s,status,crates_compiled,session,worktree,repo,"
-                       "build_base,tree_key,started_at,started_at_us,call_id,caller,repo_identity,peak_mem_bytes")
+            columns = ",".join(index.COST_STEP_COLUMNS)
             copy_columns(self.connection, database, "steps", columns, costs.step_selection(True)
-                         + f" SELECT {columns} FROM steps WHERE id IN (SELECT id FROM selected_ids)", params)
+                         + f" SELECT {columns} FROM selected_steps", params)
             _ = database.execute("CREATE UNIQUE INDEX step_ids ON steps(id)")
             _ = database.execute("CREATE INDEX steps_started ON steps(started_at)")
             _ = database.execute("CREATE INDEX previous ON steps(session, started_at_us DESC, id DESC)")
             for table, fields, local, remote, condition, predicate in (
                 ("calls", "id,copy,mac,mac_reason,local_reason,mac_s,outcome", "call_id", "id", "call_id IS NOT NULL", ""),
-                ("tests", "step_id,status,test", "id", "step_id", "status != 0", " AND status IN ('failed','timed_out')"),
+                ("tests", "step_id,status,test", "id", "step_id", "status != 0", " AND " + index.FAILED_TESTS),
             ):
                 ids = cast(tuple[str], database.execute(
                     f"SELECT json_group_array(DISTINCT {local}) FROM steps WHERE {condition}").fetchone())[0]

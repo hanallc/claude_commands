@@ -173,6 +173,182 @@ class TranscriptGuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command), "")
 
+    def test_a_quoted_greater_than_sign_is_no_redirection(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        search = ("import sys,json\nfor l in open(sys.argv[1]):\n    o=json.loads(l)\n"
+                  + "    if o.get(\"timestamp\",\"\")>\"2026-12-24T06:02\" and len(l)<9000: print(l[:3800])")
+        for command in (
+            f"python3 -c '{search}' '{self.conversation}'",
+            f"env -C /tmp ~/.claude/scripts/lib/py -I -c '{search}' {path}",
+            f"env -C /tmp -u NAME KEY=1 python3 -c '{search}' {path}",
+            f"python3 -c 'import json,sys\n[print(json.loads(l)) for l in open(sys.argv[1]) if len(l)>5]' {path}",
+            f"python3 -c 'import sys; print(1>0, open(sys.argv[1], \"r\", encoding=\"utf-8\", errors=\"replace\").read())' {path}",
+            f"grep -o 'check.py --map[^|>]*' {path} | sort",
+            f"jq 'select(.size > 5)' {path}",
+            f"rg a\\>b {path}",
+            f"python3 -c '{search}' {path} > /tmp/found.txt",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "")
+
+    def test_a_redirection_in_quoted_code_or_after_a_quoted_word_stays_refused(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for command in (
+            f"bash -c 'echo x > {path}'",
+            f"sh -c 'echo x >> {path}'",
+            f"zsh -lc \"echo x > {path}\"",
+            f"bash -c 'cat > \"$0\"' {path}",
+            f"timeout 5 bash -c 'cat > \"$0\"' {path}",
+            f"eval 'echo x >' {path}",
+            f"ssh host 'cat >' {path}",
+            f"fish -c 'cat >' {path}",
+            f"php -r 'system(\"cat > \" . $argv[1]);' {path}",
+            f"lua -e 'os.execute(\"cat > \" .. arg[1])' {path}",
+            f"nix-shell --run 'cat >' {path}",
+            f"program-in-no-list 'cat >' {path}",
+            f"env -C /tmp program-in-no-list 'cat >' {path}",
+            f"env -C grep program-in-no-list 'cat >' {path}",
+            f"xargs grep 'a>b' {path}",
+            f"rg --pre 'cat >' {path}",
+            f"python3 tool.py 'cat >' {path}",
+            f"python3 tool.py -c 'cat >' {path}",
+            f"python3 -m tool -c 'cat >' {path}",
+            f"env -C /tmp python3 -c 'import sys; open(sys.argv[1], \"w\").write(\"a>b\")' {path}",
+            f"python3 -c 'import os,sys; getattr(os, \"sys\" + \"tem\")(\"cat > \" + sys.argv[1])' {path}",
+            f"awk '{{print > ARGV[1]}}' {path}",
+            f"perl -e 'open(F, \">$ARGV[0]\")' {path}",
+            f"python3 -c 'import os,sys; os.system(\"cat > \" + sys.argv[1])' {path}",
+            f"python3 -c 'import sys; open(sys.argv[1], \"w\").write(\"a>b\")' {path}",
+            f"python3 -c 'print(1 > 0)' > {path}",
+            f"python3 -c 'print(1 > 0)' 2>> {path}",
+            f"echo x &> {path}",
+            f"echo \"$(echo x > {path})\"",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.bash(command), "")
+
+    def test_python_code_with_a_quoted_greater_than_sign_that_can_write_stays_refused(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for code in (
+            'import sys; print("a>b", file=open(str(sys.argv[1]),"w"))',
+            "import os,sys; os.open(sys.argv[1], os.O_WRONLY|os.O_TRUNC); 1>0",
+            'import io,sys; io.FileIO(sys.argv[1],"w"); 1>0',
+            'import sys; m="w"; open(sys.argv[1],m); 1>0',
+            'import sys; open(sys.argv[1], mode="r+"); 1>0',
+            'import sys; o=open; o(sys.argv[1], "w"); 1>0',
+            'import sys; open(*[sys.argv[1], "w"]); 1>0',
+            'import sys; open(sys.argv[1], **{"mode": "w"}); 1>0',
+            'import json,sys; json.codecs.open(sys.argv[1], "w"); 1>0',
+            'import sys; sys.modules["os"].truncate(sys.argv[1], 0); 1>0',
+            "import fileinput,sys; fileinput.input(sys.argv[1], inplace=True); 1>0",
+            "import sqlite3,sys; sqlite3.connect(sys.argv[1]); 1>0",
+            'import logging,sys; logging.basicConfig(filename=sys.argv[1]); logging.error("a>b")',
+            'import os,sys; os.link("/tmp/x", sys.argv[1]); 1>0',
+            'import os,sys; os.posix_spawn("/bin/tee", ["tee", sys.argv[1]], {}); 1>0',
+            'import asyncio,sys; asyncio.create_subprocess_shell("cat > " + sys.argv[1])',
+            'import asyncio,sys; asyncio.create_subprocess_exec("tee", sys.argv[1]); 1>0',
+            "import sys; print(1>0",
+        ):
+            for start in ("", "env -C /tmp "):
+                with self.subTest(code=code, start=start):
+                    self.assertNotEqual(self.bash(f"{start}python3 -c '{code}' {path}"), "")
+        self.assertNotEqual(self.bash(f'python3 -c "$CODE; 1>0" {path}'), "")
+
+    def test_python_code_that_only_reads_can_hold_run_and_write_words_as_data(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        start = "import json,sys; f=sys.argv[1]; "
+        # The guard refused each of these when it searched the full code text.
+        for code in (
+            start + '[print(l) for l in open(f) if json.loads(l)["timestamp"]>"2026-12-24"]',
+            start + '[print(l) for l in open(f) if json.loads(l)["type"]=="system" and len(l)>5]',
+            start + '[print(l) for l in open(f) if len(l)>5 and "empty" not in l]',
+            start + '[print(l) for l in open(f) if len(l)>5 and "executed" in l]',
+            start + '[print(f"system {len(l)>5} {l}") for l in open(f)]',
+            start + '[print(l) for l in open(f) if len(l)>5 and ".write(" in l]',
+            'import re,sys; r=re.compile("subprocess|exec"); [print(l) for l in open(sys.argv[1]) if len(l)>5 and r.search(l)]',
+            start + 'from collections import Counter; c=Counter(json.loads(l)["type"] for l in open(f)); '
+            + 'print([k for k,n in c.most_common(9) if n>5 and k!="system"])',
+            start + 'from datetime import datetime,timezone; t=datetime(2026,12,24,tzinfo=timezone.utc); '
+            + '[print(l) for l in open(f) if datetime.fromisoformat(json.loads(l)["timestamp"])>t and "system" in l]',
+            'import re,sys; [print(m.group(1)) for l in open(sys.argv[1]) if len(l)>5 and (m:=re.search("(system|user)", l))]',
+            start + 'print(sorted((l for l in open(f) if len(l)>5), key=lambda l: json.loads(l).get("system", ""))[:3])',
+            start + 'path=obj=tool=enum={}; [path.setdefault(i, l) for i,l in enumerate(open(f)) for _ in l if len(l)>5]; '
+            + 'print("system", path, file=sys.stderr)',
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(self.bash(f"python3 -c '{code}' {path}"), "")
+
+    def test_python_code_that_names_a_run_or_a_write_or_reaches_one_by_text_stays_refused(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        run = '"import os; os.system(\'\"\'\"\'cat > x\'\"\'\"\')"'
+        for code in (
+            # A name of RUN_CALL as an attribute, an import alias, a class pattern, a keyword, a parameter and a function.
+            f"import sys; sys.stdin.exec({run})",
+            "from json import loads as system; system(1>0)",
+            f"import json\nmatch json:\n    case object(exec=run): run({run})",
+            "dict(system=1>0)",
+            "(lambda spawn: spawn)(1>0)",
+            "def popen(): pass\npopen(); 1>0",
+            # A write method on an object that is not from open(), called directly or through a second name.
+            'import sys; type(sys.stdout.buffer.raw)(sys.argv[1], "w").write("a>b")',
+            'import sys; w=type(sys.stdout.buffer.raw)(sys.argv[1], "w").write; w("system>")',
+            'import sys; sys.argv[1].unlink(); 1>0',
+            # A name that reaches the interpreter by text.
+            f'import sys; sys._getframe().f_builtins["exec"]({run})',
+            f'import sys\ntry: 1/0\nexcept Exception: sys.exc_info()[2].tb_frame.f_builtins["exec"]({run})',
+            f'(i for i in "a").gi_frame.f_globals["system"]({run})',
+            f'(i for i in "a").gi_frame.f_locals["system"]({run})',
+            f'(lambda g: type(lambda: 0)(g.gi_code.replace(co_names=("system",)), {{}})({run}))(i for i in "a")',
+            'import sys; sys.meta_path[2].find_spec("subprocess").loader.load_module().run("cat > x", shell=True)',
+            'import sys; sys.path_hooks[1]("/x").find_spec("subprocess").loader.load_module().run("cat > x", shell=True)',
+            'import sys; list(sys.path_importer_cache.values())[0].find_spec("subprocess").loader.load_module().run("cat > x")',
+            'import sys\nmatch sys:\n    case object(modules=m): m["subprocess"].run("cat > x", shell=True)',
+            f'match len:\n    case object(__self__=b): b.x["exec"]({run})',
+            f'type(lambda: 0)(compile({run}, "", "exec"), {{}})()',
+            'import re; list(re.enum.Enum._convert_("W", "posix", lambda n: n=="system"))[0].value("cat > x")',
+            'import re; re.functools.update_wrapper(print, re, assigned=("system",)); 1>0',
+            'import json; json.codecs.lookup("system"); 1>0',
+            'import re; re.copyreg.constructor("system"); 1>0',
+            'import collections,sys; got=[]; sys.setprofile(lambda f,e,a: got.append(a)); collections.namedtuple("A","b"); '
+            + f"got[0]({run})",
+            f"import sys; sys.settrace(lambda f,e,a: a({run}))",
+            f"import sys; sys.addaudithook(lambda e,a: a[0]({run}))",
+            f"import sys; sys.monitoring.register_callback(1, 2, lambda *a: a[2]({run}))",
+            f"breakpoint(commands=[{run}])",
+            'import sys; type(sys.stdout.buffer.raw)(sys.argv[1], "w"); "system>"',
+            'import sys; type(sys.stdout.buffer.detach())(sys.argv[1], "w"); "system>"',
+            'import sys; sys.path.insert(0, "/tmp/system"); import datetime; 1>0',
+            'import sys as s; s.path.insert(0, "/tmp/system"); import datetime; 1>0',
+            'from sys import path; path.insert(0, "/tmp/system"); import datetime; 1>0',
+            'from sys import path as p; p.insert(0, "/tmp/system"); import datetime; 1>0',
+            'from sys import *; path.insert(0, "/tmp/system"); import datetime; 1>0',
+            'import sys; setattr(sys, "path", ["/tmp/system"]); import datetime; 1>0',
+            'import sys; from json import tool; sys.argv=["t", "/tmp/system.json", sys.argv[1]]; tool.main(); 1>0',
+            'import sys; from json import tool; tool.argparse.FileType("w")(sys.argv[1]); "system>"',
+            'import sys; from json import tool as t; t.argparse.FileType("w")(sys.argv[1]); "system>"',
+            'import sys; w=type(sys.stdout)(type(sys.stdout.buffer)(sys.argv[1], "w")); print("<a>", file=w)',
+            f'try: "{{0.__self__.exec.zz}}".format(len)\nexcept AttributeError as e: e.obj({run}); 1>0',
+            'import sys\ntry: "{0.raw.zz}".format(sys.stdout.buffer)\n'
+            + 'except AttributeError as e: type(e.obj)(sys.argv[1], "w"); "system>"',
+            f'B=type("B", (type,), {{"__match_args__": ("exec",)}})\nmatch len:\n    case B(e): e({run})',
+            'import sys\nclass M(type):\n    def __instancecheck__(c, o): return True\n'
+            + 'P=M("P", (), {"__match_args__": ("path",)})\n'
+            + 'match sys:\n    case P(m): m.insert(0, "/tmp/system")\nimport datetime; 1>0',
+            'help("system"); 1>0',
+            # A function defined after this import finds the names of sys as built-ins.
+            'import datetime, sys as __builtins__\ndef g(): path.insert(0, "/tmp/system")\ng(); 1>0',
+            # A write method of any object, and open as a value.
+            'import sys; sys.stdout.write("a>b")',
+            'import sys; w=sys.argv[1].unlink; w(); 1>0',
+            'import sys; list(map(open, sys.argv[1:], ["w"])); "system>"',
+            'from collections import defaultdict; defaultdict(open)["system"]; 1>0',
+            # Code that is too deep for the parser.
+            'import sys; open(sys.argv[1], "w").write(' + "+".join(['"a>b"'] * 20_000) + ")",
+            'x="system>"; x=' + "-" * 6_000 + "1",
+        ):
+            with self.subTest(code=code[:200]):
+                self.assertNotEqual(self.bash(f"python3 -c '{code}' {path}"), "")
+
     def test_codex_patch_refuses_each_change_to_a_conversation_file(self) -> None:
         path = f"~/.claude/projects/{PROJECT}/session.jsonl"
         for header in ("Add File", "Update File", "Delete File"):
@@ -274,7 +450,8 @@ class TranscriptGuardTests(unittest.TestCase):
     def test_each_refusal_writes_one_record_line_with_no_file_content(self) -> None:
         output, lines = self.run_hook("Write", "on", file_path=str(self.conversation), content="SECRET-CONTENT")
         self.assertIn('"deny"', output)
-        self.assertIn("Or copy the file out with cp, then work on the copy.", output)
+        self.assertIn("send.py received NAME HH:MM", output)
+        self.assertNotIn(" cp", output)
         self.assertEqual(len(lines), 1)
         time, session, tool, reason = lines[0].split("\t")
         self.assertRegex(time, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$")

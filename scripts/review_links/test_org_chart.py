@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_records
+from scripts.production import behavior_request, list_records
 from scripts.production import list_destination, list_exchange, list_settings, queue_order, repeat_rule, staff, the_list, workflow
 from scripts.review_links import (
     change_page, console, form_nonce, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
@@ -299,6 +299,61 @@ class OrgChartTests(ListPageFixture):
         self.assertEqual(saved.log[:-1], started.log)
         [feedback] = the_list.feedback_requests(saved).values()
         self.assertEqual((feedback.request, feedback.recipient), (delivery.request, ALPHA.id))
+
+    def test_start_now_saves_and_sends_a_message_of_the_page(self) -> None:
+        item = self.item("Start me", ALPHA)
+        delivery = self.post(item, "queue-start")
+        assert isinstance(delivery, review_actions.ListFeedbackDelivery)
+        saved = list_records.load(MORTY.id, item.id)
+        [notice] = the_list.feedback_requests(saved).values()
+
+        def log() -> str:
+            record = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
+            markup = list_page.item_log(record, NOW, staff_names.StaffNames(MEMBERS), frozenset()).markup
+            return re.sub(r"<[^>]+>", "", markup)
+
+        with self.subTest(part="saved notice"):
+            self.assertEqual((notice.action, notice.has_user_words), ("action-words", False),
+                             "Start now saved its text as words of nate.")
+        with self.subTest(part="unsent notice"):
+            self.assertEqual(list(list_page.unconfirmed_list_words(saved)), [],
+                             "The card offers a Retry of words that nate did not write.")
+        with self.subTest(part="pending log"):
+            self.assertIn("Start message for alphaStudio: nate started", log(), "The log shows the start message as feedback of nate.")
+        the_list.deliver_feedback(MORTY.id, item.id, delivery.request, lambda _, feedback: replace(feedback, state="alerted"))
+        with self.subTest(part="failed log"):
+            self.assertIn("Start message could not reach alphaStudio: nate started", log(),
+                          "The log shows the failed start message as feedback of nate.")
+        with patch.object(change_page, "send_once", return_value=[]) as send:
+            list_page.deliver(delivery)
+        with self.subTest(part="sent message"):
+            self.assertEqual([call.args[1:] for call in send.call_args_list],
+                             [((ALPHA.id,), the_list.start_words(MORTY.id, saved))],
+                             "The owner must get only the start message.")
+        with self.subTest(part="sent log"):
+            self.assertIn("Start message sent to alphaStudio: nate started", log(),
+                          "The log shows the sent start message as feedback of nate.")
+        sent = list_records.load(MORTY.id, item.id)
+        with self.subTest(part="log entries"):
+            self.assertEqual(sum(isinstance(entry.what, list_records.PageFeedback) for entry in sent.log), 1,
+                             "The start message has more than one log entry.")
+        with self.subTest(part="row note"):
+            self.assertIsNone(the_list.delivered_tell(sent), "The row says that the owner has your words.")
+        with self.subTest(part="behavior check"):
+            path = list_records.folder(MORTY.id) / f"{item.id}.md"
+            self.assertEqual(list(behavior_request.list_words(path, MORTY.id)), [],
+                             "The behavior check reads the start text as words of nate.")
+
+    def test_start_now_removes_the_needs_me_mark(self) -> None:
+        item = self.item("Start me", ALPHA)
+        _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                                                "needs_me_sentence": "Start this item."}, source="morty")
+        _ = self.post(item, "queue-start")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertNotIn(list_records.ItemMark.NEEDS_ME, saved.marks, "Start now kept the Needs me mark.")
+        self.assertEqual([change for change in list_records.unread_changes(saved)
+                          if change.source == list_records.PAGE_SOURCE and isinstance(change.what, list_records.FieldChange)
+                          and "marks" in change.what.fields], [], "The removed Needs me mark counts as an unread update.")
 
     def test_start_now_with_no_date_asks_the_owner_for_a_time(self) -> None:
         undated = self.item("Start me", ALPHA, dated=False)

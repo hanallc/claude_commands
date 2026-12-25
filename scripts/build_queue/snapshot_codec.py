@@ -146,6 +146,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
     if not writing and schema.__name__ == "ServiceState":
         # No run asks a producer for a machine; an older state's asks and refusals have no reader (L2602 part a).
         record = {key: value for key, value in record.items() if key not in ("machine_asks", "machine_refusals")}
+        # An older state holds one off-switch reading, of the M2 (List 2782).
+        older = record.pop("mac_off_reading", None)
+        if isinstance(older, dict) and cast(dict[str, object], older).get("kind") == "MacOffReading":
+            _ = record.setdefault("mac_off_readings", {"mac": cast(dict[str, object], older)})
     if not writing and schema.__name__ == "PlacementRequest":
         # The queue reads the configuration itself at each pass; an older record's mark has no reader (List 2760).
         record = {key: value for key, value in record.items() if key != "local_from_configuration"}

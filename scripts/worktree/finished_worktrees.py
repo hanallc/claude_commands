@@ -102,7 +102,8 @@ def run_work_folders(run: Path) -> set[Path]:
     from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
     from scripts.lib import session_folder
 
-    if run.name == session_folder.UNIT and not session_folder.is_unit_folder(run):
+    # Without a usable session root, a missing recorder file does not show that the run has no open work.
+    if run.name == session_folder.UNIT and (session_folder.session_root() is None or not session_folder.is_unit_folder(run)):
         raise ValueError("Cannot identify the session root for the unit folder")
 
     path = run / recorder_state.STATE_FILENAME
@@ -490,9 +491,15 @@ def finish(path: Path, *, discard: bool = False,
         if not isinstance(checked, CheckedFinish):
             return checked
         discard_line = checked.discard_line
+        repository, branch = Path(adopted.repo), adopted.branch
+
+        def save_commit(commit: str) -> str:
+            worktrees.save_discard_tips(repository, branch, (commit,), "")
+            return worktrees.restore_line(branch, commit)
+
+        dropped = phase_reservation.Discard(discard_line, save_commit) if discard_line else None
         try:
-            _ = phase_reservation.release_before_removal(path, Path(adopted.repo), checked.snapshot,
-                                                         discard=discard_line)
+            _ = phase_reservation.release_before_removal(path, repository, checked.snapshot, discard=dropped)
         except phase_reservation.StateRefused as error:
             return worktrees.Kept(path, removal_guard.single_line(error))
         if adopted != record:

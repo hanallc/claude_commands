@@ -915,6 +915,8 @@ def _running_for_wrap(child: Showrunner, membership: staff.StaffSnapshot) -> boo
     if child["socket"]:
         return True
     address = child.get("address", "")
+    if address.startswith("codex:"):
+        return True
     if not address.startswith("staff:"):
         return False
     owner = staff.resolve_owner(membership, staff.StaffId(address.removeprefix("staff:")))
@@ -1257,7 +1259,7 @@ def require_wrap_duties_moved(record: staff.StaffSnapshot, members: tuple[staff.
         member = record.by_id(identity)
         if member is not None:
             try:
-                _ = staff.hand_over_retirement_duties(record, member, None)
+                _ = staff.hand_over_retirement_duties(record, member)
             except staff.StaffRefused as error:
                 raise LifecycleStop("retire", "held", str(error)) from error
 

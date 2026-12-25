@@ -90,6 +90,10 @@ accounts_quota_same_window_seconds=3600
 change_image_unclaimed_days=10
 # range: 0..
 accounts_page_seconds=30
+# range: 1..1440
+page_reader_minutes=5
+# range: 1..1440
+page_idle_build_minutes=15
 # range: 0..
 code_check_seconds=5
 # range: 0..

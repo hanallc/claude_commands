@@ -58,7 +58,7 @@ from scripts.aws_target.config import default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
 from scripts.aws_target.hana_placement_adapter import GpuCargoCommand, gpu_cargo_command, hana_cpu_spot_caps
-from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, machine_facts, parse
+from scripts.buildlog import aws_costs, charts, cost_actions, index, mac_idle, mac_idle_alert, parse
 from scripts.buildlog.store import host_name, root
 from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
@@ -68,8 +68,8 @@ from scripts.build_queue import approved_moves, cloud_progress, limits_view, pla
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_alerts, aws_bill_categories
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, kill_action, queue_view
+from scripts.build_queue import aws_bill_categories
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, ci_runs, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
@@ -96,7 +96,9 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
-from scripts.lib import agent_program, background_read, code_version, conf, process_start, showrunner_state, waits
+from scripts.lib import (
+    agent_program, background_read, code_version, conf, journal_files, process_start, showrunner_state, waits,
+)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.free_memory import release_free_memory
 from scripts.lib.proc_text import read_proc_text
@@ -104,7 +106,7 @@ from scripts.lib.relaunch_command import relaunch_command
 from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state, eligibility
-from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
+from scripts.review_links import console_theme, item_links, page_frame, review_link
 from scripts.review_links.console_paths import console_place_url
 from scripts.review_links import staff_names
 
@@ -118,7 +120,6 @@ FUNCTION_IMPORT_MODULES = (
     "scripts.production.change_routing",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
-BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge", "gpu": "microchip"}
 
 
 def feed_code_paths() -> tuple[str, ...]:
@@ -131,7 +132,6 @@ def feed_code_paths() -> tuple[str, ...]:
 
     paths.update((*STARTUP_FILES, "scripts/build_queue/memory_live.html", "scripts/direct/verify.sh",
                   "config/memory_feed.conf"))
-    paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
     # Keep the offload sources in the version check without loading the Mac runner.
     paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/offload_folder_record.py",
                   "scripts/mac_test/fix_return.py",
@@ -283,10 +283,6 @@ def page_link() -> int:
     return 0
 
 
-def build_limit_icons() -> dict[str, str]:
-    return {kind: page_frame.icon_svg(icon) for kind, icon in BUILD_LIMIT_ICONS.items()}
-
-
 @dataclass(frozen=True)
 class _PageSection:
     """One Builds page section that a heading button opens in a dialog."""
@@ -372,14 +368,12 @@ def page_document(interval_seconds: float) -> str:
         .removeprefix(page_frame.CONSOLE_DIALOG_ASSETS) for section in _PAGE_SECTIONS)
     page = (page_frame.template(source, "Builds", "builds")
             .replace("__BUILDS_PAGE_ACTIONS__", actions).replace("__BUILDS_PAGE_DIALOGS__", dialogs)
-            .replace("__BUILD_LIMIT_ICONS__", json.dumps(build_limit_icons()))
             .replace("__RUNNING_TABLE_RULE__", json.dumps(RUNNING_TABLE_RULE))
             .replace("__SCHEDULED_RUN_LOG_PATH__", json.dumps(scheduled_runs.LOG_PATH))
             .replace("__MEMORY_FEED_INTERVAL_SECONDS__", json.dumps(interval_seconds)))
     # The Kill send uses the console held send, so the page needs heldFetch even with no New item dialog.
     held_send = f'<script>{page_frame.HELD_SEND_SCRIPT}</script>'
-    return page.replace('</head>', staff_names.script({}) + held_send + setting_controls.REQUEST_ASSET
-                        + page_frame.STUDIO_CARD_HOST + '</head>', 1)
+    return page.replace('</head>', staff_names.script({}) + held_send + page_frame.STUDIO_CARD_HOST + '</head>', 1)
 
 
 page_html = page_document
@@ -1403,7 +1397,7 @@ class WaitingMachines:
         return [name for name in names if self.restriction(name)]
 
 
-def waiting_machines(settings: limits_view.LaneTableSettings, snapshots: target_availability.Snapshots,
+def waiting_machines(switches: Mapping[str, limits_view.TargetSwitch], snapshots: target_availability.Snapshots,
                      registry: conf.ConfigRead) -> WaitingMachines:
     probes: dict[str, WaitingRestriction] = {}
     if not isinstance(snapshots, target_availability.SnapshotsUnreadable):
@@ -1417,7 +1411,7 @@ def waiting_machines(settings: limits_view.LaneTableSettings, snapshots: target_
         scalers = tuple(target.name for target in gate_targets.gate_scalers(registry))
     except (OSError, conf.Unusable):
         scalers = ()
-    return WaitingMachines(settings.switches, probes, scalers)
+    return WaitingMachines(switches, probes, scalers)
 
 
 def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMacTarget) -> RunsOn:
@@ -1661,8 +1655,12 @@ def step_target_notes(step: admission_records.WaitingStep | admission_records.Ru
 
 def assigned_scaler_run(step: admission_records.RunningStep) -> ScalerRun | None:
     """Name the scaler target that holds the started step."""
-    target = limits_view.running_scaler_target(step)
-    return {"target": target} if target else None
+    if step.started_at > 0 and step.assignment_host:
+        for candidate in step.placement_candidates:
+            destination = candidate.destination
+            if destination.provider == "scaler" and step.assignment_host in (destination.target, destination.host):
+                return {"target": destination.target}
+    return None
 
 
 def mac_only_route(route: target_config.StepRoute, routes: target_availability.MacRoutes) -> bool:
@@ -2548,6 +2546,8 @@ def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, 
     """The Now line of the hover: the real state of the group and its cause (nate via the producer, Dec 12, List 2696)."""
     if running:
         return _merge_run_words(view)
+    if land_queue.killed(group.group_id):
+        return land_queue.KILLED_WORDS
     if group.hold is not None:
         return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
@@ -2628,20 +2628,20 @@ class _LandMatch(Enum):
 type _LandGroups = dict[tuple[int, str], MergeGroup | _LandMatch]
 
 
-def _process_land_group(processes: Mapping[int, gate.ProcessIdentity], lands: _LandGroups,
-                        pid: int, start: str) -> MergeGroup | _LandMatch:
+def _process_land(processes: Mapping[int, gate.ProcessIdentity], lands: _LandGroups,
+                  pid: int, start: str) -> tuple[int, str] | None:
+    """Find the merge run at or above the process."""
     process = processes.get(pid)
     if process is None or (start and process.start != start):
-        return _LandMatch.NO_RECORD
+        return None
     seen: set[int] = set()
     while process is not None and pid not in seen:
-        match = lands.get((pid, process.start), _LandMatch.NO_RECORD)
-        if match is not _LandMatch.NO_RECORD:
-            return match
+        if (pid, process.start) in lands:
+            return pid, process.start
         seen.add(pid)
         pid = process.parent
         process = processes.get(pid)
-    return _LandMatch.NO_RECORD
+    return None
 
 
 def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[_LandGroups, list[WaitRow], dict[str, _MergeOutcomes]]:
@@ -3015,7 +3015,6 @@ class MemoryPage(TypedDict):
     swap_rows: int
     leftovers: list[LeftoverScope]
     outside_queue: list[OutsideQueueProcess]
-    build_limits: NotRequired[limits_view.BuildLimits]
 
 
 class RetainedReading(MemoryPage):
@@ -3828,12 +3827,16 @@ def request_token_dump() -> str:
 def steve_journal(since_seconds: int) -> str:
     """Read steve's journal lines of the last since_seconds, each with its time."""
     limit = waits.read(waits.WaitSize.FAST)
-    result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
-                             "--since", f"-{since_seconds}s"), capture_output=True, text=True,
-                            timeout=limit.seconds, check=False)
-    if result.returncode != 0:
-        raise OSError(f"journalctl exited {result.returncode}: {result.stderr.strip()}")
-    return result.stdout
+
+    def read(files: list[str]) -> str:
+        result = subprocess.run(("journalctl", "--unit", STEVE_UNIT, "--output", "short-unix", "--no-pager", "--quiet",
+                                 "--since", f"-{since_seconds}s", *files), capture_output=True, text=True,
+                                timeout=limit.seconds, check=False)
+        if result.returncode != 0:
+            raise OSError(f"journalctl exited {result.returncode}: {result.stderr.strip()}")
+        return result.stdout
+
+    return journal_files.read_since(time.time() - since_seconds, read)
 
 
 def token_holders(journal: str) -> TokenHolders | TokenHoldersUnknown:
@@ -4594,26 +4597,30 @@ def tool_group_children(path: Path) -> list[Path]:
         return []
 
 
-def read_lane_table_settings() -> limits_view.LaneTableSettings:
-    """Reuse the switches and quotas until the live file changes."""
+def read_target_switches() -> Mapping[str, limits_view.TargetSwitch]:
+    """Reuse the switches until the live file changes."""
     path = conf.path(limits_view.LANE_SETTINGS_DOCUMENT)
     stamp = conf.file_stamp(path)
     if isinstance(stamp, conf.ConfigurationStamp):
         try:
-            return configured_lane_table_settings(path, stamp)
+            return configured_target_switches(path, stamp)
         except conf.Unusable:
             pass
-    return limits_view.LaneTableSettings()
+    return {}
 
 
 @lru_cache(maxsize=1)
-def configured_lane_table_settings(path: Path, stamp: conf.ConfigurationStamp) -> limits_view.LaneTableSettings:
-    """Build the map from the stamped version of the live file."""
+def configured_target_switches(path: Path, stamp: conf.ConfigurationStamp) -> Mapping[str, limits_view.TargetSwitch]:
+    """Read the switches from the stamped version of the live file."""
     with conf.report_key_changes():
         config = target_config.read_registry(path)
     if config.stamp != stamp or not isinstance(config.settings, dict):
-        raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
-    return limits_view.lane_table_settings(config)
+        raise conf.Unusable("The target settings file is unavailable or changed during the read.")
+    try:
+        registered = target_config.machine_names(config)
+    except target_config.ConfigError:
+        registered = ()
+    return limits_view.target_switches(config, dict.fromkeys((*limits_view.LANE_TARGETS, *registered)))
 
 
 def direct_test_time_limit_seconds() -> float | None:
@@ -5636,15 +5643,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_sampled_at: float | None = None,
             step_cpu: StepCpuReadings | None = None,
             merge_archive: MergeArchive | None = None,
-            limit_source: Callable[[admission_records.QueueRead], limits_view.Background] | None = None,
-            mac_source: Callable[[target_availability.Snapshots], limits_view.MacReading | None] | None = None) -> MemoryPage:
+            ci_jobs_refresh: ci_runs.RunnerJobsRefresh | None = None) -> MemoryPage:
     started = time.perf_counter()
     if isinstance(configuration, conf.UseConfiguredValue):
         configuration = read_configuration()
-    lane_read_at = time.time()
     with conf.report_key_changes():
         registry = target_config.read_registry(repository_if_fixture_missing=True)
-    settings = read_lane_table_settings()
+    switches = read_target_switches()
     names = read_step_names()
     staff_display = staff_source()
     admission = root() / "admission"
@@ -5660,8 +5665,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     if not isinstance(captured, admission_records.MemoryRoom) or not isinstance(host, admission_records.HostMemory):
         raise RuntimeError("recorded room unavailable")
     snapshots = target_availability.read_snapshots()
-    mac = mac_source(snapshots) if mac_source is not None else None
-    mac_sessions = [claim.working_session for claim in mac.claims if claim.working_session] if mac else []
     mac_reading = queue_view.read_mac_builds()
     mac_machine = conf.read_or_repository("machines").words("mac.hosts")[0]
     machine = host_name()
@@ -5669,7 +5672,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     with staff.supplied_snapshot(staff_display.members):
         labels = unit_labels.unit_labels_for(
             [*(step.session_id for step in (*parsed.view.running, *parsed.view.waiting)),
-             *mac_sessions,
              *target_availability.holder_sessions(snapshots)], os.environ)
     members = FeedStaff(staff_display.members)
     zone = user_zone()
@@ -5694,41 +5696,64 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         start = process_starts.get(step.pid, "") if isinstance(step.pid, int) else ""
         return step_job(step.step, step.pid, PROC, start_time=start)
 
+    runner_jobs = ci_runs.saved_answer()
     processes: dict[int, gate.ProcessIdentity] | None = None
     land_groups, land_waits, finished_merge_groups = _land_queue_views(merge_archive or MergeArchive(), members)
-    has_running_group = any(not isinstance(group, _LandMatch) for group in land_groups.values())
 
     @lru_cache(maxsize=None)
-    def merge_fields(pid: int | admission_records.PidNotRecorded, start: str = "") -> _MergeGroupFields:
+    def merge_run(pid: int | admission_records.PidNotRecorded, start: str = "") -> tuple[int, str] | None:
         nonlocal processes
-        if not isinstance(pid, int) or not has_running_group:
-            return {}
+        if not isinstance(pid, int) or not land_groups:
+            return None
         if processes is None:
             try:
                 processes = gate.process_table(PROC)
             except OSError:
                 processes = {}
-        view = _process_land_group(processes, land_groups, pid, start)
-        return {} if isinstance(view, _LandMatch) else {"merge_group": view}
+        return _process_land(processes, land_groups, pid, start)
+
+    def merge_fields(pid: int | admission_records.PidNotRecorded, start: str = "") -> _MergeGroupFields:
+        land = merge_run(pid, start)
+        if land is None or isinstance(view := land_groups[land], _LandMatch):
+            return {}
+        return {"merge_group": view}
+
+    def step_process(step: admission_records.RunningStep | admission_records.WaitingStep,
+                     ) -> tuple[int | admission_records.PidNotRecorded, str]:
+        if isinstance(step, admission_records.RunningStep) and isinstance(step.owner_run, LiveBuildRun):
+            return step.owner_run.pid, step.owner_run.start_time
+        if isinstance(step.run, LiveBuildRun):
+            return step.run.pid, step.run.start_time
+        return step.pid, process_starts.get(step.pid, "") if isinstance(step.pid, int) else ""
 
     def step_merge_fields(step: admission_records.RunningStep | admission_records.WaitingStep) -> _MergeGroupFields:
-        if isinstance(step, admission_records.RunningStep) and isinstance(step.owner_run, LiveBuildRun):
-            return merge_fields(step.owner_run.pid, step.owner_run.start_time)
-        if isinstance(step.run, LiveBuildRun):
-            return merge_fields(step.run.pid, step.run.start_time)
-        return merge_fields(step.pid, process_starts.get(step.pid, "") if isinstance(step.pid, int) else "")
+        return merge_fields(*step_process(step))
+
+    def merge_kill_reference(pid: int | admission_records.PidNotRecorded, start: str) -> str:
+        """Each part of a merge test has the one Kill of its merge run."""
+        land = merge_run(pid, start)
+        return kill_action.MergeTestCandidate(*land, held_id="").reference if land is not None else ""
+
+    def shared_kill_reference(step: admission_records.RunningStep) -> str:
+        """The Kill of the merge test or of the GitHub run that owns the row."""
+        if reference := merge_kill_reference(*step_process(step)):
+            return reference
+        run = kill_action.ci_candidate(step, runner_jobs)
+        return run.reference if isinstance(run, kill_action.CiRunCandidate) else ""
 
     def running_kill_reference(run: kill_action.KillCandidate, step: admission_records.RunningStep) -> str:
         nonlocal processes
-        if not isinstance(step.verify, admission_records.VerifyCall):
-            return run.reference
+        verify = isinstance(step.verify, admission_records.VerifyCall)
         try:
             if processes is None:
                 processes = gate.process_table(PROC)
-            target = kill_action.queued_target(run, members.members, processes)
+            target = (kill_action.queued_target if verify else kill_action.copies_command_target)(
+                run, members.members, processes)
         except (OSError, ValueError):
             return ""
-        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+        if isinstance(target, kill_action.NoStopRoute):
+            return "" if verify else run.reference
+        return target.candidate.reference
 
     def verify_owner_kill_reference(run: LiveBuildRun, session: str) -> str:
         """Use the Verify owner when the step has no local holder."""
@@ -5912,18 +5937,21 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             step_rows[cpu_key] = walk[-1]
         if running is not None:
             stop_candidate = kill_action.candidate(*running, machine, ci=bool(ci_label))
-            if (isinstance(stop_candidate, kill_action.KillCandidate)
+            if reference := shared_kill_reference(running[0]):
+                walk[-1]["kill_ref"] = reference
+            elif (isinstance(stop_candidate, kill_action.KillCandidate)
                     and (reference := running_kill_reference(stop_candidate, running[0]))):
                 walk[-1]["kill_ref"] = reference
             # A test run on natedev stops through its copies.py run, as on AWS (List 1010 row c).
             elif reference := gate_kill_reference(running[0]):
                 walk[-1]["kill_ref"] = reference
-        elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
-              and isinstance(held.identity, admission_records.EndedStepFacts)
-              and isinstance(held.identity.staff_id, str)
-              and (reference := verify_owner_kill_reference(
-                  held.run, kill_action.staff_session(members.members, held.identity.staff_id)))):
-            walk[-1]["kill_ref"] = reference
+        elif isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot):
+            reference = merge_kill_reference(held.run.pid, held.run.start_time)
+            if not reference and isinstance(held.identity, admission_records.EndedStepFacts) and isinstance(held.identity.staff_id, str):
+                reference = verify_owner_kill_reference(
+                    held.run, kill_action.staff_session(members.members, held.identity.staff_id))
+            if reference:
+                walk[-1]["kill_ref"] = reference
         if step is None:
             held_run_rows[hold.memory.owner] = walk[-1]
         if program_memory is not None:
@@ -6085,7 +6113,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
                 if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
                     remote_row = {**remote_row, **aws_prices.gpu(step, zone)}
-            if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
+            if reference := (shared_kill_reference(step) or gate_kill_reference(step)
+                             or remote_verify_kill_reference(step)):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
@@ -6169,7 +6198,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     waiters: dict[int, MemoryWaitRow] = {}
     unnamed_targets: dict[int, tuple[str, ...]] = {}
     wait_reasons: dict[int, dict[str, str]] = {}
-    waiting_hosts = waiting_machines(settings, snapshots, registry)
+    waiting_hosts = waiting_machines(switches, snapshots, registry)
     held_places = parsed.numbered_held_places(gate.waiter_order)
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
@@ -6324,6 +6353,12 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             wait_row["show_reason"] = True
     work_rows: list[RunRow | CloudRunRow | MacBuildRow | MacReadingUnavailableRow] = list(walk)
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
+    if ci_jobs_refresh is not None:
+        ci_rows = [kill_action.ci_candidate(step, runner_jobs) for step in parsed.view.running]
+        if not mac_status:
+            ci_rows.extend(kill_action.mac_ci_candidate(build, runner_jobs) for build in mac_reading.builds)
+        if any(isinstance(row, kill_action.CiRunMissing) for row in ci_rows):
+            ci_jobs_refresh.update(time.monotonic())
     if mac_status:
         name = QueueRowName.fixed(QueueKind.MAC)
         work_rows.append({"kind": "mac-unavailable", "key": "mac-unavailable", **queue_row_labels(name, name), "unit": "—",
@@ -6358,8 +6393,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
-            if (placed is not None and not kill_action.mac_ci(build)
-                    and (reference := remote_verify_kill_reference(placed))):
+            ci_run = kill_action.mac_ci_candidate(build, runner_jobs)
+            if isinstance(ci_run, kill_action.CiRunCandidate):
+                mac_row["kill_ref"] = ci_run.reference
+            elif (placed is not None and not kill_action.mac_ci(build)
+                    and (reference := shared_kill_reference(placed) or remote_verify_kill_reference(placed))):
                 mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
@@ -6372,7 +6410,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]
     work_rows.sort(key=lambda row: row["started_at"])
     model = queue_view.QueueModel(parsed, labels, names=names)
-    limit_cloud_names: dict[wire.Owner, str] = {}
     cloud_slots_used = 0
     cloud_slots = 0
     cloud_waiters: dict[wire.Owner, CloudWaitRow] = {}
@@ -6446,7 +6483,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             daily_limit = command_daily_limit(owner_arguments) if isinstance(owner_arguments, list) else None
             if isinstance(daily_limit, OutsideDailyLimit):
                 values["outside_daily_limit"] = daily_limit.words
-            limit_cloud_names[cloud.owner] = values["name"]
             gate_reasons = (gate_target_reasons(cloud.identity.gate_targets, (), ("aws",))
                 if cloud.identity.gate_targets is not None or old_claude_gate(cloud.identity.step, cloud.identity.folder)
                 else "")
@@ -6473,13 +6509,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     _ = cloud_row.setdefault("aws_region", cloud.progress.region)
                 work_rows.append(cloud_row)
         work_rows.sort(key=lambda row: row["started_at"])
-    visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},
-                                              {owner: row["name"] for owner, row in cloud_waiters.items()})
     waiting_rows: list[WaitRow | CloudWaitRow] = []
     target_places: Counter[str] = Counter()
     aws_slot_place = 0
-    for visible in visible_waits:
-        entry = visible.source
+    for entry in queue_view.waiting_builds(model):
         if isinstance(entry, wire.CloudRow):
             assert isinstance(entry.wait, wire.CloudSlotWait)
             cloud_wait = cloud_waiters.get(entry.owner)
@@ -6608,12 +6641,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         "outside_queue": outside_queue_processes(
             outside_queue_inputs(parsed), members, outside_cpu, sampled_at=outside_sampled_at, for_table=True),
     }
-    if limit_source is not None:
-        page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
-            {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
-            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
-            hana_gpu_running=any(row.get("assignment_target") == "hana-gpu" for row in work_rows),
-            settings=settings.edits, lane_read_at=lane_read_at, table_settings=settings)
     for held in page["held_places"]:
         remaining = waiting_hosts.available(held["targets"], {})
         held["targets"] = remaining.targets
@@ -6659,24 +6686,6 @@ def notify_unplaced_mac_runs(reading: queue_view.MacBuildReading, notified: set[
         notified.update((run.pid, run.started_at) for run in new_runs)
 
 
-def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
-    """Report each Mac script without a named source through the shared ledger."""
-    if reading.error:
-        return
-    for build in reading.builds:
-        script = build.script_source
-        if script is None:
-            continue
-        source = admission_alerts.SourceLocation(build.repository, build.folder)
-        command = admission_alerts.source_command_text(build.command)
-        process = f"{build.pid} {admission_alerts.source_observed_program(build.command)}"
-        parent = f"{script.parent_pid} {admission_alerts.source_observed_program(script.parent_command)}"
-        message = admission_alerts.source_refusal_message(source, observed_at=reading.read_at, machine="mac",
-            command=command, process=process, parent=parent)
-        admission_alerts.start_source_refusal_alert(
-            admission_state.SourceAlert(source.alert_key("", script.program), message))
-
-
 def refresh_aws_costs(instant: int, previous: aws_costs.AwsCosts | None) -> aws_costs.AwsCosts:
     try:
         return aws_bill_categories.read_report(instant)
@@ -6690,7 +6699,6 @@ def check_mac_builds(notified: set[tuple[int, float]]) -> None:
     queue_view.refresh_mac_builds()
     mac_reading = queue_view.read_mac_builds()
     notify_unplaced_mac_runs(mac_reading, notified)
-    notify_mac_script_sources(mac_reading)
 
 
 def wait_for_viewer(configuration: FeedConfiguration) -> None:
@@ -6723,6 +6731,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     outside_cpu = OutsideCpuReadings()
     step_cpu = StepCpuReadings()
     merge_archive = MergeArchive()
+    ci_jobs_refresh = ci_runs.RunnerJobsRefresh()
     publish_page(configuration)
     target = configuration.output_folder / DATA_NAME
     last_good: MemoryPage | NoGoodReading = NoGoodReading()
@@ -6739,18 +6748,6 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     cost_read: Future[aws_costs.AwsCosts] | None = None
     costs_due = False
     feed_names = staff_names.FeedStaffNames()
-    limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
-    mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
-
-    def limit_source(reading: admission_records.QueueRead) -> limits_view.Background:
-        wall = time.time()
-        if args.once:
-            return limits_view.background_once(wall, reading)
-        return limit_refresh.current(reading, time.monotonic(), wall)
-
-    def mac_source(snapshots: target_availability.Snapshots) -> limits_view.MacReading | None:
-        return mac_refresh.current(snapshots, time.monotonic(), once=args.once)
-
     next_mac_at = 0.0
     mac_check: Future[None] | None = None
     paused = False
@@ -6847,14 +6844,13 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 staff_source=feed_names.read, program_memory=program_memory, ci_history=ci_history,
                 outside_cpu=outside_cpu, outside_sampled_at=now,
                 step_cpu=step_cpu, merge_archive=merge_archive,
-                limit_source=limit_source, mac_source=mac_source)
+                ci_jobs_refresh=None if args.once else ci_jobs_refresh)
             last_good = payload
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             if isinstance(last_good, NoGoodReading):
                 payload = {"ok": False, "error": str(error), "read_at": time.time()}
             else:
                 payload = {**last_good, "read_error": str(error), "error_at": time.time()}
-                _ = payload.pop("build_limits", None)
                 payload["walk"] = last_good["walk"].copy()
                 for index, row in enumerate(payload["walk"]):
                     if ("counted" in row and row.get("guest_run") and "read_at" in row

@@ -9,7 +9,8 @@ from unittest import mock
 from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_config, style_next_adapter, style_plan, style_reader
 
 from scripts.style import style_ledger as ledger
-from scripts.style.ledger_test_support import LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, ticket_owner_id
+from scripts.style.ledger_test_support import (LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, has_ticket_extension,
+                                               ticket_owner_id)
 
 
 class FindingComparisons(LedgerTestCase):
@@ -304,8 +305,9 @@ class FindingComparisons(LedgerTestCase):
                 _ = db.execute("UPDATE judgments SET input_fingerprint='old' WHERE ticket='4001'")
                 _ = db.execute("UPDATE held_findings SET state='unfiled',proposal=''")
             after = copy.judged_again_without(finding, definition)
+            alone = copy.superseded_findings({rule: definition})
             with copy.selection_write():
-                return before, after, copy.superseded_findings({rule: definition}), copy.superseded_findings({})
+                return before, after, alone, copy.superseded_findings({rule: definition}), copy.superseded_findings({})
 
         self.compare_ticket_writers(seed, (), exercise, proves=(
             "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"), other_writer=True)
@@ -420,6 +422,32 @@ class FindingComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
             "decide-search-follow",))
+
+    def test_site_after_an_owner_change(self) -> None:
+        if not has_ticket_extension():
+            self.skipTest("requires the ticket extension beside the reader")
+        seed, _, finding = self.site_fixture()
+        body = "    let old = 791;\n"
+        for number, source in enumerate((
+                "fn renamed() {\n" + body + "}\n",
+                "fn work() {\n" + body + body + "}\n",
+                "fn work() {\n    let old =\n        791;\n}\n",
+                "fn work() {}\nfn moved() {\n" + body + "}\n")):
+            tip = self.commit_tip(seed, {PARENT_FILE: source})
+            answers: list[ledger.SiteEvidence] = []
+            for reader in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+                database = self.root / f"site-{number}-{reader.value}.sqlite"
+                with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+                    original.backup(copy)
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON),
+                      mock.patch.object(style_config, "finding_source", return_value=reader),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1),
+                      closing(ledger.Ledger(self.repo, database)) as read):
+                    answers.append(read.finding_site(finding, tip))
+            with self.subTest(source=source):
+                self.assertEqual(answers[0], answers[1])
+                if number == 0:
+                    self.assertIsInstance(answers[0], ledger.UnchangedSite)
 
     def test_correction(self) -> None:
         rule = self.rule("correction")
@@ -676,6 +704,8 @@ class FindingComparisons(LedgerTestCase):
             with copy.follow_outcomes():
                 first = copy.declaration_reading([identity], lambda _: True)
                 second = copy.declaration_reading([identity], lambda _: True)
+                with copy.selection_write():
+                    self.assertEqual(copy.declaration_reading([identity], lambda _: True), second)
                 return first, second, copy.follow_declarations([identity], tip, lambda _: True, reading=second)
 
         self.compare_ticket_writers(seed, ("follow",), exercise, proves=(

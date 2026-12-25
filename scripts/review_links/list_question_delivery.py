@@ -58,7 +58,7 @@ def _prepared_question_receiver(path: Path, request: list_records.PageRequest, r
         return the_list.ListQuestionRoute.CURRENT
     prepared = saved.get("request")
     if prepared != the_list.request_fields(request):
-        raise list_records.ListError("this request already has a different action or words")
+        raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
     recipient = question_record.read_recipient(saved)
     if recipient is question_record.DefaultQuestionRecipient.PAGE:
         raise list_records.ListError("the prepared question has no recipient")
@@ -96,7 +96,7 @@ def ask_question(
         repeat = saved_question(item, request.request)
         if repeat is not None:
             if repeat.words != request.words:
-                raise list_records.ListError("this request already has a different action or words")
+                raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
             return claim_saved_question(keeper, item, repeat, status, retry=back)
         previous = the_list.previous_page_request(item, request)
         if item.state == list_records.ItemState.CLOSED:
@@ -154,6 +154,8 @@ def ask_question(
             if back and item.conversation is not None:
                 for message in item.conversation.messages:
                     if message.local_question == pending.question_id and message.request.startswith(prefix):
+                        the_list.ListQuestionStore(keeper, request, ask_recipient=pending.recipient_id(keeper)).save_request(
+                            item, request, pending)
                         return claim_saved_question(keeper, item, message, status, retry=True)
                 continue
             if pending.recipient_id(keeper) == receiver.identity:

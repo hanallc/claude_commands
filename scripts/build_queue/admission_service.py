@@ -34,7 +34,7 @@ import threading
 import time
 import uuid
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
+from typing import TYPE_CHECKING, Callable, Protocol, cast, override
 
 from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
@@ -72,6 +72,9 @@ from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import ci_job_start
 from scripts.build_queue import named_machines
+from scripts.build_queue.mac_install_hold import (
+    MAC_BERTH_INSTALL_FAILED, MAC_BERTH_INSTALL_PENDING, MAC_BERTH_PENDING_FILE, MacInstallHold, read_mac_install_hold,
+)
 from scripts.build_queue import placement
 from scripts.build_queue import stack_sampler
 from scripts.build_queue import step_estimator
@@ -554,6 +557,15 @@ class SourceAlertJob:
     entry: SourceAlert | SourceAlertClear
     future: Future[bool] | None = None
 
+    @property
+    def delivered(self) -> bool:
+        return (self.future is not None and self.future.done()
+                and self.future.exception() is None and self.future.result())
+
+    @property
+    def failed(self) -> bool:
+        return self.future is not None and self.future.done() and not self.delivered
+
 
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
@@ -596,8 +608,9 @@ PLACEMENT_ALERT = 58
 NO_CLIENT_ALERT = 67
 MAC_RETURN_ALERT = 76
 MAC_RETURN_TITLE = "Mac available with build queue turned off"
-# A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
-# has stopped (List 1188). The factor is a rule of this code, not a value to tune.
+# A live placement client asks again when its episode line or a hold changes, and at the latest after half of the
+# estimate refresh time. A client silent for two estimate refresh times has stopped (List 1188).
+# The factor is a rule of this code, not a value to tune.
 NO_CLIENT_REFRESH_TIMES = 2
 
 
@@ -895,7 +908,7 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
         row.get("token_left_at", TokenNotLeft()),
         queue_identity=gate.queue_life_identity(row), move_id=row.get("move_id", ""),
         ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row),
-        item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
+        github_run=records.waiter_github_run(row), item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
 
 
 
@@ -1004,6 +1017,8 @@ def reservation_row(record: ReservationRecord) -> records.Reservation:
         row["repo_identity"] = record.repo_identity
     if record.shape:
         row["shape"] = record.shape
+    if record.cargo_profile:
+        row["cargo_profile"] = record.cargo_profile
     if not isinstance(record.test_phase_need, gate.NoTestPhaseNeed) or record.test_phase_need.reason != "not_recorded":
         row["test_phase_need"] = gate.test_phase_need_record(record.test_phase_need)
     if not isinstance(record.finalization, NoFinalizationIntent):
@@ -1807,8 +1822,6 @@ class _GitConfigFacts:
     rewrites: list[tuple[str, str]] = field(default_factory=list)
 
 
-# An episode id that can name a file in admission/episodes: no path separator, and no "." or ".." name.
-_EPISODE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
 
 
@@ -1962,23 +1975,8 @@ class MacDiskRecovery:
     thread: threading.Thread
 
 
-MAC_BERTH_INSTALL_PENDING = "Installing cargo-berth on the Mac"
-MAC_BERTH_INSTALL_FAILED = "cargo-berth install failed on the Mac"
-
-
 def _waits_for_mac_berth(reason: str) -> bool:
     return reason == MAC_BERTH_INSTALL_PENDING or reason.startswith(MAC_BERTH_INSTALL_FAILED + ": ")
-
-
-@dataclass(frozen=True)
-class MacBerthReturn:
-    """Hold new Mac work until the install for this return succeeds."""
-
-    reason: str
-
-    @property
-    def failed(self) -> bool:
-        return self.reason.startswith(MAC_BERTH_INSTALL_FAILED + ": ")
 
 
 @dataclass(frozen=True)
@@ -2015,6 +2013,15 @@ class MacOffProbe:
     controller: offload.ProcessController
     thread: threading.Thread
     result: Future[MacOffReading | None]
+
+
+@dataclass
+class MacOffWatch:
+    """The probe and the return alert of one Mac while its switch is off."""
+    reading: MacOffReading | NoMacOffReading = field(default_factory=NoMacOffReading)
+    probe: MacOffProbe | None = None
+    probe_discarded: bool = False
+    delivery: Future[bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -2826,6 +2833,32 @@ def _final_mac_busy(destination: placement.PlacementDestination, outcome: placem
     return destination.provider == "mac" and outcome == placement.AttemptCancelled("busy")
 
 
+# The bare episode line (_write_episode_files): only a new ask moves the run on, so its client asks again soon.
+_ASK_AGAIN = "waiting"
+
+
+def episode_wait_line(request: wire.PlacementRequest, reply: wire.PlacementWait) -> str:
+    """Name the kind of a wait for its episode line; "" for a short passing reason, whose line stays as it is.
+
+    A line with a kind promises that the service changes the line when the kind changes, or when the run must ask.
+    An expired estimate needs a new ask. The estimate of a fresh test expires after some seconds, so only an ask
+    renews it while no queue order holds that test.
+    """
+    wait = reply.wait
+    if isinstance(wait, wire.PlacementResourceWait):
+        return f"{_ASK_AGAIN} {wait.resource}"
+    if not isinstance(wait, wire.Wait):
+        return ""
+    cause = wait.reason.cause if isinstance(wait.reason, records.HeadAdmissionStatus) else wait.reason
+    fresh = isinstance(request.local, wire.LocalAdmissionContext) and request.local.fresh_test
+    held = isinstance(wait.snapshot.decision.order_hold, records.HeldBehindHead)
+    if isinstance(cause, records.EstimateExpired) or fresh and not held:
+        return _ASK_AGAIN
+    if isinstance(cause, records.PASSING_CAUSES):
+        return ""
+    return f"{_ASK_AGAIN} memory"
+
+
 def _matches_retained_claim(destination: placement.PlacementDestination, claim: placement.ProviderClaimReference) -> bool:
     from scripts.mac_test.mac_test import scopes_overlap
 
@@ -3234,6 +3267,7 @@ class ServiceEstimatedAdmission(wire.AdmitRequest):
     """Keep the runner separate from the unit of the run."""
     runner: str = field(kw_only=True)
     job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
+    github_run: records.CiGitHubRun = field(default=records.GITHUB_RUN_NOT_RECORDED, kw_only=True)
 
 
 def wait_line_name(waiting: WaitingAdmission) -> str:
@@ -3284,7 +3318,7 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: Re
         return str(error)
     if gpu and not built.candidates:
         return "no configured candidate matches gpu_test_targets"
-    # Keep the candidate so a producer pin receives the reason for the refusal.
+    # Keep the candidate so a producer pin receives the reason for the refusal when no Mac is registered.
     return tuple(replace(candidate, eligibility=exclusion)
                  if (exclusion := _macos_exclusion(request, candidate.destination.target)) else candidate
                  for candidate in built.candidates)
@@ -3446,6 +3480,8 @@ class AdmissionServer:
         self.current_assignments: dict[str, str] = {}
         # The line last written to admission/episodes/<episode>; None until the first persist reads the folder.
         self.episode_lines: dict[str, str] | None = None
+        # The line that the last pass gave each episode; "" keeps the line of a wait as it is.
+        self.episode_waits: dict[str, str] = {}
         self.mac_outages: dict[str, MacOutageFence] = {}
         self.mac_linux_state: MacLinuxStateReady | MacLinuxStateUnavailable = MacLinuxStateUnavailable(
             "The Mac Linux state root setup has not run.")
@@ -3469,16 +3505,13 @@ class AdmissionServer:
         self.host_targets: dict[tuple[str, str], HostEvidenceWorker] = {}
         self.mac_recovery_lock: threading.Lock = threading.Lock()
         self.mac_recovery_retry_at: dict[str, float] = {}
-        self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
-        self.mac_berth_return: MacBerthReturn | None = self._read_mac_berth_return()
+        self.mac_berth_pending_file: Path = state_dir / MAC_BERTH_PENDING_FILE
+        self.mac_berth_return: MacInstallHold | None = self._read_mac_install_hold()
         self.mac_berth_install: MacBerthInstall | None = None
         # A failed install starts again only after a change: new main inputs, a Mac return or a service start (L5639).
         self.mac_berth_stopped_inputs: MacBerthInputs | None = None
         self.mac_berth_outage_at: float | None = None
-        self.mac_off_reading: MacOffReading | NoMacOffReading = NoMacOffReading()
-        self.mac_off_probe: MacOffProbe | None = None
-        self.mac_off_probe_discarded: bool = False
-        self.mac_return_delivery: Future[bool] | None = None
+        self.mac_off_watches: dict[str, MacOffWatch] = {}
         self.mac_disk_recoveries: dict[str, MacDiskRecovery] = {}
         self.mac_disk_shortages: dict[str, MacDiskShortage] = {}
         self.mac_disk_retry_at: dict[str, float] = {}
@@ -3695,7 +3728,7 @@ class AdmissionServer:
             for slot in tuple(self.verify_run_slots.values()):
                 self._release_unused_verify_slot(slot)
             self.mac_outages = state.mac_outages
-            self.mac_off_reading = state.mac_off_reading
+            self.mac_off_watches = {name: MacOffWatch(reading) for name, reading in state.mac_off_readings.items()}
             self.pending_guest_cleanup_actions.update(state.pending_guest_cleanup_actions)
             self.guest_reconcile_starts = {key: started for key, started in state.guest_reconcile_starts.items()
                 if (saved := self.assignments.get(key)) is not None and _holds_consumed_guest_slot(saved)}
@@ -3847,15 +3880,7 @@ class AdmissionServer:
             return
         if self.moves.moves or self.moves.refusals:
             self._prune_moves()
-        pending_alerts: list[SourceAlertJob] = []
-        for job in self.source_alert_jobs:
-            future = job.future
-            if future is not None and future.done():
-                if future.exception() is None and future.result():
-                    continue
-                job.future = None
-            pending_alerts.append(job)
-        self.source_alert_jobs = pending_alerts
+        self.source_alert_jobs = [job for job in self.source_alert_jobs if not job.delivered]
         now = self.clock.now()
         live_callers: dict[str, str] = {}
         for key, version in self.caller_versions.items():
@@ -3888,7 +3913,7 @@ class AdmissionServer:
             remote_verify_slots=self.remote_verify_slots,
             planned_slots=self.planned_slots, ended_step_plans=self.ended_step_plans,
             machine_permissions=self.machine_permissions, pinned_episodes=self.pinned_episodes, run_steps=self.run_steps,
-            placement_request_digests=self.placement_request_digests, mac_off_reading=self.mac_off_reading)
+            placement_request_digests=self.placement_request_digests, mac_off_readings=self.mac_off_readings)
         encodings: dict[tuple[str, str], DurableRecordEncoding] = {}
         changed = False
 
@@ -3952,28 +3977,34 @@ class AdmissionServer:
     def _write_episode_files(self) -> None:
         """Keep one line in admission/episodes/<episode> for each placement request (L3203).
 
-        A verify waiter watches its own file, so it wakes only when its episode changes, not at each state.json write.
-        The line is "waiting", "assigned <provider> <target>", or "available <provider> <target>" while it may start.
+        A verify waiter compares the line of its own file, so a change wakes only the run of that episode.
+        The line is one of these:
+        - "waiting <kind>": the service changes this line when the kind changes or the run must ask (episode_wait_line)
+        - "waiting": only a new ask moves the run on, or no pass named the wait yet
+        - "assigned <provider> <target>", or "available <provider> <target>" while the attempt may start
         A file is replaced only when its line changes. The file of an ended episode is removed.
         The first call removes every file it does not know, so a file from an earlier run does not stay.
+        That call keeps the line of a wait from before a load, so a load wakes no waiter.
         """
-        lines: dict[str, str] = {}
-        for episode in self.placement_requests:
-            if _EPISODE_FILE_NAME.fullmatch(episode) is None:
-                continue
-            saved = self.assignments.get(self.current_assignments.get(episode, ""))
-            if saved is None or not isinstance(saved.state, placement.CurrentAssignment):
-                lines[episode] = "waiting\n"
-                continue
-            destination = saved.assignment.destination
-            word = "available" if isinstance(saved.permission, placement.PermissionAvailable) else "assigned"
-            lines[episode] = f"{word} {destination.provider} {destination.target}\n"
         folder = self.state_dir / "episodes"
         written = self.episode_lines
         if written is None:
             self.writes.require(folder)
             folder.mkdir(exist_ok=True)
-            written = {path.name: "" for path in folder.iterdir()}
+            written = {path.name: path.read_text(errors="replace") for path in folder.iterdir()}
+        lines: dict[str, str] = {}
+        for episode in self.placement_requests:
+            if store.EPISODE_FILE_NAME.fullmatch(episode) is None:
+                continue
+            saved = self.assignments.get(self.current_assignments.get(episode, ""))
+            if saved is None or not isinstance(saved.state, placement.CurrentAssignment):
+                last = written.get(episode, "").strip()
+                kept = last if last.startswith(_ASK_AGAIN) else _ASK_AGAIN
+                lines[episode] = f"{self.episode_waits.get(episode, '') or kept}\n"
+                continue
+            destination = saved.assignment.destination
+            word = "available" if isinstance(saved.permission, placement.PermissionAvailable) else "assigned"
+            lines[episode] = f"{word} {destination.provider} {destination.target}\n"
         for episode in written.keys() - lines.keys():
             (folder / episode).unlink(missing_ok=True)
         for episode, line in lines.items():
@@ -4021,15 +4052,27 @@ class AdmissionServer:
                 continue
             folders.add(pending.prefix)
             # Persist this entry's completion before starting the next entry for the folder.
-            if job.future is not None:
-                continue
-            if isinstance(pending, SourceAlert):
-                action = partial(admission_alerts.deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
-            else:
-                action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
-            future = self.alerts.submit(action)
-            job.future = future
-            future.add_done_callback(self._wake_for_source_alert)
+            if job.future is None:
+                self._submit_source_alert(job)
+
+    def _submit_source_alert(self, job: SourceAlertJob) -> None:
+        pending = job.entry
+        if isinstance(pending, SourceAlert):
+            action = partial(admission_alerts.deliver_source_refusal, pending, now=self.clock.now, send=self.source_alert_send.send)
+        else:
+            action = partial(clear_source_refusal, pending.prefix, pending.observed_at)
+        future = self.alerts.submit(action)
+        job.future = future
+        future.add_done_callback(self._wake_for_source_alert)
+
+    def _retry_failed_source_alerts(self) -> None:
+        """Send each failed alert again. Only the source check calls this, so its interval is the wait.
+
+        A new entry waits for persist, which saves it before the sender can run it.
+        """
+        for job in self.source_alert_jobs:
+            if job.failed:
+                self._submit_source_alert(job)
 
     def _wake_for_source_alert(self, job: Future[bool]) -> None:
         if job.exception() is None and job.result():
@@ -4191,6 +4234,8 @@ class AdmissionServer:
                     row = {**row, "run_kind": place.run_kind}
                 if isinstance(place.ci_job_start, records.JobStart):
                     row = {**row, "ci_job_start": place.ci_job_start}
+                if isinstance(place.github_run, records.GitHubRun):
+                    row = {**row, "github_run": place.github_run}
                 ranked = gate.rank_waiter({**row, "move_id": place.move_id,
                     "order_since": self._order_since(place.since, place.run, place.ci_job_start)})
                 key = records.waiter_owner(row) if grant is not None else place.move_id
@@ -4711,10 +4756,11 @@ class AdmissionServer:
         """Rules 13 and 20: a new run takes the oldest place of the runs it replaces and the held place of its key.
 
         A new run with no --replace waits beside the other runs of its unit (List 590).
+        A run with no job, such as a plain Cargo step, takes only the places that its --replace names.
         """
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
-        if not new.unit or not repository or not job or new.unit == exempt:
+        if not new.unit or not repository or not (job or replaces) or new.unit == exempt:
             return new
         waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in replaces]
         key = (new.unit, repository, records.place_kind(job))
@@ -4946,10 +4992,13 @@ class AdmissionServer:
             self.run_places[key] = replace(place, unit_place=replace(line, first_status=0))
 
     def _keep_place(self, ended: wire.RunPlace, now: float) -> None:
-        """Rule 20: keep the place of a run that failed before its tests, or failed or ended with no result in its only step."""
+        """Rule 20: keep the place of a run that failed before its tests, or failed or ended with no result in its only step.
+
+        A run with no job keeps no place: its place has no job kind that a newer run can match.
+        """
         line = ended.unit_place
         rules = self.last_usable_configuration
-        if (not isinstance(line, status_wire.UnitPlace) or not isinstance(rules, records.MemoryConfig)
+        if (not isinstance(line, status_wire.UnitPlace) or not line.job or not isinstance(rules, records.MemoryConfig)
                 or not isinstance(limits := rules.replace_after_fail, records.ReplaceAfterFail)
                 or isinstance(line.replaced_by, wire.RunIdentity) or line.replaces >= limits.max_times
                 or not (line.failed_step or (line.reservations == 1 and line.first_status != 0))):
@@ -5133,6 +5182,8 @@ class AdmissionServer:
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
                 row["ci_job_start"] = request.job_start
+            if isinstance(request.github_run, records.GitHubRun):
+                row["github_run"] = request.github_run
         if isinstance(place, WaiterPlace) and not isinstance(place.token_left_at, TokenNotLeft):
             row["token_left_at"] = place.token_left_at
             if isinstance(request, wire.AdmitRequest) and request.token_back_at:
@@ -5655,6 +5706,8 @@ class AdmissionServer:
             for episode, record in list(self.reservations.items()):
                 if self._end_if_finished(episode, record):
                     self._prune_places()
+            # No pass names a wait now, so each run asks again after the short time.
+            self.episode_waits = dict.fromkeys(self.placement_requests, _ASK_AGAIN)
             self.persist()
             self._retry_guest_cleanup_actions()
             self.view_file.waiting = self.queue_file.waiting = None
@@ -5672,7 +5725,7 @@ class AdmissionServer:
             return self.configuration
         config = self.configuration.config
         self.last_usable_configuration = config
-        mac_return = self._check_mac_off_probe() if self.watch_mac_return else None
+        mac_returns = self._check_mac_off_probes() if self.watch_mac_return else {}
         self.next_source_check = min(self.next_source_check,
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
@@ -5751,8 +5804,8 @@ class AdmissionServer:
                         room=decision.decision.room.room if loan is not None else None, loan=loan)
         self.last_result = self._waits_after_starts(result, inputs) if starts else result
         self.persist()
-        if mac_return is not None:
-            self.mac_return_delivery = self.alerts.submit(partial(self._send_mac_return_alert, mac_return))
+        for name, reading in mac_returns.items():
+            self.mac_off_watches[name].delivery = self.alerts.submit(partial(self._send_mac_return_alert, name, reading))
         self._retry_guest_cleanup_actions()
         full_order = self._full_queue_order(captured.ranked_waiters)
         visible_order = self._visible_queue_order(full_order)
@@ -6449,7 +6502,7 @@ class AdmissionServer:
                 row.get("step", ""), row.get("folder", ""), row["since"], row["need"],
                 reason, row.get("unit", ""), route=records.waiter_route(row),
                 job=row.get("job", GATE_JOB_NOT_RECORDED), ci_runner=row.get("ci_runner", ""),
-                ci_job_start=records.waiter_job_start(row),
+                ci_job_start=records.waiter_job_start(row), github_run=records.waiter_github_run(row),
                 verify=row.get("verify", records.NotVerifyCall()), placement_targets=targets,
                 placement_candidates=candidates if "gate_targets" in row else (),
                 gate_targets=row.get("gate_targets"),
@@ -6481,6 +6534,8 @@ class AdmissionServer:
         self.published = published
         if placement_keys is not None:
             published.placement_waits = self._publish_placement_waits(placement_keys)
+            if not self.stopped:
+                self._write_episode_files()
         assert isinstance(self.configuration, gate.UsableAdmissionConfiguration)
         config = self.configuration.config
         written_at = self.clock.now()
@@ -6501,7 +6556,9 @@ class AdmissionServer:
         return config.waiting_pass_seconds if isinstance(config, records.MemoryConfig) else 0.0
 
     def _publish_placement_waits(self, keys: PlacementEvidenceKeys) -> dict[str, PublishedPlacementWait]:
+        """Keep the wait reply of each waiting placement, and the line of its episode file."""
         waits: dict[str, PublishedPlacementWait] = {}
+        self.episode_waits = dict.fromkeys(self.placement_requests, _ASK_AGAIN)
         for episode, request in self.placement_requests.items():
             saved_digest = self.placement_request_digests.get(episode)
             digest = bytes.fromhex(saved_digest) if saved_digest is not None else None
@@ -6511,6 +6568,10 @@ class AdmissionServer:
                 self.local_hold_holders.get(episode, placement.ResourceHolderUnknown()), keys)
             if isinstance(reply, wire.PlacementWait):
                 waits[episode] = PublishedPlacementWait(self.input_event_count, digest, reply)
+                waiter = self.waiters.get(episode)
+                # Only an ask renews the estimate of a build step after a new build history, also behind the head.
+                if waiter is None or not self._build_estimate_expired(waiter.request):
+                    self.episode_waits[episode] = episode_wait_line(request, reply)
         return waits
 
     def _took_places(self) -> dict[str, str]:
@@ -6748,7 +6809,8 @@ class AdmissionServer:
             profile.scope, step_estimator.test_package(list(request.argv)), tuple(step_estimator.test_filters(list(request.argv))),
             shape, run=request.run, place=request.place, cargo_folder=cargo_folder,
             gate_job=waiting.row.get("job", GATE_JOB_NOT_RECORDED), trace_sampling=request.trace_sampling,
-            plan=request.plan, plan_ended=plan_ended, landing_merge=isinstance(waiting.landing, LandingTest))
+            plan=request.plan, plan_ended=plan_ended, landing_merge=isinstance(waiting.landing, LandingTest),
+            cargo_profile=step_estimator.test_cargo_profile(request.argv))
         self.writes.register(record)
         if cloud:
             return record
@@ -7309,36 +7371,51 @@ class AdmissionServer:
                 return MAC_BERTH_INSTALL_PENDING
         return pending.reason
 
+    @property
+    def mac_off_readings(self) -> dict[str, MacOffReading]:
+        """The saved part of the watch of each Mac with its switch off."""
+        return {name: watch.reading for name, watch in self.mac_off_watches.items() if isinstance(watch.reading, MacOffReading)}
+
     def _observe_mac_switch(self) -> None:
         with suppress(conf.Unusable):
             registry = conf.read("build_targets")
-            if not target_config.target_enabled(registry, "mac"):
-                self._mark_mac_berth_return("off")
-            elif self.watch_mac_return:
-                self._clear_mac_off_reading()
+            for name in target_config.macos_names(registry):
+                if target_config.target_enabled(registry, name):
+                    if self.watch_mac_return:
+                        self._clear_mac_off_watch(name)
+                elif name == target_config.MAC_TARGET:
+                    self._mark_mac_berth_return("off")
 
-    def _clear_mac_off_reading(self) -> None:
-        self.mac_off_reading = NoMacOffReading()
-        self.mac_return_delivery = None
-        if (active := self.mac_off_probe) is not None:
-            if active.result.done():
-                self.mac_off_probe = None
-            else:
-                self.mac_off_probe_discarded = True
+    def _clear_mac_off_watch(self, name: str) -> None:
+        watch = self.mac_off_watches.pop(name, None)
+        if watch is not None and watch.probe is not None and not watch.probe.result.done():
+            # Keep the probe until its thread ends. Its result does not count.
+            self.mac_off_watches[name] = MacOffWatch(probe=watch.probe, probe_discarded=True)
 
-    def _check_mac_off_probe(self) -> MacOffReading | None:
+    def _check_mac_off_probes(self) -> dict[str, MacOffReading]:
+        """Return the alert that is due for each Mac that answers again while its switch is off."""
+        try:
+            names = target_config.macos_names(_provider_configuration().read("build_targets"))
+        except (OSError, ValueError):
+            return {}
+        for name in self.mac_off_watches.keys() - set(names):
+            self._clear_mac_off_watch(name)
+        returned = {name: self._check_mac_off_probe(name) for name in names}
+        return {name: reading for name, reading in returned.items() if reading is not None}
+
+    def _check_mac_off_probe(self, name: str) -> MacOffReading | None:
         """Collect the result and start the next due probe outside the loop."""
         from scripts.mac_test import eligibility, offload
 
         try:
             configuration = _provider_configuration()
             registry = configuration.read("build_targets")
-            if target_config.target_enabled(registry, "mac", missing=conf.UseConfiguredValue.CURRENT):
-                self._clear_mac_off_reading()
+            if target_config.target_enabled(registry, name, missing=conf.UseConfiguredValue.CURRENT):
+                self._clear_mac_off_watch(name)
                 return None
             if self.host != named_machines.local_machine():
                 return None
-            target = configuration.registered_target("mac")
+            target = configuration.registered_target(name)
             if not isinstance(target, target_config.SshTarget) or target.platform != "macos":
                 return None
             settings = eligibility.probe_settings(configuration.read(target.settings), registry)
@@ -7346,66 +7423,68 @@ class AdmissionServer:
             interval = settings.unreachable_backoff_s
         except (OSError, ValueError):
             return None
-        active = self.mac_off_probe
+        watch = self.mac_off_watches.setdefault(name, MacOffWatch())
+        active = watch.probe
         if active is not None:
             if not active.result.done():
                 return None
-            self.mac_off_probe = None
+            watch.probe = None
             answer = active.result.result()
-            if not self.mac_off_probe_discarded and answer is not None and answer.host == host:
-                previous = self.mac_off_reading
+            if not watch.probe_discarded and answer is not None and answer.host == host:
+                previous = watch.reading
                 returned = answer.answered and isinstance(previous, MacOffReading) and previous.host == host and not previous.answered
-                self.mac_off_reading = replace(answer, pending_alert=returned)
-        previous = self.mac_off_reading
+                watch.reading = replace(answer, pending_alert=returned)
+        previous = watch.reading
         if isinstance(previous, MacOffReading) and previous.host != host:
-            self.mac_off_reading = previous = NoMacOffReading()
-            self.mac_return_delivery = None
+            watch.reading = previous = NoMacOffReading()
+            watch.delivery = None
         if isinstance(previous, MacOffReading) and previous.pending_alert:
-            if self.mac_return_delivery is None:
+            if watch.delivery is None:
                 return previous
-            if not self.mac_return_delivery.done():
+            if not watch.delivery.done():
                 return None
-            self.mac_off_reading = previous = replace(previous, pending_alert=False)
-            self.mac_return_delivery = None
+            watch.reading = previous = replace(previous, pending_alert=False)
+            watch.delivery = None
         if isinstance(previous, MacOffReading) and self.clock.now() < previous.finished_at + interval:
             return None
         controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
         result: Future[MacOffReading | None] = Future()
-        thread = threading.Thread(target=self._read_mac_off_probe, args=(settings, host, controller, result),
-                                  name="mac-off-probe", daemon=True)
-        self.mac_off_probe_discarded = False
+        thread = threading.Thread(target=self._read_mac_off_probe, args=(settings, name, controller, result),
+                                  name=f"{name}-off-probe", daemon=True)
+        watch.probe_discarded = False
         try:
             thread.start()
         except RuntimeError as error:
-            print(f"memory admission: cannot start the Mac probe: {error}", file=sys.stderr)
+            print(f"memory admission: cannot start the probe of {name}: {error}", file=sys.stderr)
         else:
-            self.mac_off_probe = MacOffProbe(controller, thread, result)
+            watch.probe = MacOffProbe(controller, thread, result)
         return None
 
-    def _read_mac_off_probe(self, settings: eligibility.SshProbeSettings, host: str, controller: offload.ProcessController,
+    def _read_mac_off_probe(self, settings: eligibility.SshProbeSettings, name: str, controller: offload.ProcessController,
                             result: Future[MacOffReading | None]) -> None:
         from scripts.mac_test import offload
 
         try:
             with controller.own_captures():
-                probe = offload.probe_mac_host(controller, settings, "mac", (), record_result=False)
+                probe = offload.probe_mac_host(controller, settings, name, (), record_result=False)
         except command_capture.CaptureStopped:
             result.set_result(None)
         except Exception as error:
-            print(f"memory admission: cannot probe the Mac: {error}", file=sys.stderr)
+            print(f"memory admission: cannot probe {name}: {error}", file=sys.stderr)
             result.set_result(None)
         else:
-            result.set_result(MacOffReading(host, self.clock.now(), isinstance(probe, offload.MacHostProbeSnapshot)))
+            result.set_result(MacOffReading(settings.host, self.clock.now(), isinstance(probe, offload.MacHostProbeSnapshot)))
 
-    def _send_mac_return_alert(self, reading: MacOffReading) -> bool:
-        if not switch.allowed(MAC_RETURN_ALERT) or not target_config.live_machine_switched_off("mac"):
+    def _send_mac_return_alert(self, name: str, reading: MacOffReading) -> bool:
+        if not switch.allowed(MAC_RETURN_ALERT) or not target_config.live_machine_switched_off(name):
             return False
         recipient = duty_alert.recipient(staff.Duty.MACHINE_OUTAGE_ALERTS)
         if recipient.missing_duty is not None:
             return False
+        shown = "Mac" if name == target_config.MAC_TARGET else name
         return self.mac_return_alert_send.send(recipient.address,
-            MAC_RETURN_TITLE + "\nAsk nate if the Mac switch goes on.",
-            once_key=f"mac-answers-while-off:{reading.finished_at}")
+            MAC_RETURN_TITLE + f"\nAsk nate if the {shown} switch goes on.",
+            once_key=f"mac-answers-while-off:{name}:{reading.finished_at}")
 
     def _mark_mac_berth_return(self, reason: str) -> None:
         """Require a new install after an off switch or a transport failure."""
@@ -7413,32 +7492,34 @@ class AdmissionServer:
             previous = self.mac_berth_return
             if previous is not None and previous.reason == reason:
                 return
-            self.mac_berth_return = MacBerthReturn(reason)
+            self._hold_mac_berth(reason)
             self.mac_berth_stopped_inputs = None
-            if previous is None or previous.failed:
-                self._save_mac_berth_return("pending")
 
-    def _save_mac_berth_return(self, reason: str) -> None:
+    def _hold_mac_berth(self, reason: str) -> None:
+        """Save the reason. The start time and the sent alert stay until an install ends the hold."""
+        previous = self.mac_berth_return
+        self._save_mac_install_hold(replace(previous, reason=reason) if previous is not None
+                                    else MacInstallHold(reason, self.clock.now()))
+
+    def _save_mac_install_hold(self, hold: MacInstallHold) -> None:
+        self.mac_berth_return = hold
         try:
             self.writes.require(self.mac_berth_pending_file)
-            write_text_atomic(self.mac_berth_pending_file, reason + "\n", new_file_mode=0o600)
+            write_text_atomic(self.mac_berth_pending_file, hold.file_text(), new_file_mode=0o600)
         except (OSError, override_guard.SharedStateWriteRefused) as error:
             print(f"memory admission: cannot save the Mac install hold: {error}", file=sys.stderr)
 
-    def _read_mac_berth_return(self) -> MacBerthReturn | None:
+    def _read_mac_install_hold(self) -> MacInstallHold | None:
         try:
-            reason = self.mac_berth_pending_file.read_text().strip()
+            saved = read_mac_install_hold(self.mac_berth_pending_file)
         except FileNotFoundError:
             return None
-        except (OSError, UnicodeError) as error:
-            return MacBerthReturn(f"{MAC_BERTH_INSTALL_FAILED}: {error}")
-        saved = MacBerthReturn(reason)
-        return saved if saved.failed else MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
+        except (OSError, ValueError) as error:
+            return MacInstallHold(f"{MAC_BERTH_INSTALL_FAILED}: {error}", self.clock.now())
+        return saved if saved.failed else replace(saved, reason=MAC_BERTH_INSTALL_PENDING)
 
     def _fail_mac_berth_install(self, detail: str) -> None:
-        reason = f"{MAC_BERTH_INSTALL_FAILED}: {' '.join(detail.split())}"
-        self.mac_berth_return = MacBerthReturn(reason)
-        self._save_mac_berth_return(reason)
+        self._hold_mac_berth(f"{MAC_BERTH_INSTALL_FAILED}: {' '.join(detail.split())}")
 
     def _start_mac_berth_install(self, _settings: eligibility.SshProbeSettings, *, claude_head: str) -> None:
         """Start the install after a probe confirms the Mac can answer."""
@@ -7454,11 +7535,8 @@ class AdmissionServer:
             self.mac_berth_stopped_inputs = None
             if not target_config.target_enabled(conf.read("build_targets"), "mac"):
                 return
-            retrying = pending.failed
-            if retrying or pending.reason in ("off", "backoff", "unreachable"):
-                pending = self.mac_berth_return = MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            thread = threading.Thread(target=self._install_mac_berth, args=(pending, controller, inputs),
+            thread = threading.Thread(target=self._install_mac_berth, args=(controller, inputs),
                                       name="mac-berth-install", daemon=True)
             try:
                 thread.start()
@@ -7466,11 +7544,10 @@ class AdmissionServer:
                 self._fail_mac_berth_install(str(error))
             else:
                 self.mac_berth_install = MacBerthInstall(controller, thread)
-                if retrying:
-                    self._save_mac_berth_return("pending")
+                if pending.reason != MAC_BERTH_INSTALL_PENDING:
+                    self._hold_mac_berth(MAC_BERTH_INSTALL_PENDING)
 
-    def _install_mac_berth(self, pending: MacBerthReturn, controller: offload.ProcessController,
-                           inputs: MacBerthInputs) -> None:
+    def _install_mac_berth(self, controller: offload.ProcessController, inputs: MacBerthInputs) -> None:
         from scripts.mac_test import offload
 
         try:
@@ -7482,7 +7559,9 @@ class AdmissionServer:
             failure = str(error) or type(error).__name__
         with self.mac_recovery_lock:
             self.mac_berth_install = None
-            if self.closed or self.mac_berth_return is not pending:
+            hold = self.mac_berth_return
+            # A lost connection or an off switch during the install changes the reason, so the Mac needs a new install.
+            if self.closed or hold is None or hold.reason != MAC_BERTH_INSTALL_PENDING:
                 return
             if not failure:
                 try:
@@ -7503,11 +7582,20 @@ class AdmissionServer:
             stopped = self.mac_berth_stopped_inputs is not None
         if stopped and switch.allowed(PLACEMENT_ALERT):
             detail = " ".join(failure.split())
-            _ = self.settlement_alert_send.send_build_queue_alert(
+            sent = self.settlement_alert_send.send_build_queue_alert(
                 f"Build queue: the cargo-berth install failed on the Mac, so Mac work waits.\nFailure: {detail}\n"
                 + "The next install starts after a new cargo-liner main commit, a new ~/.claude commit on the Mac,"
                 + " a Mac return or a queue service reload.",
-                once_key=f"mac-berth-install-failed:{detail}")
+                once_key=f"mac-berth-install-failed:{int(hold.since)}:{detail}")
+            if sent:
+                self._confirm_mac_berth_alert(hold)
+
+    def _confirm_mac_berth_alert(self, alerted: MacInstallHold) -> None:
+        """Save that the install alert of this hold was sent. The idle Mac watches are then silent."""
+        with self.mac_recovery_lock:
+            hold = self.mac_berth_return
+            if not self.closed and hold is not None and hold.since == alerted.since:
+                self._save_mac_install_hold(replace(hold, alert_sent=True))
 
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest, *,
                                    floor: float | None = None) -> MacDiskRecoveryState:
@@ -7982,8 +8070,7 @@ class AdmissionServer:
                 placement.ClaimHolderIdentity(self.host, record["pid"], record["proc_start"]),
                 session, record["remote_host"], record.get("instance_generation", "")))
             execution = (self._mac_claim_execution(shared, claim, record) if isinstance(shared, _MacHostReading)
-                         else self._observe_provider_execution(request, destination, claim.path,
-                                                               record, paths.platform, configuration))
+                         else self._observe_provider_execution(destination, record, configuration))
             executions.append((reference, execution))
         observed_at = shared.observed_at if isinstance(shared, _MacHostReading) else self.clock.now()
         evidence = (key, observed_at, generation, eligibility, tuple(adopted), tuple(cleanup),
@@ -8043,9 +8130,7 @@ class AdmissionServer:
             return placement.HostEvidenceUnavailable(key, started_at, str(error))
         return MacLinuxProbeEvidence(key, started_at, "", placement.AllowedHost(), route=route, probe_answered=True)
 
-    def _observe_provider_execution(self, request: wire.PlacementRequest, destination: placement.PlacementDestination,
-                                    claim_path: Path, record: RemoteJobClaim,
-                                    platform: Literal["linux", "macos"],
+    def _observe_provider_execution(self, destination: placement.PlacementDestination, record: RemoteJobClaim,
                                     config: conf.ConfigRead) -> execution_identity.ExecutionEvidence:
         """Read existing mirror process evidence without invoking provider cleanup."""
         from scripts.mac_test import eligibility, offload, claim_state
@@ -8054,17 +8139,11 @@ class AdmissionServer:
             raise command_capture.CaptureStopped
         if isinstance(eligibility.read_backoff(time.time(), destination.target), eligibility.ActiveBackoff):
             return execution_identity.ExecutionEvidenceUnavailable("provider retry backoff is active", self.clock.now())
-        if platform == "macos":
-            saved = claim_state.saved_mac_repository(record)
-            if not isinstance(saved, claim_state.MacMirrorIdentity):
-                return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
-            repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-        else:
-            repository = self.repository_identities.identity(request.constraints.repository)
-            if not isinstance(repository, eligibility.KnownRepository):
-                return execution_identity.ExecutionEvidenceUnavailable("repository execution scope is unavailable", self.clock.now())
-        slot = claim_state.legacy_linux_claim_name(claim_path)[1] if platform == "linux" else 1
-        script = offload.mirror_selector_script(repository, destination.target, slot) + r'''
+        saved = claim_state.saved_mac_repository(record)
+        if not isinstance(saved, claim_state.MacMirrorIdentity):
+            return execution_identity.ExecutionEvidenceUnavailable("the claim has no saved Mac mirror", self.clock.now())
+        repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
+        script = offload.mirror_selector_script(repository, destination.target) + r'''
 placement_pids=$(select_leftovers) || exit 1
 for placement_pid in $placement_pids; do
     placement_start=$(ps -p "$placement_pid" -o lstart=) || continue
@@ -11235,6 +11314,12 @@ done
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
             return placing
+        if (isinstance(pinned, wire.PlacementRequest) and fact == target_config.StepFact.MACOS and not unreadable
+                and named_machines.offers_mac(placing) and not named_machines.offers_mac(pinned)
+                and (kept is None or kept.constraints.selection != placement.PinnedHost(permission.machine))):
+            # The permitted machine is no Mac, so the step keeps the Mac and the permission stays for the next run.
+            # A step that already waits with the pin keeps it, because its first constraints exclude the Mac.
+            return placing
         if isinstance(pinned, wire.PlacementRequest) and self._machine_takes_no_run(pinned):
             # The machine takes no such run now, so the run goes where it goes with no permission (List 2754).
             return placing
@@ -11743,7 +11828,8 @@ done
         return ServiceEstimatedAdmission(request.episode, request.owner, request.argv, request.cwd, request.since,
             request.sidecar, identity, records.NoCallRecord(), request.test_width, estimate.profile,
             isinstance(estimate.cache, records.FreshTest), route=request.route, code_version=request.code_version,
-            runner=request.runner, job_start=self._request_job_start(request))
+            runner=request.runner, job_start=self._request_job_start(request),
+            github_run=self._request_github_run(request))
 
     def _request_job_start(self, request: wire.ServiceEstimateRequest) -> records.CiJobStart:
         """Use the sent job start, or find it for a CI request from an older front that sent none.
@@ -11756,6 +11842,14 @@ done
         if place is not None and place.episode == request.episode and isinstance(place.ci_job_start, records.JobStart):
             return place.ci_job_start
         return self.job_start_reader(request.owner)
+
+    def _request_github_run(self, request: wire.ServiceEstimateRequest) -> records.CiGitHubRun:
+        """Use the sent GitHub run, or the one saved with the place of the same episode."""
+        if isinstance(request.github_run, records.GitHubRun):
+            return request.github_run
+        place = self.places.get(_place_key(request.owner, request.since))
+        return (place.github_run if place is not None and place.episode == request.episode
+                else records.GITHUB_RUN_NOT_RECORDED)
 
     @staticmethod
     def _stored_caller(session: str, name: str, unit: str, *,
@@ -12798,6 +12892,7 @@ done
         return True
 
     def _check_sources(self) -> None:
+        self._retry_failed_source_alerts()
         configuration = self.last_usable_configuration
         changed = self._record_source_changes()
         now = self.clock.monotonic()
@@ -13097,9 +13192,10 @@ done
         if self.alerts.thread is not None:
             # A ledger or action write that runs at close ends before close returns.
             joins.append(self.alerts.thread)
-        if self.mac_off_probe is not None:
-            self.mac_off_probe.controller.close_captures()
-            joins.append(self.mac_off_probe.thread)
+        for watch in self.mac_off_watches.values():
+            if watch.probe is not None:
+                watch.probe.controller.close_captures()
+                joins.append(watch.probe.thread)
         if berth_install is not None:
             berth_install.controller.close_captures()
             joins.append(berth_install.thread)

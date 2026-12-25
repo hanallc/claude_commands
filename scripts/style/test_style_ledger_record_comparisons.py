@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sqlite3
 from collections.abc import Callable
-from contextlib import AbstractContextManager, closing
+from contextlib import AbstractContextManager, closing, redirect_stdout
 from datetime import UTC, datetime
 from typing import cast, final
 from unittest import mock
 
 from scripts.production import style_units
-from scripts.style import _rule_request, rules, style_ledger, style_plan, style_proposals, style_reader, unit_plans
+from scripts.style import (_rule_request, coverage_report, rules, style_config, style_ledger, style_plan, style_proposals,
+                           style_reader, unit_plans)
 from scripts.style.ledger_test_support import LedgerTestCase, WriterComparisonCase, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -36,7 +38,8 @@ class RecordComparisons(LedgerTestCase):
             return str(single.exception), str(batch.exception), result, copy.named_held(ids)
 
         self.compare_ticket_writers(seed, ("build-change", "build-change"), build,
-                                    proves=("decide-build-inputs/mark_built", "decide-build-inputs/mark_built_at_merge"))
+                                    proves=("decide-build-inputs/mark_built", "decide-build-inputs/mark_built_at_merge"),
+                                    other_writer=True)
 
         def refused(copy: style_ledger.Ledger) -> str:
             copy.mark_built(ids[0])
@@ -435,6 +438,162 @@ class RecordComparisons(LedgerTestCase):
 
         compare()
         _reject_decision_change(self, compare, "listed-sites", [])
+
+    def test_status_parts(self) -> None:
+        partial = self.rule("partial", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
+                            + "  kind: regex\n  pattern: value\n  surface: partial\n  uncovered: other names\n")
+        part = partial + "#uncovered"
+        read = self.rule("read")
+        lint = self.rule("lint", "tier: A\nmechanism: clippy\n")
+        manifest = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
+        legacy = self.rule("legacy", "mechanism: llm\n")
+        self.set_tip(self.initial_tip)
+        _ = self.hold_finding(part, 1)
+        for path in self.sources:
+            self.record(part, path, self.initial_tip, "held" if path == self.sources[0] else "clean")
+        self.record(read, self.sources[0], self.initial_tip)
+        self.write(self.sources[1], "pub fn later() {}\n")
+        self.set_tip(self.commit("Change a judged file"))
+        seed = self.ledger()
+        counts: list[tuple[tuple[int, int, int], ...]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> object:
+            def answers() -> object:
+                replies: list[object] = []
+                for rule in (None, partial, part, read, lint, manifest, legacy, read + "#uncovered", "global:rust/absent.md"):
+                    for scope in (style_ledger.WholeRepository(), style_ledger.CrateCoverage("crates/alpha"),
+                                  style_ledger.CrateCoverage("absent")):
+                        for as_json in (False, True):
+                            output = io.StringIO()
+                            refusal = ""
+                            with redirect_stdout(output):
+                                try:
+                                    copy.status(rule, scope, as_json)
+                                except style_ledger.LedgerError as error:
+                                    refusal = str(error)
+                            replies.append((rule, scope, as_json, output.getvalue(), refusal))
+                return replies
+
+            copy.tip_done(self.initial_tip)
+            outside = answers()
+            with copy.selection_write(), copy.selection_effect():
+                self.assertEqual(answers(), outside)
+            count = cast(Callable[[style_ledger.CoverageScope, str], tuple[style_ledger.RuleCounts, ...]],
+                         getattr(copy, "_rule_counts"))
+            counts.append(tuple((row.current, row.stale, row.open)
+                                for rule in (partial, part) for row in count(style_ledger.WholeRepository(), rule)
+                                if row.rule_id == partial))
+            return outside
+
+        self.compare_ticket_writers(seed, ("tip-done", "listed-sites"), exercise, coverage=True,
+                                    proves=("decide-coverage/counts", "decide-coverage/history"))
+        self.assertEqual(counts, [((3, 1, 3), (3, 1, 0))] * 2)
+
+    def test_unreadable_commit(self) -> None:
+        """A Git object that nobody can read is a failed check, never a refusal."""
+        rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+        self.write(self.sources[0], "pub fn later() {}\n")
+        self.set_tip(self.commit("Change the judged file"))
+        finding, _ = self.file_rename_finding()
+        blob = self.git("rev-parse", f"{self.initial_tip}:{self.sources[0]}")
+        stored = self.repo / ".git/objects" / blob[:2] / blob[2:]
+
+        def exercise(copy: style_ledger.Ledger) -> object:
+            copy.tip_done(self.initial_tip)
+            with self.assertRaises(style_ledger.CheckCouldNotRun):
+                _ = copy.applied_check(finding, "0" * 40)
+            with self.assertRaises(style_ledger.CheckCouldNotRun):
+                _ = copy.proposal_applied_check(finding, "0" * 40)
+            if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
+                return None  # With the Rust readers, the Python status does not read the judged file again.
+            hidden = stored.rename(stored.with_suffix(".hidden"))
+            self.forget_tips()
+            try:
+                with self.assertRaises(style_ledger.CheckCouldNotRun):
+                    copy.status(rule, style_ledger.WholeRepository(), True)
+            finally:
+                _ = hidden.rename(stored)
+            return None
+
+        self.compare_ticket_writers(self.ledger(), ("tip-done",), exercise, coverage=True, proves=("tip-done",))
+
+    def test_read_commands(self) -> None:
+        self.write("tools/check.rs", "pub fn check() {}\n")
+        self.initial_tip = self.commit("Add a file outside each member")
+        seed, rule, _, ids, checkpoint = self.checkpointed_decision_ticket()
+        manifest = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
+        owner = ticket_owner_id("names")
+        seed.record(rule, self.sources[2], checkpoint, self.blob(rule), "clean", ticket="outside", worker="test",
+                    input_scope=style_ledger.DeclaredInputScope.RULE)
+        seed.ticket_add("2", owner, "read", "names", "crates/beta", [self.sources[3]], [rule])
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET base=? WHERE id='1'", (self.initial_tip,))
+        seed.ticket_assign("2", "main")
+        seed.ticket_add("3", owner, "read", "names", "crates/beta", [self.sources[2]], [rule])
+        _ = seed.hold(rule, self.sources[3], 1, "unfiled", "restructure", "before", "after", self.blob(rule), "outside")
+        withdrawn = seed.hold(rule, self.sources[3], 2, "withdrawn", "restructure", "before", "after", self.blob(rule), "outside")
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE held_findings SET state='withdrawn' WHERE finding_id=?", (withdrawn.finding_id,))
+        built: list[tuple[str, ...]] = []
+
+        def exercise(copy: style_ledger.Ledger) -> object:
+            def answer(read: Callable[[], object]) -> object:
+                try:
+                    return read()
+                except style_ledger.LedgerError as error:
+                    return type(error).__name__, str(error)
+
+            def printed(*arguments: str) -> tuple[int, str, str]:
+                result = self.cli(*arguments, success=False)
+                return result.returncode, result.stdout, result.stderr
+
+            def answers() -> tuple[object, ...]:
+                findings = copy.named_held(ids)
+                commands = (
+                    ("ticket", "open", "--unit", owner), ("ticket", "open", "--unit", "absent"),
+                    ("tip", "seen", "--tip", self.initial_tip), ("tip", "seen", "--tip", checkpoint),
+                    ("summary",), ("summary", "--json"), ("handoff", "pending"),
+                    ("status", "--crate", "."), ("status", "--crate", ".", "--json"),
+                    ("status", "--crate", ".", "--rule", manifest), ("status", "--crate", ".", "--rule", manifest, "--json"),
+                    ("correct-clean-to-held", "--ticket", "2", "--rule", rule, "--path", self.sources[2], "--dry-run"),
+                    *(("held", "list", "--state", state, "--json")
+                      for state in ("unfiled", "filed", "waived", "built", "withdrawn")),
+                )
+                reports = tuple(answer(partial_report) for partial_report in (
+                    lambda: coverage_report.render_report(copy), lambda: coverage_report.render_report(copy, rule="decision"),
+                    lambda: coverage_report.render_report(copy, rule="absent"),
+                    lambda: coverage_report.render_report(copy, crate="crates/alpha"),
+                    lambda: coverage_report.render_report(copy, crate="beta"),
+                    lambda: coverage_report.render_report(copy, crate="absent")))
+                reads = tuple(answer(read) for read in (
+                    lambda: copy.rust_files("."), lambda: copy.ticket_proposals("2"), lambda: copy.ticket_proposals("absent"),
+                    lambda: tuple(copy.held_findings(style_ledger.HeldFindingsInState("built"))),
+                    lambda: tuple(copy.proposal_applied_check(finding, commit) for finding in findings
+                                  for commit in (self.initial_tip, checkpoint))))
+                return tuple(printed(*command) for command in commands), reports, reads
+
+            copy.tip_done(self.initial_tip, "own hand-off")
+            built.append(tuple(finding.finding_id for finding in
+                               copy.held_findings(style_ledger.HeldFindingsInState("built"))))
+            location = style_ledger.LedgerLocation(self.repo, copy.database)
+            with mock.patch.object(style_ledger, "ledger_location", return_value=location):
+                outside = answers()
+            with copy.selection_write():
+                return outside, tuple(copy.proposal_applied_check(finding, checkpoint) for finding in copy.named_held(ids))
+
+        def compare() -> None:
+            style = coverage_report.StyleProduction("style", "main", ())
+            with mock.patch.object(coverage_report, "production", return_value=style):
+                self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True,
+                                            proves=("decide-finding-list/state",))
+
+        seed.handoff_add(checkpoint)
+        compare()
+        _ = seed.ticket_merge("1")
+        compare()
+        self.assertEqual(built, [()] * 2 + [tuple(sorted(ids))] * 2)
 
     def test_coverage_tools(self) -> None:
         rule = self.rule("locked", "tier: A\nmechanism: clippy\n")

@@ -12,7 +12,8 @@ from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.lib import unit_runs
+from scripts.lib import session_folder, unit_runs
+from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.agents import detached_runs
 from scripts.usage.agents_log import Assignment
 
@@ -51,7 +52,7 @@ from scripts.direct.findings_test_support import STANDARD_CONFIG, invoke_finding
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.history.rounds import load_phases
 from scripts.history import history as stage_history
-from scripts.herdr import worker_panes
+from scripts.herdr import herdr, worker_panes
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
@@ -2310,6 +2311,31 @@ print('two homes isolated; recorder lock retained; caller restored')
         session, _, _ = self.forwarded_supplier_wait(name, supplier=supplier.name)
         body = f"Go.\nSender native id: codex:{supplier.current_session}\nSent: 02:14 +07"
         self.assert_supplier_finished(name, session, self.relay_prompt(body))
+
+    def test_a_wait_on_a_codex_showrunner_or_member_names_the_supplier(self) -> None:
+        name = "codex-showrunner-wait"
+        session = self.covered_wait_phase(name, unit_owned=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+                                                  "UNIT_NOW_EPOCH": "1020", "UNIT_SYNC_WRITES": "0"}))
+        showrunner = fixture_member("showrunner", name="reservation")
+        _ = staff.set_home(showrunner.id, staff.SessionHome(self.root / ".codex2"))
+        aliases = ("showrunner:reservation", showrunner.id, f"session:{showrunner.current_session}")
+        named = progress_history.NamedSupplier(f"codex:{showrunner.current_session}")
+        with (patch("scripts.message.sessions.live_sessions", return_value=[]),
+              patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))) as read):
+            self.assertTrue(progress_history.record_turn_wait(
+                session, "director", "Report sent.\n\n— blocked: waiting on the showrunner for the checkpoint"))
+            for alias in aliases:
+                for observed, expected in (
+                    (herdr.LiveConversation("codex", (200,)), named),
+                    (herdr.UnknownConversation("not proved"), named),
+                    (herdr.StoppedConversation(), progress_history.NoNamedSupplier("supplier's Codex thread does not run")),
+                ):
+                    with self.subTest(alias=alias, observed=observed):
+                        read.return_value = observed
+                        self.assertEqual(progress_history._supplier_address(alias), expected)  # pyright: ignore[reportPrivateUsage]
+        marker = cast(dict[str, object], json.loads((session / "turn_wait.json").read_text()))
+        self.assertEqual(marker["wait_kind"], "WaitingForSupplier")
 
     def test_claude_notice_preserves_postmaster_proof(self) -> None:
         name = "claude-postmaster"
@@ -11080,6 +11106,17 @@ class LastDispatchTests(StaffTestCase):
 
 
 class StaffProgressHistoryTests(StaffTestCase):
+    def test_a_worker_address_uses_the_owner_of_its_own_ended_run(self) -> None:
+        bind_private_run_roots(self, self.root)
+        showrunner, unit, worker = self.tree()
+        sessions = self.root / "session"
+        folder = sessions / "models/unit"
+        self.write_json(folder / unit_runs.ENDED_RUNS_DIR / "first.json", {"run_id": "first", unit_runs.OWNER_FIELD: unit.id})
+        self.write_json(folder / unit_runs.STATE_FILE, {"run_id": "second", unit_runs.OWNER_FIELD: showrunner.id})
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(sessions), "UNIT_RUN_ROOT": ""}):
+            self.assertEqual(progress_history._supplier_address(f"worker:first/{worker.id}"),  # pyright: ignore[reportPrivateUsage]
+                             progress_history.NamedSupplier("codex:" + worker.current_session))
+
     def test_run_end_recovery_lists_open_runs_from_the_retained_record(self) -> None:
         run = self.root / "run"
         row = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))

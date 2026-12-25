@@ -27,7 +27,7 @@ def _paths_type() -> type[MessagePaths]:
 
     module = ModuleType("_guard_paths")
     SourceFileLoader(module.__name__, os.path.join(os.path.dirname(__file__), "message_paths.py")).exec_module(module)
-    return module.MessagePaths
+    return module.MessagePaths  # pyright: ignore[reportAny]  # the loader gives an untyped module
 
 
 _MAC = os.uname().sysname == "Darwin"
@@ -43,6 +43,8 @@ _LIVE_PAUSE = "DEVTOOLS_TEST_LIVE_PAUSE"
 # The session root of the configuration. A test can select a private root, so sitecustomize.py sets this name first.
 _LIVE_SESSIONS = "DEVTOOLS_TEST_LIVE_SESSIONS"
 _live_sessions = ""
+# The saved work names of one version of a recorder state file.
+_saved_names: dict[tuple[str, int, int, int], tuple[str, ...]] = {}
 _configured_pause = ""
 _configured_state = ""
 _report = os.environ.get(_REPORT, "")
@@ -112,7 +114,7 @@ def share_report() -> None:
                 with suppress(OSError):
                     os.unlink(path)
 
-        atexit.register(remove_report)
+        _ = atexit.register(remove_report)
     if _identity == (0, 0):
         _identity = _file_identity(_report)
     os.environ[_REPORT] = _report
@@ -212,15 +214,40 @@ def _kernel_path(path: str) -> str:
     return os.path.realpath(path)
 
 
+def _work_names(run: str) -> tuple[str, ...]:
+    """Give the phase folder names that the recorder saved for a run. A state that this code cannot read gives none."""
+    import json
+
+    try:
+        descriptor = _open(run + "/progress_history_state.json", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(descriptor)
+            version = run, info.st_mtime_ns, info.st_size, info.st_ino
+            if (names := _saved_names.get(version)) is None:
+                state: dict[str, dict[str, str] | None] = json.loads(  # pyright: ignore[reportAny]
+                    os.read(descriptor, info.st_size))
+                names = _saved_names[version] = tuple((state.get("work_names") or {}).values())
+            return names
+        finally:
+            _close(descriptor)
+    except (OSError, ValueError, AttributeError):
+        return ()
+
+
 def _in_live_run(path: str) -> bool:
-    """Tell if a path is in the run folder of a session, outside the run's temporary folder.
+    """Tell if a path is in the run folder of a session, outside the run's temporary folder, or in a phase folder.
 
     A session has the run folder `unit` or the run folders `run/<id>` (scripts/lib/session_folder.py).
+    The phase folders of a `unit` run are beside it. Other tools make temporary folders there too,
+    so only a name that the recorder saved shows a phase folder.
     The tests of a unit keep their files in the `tmp` folder of its run.
     """
     if not _live_sessions or not path.startswith(_live_sessions + "/"):
         return False
     parts = path[len(_live_sessions) + 1:].split("/")
+    if len(parts) > 1 and parts[1] not in ("unit", "run"):
+        folder = "/".join(parts[1:]) + "/"
+        return any(folder.startswith(f"{name}/") for name in _work_names(f"{_live_sessions}/{parts[0]}/unit"))
     run_parts = {"unit": 2, "run": 3}.get(parts[1], 0) if len(parts) > 1 else 0
     return bool(run_parts) and parts[run_parts:run_parts + 1] != ["tmp"]
 
@@ -245,7 +272,7 @@ def _check(value: object, directory: object, answers: dict[str, str], *, entry: 
         resolved = _resolved(path, answers)
     if not (resolved + "/").startswith(_live) and not _in_live_run(resolved):
         return
-    frame = sys._getframe(2)
+    frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # documented CPython API
     while frame.f_back and frame.f_globals.get("__name__", "") in (__name__, "pathlib", "pathlib._local", "pathlib._abc", "io"):
         frame = frame.f_back
     detail = f"Unsafe message write {path} ({resolved}), caller {frame.f_code.co_filename}:{frame.f_lineno}"
@@ -275,9 +302,7 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
     elif event == "sqlite3.connect":
         database = args[0]
         if isinstance(database, (str, bytes, os.PathLike)):
-            from typing import cast
-
-            path = os.fsdecode(cast(str | bytes | os.PathLike[str] | os.PathLike[bytes], database))
+            path = os.fsdecode(database)
             if path.startswith("file:"):
                 from urllib.parse import unquote, urlsplit
 
@@ -461,7 +486,7 @@ def _run_target(mode: str, target: str, options: list[str]) -> None:
 
         if not sys.flags.safe_path:
             sys.path[0] = os.getcwd()
-        run_module_as_main: Callable[[str], object] = vars(runpy)["_run_module_as_main"]
+        run_module_as_main: Callable[[str], object] = vars(runpy)["_run_module_as_main"]  # pyright: ignore[reportAny]
         _ = run_module_as_main(target)
         return
     if mode == "file":

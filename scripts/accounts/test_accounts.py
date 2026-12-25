@@ -1451,6 +1451,39 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(observed.native_account_problems, ())
         self.assertEqual(Path(os.environ["STAFF_FILE"]).read_bytes(), before)
 
+    def test_stopped_members_count_on_the_account_of_their_own_program(self) -> None:
+        from scripts.herdr import pane_launch
+        from scripts.production import session_staff
+
+        for label in ("claude1", "claude2"):
+            self.login_directory(label, label + "@example.invalid")
+        machine = cast(Callable[[], str], getattr(accounts, "_session_counts_machine"))()
+        codex_home, claude_home = self.home / ".codex1", self.home / ".claude2"
+        runner = replace(fixture_member("showrunner", name="fixture-runner"), home=staff.SessionHome(codex_home))
+        unit = replace(fixture_member("unit", name="fixture-stopped", parent=runner.id), home=staff.SessionHome(codex_home))
+        producer = replace(fixture_member("producer", name="fixture-codex-producer"), home=staff.SessionHome(codex_home))
+        claude = replace(fixture_member("producer", name="fixture-claude-producer"), home=staff.SessionHome(claude_home))
+        membership = staff.StaffSnapshot((unit, runner, producer, claude))
+        read_sessions = cast(Callable[[accounts.GroupAccounts], accounts.LocalRoleSessions],
+                             getattr(accounts, "_read_local_role_sessions"))
+        for default in ("claude:opus:high", "codex:gpt-test:high"):
+            registry = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"roles": {"producer": default}})
+            with (self.subTest(producer_default=default),
+                  patch.dict(os.environ, {"CONF_DIR": str(registry.parent), "PATH": MODELS_RESOLVER_PATH}),
+                  patch.object(staff, "local_snapshot", return_value=membership),
+                  patch.object(sessions, "running_sessions", return_value=[]),
+                  patch.object(pane_launch, "record_directory", return_value=self.root / "private-launches"),
+                  patch.object(session_staff, "pane_parents", return_value=()),
+                  patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+                  patch.object(accounts, "_session_counts_machine", return_value=machine),
+                  patch.object(accounts, "_local_codex_processes", return_value={})):
+                observed = read_sessions({"units": "claude1", "showrunners": "claude1", "producers": "claude1"})
+                self.assertEqual(observed.counts, {
+                    (codex_home, "units"): {unit.current_session: "exited"},
+                    (codex_home, "showrunners"): {runner.current_session: "exited"},
+                    (codex_home, "producers"): {producer.current_session: "exited"},
+                    (accounts.account_dir("claude1"), "producers"): {claude.current_session: "exited"}})
+
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_board_and_group_move_share_staff_membership_and_the_live_process_account(self) -> None:
         from scripts.herdr import pane_launch
@@ -1546,7 +1579,7 @@ class AccountsTests(unittest.TestCase):
                 document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
                 rows = {row["label"]: row for row in document["accounts"]}
                 board_role = "producers" if kind == "producer" else group
-                visible_roles = [] if kind == "producer" and family == "codex" else [board_role]
+                visible_roles = [board_role, "producers"] if missing_settings == "live" else [board_role]
                 self.assertEqual(rows["claude4"]["roles"], visible_roles)
                 if state == "paused":
                     self.assertEqual(rows["claude4"]["role_counts"], [{"busy": 0, "paused": 1, "exited": 0, "idle": 0, "total": 1}])
@@ -8997,20 +9030,6 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertEqual(rows[1][2:], ("", *("unavailable",) * 2, "—", "—", "—*", "—"))
         self.assertEqual(self.live_reads.call_count, 2)
 
-    def test_usage_only_selection_reads_local_accounts_without_repairs_or_sessions(self) -> None:
-        from scripts.message import sessions
-
-        self.login_directory("claude2", "desktop@example.invalid")
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-        with (patch.object(sessions, "live_sessions", side_effect=AssertionError("live session inventory")),
-              patch.object(accounts, "_shared_repair_problems", side_effect=AssertionError("shared link repair")),
-              patch.object(subprocess, "run", side_effect=AssertionError("external process"))):
-            selection = accounts.claude_account_selection(usage_only=True)
-        self.assertEqual([named.label for named in selection.named_accounts], ["claude2"])
-        self.assertEqual(selection.live_directories, ())
-        self.assertEqual(selection.live_logins, frozenset())
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
-
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_a_refresh_without_session_credentials_keeps_a_good_reading_but_marks_its_age(self) -> None:
         self.login_directory("claude2", "desktop@example.invalid")
@@ -9188,6 +9207,50 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_command_on_the_mac_gives_the_same_sign_in_step_as_on_natedev(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.login_directory("claude2", "ended@example.invalid")
+        self.login_directory("claude4", "idle@example.invalid")
+        (accounts.accounts_home() / ".claude3").mkdir()
+        (accounts.accounts_home() / ".codex2").mkdir()
+        usage_store.save([
+            agent_accounts.Report("Claude", email="ended@example.invalid",
+                usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN,
+                login_ends_at=agent_accounts.LoginEndKnown(now - timedelta(hours=1))),
+            agent_accounts.Report("Claude", email="idle@example.invalid",
+                usage_read_outcome=agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)], now)
+        cache = role_map.role_map_cache_file()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        _ = cache.write_text(json.dumps({"at": now.isoformat(), "map": {"groups": {"units": "claude3"}, "workers": "codex2"}}))
+        _ = role_map.groups_file().write_text(json.dumps({"units": "claude3"}))
+        _ = worker_names.migrated_accounts_state(self.home).file.write_text(json.dumps({"workers": "codex2"}))
+        sign_in = re.compile(r"login in a terminal|/login|codex login|start a session|sign in|logged-in desktop")
+        faults = ("claude2: usage unavailable; login ended at", "claude3: not logged in",
+                  "claude4: usage unavailable; no login token")
+        destination = accounts.NamedAccount("claude3", accounts.accounts_home() / ".claude3")
+        texts: dict[bool, list[list[str]]] = {False: [], True: []}
+        # The live read comes last because it replaces the stored readings.
+        for flags in (("--stored",), ("--stored", "--json"), ()):
+            for on_mac, seen in texts.items():
+                with (self.subTest(on_mac=on_mac, flags=flags),
+                      patch.object(role_map, "is_role_map_host", return_value=not on_mac),
+                      patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline"))):
+                    refusal = accounts._move_target_sign_in_refusal(destination).reason  # pyright: ignore[reportPrivateUsage]
+                    self.assertIn("claude3 has no sign-in on this machine; sign in first.", refusal)
+                    seen.append([refusal])
+                    if flags:
+                        seen.append(list(accounts.read_status(source=accounts.StoredUsageOnly()).hand_steps))
+                    code, output, error = self.run_cli("status", *flags)
+                    self.assertEqual((code, error), (0, ""))
+                    for fault in faults if flags else faults[1:2]:
+                        self.assertIn(fault, output)
+                    lines = (cast(list[str], cast(dict[str, object], json.loads(output))["problems"])
+                             if "--json" in flags else output.splitlines())
+                    seen.append([line for line in lines if sign_in.search(line)])
+        self.assertTrue(all(texts[False]), texts[False])
+        self.assertEqual(texts[True], texts[False])
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_failed_login_probe_keeps_unknown_and_future_ends_out_of_hand_steps(self) -> None:
         login = "idle@example.invalid"
         self.login_directory("claude2", login)
@@ -9218,7 +9281,9 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         usage_store.save([agent_accounts.Report("Claude", email=login,
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], 1, b"Login expired. Please run /login.\n", b"private detail")) as probe:
+                [], 1, b"Failed to authenticate: this login reached its time limit and cannot be renewed. "
+                + b"Run `claude auth login` to sign in again, or use `claude setup-token` and set "
+                + b"CLAUDE_CODE_OAUTH_TOKEN for unattended jobs\n", b"private detail")) as probe:
             lines = refusal_watch.renew_expired_logins(now, False)
         probe.assert_called_once()
         self.assertEqual(lines, ["claude2 login renewal failed: login expired"])

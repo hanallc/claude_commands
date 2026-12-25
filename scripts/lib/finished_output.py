@@ -42,6 +42,7 @@ from scripts.lib.output_sweep_request import (
 )
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
+from scripts.lib.target_units import LOCK_NAMES as LOCK_NAMES
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.worktree import worktree_records
 
@@ -61,7 +62,6 @@ MAC_BUILD_PS_TIMEOUT = 10
 MAC_TARGET_ARGUMENT = re.compile(r"(?:^|\s)--target-dir(?:=|\s+)(\S+)")
 DOC_DIR = "doc"
 DOC_LOCK_NAME = ".lock"
-LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
@@ -524,8 +524,10 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
 ) -> dict[str, BuildHoldTarget]:
     """Protect session workspaces and recently written build trees without reading build output."""
     from scripts.build_hold import build_hold
-    from scripts.lib import scratch
+    from scripts.herdr import herdr
+    from scripts.lib import models_registry, scratch
     from scripts.message import sessions
+    from scripts.production import staff
 
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
@@ -533,6 +535,7 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     if isinstance(state, build_hold.NoHolders):
         return {}
     records = sessions.live_sessions()
+    membership = staff.initial_snapshot()
     own_deletes = read_target_deletes(target_deletes_path(), time.time())
     protected: dict[str, BuildHoldTarget] = {}
     lookback = lint_settings.number("sweep_holder_lookback_seconds")
@@ -540,11 +543,20 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     tree_depth = lint_settings.whole("sweep_max_tree_depth")
     for holder in state.holders:
         folders: list[Path] = []
-        for record in records:
-            if record["sessionId"] != holder.key:
-                continue
+        member = membership.by_id(staff.StaffId(holder.key))
+        session = member.current_session if member is not None else holder.key
+        pids = [record["pid"] for record in records if record["sessionId"] == session]
+        if member is not None and models_registry.conversation_family(member) == "codex":
+            observed = herdr.read_conversation(session, "codex")
+            if isinstance(observed, herdr.UnknownConversation):
+                # The working folder is not known, so each target can be in it.
+                print(f"lint sweep: {holder.name} holds {machines.this_machine()} builds; {observed.reason}")
+                return protected | {root: BuildHoldTarget(holder.name) for root in targets if root not in protected}
+            if isinstance(observed, herdr.LiveConversation):
+                pids.extend(observed.pids)
+        for pid in pids:
             try:
-                folder = Path(os.readlink(Path(proc) / str(record["pid"]) / "cwd")).resolve(strict=True)
+                folder = Path(os.readlink(Path(proc) / str(pid) / "cwd")).resolve(strict=True)
             except OSError:
                 continue
             if folder.is_dir():
@@ -1695,10 +1707,9 @@ def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Pa
 
 
 def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callable[[Path, SweepFailure], None]) -> None:
-    """Run the removal claim checks without removing the copy."""
+    """Report a guard refusal of the copy. Do not search for Git borrowers and remove nothing."""
     try:
-        with build_copies.claim_unused_build_folder(row.path):
-            pass
+        build_copies.assess_unused_build_folder(row.path)
     except build_copies.BuildFolderGuardRefusal as error:
         on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, removal_guard.single_line(error)))
     except build_copies.BuildFolderInUse:
@@ -1746,7 +1757,7 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | 
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                                   on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
                                   = ignore_kept_checkout,
-                                  save_retired: Callable[[checkout_safety.CheckedRetiredHead], None] | None = None,
+                                  require_saved: Callable[[checkout_safety.CheckedRetiredHead], None] | None = None,
                                   require_retirement: Callable[[], None] | None = None) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
@@ -1755,9 +1766,9 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | 
 
     def check_checkout(location: Path, *, delete_started: bool) -> None:
         head = check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started,
-                                       retired=save_retired is not None)
-        if save_retired is not None and head is not None and head.outside_main:
-            save_retired(head)
+                                       retired=require_saved is not None)
+        if require_saved is not None and head is not None and head.outside_main:
+            require_saved(head)
             current = check_numbered_checkout(row.path, location, on_kept, delete_started=False, retired=True)
             if current is None or current.commit != head.commit or current.repository != head.repository:
                 reason = checkout_safety.WorktreeKeepReason.HEAD_CHANGED

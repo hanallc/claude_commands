@@ -1157,6 +1157,58 @@ class RetireUnitTests(RetireUnitFixture):
         with self.subTest("unknown target"), self.berth_answers(self.open_reservation(target="refs/heads/gone"), 8, waits):
             self.assertEqual(self.released_output(), opening + "It waits for a merge.\n")
 
+    def test_an_open_reason_gives_no_command_and_keeps_the_names_of_the_files(self) -> None:
+        # The texts of cargo-berth 943a3e094b (output.rs, verb/release/kept_tip.rs, verb/release/checkpoint_recovery.rs).
+        name = "Reservation r1"
+        exits = ("If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve r1 "
+                 "--integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the "
+                 "reservation is on the target with its final content, run `cargo-berth release r1 --abandon --why <why>`. "
+                 "This command ends the protection of all files of the reservation.")
+        absent = f"{name} remains outstanding; its protected tip 2222 is absent from refs/heads/main."
+        missing = "The integration target does not have these files of reservation r1: src/command/a b.rs, v1. 2.txt, Makefile."
+        check = ("Check these files of reservation r1: changed.rs. cargo-berth cannot prove that the integration target has their "
+                 "released work, because the content is different or Git cannot compare it.")
+        held = (f"{name} does not protect the later changes of these files: foreign.rs. cargo-berth cannot prove that each commit "
+                "after 2222 is work of this reservation. Reservation r2 of another worktree holds these files.")
+        landing = "When the files are there, run `cargo-berth release r1`."
+        outstanding = f"{name} remains outstanding; pending paths: src/lib.rs."
+        refused = "cargo-berth refused the checkpoint of r1. The target is `main`."
+        retry = "Run `cargo-berth release r1`."
+        for message, expected in (
+                (f"{absent} Run `cargo-berth integrate r1`. {exits}\n{missing} {landing} {check}", f"{absent} {missing} {check}"),
+                (f"{outstanding} Integrate the pending changes. {retry}\n{missing} {landing} {exits}", f"{outstanding} {missing}"),
+                (f"{absent} Run `cargo-berth integrate r1`.\n{held} To protect the changes, run `cargo-berth claim --head 2222 "
+                 + "--path 'a. b.rs'`. If this claim needs an answer, cargo-berth prints the command.", f"{absent} {held}"),
+                (f"{name} remains outstanding. Git object 3333 is missing. Restore the missing Git objects. Run `cargo-berth "
+                 + "release r1` again.", f"{name} remains outstanding. Git object 3333 is missing."),
+                (f"{name} stays open. Run `cargo-berth release r1` again when the network works. Cause: no route",
+                 f"{name} stays open. Cause: no route"),
+                (f"{refused} Confirm that all changes in 2222 belong in this checkpoint. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an "
+                 + "unused branch name. Stop if any command fails. Exit code 8 from the last command is the correct result: the "
+                 + "checkpoint is saved, and the reservation stays open. Check for changes with `git status --short`. The `git "
+                 + "restore` steps overwrite uncommitted changes, even in files that this commit does not change. Only the holder "
+                 + "of reservation r2 can approve and run step 1. Do not run it for another holder. Wait until step 1 succeeds "
+                 + "before you start step 2.\n1. Only if the holder of r2 agrees, that holder runs `cargo-berth release r2 "
+                 + "--keep-work --why 'Keep the original commit'`.\n2. `git switch -c <new-branch> 1111`\n3. `git cherry-pick -x "
+                 + f"2222`\n4. `cargo-berth release r1`\n{missing}", f"{refused} {missing}"),
+                (f"{refused} cargo-berth cannot isolate your work in this range.\n1. Compare the commits with `main`.\n2. On a new "
+                 + "branch, rebuild only your changes with the other owner.\n3. Check the claim boundaries before you retry "
+                 + "`cargo-berth release r1`.", f"{refused} cargo-berth cannot isolate your work in this range."),
+                *((f"{name} stays open. {action}", f"{name} stays open.") for action in (
+                    f"Restore access to the worktree. {retry}", f"Integrate topic. {retry}",
+                    f"Restore the tip on the target. {retry}", f"Register a worktree for the target. {retry}",
+                    "Restore the commit to the target. Run cargo-berth release r1 again.",
+                    "Restore the target branch. Then run `cargo-berth release r1`.",
+                    "To confirm the merge, run `cargo-berth release r1` without that variable.",
+                    "Put your own commits directly on 2222.", "Correct the cause.", "Install Git with merge replay support.",
+                    "Create a new branch from `main` with only your own commits. Abandon the old claims.",
+                    "If the work goes to a different branch, run `cargo-berth retarget r1 --target <branch>`. If the work landed, run "
+                    + "`cargo-berth resolve r1 --integrated-as <commit>`.")),
+                (f"{name} stays open. Check `odd name.rs`.", f"{name} stays open. Check `odd name.rs`.")):
+            with self.subTest(expected):
+                result = subprocess.CompletedProcess(["cargo-berth"], 8, json.dumps({"message": message}), "")
+                self.assertEqual(shutdown.retirement_open_reason(result), expected)
+
     def test_a_retire_reads_the_reservations_of_its_own_checkout(self) -> None:
         unit = shutdown.retirement_find_unit("alpha", "alpha")
         own = self.open_reservation(holder=self.worktree)

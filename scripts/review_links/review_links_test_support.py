@@ -60,7 +60,7 @@ from scripts.review_links.browser_test_support import (
     firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
     USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import (
     MODEL_CONFIG_FIXTURE, write_accounts_console_config, write_model_config_fixture,
 )
@@ -70,7 +70,7 @@ from scripts.review_links import (
     reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
-    settings_page, studio_page, staff_names,
+    pasted_image, settings_page, studio_page, staff_names,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
 from scripts.lib.showrunner_state import state_root
@@ -218,9 +218,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "undo_seconds.remove=5\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
-        "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
-        + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-        + "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
+        "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
     _ = write_config_fixture(configuration / "scratch.conf", "record_lock_attempts=3\n")
     _ = write_config_fixture(configuration / "the_list.conf", "# whole: 1..\nmax_tags=3\n")
@@ -277,7 +275,7 @@ from pathlib import Path
 
 options = sys.argv[1:]
 rows = sorted(path.stem for path in Path({str(list_records.folder(keeper))!r}).glob("L*.md"))
-notice = dict(address=options[options.index("--to") + 1], words=options[options.index("--text") + 1], rows=rows,
+notice = dict(address=options[options.index("--to") + 1], words=sys.stdin.read(), rows=rows,
               urgent="--urgent" in options)
 with Path({str(log)!r}).open("a") as stream:
     print(json.dumps(notice), file=stream)
@@ -372,6 +370,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         super().__init__(methodName)
         self.save_alerts: list[str] = []
         self.review_posts: HandlerCalls = HandlerCalls()
+        self.change_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.go_posts: HandlerCalls = HandlerCalls()
@@ -389,6 +388,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.change_posts.wait_until_none_run(), "A POST of a change or question page did not finish.")
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
         self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
@@ -449,7 +449,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
                         + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
                         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
                 with (configuration / "review_links.conf").open("a", encoding="utf-8") as settings:
-                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n")
+                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n"
+                                       + "# whole: 1..\nconsole_down.after_seconds=10\n"
+                                       + "# whole: 1..\nconsole_down.no_answer_seconds=60\n"
+                                       + "# whole: 1..\nconsole_down.ask_minutes=15\n")
             if worker_move:
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
@@ -500,6 +503,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
         self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
+        change_posts = self.change_posts
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
         go_posts = self.go_posts
@@ -538,6 +542,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                hold_admission: bool = False) -> None:
                 with review_posts.running():
                     super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
+
+            @override
+            def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
+                # The handler sends the message after its reply.
+                with change_posts.running():
+                    super().browser_answer(browser)
 
             @override
             def list_post(self, received: bytes | None = None) -> None:
@@ -967,8 +977,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
               new_item_notice_log(self.root, morty.id) as log, redirect_stdout(output), redirect_stderr(errors)):
             arguments = [kind, unit.name, words, "--session", "another-session"]
             # A manual retry needs both a lost reply and an unreadable receipt.
+            saves = self.server.studio_cache.readers.saves
             with patch.object(review_submissions, "filed_list_submission", side_effect=OSError("Receipt unavailable.")):
                 code = new_item.main(arguments)
+            self.assertEqual(self.server.studio_cache.readers.saves, saves, "The command must name itself as an agent.")
             self.finish_new_item_posts()
             if fail_retry:
                 self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
@@ -1002,11 +1014,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
         item, = the_list.records(morty.id, include_closed=True)
         notice, copy = read_new_item_notices(log)
         self.assertEqual(copy["rows"], [item.id])
-        self.assertEqual(copy["address"], f"session:{unit.current_session}")
+        self.assertEqual(copy["address"], f"staff:{unit.id}")
         self.assertIn(words, copy["words"])
         self.assertNotIn("answer-question --item", copy["words"])
         self.assertEqual(notice["rows"], [item.id])
-        self.assertEqual(notice["address"], f"session:{producer.current_session}")
+        self.assertEqual(notice["address"], f"staff:{producer.id}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         reference = f"List item {item.number}"
@@ -1405,7 +1417,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         def on_mac(ssh: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(ssh[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            forwarded = shlex.split(ssh[4])[2:]
+            command = shlex.split(ssh[4])
+            forwarded = command[3:command.index(")")]
             self.assertEqual(forwarded[0], "answer-question")
             self.assertNotIn("--machine", forwarded)
             output = StringIO()
@@ -1413,7 +1426,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                   patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
-            return subprocess.CompletedProcess(ssh, status, output.getvalue(), "")
+            # SSH to the Mac ends with 0 for each command.
+            return subprocess.CompletedProcess(ssh, 0, output.getvalue() + f"\nrc={status}\n", "")
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(natedev / "review"),
                                     "SHOWRUNNER_STATE_DIR": str(natedev / "state")}),
@@ -1619,6 +1633,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 source.unlink()
             return read_note(path)
 
+        # Without the fact, the server moves the proofs before it binds its socket.
+        review_submissions.proof_move_fact_path().unlink(missing_ok=True)
         with (patch.object(record_store, "_review_scan_entries", side_effect=scan),
               patch.object(review_submissions, "_proof_move_header", side_effect=read_header),
               patch.object(record_store, "read_note_for_proof_move", side_effect=read_under_lock),
@@ -2064,7 +2080,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 return
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        sent.assert_not_called()
+        # The first Ask had no receipt, so recovery sends it again one time with the same key.
+        sent.assert_called_once()
+        self.assertEqual((sent.call_args.args[0], sent.call_args.kwargs), (pending.call_args.args[0], pending.call_args.kwargs))
+        self.assertIn(first_words, cast(str, sent.call_args.args[2]))
+        self.assertIn("A newer question superseded this question.", cast(str, sent.call_args.args[2]))
+        self.assertEqual(cast(str, sent.call_args.args[2]).splitlines()[-1], cast(str, pending.call_args.args[2]).splitlines()[-1])
         command = cast(str, pending.call_args.args[2]).splitlines()[-1]
         arguments = shlex.split(command)[2:]
         answer = "Yes, it fits."
@@ -2303,8 +2324,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             connection.request("POST", path, body, {**sent, **(headers or {})})
             response = connection.getresponse()
             content = response.read()
-            if review_post and wait_for_delivery:
-                self.assertTrue(self.review_posts.wait_until_none_run())
+            if wait_for_delivery:
+                posts = self.review_posts if review_post else self.change_posts
+                self.assertTrue(posts.wait_until_none_run())
             return response.status, content
         finally:
             connection.close()
@@ -2766,7 +2788,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return lambda path, headers, data: replay(path, {
                 name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
         with (patch.object(send_hold, "replay_to", replay_from_the_new_port),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions")):
+              ReviewLinksTestServer(("127.0.0.1", 0), self.root) as restarted):
             answering = threading.Thread(target=restarted.serve_forever, daemon=True)
             answering.start()
             try:
@@ -2849,17 +2871,19 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                            server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
         """Post an Accounts move. For a submitted move, wait for its end and give its result."""
         status, reply = self.accounts_move_start(fields, port=port)
-        if status != 202:
+        if status != 200 or fields["action"] != "submit" or "when" in fields:
             return status, reply
         run = (server or self.server).profile_moves.find(str(fields["request_id"]))
         assert run is not None
         return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
 
-    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None,
+                            press: str = "") -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
-                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                                **({send_hold.REQUEST_HEADER: press} if press else {})})
             response = connection.getresponse()
             return response.status, cast(dict[str, object], json.loads(response.read()))
 
@@ -3145,6 +3169,8 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(time, "time", return_value=1000) as clock):
             if read_before_expiry:
                 self.assertEqual(json.loads(self.request(kill_action.PATH).body)["results"], [saved])
@@ -3615,10 +3641,7 @@ class ReviewPageFixture(unittest.TestCase):
         _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
-            "page.review.url=python:scripts.review_links.review_page:page_url\n"
-            + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-            + "page.review.icon=inbox\npage.review.title=Review\n"
-            + "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
+            "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
             + "status.reading_delay_seconds=1\nstatus.review.age_limit_seconds=45\n")
         _ = write_config_fixture(config / "review_links.conf",
             "review_words_rows=4\nlater_soon_minutes=60\nlater_morning=09:00\n"
@@ -3649,7 +3672,8 @@ class ReviewPageFixture(unittest.TestCase):
     def check_response_delivery_failure(self, *, lost: bool) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
         receipt = serve.SavedReviewAttempt(
@@ -3769,7 +3793,8 @@ class ReviewPageFixture(unittest.TestCase):
     def long_review_with_response(self) -> str:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         # Exercise the Review response before a List migration.
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
@@ -4104,7 +4129,7 @@ STEPS
 </script>"""
         probe = probe.replace("WAIT_FOR_BROWSER_STATE", WAIT_FOR_BROWSER_STATE).replace("STEPS", steps)
         probe = probe.replace("FRESH_CARD", json.dumps(fresh.decode()).replace('</', '<\\/'))
-        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
+        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=pasted_image.with_assets(card)), [[]])
 
     def long_log_records(self, extra: int = 0) -> list[review_items.ReviewItem]:
         """Return three change rows; change-2 has a log of 40 entries plus extra newer entries."""
@@ -4664,7 +4689,8 @@ STEPS
 
     def file_response(self, owner: staff.StaffId) -> str:
         request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner)
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         return f'question/{owner}/{saved.path.name}'
