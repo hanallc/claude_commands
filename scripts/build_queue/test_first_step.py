@@ -11,6 +11,8 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.aws_target import style_tools
+from scripts.aws_target.cloud_gate_test_support import fixture_pack
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_records as records, execution_identity, memory_feed, queue_place
@@ -64,7 +66,11 @@ def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "o
         "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n")
     source = fixture.root / (".claude" if repository == "claude_commands" else repository)
     source.mkdir()
-    for command in (("init", "-q"), ("remote", "add", "origin", f"https://example.invalid/{repository}.git"),
+    if repository == 'claude_commands':
+        state = target_config.ssh_target_state_directory('aws')
+        assert state.resolve().is_relative_to(fixture.root.resolve())
+        _ = fixture_pack(state, repo=source)
+    for command in (("init", "-q"), ("add", "."), ("remote", "add", "origin", f"https://example.invalid/{repository}.git"),
                     ("-c", "user.name=Gate Fixture", "-c", "user.email=gate@example.invalid",
                      "commit", "-q", "--allow-empty", "-m", "fixture")):
         _ = subprocess.run(("git", "-C", str(source), *command), capture_output=True,
@@ -73,6 +79,34 @@ def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "o
 
 
 class FirstStepTests(unittest.TestCase):
+    def test_disabled_scaler_still_prepares_before_placement(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, 'claude_commands')
+            cloud = register_scaler(fixture)
+            with (mock.patch.object(gate_targets, 'scaler_gate_exclusion', return_value='off'),
+                  mock.patch.object(style_tools, 'pack', side_effect=ValueError('fixture failure')) as build,
+                  mock.patch.object(first_step, '_placement_grant', side_effect=RuntimeError('placement')),
+                  mock.patch('sys.stderr.write') as report,
+                  self.assertRaisesRegex(RuntimeError, 'placement'),
+                  first_step.admitted_run(GATE_COMMAND, source, targets=gate_names((cloud.destination.target,)))):
+                self.fail('The fixture stops at placement')
+            build.assert_called_once()
+            self.assertIn('fixture failure', str(report.call_args_list))
+
+    def test_style_build_failure_stops_placement(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, 'claude_commands')
+            cloud = register_scaler(fixture)
+            with (mock.patch.object(gate_targets, 'scaler_gate_exclusion', return_value=''),
+                  mock.patch.object(style_tools, 'pack', side_effect=ValueError('cargo-style build failed: fixture')) as build,
+                  mock.patch.object(first_step, '_placement_grant') as place,
+                  self.assertRaisesRegex(first_step.FirstStepRefused, 'cargo-style build failed: fixture') as refused,
+                  first_step.admitted_run(GATE_COMMAND, source, targets=gate_names((cloud.destination.target,)))):
+                self.fail('The gate ran without its pack')
+            self.assertEqual(refused.exception.exit_code, 1)
+            build.assert_called_once()
+            place.assert_not_called()
+
     def test_late_settlement_reply_uses_placement_control(self) -> None:
         with PlacementFixture() as fixture:
             request = placement_request(fixture)

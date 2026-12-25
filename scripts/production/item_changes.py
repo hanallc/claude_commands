@@ -496,6 +496,11 @@ def _with_events(item: ListItem, key: str, events: tuple[review_events.ReviewLog
     return replace(item, log=tuple(log))
 
 
+def with_event(item: ListItem, key: str, event: review_events.ReviewLog) -> ListItem:
+    """Add one event to the log of a change, for a caller that saves the item."""
+    return _with_events(item, key, review_events.append(tuple(_events(item).get(key, {}).values()), event))
+
+
 def changed_cells(item: ListItem, key: str, row: dict[str, str]) -> ListItem:
     """Apply the differences from one row callback. Keep the full merge and the original request."""
     change_move = mapping()
