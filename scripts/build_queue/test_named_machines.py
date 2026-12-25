@@ -37,7 +37,7 @@ from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.test_targets import fixture_mac_mirror
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_pressure_reading
 from scripts.mac_test import claim_state, eligibility
-from scripts.lib import build_folders
+from scripts.lib import build_folders, unit_runs
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 
@@ -82,14 +82,15 @@ class ProcessChain:
                  folder: Path | None = None) -> None:
         """A detached run: the supervisor's parent is the user manager, and the tool holds its record path.
 
-        Each staff row's open run is the chain folder; a record in another folder is not that row's.
+        With `role`, each staff row's open run is the chain folder. An empty start time leaves the field out of the record.
         """
         record = (folder or self.sessions.parent) / "detached_runs" / "run-1.json"
         record.parent.mkdir(parents=True, exist_ok=True)
         _ = record.write_text(json.dumps({
             "run_id": "run-1", "status": "running", "session_dir": str(record.parent.parent), "worker": "fixture",
             "staff_id": owner, "label": "pair", "command": ["copies.py"], "log": "log", "started_at": 1.0,
-            "pid": supervisor, "supervisor_started": supervisor_started, "director_dir": "", "done_message_file": ""}))
+            "pid": supervisor, "director_dir": "", "done_message_file": "",
+            **({"supervisor_started": supervisor_started} if supervisor_started else {})}))
         write_process(self.proc, SUPERVISOR_PID, parent=1, start="700", name="python3")
         write_process(self.proc, TOOL_PID, parent=SUPERVISOR_PID, name="python3")
         _ = (self.proc / str(TOOL_PID) / "environ").write_bytes(
@@ -107,14 +108,24 @@ class ProcessChain:
             row = OWNERS.get(staff_id)
             return None if row is None else replace(row, run=staff.OpenRun(self.sessions.parent))
 
+        return self.role_from(pid, owner)
+
+    def role_from(self, pid: int, owner: named_machines.MemberReader) -> named_machines.CallerRole:
+        """The role when the staff rows come from this reader; the rows of OWNERS have no open run."""
         return named_machines.caller_role(pid, proc=self.proc, sessions=self.sessions, member=ROWS.get, owner=owner)
+
+
+def private_chain(case: unittest.TestCase) -> ProcessChain:
+    """A process chain in a private folder, which also holds the staff run folders."""
+    folder = Path(case.enterContext(tempfile.TemporaryDirectory()))
+    (folder / "sessions").mkdir()
+    _ = case.enterContext(mock.patch.object(unit_runs, "state_dir", return_value=folder / "state"))
+    return ProcessChain(folder / "proc", folder / "sessions")
 
 
 class CallerRoleTests(unittest.TestCase):
     def chain(self) -> ProcessChain:
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (folder / "sessions").mkdir()
-        return ProcessChain(folder / "proc", folder / "sessions")
+        return private_chain(self)
 
     def test_only_a_complete_unmarked_terminal_chain_proves_a_user(self) -> None:
         chain = self.chain()
@@ -264,6 +275,8 @@ class CallerRoleTests(unittest.TestCase):
                 "a detached run whose supervisor is not on its process chain")),
             "a reused supervisor pid": (bob, SUPERVISOR_PID, "999", named_machines.NotProducer(
                 "a detached run whose supervisor is not on its process chain")),
+            "a record with no supervisor yet": (bob, 0, "", named_machines.NotProducer(
+                "a detached run whose supervisor is not on its process chain")),
         }
         chain = self.chain()
         for label, (owner, supervisor, started, role) in cases.items():
@@ -312,6 +325,39 @@ class CallerRoleTests(unittest.TestCase):
             with self.subTest(label):
                 chain.detached(str(row.id), folder=folder)
                 self.assertEqual(role(), outside)
+
+    def test_a_run_record_in_the_own_staff_folder_is_proved(self) -> None:
+        """A showrunner with no open run keeps its records in its staff folder; a run can start before the open run."""
+        chain = self.chain()
+        builds = ROWS[SHOWRUNNER_SESSION]
+        builds_id = str(builds.id)
+        chain.detached(builds_id, folder=unit_runs.staff_run_folder(builds_id))
+        proved = named_machines.NotProducer("the showrunner builds", builds_id,
+                                            session_id=str(builds.current_session), staff_id=builds_id)
+        self.assertIsInstance(builds.run, staff.NoRun)
+        with self.subTest("no open run"):
+            self.assertEqual(chain.role_from(TOOL_PID, OWNERS.get), proved)
+        with self.subTest("an open run that started later"):
+            self.assertEqual(chain.role(TOOL_PID), proved)
+
+    def test_a_producer_record_in_its_own_staff_folder_is_refused(self) -> None:
+        chain = self.chain()
+        bob = str(ROWS[PRODUCER_SESSION].id)
+        chain.detached(bob, folder=unit_runs.staff_run_folder(bob))
+        self.assertEqual(chain.role_from(TOOL_PID, OWNERS.get), named_machines.NotProducer(
+            "a detached run whose record is not in the run folder of its staff row"))
+
+    def test_a_run_record_in_the_staff_folder_of_another_row_is_refused(self) -> None:
+        chain = self.chain()
+        unit, showrunner = ROWS[UNIT_SESSION], ROWS[SHOWRUNNER_SESSION]
+        worker = replace(staff_row("worker", "verify-w1", UNKNOWN_SESSION), parent=staff.ReportsTo(unit.id))
+        rows = {**OWNERS, str(worker.id): worker}
+        for label, named in (("a showrunner in the folder of a unit", showrunner),
+                             ("a worker in the folder of its parent", worker)):
+            with self.subTest(label):
+                chain.detached(str(named.id), folder=unit_runs.staff_run_folder(str(unit.id)))
+                self.assertEqual(chain.role_from(TOOL_PID, rows.get), named_machines.NotProducer(
+                    "a detached run whose record is not in the run folder of its staff row"))
 
     def test_only_the_nightly_service_cgroup_is_in_the_service(self) -> None:
         unit = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice"
@@ -1024,6 +1070,15 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertIn(service.permission_key(str(self.showrunner.id), "mac"), self.case.fixture.server.machine_permissions, "a later step of the same run")
         _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
         self.assertNotIn("pinned", written, "another run of the member is not pinned while the first lives")
+
+    def test_the_permission_pins_a_detached_run_of_a_showrunner_with_no_open_run(self) -> None:
+        _ = self.allow()
+        chain = private_chain(self)
+        showrunner = str(self.showrunner.id)
+        chain.detached(showrunner, folder=unit_runs.staff_run_folder(showrunner))
+        self.case.role_for(chain.role_from(TOOL_PID, OWNERS.get))
+        _, written = self.step(assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac: Mac proof for List 2602", written)
 
     def outside_run(self, pid: int | None = None) -> wire.PlacementRequest:
         """A step outside a run, like the Mac cargo-liner install of mac_queue_run.py; its owner is the runner process."""
