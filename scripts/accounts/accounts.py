@@ -4831,7 +4831,7 @@ class SessionMoveRefused:
     returncode: int = 1
     failure_kind: moves.MoveFailureKind = field(default=moves.MoveFailureKind.OTHER, kw_only=True, compare=False)
     # The old session of a worker after a start that failed: its account, or stopped if it does not run.
-    # An unconfirmed move is also stopped if the worker is paused or exited.
+    # An unconfirmed move, or a move with nothing to move, is also stopped if the worker is paused or exited.
     runs_on: str = field(default="", kw_only=True, compare=False)
     stopped: bool = field(default=False, kw_only=True, compare=False)
 
@@ -5390,27 +5390,27 @@ def refused_move_state(refused: SessionMoveRefused, target: str, started: dateti
     elapsed = max(timedelta(), ended - started)
     destination = moves.move_destination(target)
     if refused.reason in tuple(UnconfirmedMove):
-        return moves.MemberMoved(ended, elapsed, target=destination,
-                                 session=moves.MovedSession.KEPT_STOPPED if refused.stopped else moves.MovedSession.RUNNING)
+        return moves.MemberMoved(ended, elapsed, target=destination, kept_stopped=refused.stopped)
     kind, reason = refused.failure_kind, moves.move_failure_reason(refused.reason)
     if refused.runs_on:
         return moves.MemberRetainedOnAccount(ended, elapsed, reason, destination, failure_kind=kind, account=refused.runs_on)
     return moves.MemberMoveFailed(ended, elapsed, reason, destination, stopped=refused.stopped, failure_kind=kind)
 
 
-def kept_stopped_move_state(kept: stop_results.WorkerKeptStopped, target: str,
-                            started: datetime) -> moves.MemberAlreadyOnTarget | moves.MemberMoveFailed:
+def retry_without_start_state(outcome: SessionMoveOutcome, target: str,
+                              started: datetime) -> moves.MemberAlreadyOnTarget | moves.MemberMoveFailed:
     """Give the state of a retry that started nothing. It replaces the failed row of the first move."""
     ended = datetime.now(timezone.utc)
     elapsed = max(timedelta(), ended - started)
-    match kept.saved_account:
-        case str():
-            return moves.MemberAlreadyOnTarget(ended, elapsed, target, moves.MovedSession.KEPT_STOPPED)
-        case stop_results.NoWorkToStart():
+    match outcome:
+        case stop_results.WorkerKeptStopped(saved_account=str()):
+            return moves.MemberAlreadyOnTarget(ended, elapsed, target, kept_stopped=True)
+        case (stop_results.WorkerKeptStopped(saved_account=stop_results.NoAccountSaved(), reason=reason)
+              | SessionMoveRefused(stopped=True, reason=reason)):
+            return moves.MemberMoveFailed(ended, elapsed, moves.move_failure_reason(reason), moves.move_destination(target))
+        case _:
+            # The worker is not paused or exited. Its next assign starts it, so the failed row needs no more attention.
             return moves.MemberAlreadyOnTarget(ended, elapsed, target)
-        case stop_results.NoAccountSaved():
-            # The worker keeps an open switch between Claude and Codex, or runs the other program.
-            return moves.MemberMoveFailed(ended, elapsed, moves.move_failure_reason(kept.reason), moves.move_destination(target))
 
 
 def _worker_move_state(row: staff.StaffRow, outcome: SessionMoveOutcome, target: str,
@@ -5483,9 +5483,8 @@ class _WorkerMoveProgress:
             started = member.state.started if isinstance(member.state, moves.MemberMoving) else self._tracked.progress.started
             state = _worker_move_state(row, outcome, target, started)
             if state is None and self._tracked.progress.retry_of:
-                # After a closed idle pane, the next assign starts the worker, so the failed row needs no more attention.
-                state = (kept_stopped_move_state(outcome, target, started) if isinstance(outcome, stop_results.WorkerKeptStopped)
-                         else moves.MemberAlreadyOnTarget(datetime.now(timezone.utc), timedelta(), target))
+                # The move closed an idle pane, kept the worker stopped, or found a worker without work.
+                state = retry_without_start_state(outcome, target, started)
             self._set(row, state, moves.move_destination(target))
             if state is None and isinstance(outcome, stop_results.WorkerKeptStopped) and outcome.saved_account == target:
                 moves.settle_failed_rows(row.id, target)

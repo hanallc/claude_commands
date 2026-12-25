@@ -521,7 +521,7 @@ class MovesBoardTests(unittest.TestCase):
         old = replace(move, members=(move.members[0], failed))
         at = AT + timedelta(seconds=80)
         success = moves.MemberMoved(at, timedelta(seconds=10), target="claude1")
-        stopped = moves.MemberAlreadyOnTarget(at, timedelta(), "claude1", moves.MovedSession.KEPT_STOPPED)
+        stopped = moves.MemberAlreadyOnTarget(at, timedelta(), "claude1", kept_stopped=True)
         reading = replace(sort_reading(), checked_at=at - timedelta(seconds=1),
                           live_claude_accounts=frozenset({(identity, "claude2")}))
         for route in (moves.LocalMoveRoute(), machines.MachineAlias("mac")):
@@ -541,22 +541,20 @@ class MovesBoardTests(unittest.TestCase):
     def test_a_worker_that_stays_stopped_has_its_line_and_no_running_count(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
-        kept = moves.MovedSession.KEPT_STOPPED
         for running, stopped, head in ((3, 2, "5 workers"), (0, 1, "1 worker"), (1, 0, "1 worker")):
             with self.subTest(running=running, stopped=stopped):
                 move = replace(move_progress_fixture(), group="workers", members=tuple(
                     moves.MoveMemberProgress(moves.MoveMember(str(index), f"writer-{index}"), moves.MemberMoved(
-                        AT, timedelta(seconds=5), target="claude1", session=session), moves.MoveMemberKind.STAFF)
-                    for index, session in enumerate([moves.MovedSession.RUNNING] * running + [kept] * stopped)))
+                        AT, timedelta(seconds=5), target="claude1", kept_stopped=index >= running), moves.MoveMemberKind.STAFF)
+                    for index in range(running + stopped)))
                 if running and stopped:
                     record = moves.TrackedMove(move, moves.own_claim_owner(), AT)
                     moves.finish_move_progress(record)
                     # A record from before this fact has no field for it, and reads as running.
-                    self.assertEqual(moves.encode_move_progress(record).count('"session": "kept stopped"'), stopped)
-                    self.assertNotIn('"session": "running"', moves.encode_move_progress(record))
+                    self.assertEqual(moves.encode_move_progress(record).count('"kept_stopped"'), stopped)
                     move, = moves.read_move_progress()
-                    self.assertEqual([row.state.session for row in move.members if isinstance(row.state, moves.MemberMoved)],
-                                     [moves.MovedSession.RUNNING] * running + [kept] * stopped)
+                    self.assertEqual([row.state.kept_stopped for row in move.members if isinstance(row.state, moves.MemberMoved)],
+                                     [False] * running + [True] * stopped)
                 card = accounts_page.moves_board((move,), AT, timezone.utc)
                 self.assertIn(f"{head} · ", card)
                 self.assertEqual([f'aria-label="{running} running"' in card, 'style="width:100.000%"' in card, "mv-bar" in card],

@@ -1344,12 +1344,27 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             failed = accounts.SessionMoveRefused(source.id, "Fixture refusal.")
             with patch.object(pane_moves, "move_worker", return_value=failed):
                 self.assertIsInstance(accounts.move(source.id, "claude2"), accounts.MoveStartFailed)
-            shown = self.press_retry(source)
-            self.assertIsInstance(shown.members[0].state, moves.MemberMoveFailed)
-            page = self.moves_window()
-        self.assertIn("<strong>Not moved.</strong></td>", page)
-        self.assertNotIn("</b> running", page)
-        self.assertNotIn("writer moved.<", page)
+            self.check_shown_as_not_moved(self.press_retry(source))
+
+    def test_a_retry_of_a_held_worker_without_a_conversation_keeps_its_failure(self) -> None:
+        for route in ("worker", "session"):
+            with self.subTest(route), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                source = case.worker("claude", open_task=False)
+                with case.connected(source):
+                    pane = case.pane(source)
+                    case.fixture.world.end_agent(pane)
+                    _ = case.fixture.world.locations.pop(pane)
+                    refused = Mock(return_value=accounts.SessionMoveRefused(source.id, "Fixture refusal."))
+                    with case.paused_before_its_row_lock(source, refused):
+                        self.assertIsInstance(accounts.move(source.id, "claude2"), accounts.MoveStartFailed)
+                    # A worker that is held at the retry uses the worker route.
+                    _ = staff.set_hold(source.id, HOLDS[1] if route == "worker" else staff.Active())
+                    missing = restart.NoConversationToResume("Fixture transcript.")
+                    with patch.object(pane_moves, "_source_account", side_effect=missing) as read:
+                        shown = case.press_retry(source) if route == "worker" else case.run_session_retry(source)
+                    read.assert_called()
+                    case.check_shown_as_not_moved(shown)
 
     def test_a_detached_move_of_a_worker_that_resumed_without_work_gives_the_plain_reason(self) -> None:
         cases: tuple[tuple[Callable[[str], accounts.SessionMoveOutcome], str], ...] = (
@@ -1383,16 +1398,35 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             yield
         move.assert_called_once()
 
-    @staticmethod
-    def moves_dialog(move: moves.MoveProgress) -> str:
-        return cast(Callable[..., str], vars(accounts_page)["_move_history"])((move,), timezone.utc, ())
-
     def check_shown_as_moved(self, shown: moves.MoveProgress) -> None:
         """Prove that the card and the Moves window tell the move of the one stopped worker, and count no running worker."""
-        for page in (self.moves_window(), self.moves_dialog(shown)):
+        for page in (self.moves_window(), accounts_page.moves_dialog((shown,), timezone.utc)):
             self.assertIn(">showrunner/director/writer moved.<", page)
             self.assertNotIn("</b> running", page)
             self.assertNotIn("attention", page)
+
+    def check_shown_as_not_moved(self, shown: moves.MoveProgress) -> None:
+        """Prove that the card and the Moves window tell that the one worker did not move, and count no running worker."""
+        self.assertIsInstance(shown.members[0].state, moves.MemberMoveFailed)
+        for page in (self.moves_window(), accounts_page.moves_dialog((shown,), timezone.utc)):
+            self.assertIn("<strong>Not moved.</strong></td>", page)
+            self.assertNotIn("</b> running", page)
+            self.assertNotIn("writer moved.<", page)
+
+    def run_session_retry(self, source: staff.StaffRow) -> moves.MoveProgress:
+        """Retry the one failed move by the session route. The worker pauses before the move locks its row."""
+        failed, = moves.read_move_progress()
+        with patch.object(stop_resume, "_detach") as detach:
+            self.assertIsInstance(stop_resume.start_console_retry(failed.batch_id, source.id), stop_resume.ConsoleRetryStarted)
+        arguments = cast(list[str], detach.call_args.args[0])
+        log = self.fixture.root / "retry.log"
+        with (self.paused_before_its_row_lock(source, pane_moves.move_worker),
+              patch.dict(os.environ, {"ACCOUNTS_RETRY_BATCH": failed.batch_id, "ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value})):
+            code = stop_resume.main([arguments[0], "--log", str(log), *arguments[1:]])
+        self.assertEqual(code, 0, log.read_text())
+        shown, = accounts_page.join_move_retries(moves.read_move_progress())
+        self.assertEqual(shown.batch_id, failed.batch_id)
+        return shown
 
     def shown_moves(self) -> tuple[int, list[str]]:
         """Count the cards of the Accounts page and give the text of each row in the Moves window."""
@@ -1473,18 +1507,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             case.fixture.world.end_agent(case.pane(source))
             with patch.object(stop_resume, "_resume_move", side_effect=OSError("Fixture start.")):
                 self.assertIsInstance(accounts.move(source.id, account), accounts.MoveStartFailed)
-            failed, = moves.read_move_progress()
-            with patch.object(stop_resume, "_detach") as detach:
-                self.assertIsInstance(stop_resume.start_console_retry(failed.batch_id, source.id), stop_resume.ConsoleRetryStarted)
-            arguments = cast(list[str], detach.call_args.args[0])
-            log = case.fixture.root / "retry.log"
-            with (case.paused_before_its_row_lock(source, pane_moves.move_worker),
-                  patch.dict(os.environ, {"ACCOUNTS_RETRY_BATCH": failed.batch_id, "ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value})):
-                code = stop_resume.main([arguments[0], "--log", str(log), *arguments[1:]])
-            self.assertEqual(code, 0, log.read_text())
-            shown, = accounts_page.join_move_retries(moves.read_move_progress())
-            self.assertEqual((shown.batch_id, [type(row.state) for row in shown.members]),
-                             (failed.batch_id, [moves.MemberAlreadyOnTarget]))
+            shown = case.run_session_retry(source)
+            self.assertEqual([type(row.state) for row in shown.members], [moves.MemberAlreadyOnTarget])
             case.check_shown_as_moved(shown)
 
     def test_a_session_move_of_two_workers_drops_only_the_row_of_the_one_that_paused(self) -> None:
@@ -1536,10 +1560,12 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         state = row.state
         assert isinstance(state, moves.MemberMoveFailed), state
         self.assertNotIn("attention", self.moves_window())
-        window = self.moves_dialog(moves.read_tracked_move(failed.progress.batch_id).progress)
-        self.assertEqual((window.count(f">{row.member.name} moved.<"), window.count("</b> running")), (1, int(bool(others))))
-        moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True,
-                                                     session=moves.MovedSession.KEPT_STOPPED))
+        window = accounts_page.moves_dialog((moves.read_tracked_move(failed.progress.batch_id).progress,), timezone.utc)
+        # The line is for a worker on the target of the row. The page counts a worker on another account as elsewhere.
+        elsewhere = int(failed.progress.target != account)
+        self.assertEqual((window.count(f">{row.member.name} moved.<"), window.count("</b> elsewhere"), window.count("</b> running")),
+                         (1 - elsewhere, elsewhere, int(bool(others))))
+        moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True, kept_stopped=True))
         self.assertEqual(moves.read_tracked_move(failed.progress.batch_id),
                          replace(failed, progress=replace(failed.progress, members=(moved, *others))))
 

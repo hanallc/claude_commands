@@ -420,6 +420,10 @@ def _restarted(move: WorkerMove) -> bool:
             and isinstance(claim.continuation, moves.WorkerContinuationIntent))
 
 
+def _nothing_to_move(row: staff.StaffRow) -> accounts.SessionMoveRefused:
+    return accounts.SessionMoveRefused(row.id, "nothing to move", 0, stopped=staff.is_paused_or_exited(row))
+
+
 def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse =
                    worker_panes.WorkerLockAtUse.ACQUIRE
                    ) -> (WorkerResume | accounts.IdleWorkerPaneClose | accounts.KeepWorkerStopped | accounts.SessionMoveRefused
@@ -438,9 +442,8 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
     held = staff.is_paused_or_exited(move.row)
     without_work = _is_idle(state, (active,), detached=bool(detached))
     idle = without_work and not held
-    nothing_to_move = accounts.SessionMoveRefused(move.row.id, "nothing to move", 0)
     if idle and isinstance(state, worker_panes.ClosedWorker):
-        return nothing_to_move
+        return _nothing_to_move(move.row)
     if isinstance(state, worker_panes.OpenWorker):
         running = stop_resume.running_on_account(str(move.row.current_session), state.pane, kind=move.family)
         if not isinstance(running, stop_results.ClaudeUp):
@@ -454,7 +457,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
             source = _source_account(move.row)
         except restart.NoConversationToResume:
             if without_work and isinstance(state, worker_panes.ClosedWorker):
-                return nothing_to_move
+                return _nothing_to_move(move.row)
             raise
         if idle and source == move.target:
             return accounts.SessionMoveRefused(move.row.id, f"already on {move.target}", 0)
@@ -626,7 +629,7 @@ def run_for_worker(row: staff.StaffRow, record: staff.StaffSnapshot) -> Path:
 def _worker_move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
                  why: str, run: Path, *, restart: bool = False) -> WorkerMove | accounts.SessionMoveRefused:
     if not row.current_session:
-        return accounts.SessionMoveRefused(row.id, "nothing to move", 0)
+        return _nothing_to_move(row)
     parent = record.parent_of(row)
     if parent is None:
         return accounts.SessionMoveRefused(row.id, "worker parent is unavailable")

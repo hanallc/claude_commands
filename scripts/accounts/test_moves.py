@@ -1068,7 +1068,7 @@ class MoveRegistryTests(unittest.TestCase):
     def test_a_good_move_settles_only_the_older_failed_rows_of_its_worker(self) -> None:
         at = datetime.now(timezone.utc)
         second, failed = timedelta(seconds=1), moves.MemberMoveFailed(at, timedelta(seconds=2), "busy", "claude3", stopped=True)
-        settled = moves.MemberMoved(at, timedelta(seconds=2), target="claude2", later=True, session=moves.MovedSession.KEPT_STOPPED)
+        settled = moves.MemberMoved(at, timedelta(seconds=2), target="claude2", later=True, kept_stopped=True)
         cases: tuple[tuple[moves.MoveMemberState, moves.MoveMemberState], ...] = (
             (failed, settled),
             (moves.MemberRetainedOnAccount(at, timedelta(seconds=2), "busy", "claude4", account="claude1"), settled),
@@ -1101,7 +1101,7 @@ class MoveRegistryTests(unittest.TestCase):
             moves.settle_failed_rows("worker", "claude2")
         row, other = opened.progress.members
         moved = moves.MemberMoved(opened.updated, timedelta(seconds=3), target="claude2", later=True,
-                                  session=moves.MovedSession.KEPT_STOPPED)
+                                  kept_stopped=True)
         self.assertEqual(moves.read_tracked_move(opened.progress.batch_id),
                          replace(opened, progress=replace(opened.progress, members=(replace(row, state=moved), other))))
 
