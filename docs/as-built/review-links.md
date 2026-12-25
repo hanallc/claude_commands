@@ -1659,7 +1659,7 @@ Send uses the transport result even if the server cannot save the delivery failu
 The dialog shows the error and keeps the draft for another Send.
 A retry after the wait ends returns the existing item without sending another message.
 
-Both `/new_item` and the New item window send the reply command to the owner through Review delivery.
+Both `/new_item` and the New item window send the reply command to the owner of the record through Review delivery. If the owner has no place on the route of the New item, the first agent of the route gets it. The assignee gets a copy, also with the command.
 The CLI and browser return the public filing receipt. Keep the reply command in the owner session.
 A Question, Proposal, Investigation or Bug on the List has the `the_list.py answer` command.
 A New item with no List item has the `change_page.py answer-question` command with its full key.
@@ -5784,7 +5784,7 @@ The user receives no delivery alert.
 
 At startup, the server delivers pending records with the same retry and alert rules.
 New item saves a first-message marker before it writes the native record.
-A separately selected assignee receives a copy of the saved words.
+A separately selected assignee receives a copy of the saved words. For a New item on the List, the copy has the answer command while the assignee is the first agent of the route.
 The server saves the copy before it claims the first message.
 For a Scheduled draft, the List saves the copy with the item before the server sends the assignment notices.
 Send and Retry attempt the saved copy even when an assignment notice needs a retry.

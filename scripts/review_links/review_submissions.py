@@ -3226,14 +3226,18 @@ def list_place(key: str) -> tuple[staff.StaffId, str] | None:
 
 @dataclass(frozen=True)
 class ListReply:
-    """The first agent that can answer a New item on the List, and its answer command. No open wait gives no command."""
-    receiver: staff.StaffId
+    """The agents that can answer a New item on the List, in order, and its answer command. No open wait gives no command."""
+    route: tuple[staff.StaffId, ...]
     command: str
+
+    @property
+    def receiver(self) -> staff.StaffId:
+        return self.route[0]
 
 
 def list_reply(key: str) -> ListReply | None:
     """Return the reply of a New item on the List. Return None when it has no List item."""
-    reply = cast(Callable[[str], tuple[staff.StaffId, str] | None],
+    reply = cast(Callable[[str], tuple[tuple[staff.StaffId, ...], str] | None],
                  import_module("scripts.production.the_list").sent_item_reply)(key)
     return ListReply(*reply) if reply is not None else None
 

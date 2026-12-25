@@ -7627,9 +7627,12 @@ class NativeQuestion:
 
     A question is only in the conversation of its item (List 5816). Its ID is the ID that Studio shows.
     A report is in its native record. Its message is its full key, and its ID names its newest wait.
+    The asked agent of each kind is the assignee of the List item now, or else the owner of the record.
+    The owner of the record is the producer that nate sent it to.
     """
     question: question_record.Question
     asked: staff.StaffId
+    record_owner: staff.StaffId
     message: str
     reply: list_exchange.Message | review_submissions.SavedAnswer | None
     kind: ReportKind = ReportKind.QUESTION
@@ -7647,6 +7650,11 @@ class NativeQuestion:
         return self.question.question_id if self.kind is ReportKind.QUESTION else _report_id(self.message)
 
 
+def _asked_agent(item: ListItem, record_owner: staff.StaffId) -> staff.StaffId:
+    """Return the agent that answers a New item first."""
+    return record_owner if isinstance(item.owner, UnassignedOwner) else item.owner
+
+
 def native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
     """Return the questions from New item, with their replies. item.questions and the changes hold the others."""
     conversation, origin = item.conversation, item.native_question
@@ -7657,12 +7665,13 @@ def native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
             if message.action is list_exchange.ConversationAction.ASK and message.sender == list_exchange.Nate.USER
             and not message.local_question
             and not (message.source_slot and message.id.rpartition("/")[0] in item.record_details)]
-    asked, _, fields = update_registration.read_question_metadata(item.id, item.question_registration)
+    record_owner, _, fields = update_registration.read_question_metadata(item.id, item.question_registration)
+    asked = _asked_agent(item, record_owner)
     shown, replies = str(fields.get("review_id", item.id)), conversation.replies()
     return tuple(NativeQuestion(
         question_record.Question(question_record.wait_id(shown, number),
                                  ask.time.isoformat() if isinstance(ask.time, datetime) else "", ask.words),
-        asked, ask.id, replies.get(ask.id)) for number, ask in enumerate(asks, 1))
+        asked, record_owner, ask.id, replies.get(ask.id)) for number, ask in enumerate(asks, 1))
 
 
 def waiting_native_questions(item: ListItem) -> tuple[NativeQuestion, ...]:
@@ -7700,7 +7709,8 @@ def _read_sent_report(item: ListItem, key: str) -> NativeQuestion:
     report, sent = _sent_reports(item)[key], review_submissions.sent_item(key)
     question = question_record.Question(question_record.wait_id(_report_id(key), sent.wait),
                                         _sent_time(item, sent), report.words)
-    return NativeQuestion(question, sent.owner, key, sent.answer, report.kind, sent.awaiting_reply, sent.wait,
+    return NativeQuestion(question, _asked_agent(item, sent.owner), sent.owner, key, sent.answer, report.kind,
+                          sent.awaiting_reply, sent.wait,
                           list_exchange.work_questions(item.questions, item.conversation, sent.record_key))
 
 
@@ -7749,17 +7759,20 @@ def question_answer_command(keeper: staff.StaffId, identity: str, question_id: s
             + f"--keeper {keeper} --question {question_id} --text '<your answer>'")
 
 
-def question_route(asked: staff.StaffId, members: staff.StaffSnapshot, keeper: staff.StaffId) -> tuple[staff.StaffRow, ...]:
+def question_route(asked: staff.StaffId, members: staff.StaffSnapshot, keeper: staff.StaffId,
+                   record_owner: staff.StaffId | None = None) -> tuple[staff.StaffRow, ...]:
     """Return the agents that can answer a New item, in order, each one time.
 
-    The agent that nate asked is first, then its producer, then the holder of the last resort duty.
+    The asked agent is first, then the producer, then the holder of the last resort duty.
+    The producer is the owner of the native record when that is a different agent, else the producer of the asked agent.
     The List producer takes the last place while no one holds the duty.
     """
     from scripts.production import producer_map
-    mapped = producer_map.producer_for(asked, members)
     holder = staff.duty_holder(members, staff.Duty.MISSING_AGENT_QUESTIONS)
     last = holder.id if isinstance(holder, staff.StaffRow) and _at_work(holder.id, members) else keeper
-    producer = (mapped.producer.id,) if isinstance(mapped, producer_map.MappedProducer) else ()
+    producer = (record_owner,) if record_owner is not None and record_owner != asked else ()
+    if not producer and isinstance(mapped := producer_map.producer_for(asked, members), producer_map.MappedProducer):
+        producer = (mapped.producer.id,)
     working = [identity for identity in (asked, *producer) if _at_work(identity, members)]
     return tuple(row for identity in dict.fromkeys((*working, last)) if (row := members.by_id(identity)) is not None)
 
@@ -7777,8 +7790,8 @@ def _sent_on_list(key: str) -> tuple[staff.StaffId, ListItem, NativeQuestion] | 
     return (keeper, item, questions[-1]) if questions else None
 
 
-def sent_item_reply(key: str) -> tuple[staff.StaffId, str] | None:
-    """Return the first agent on the route and the answer command of a New item on the List.
+def sent_item_reply(key: str) -> tuple[tuple[staff.StaffId, ...], str] | None:
+    """Return the agents on the route, in order, and the answer command of a New item on the List.
 
     The command is empty when no wait is open. Return None when the New item has no List item.
     """
@@ -7789,11 +7802,11 @@ def sent_item_reply(key: str) -> tuple[staff.StaffId, str] | None:
     ended = native.kind is ReportKind.QUESTION and native not in waiting_native_questions(item)
     # A follow-up on a List item is a List question.
     if asked := [question for question in (item.questions if ended else native.replaced_by) if question.answer is None]:
-        return asked[-1].recipient_id(keeper), question_answer_command(keeper, item.id, asked[-1].question_id)
-    route = question_route(native.asked, staff.snapshot(), keeper)
+        return (asked[-1].recipient_id(keeper),), question_answer_command(keeper, item.id, asked[-1].question_id)
+    route = question_route(native.asked, staff.snapshot(), keeper, native.record_owner)
     # A question on the card of a report replaces the report, also after its answer.
     waits = not ended and native.accepts_answer and not native.replaced_by
-    return (route[0].id if route else native.asked,
+    return (tuple(row.id for row in route) or (native.asked,),
             question_answer_command(keeper, item.id, native.question.question_id) if waits else "")
 
 
@@ -8063,8 +8076,9 @@ def _holders_from_receipts(item: ListItem, native: NativeQuestion, route: tuple[
                            receipts: Path) -> QuestionHolders | None:
     """Make the record from receipts with one file for each order.
 
-    The next-agent receipt names its agent. The producer receipt does not, so this takes the next agent of the route
-    with a live session now. That is a different agent if a session stopped or started after the order.
+    The owner receipt is from the owner of the record. The next-agent receipt names its agent. The producer receipt
+    does not, so this takes the next agent of the route with a live session now. That is a different agent if a session
+    stopped or started after the order.
     """
     question_id = native.question.question_id
     # A List question with the same ID owns the owner receipt and the producer receipt.
@@ -8078,7 +8092,7 @@ def _holders_from_receipts(item: ListItem, native: NativeQuestion, route: tuple[
     if not orders:
         return None
     moved, second = orders.get("next-agent"), orders.get("producer")
-    ids, agents = [row.id for row in route], [native.asked]
+    ids, agents = [row.id for row in route], [native.record_owner]
     if moved is not None:
         holder = staff.StaffId(moved[1])
         agents.extend(ids[:ids.index(holder) + 1] if holder in ids else (*ids[:-1], holder))
@@ -8126,7 +8140,7 @@ def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.
                           members: staff.StaffSnapshot, moment: datetime) -> None:
     """Save the present agent of one question from New item, then send the order that is due."""
     question_id = native.question.question_id
-    route = question_route(native.asked, members, keeper)
+    route = question_route(native.asked, members, keeper, native.record_owner)
     if not route:
         raise ListError("No agent can answer the question.")
     path = _holders_path(receipts, item.id, question_id)
@@ -8276,7 +8290,7 @@ def sent_answer_commands(key: str) -> tuple[str, ...] | None:
 def _question_answerers(keeper: staff.StaffId, item: ListItem, native: NativeQuestion,
                         members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
     """Return the agents on the route of a New item, then the agents that had it before the route changed."""
-    route = question_route(native.asked, members, keeper)
+    route = question_route(native.asked, members, keeper, native.record_owner)
     holders: QuestionHolders | None = None
     # An unreadable record must not stop an answer.
     with suppress(ValueError, OSError):
@@ -8347,7 +8361,7 @@ def answer_sent_item(key: str, words: str, answerer: staff.StaffRow, members: st
         return answer_native_question(keeper, item, native, words, answerer, members)
     kind = new_item_dialog.read_submission_key(key).kind
     native = NativeQuestion(question_record.Question(question_record.wait_id(_report_id(key), sent.wait), sent.filed, ""),
-                            sent.owner, key, sent.answer, ReportKind(kind.value.capitalize()), sent.awaiting_reply, sent.wait)
+                            sent.owner, sent.owner, key, sent.answer, ReportKind(kind.value.capitalize()), sent.awaiting_reply, sent.wait)
     _require_open_wait(native, _named_wait(_report_waits(native), named, sent))
     _require_answerer(question_route(sent.owner, members, sent.owner), answerer, native.noun)
     return _save_in_native_record(native, words, answerer, members)

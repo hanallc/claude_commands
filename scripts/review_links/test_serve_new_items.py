@@ -376,6 +376,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 owner_writes = nate_filed and assignee == unit.id
                 asked = [not owner_writes, owner_writes] if assignee else [True]
                 self.assertEqual([command in message for message in messages], asked)
+                # The assignee answers first, so its copy has the command.
+                if assignee:
+                    self.assertIn(f"\n\n~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {row.id} ",
+                                  messages[1])
                 fix = kind in (new_item_dialog.SubmissionKind.BUG, "enhancement")
                 self.assertEqual(['Start with "Fix:"' in message for message in messages], [fix and ask for ask in asked])
 
@@ -489,7 +493,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         self.assertEqual(copy.args[0], f"staff:{assignee.id}")
                         message = cast(str, copy.args[2])
                         self.assertEqual(message.splitlines()[0], f"New investigation List item {row.number}. You are the assignee.")
-                        self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words))
+                        self.assertTrue(message.endswith("\n\nNate's words:\n" + request.words + "\n\n" + the_list.question_answer_command(
+                            morty.id, row.id, new_item_dialog.read_submission_key(saved["key"]).item_id
+                            if saved["key"].startswith(new_item_dialog.KEY_PREFIX) else saved["id"])), message)
                         self.assertNotIn("Answer with", message)
 
     def test_builds_question_receipt_reads_the_saved_list_owner_and_producer(self) -> None:
@@ -3683,7 +3689,10 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once_with(f"staff:{assignee.id}", change_page.SENDER, ANY)
             message = cast(str, send.call_args.args[2])
             self.assertEqual(message.count("the_list.py update"), 1)
-            self.assertTrue(message.endswith("Nate's words:\n" + request.words))
+            row, = the_list.records(morty.id)
+            saved_id = cast(dict[str, str], json.loads(filed.body))["id"]
+            self.assertTrue(message.endswith("Nate's words:\n" + request.words + "\n\n"
+                                             + the_list.question_answer_command(morty.id, row.id, saved_id)), message)
             send.reset_mock()
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
             send.assert_not_called()
