@@ -6447,7 +6447,7 @@ def saved_commit_recipient(unit: str) -> duty_alert.Recipient:
 
     members = staff.snapshot()
     if parent := retired_units.parent_of(unit):
-        mapped = producer_map.producer_for(staff.StaffId(parent), members)
+        mapped = producer_map.producer_for(parent, members)
         if isinstance(mapped, producer_map.MappedProducer) and not isinstance(mapped.producer.exited, staff.Exited):
             return duty_alert.Recipient(mapped.producer.id)
     return duty_alert.recipient(staff.Duty.KEPT_BRANCHES, members)
@@ -6455,7 +6455,8 @@ def saved_commit_recipient(unit: str) -> duty_alert.Recipient:
 
 def send_saved_commits(recipient: duty_alert.Recipient, notices: Sequence[RescueNotice]) -> None:
     """Send one message about all saved commits of one producer. Raise if the sender does not accept it."""
-    folders = "1 build folder has" if len(notices) == 1 else f"{len(notices)} build folders have"
+    count = len({notice.folder for notice in notices})
+    folders = "1 build folder has" if count == 1 else f"{count} build folders have"
     header = (f"{folders} commits that are not on main. The sweep saved the commits in Git before it removes each folder. "
               + "Use or drop each saved copy.")
     digest = hashlib.sha256(json.dumps([asdict(notice) for notice in notices]).encode("ascii")).hexdigest()
@@ -6463,7 +6464,10 @@ def send_saved_commits(recipient: duty_alert.Recipient, notices: Sequence[Rescue
         result = send_sweep_notice(recipient, header, [notice.message() for notice in notices], "sweep-saved:" + digest)
     except subprocess.TimeoutExpired as error:
         raise ValueError(f"the sender did not end in {error.timeout:g} seconds") from error
-    if result.returncode:
+    # The sender delivers a queued message later. A Python error also gives exit 1, so the output must confirm the queue.
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    queued = isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
+    if result.returncode and not queued:
         raise ValueError(failure_detail(result))
 
 
@@ -6989,27 +6993,35 @@ class RetiredBuildSweep:
                 except finished_output.CopyCheckoutKept as error:
                     self.keep(path, error)
                     del self.rows[path]
-        groups: dict[duty_alert.Recipient, list[RescueNotice]] = {}
+        recipients: dict[str, duty_alert.Recipient] = {}
+        groups: dict[str, list[RescueNotice]] = {}
         for notice in pending_rescues():
             if notice.sent_to:
                 self.told.append(notice)
                 continue
             try:
-                groups.setdefault(saved_commit_recipient(notice.unit), []).append(notice)
+                recipient = saved_commit_recipient(notice.unit)
             except (OSError, ValueError, staff.StaffRefused) as error:
                 self.keep_untold(notice, error)
-        for recipient, notices in groups.items():
+                continue
+            groups.setdefault(recipient.address, []).append(notice)
+            if recipient.missing_duty is not None or recipient.address not in recipients:
+                recipients[recipient.address] = recipient
+        for address, notices in groups.items():
             if stop_requested():
                 return
             try:
-                send_saved_commits(recipient, notices)
-                for notice in notices:
-                    notice.mark_sent(recipient.address)
+                send_saved_commits(recipients[address], notices)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 for notice in notices:
                     self.keep_untold(notice, error)
-            else:
-                self.told.extend(notices)
+                continue
+            self.told.extend(notices)
+            for notice in notices:
+                try:
+                    notice.mark_sent(address)
+                except OSError as error:
+                    print(f"lint sweep: cannot mark {notice.record}: {error}", file=sys.stderr)
 
     def keep_untold(self, notice: RescueNotice, error: Exception) -> None:
         path = Path(notice.folder)
@@ -7020,7 +7032,10 @@ class RetiredBuildSweep:
         """Keep a folder if its commit is not the commit that the message named."""
         named = (str(path), str(head.repository), head.commit)
         if not any((notice.folder, notice.repository, notice.commit) == named for notice in self.told):
-            reason = checkout_safety.WorktreeKeepReason.HEAD_CHANGED
+            saved = self.heads.get(path)
+            unchanged = saved is not None and (saved.repository, saved.commit) == (head.repository, head.commit)
+            reasons = checkout_safety.WorktreeKeepReason
+            reason = reasons.COMMIT_UNTOLD if unchanged else reasons.HEAD_CHANGED
             self.notices.kept_checkouts[path] = reason
             raise finished_output.CopyCheckoutKept(reason.value)
 

@@ -43,7 +43,7 @@ from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
-from scripts.production import retired_units, staff
+from scripts.production import duty_alert, retired_units, staff
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
@@ -1653,7 +1653,10 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 from pathlib import Path
 with Path.home().joinpath("inbox").open("a") as output:
     print(json.dumps(sys.argv[sys.argv.index("--text") + 1]), file=output)
-sys.exit(int(Path.home().joinpath("status").read_text()))
+status = int(Path.home().joinpath("status").read_text())
+if status == 1:
+    print("QUEUED: test")
+sys.exit(status)
 """)
         _ = (self.root / "status").write_text("0")
         _ = self.enterContext(mock.patch.object(session_send, "SEND_SCRIPT", sender))
@@ -1731,6 +1734,7 @@ exec "$real_git" "$@"
                 self.assertIn(reason, message)
                 self.assertIn(str(path), message)
                 if case == "write":
+                    self.assertEqual(sweep.pending_rescues(), [])
                     self.assertEqual(list(sweep.rescue_directory().glob("*.json")), [])
                 self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(),
                                  self.commit if case in ("changed HEAD", "during status") else tip)
@@ -1759,8 +1763,8 @@ exec "$real_git" "$@"
             self.assertIn(f"{folder}: {reason.value}", notice)
         self.assertNotIn("Work in copy", notice)
         inbox.unlink()
-        # The last pass finds that the sender accepted the message before. It sends no second message.
-        for status, count in ((2, 1), (1, 2), (0, 3), (0, 3)):
+        # Exit 1 with the QUEUED header is an accepted message. The last pass sends no second message.
+        for status, count in ((3, 1), (1, 2), (0, 2)):
             with self.subTest(status=status, count=count), redirect_stdout(io.StringIO()) as printed:
                 _ = (self.root / "status").write_text(str(status))
                 retired = sweep.RetiredBuildSweep(
@@ -1772,11 +1776,99 @@ exec "$real_git" "$@"
                 self.assertEqual(len(messages), count, printed.getvalue())
                 self.assertEqual(messages[0], messages[-1])
                 self.assertIn("2 build folders have commits that are not on main.", messages[-1])
-                self.assertEqual(set(retired.rows), set() if status else set(heads))
+                self.assertEqual(set(retired.rows), set() if status == 3 else set(heads))
                 for number, (path, head) in enumerate(heads.items(), 1):
                     self.assertIn(f"{head.commit} Work in copy {number}", messages[-1])
                     reason = f"kept {str(path)!r}: the message about its commit {head.commit} failed"
-                    self.assertEqual(reason in printed.getvalue(), bool(status))
+                    self.assertEqual(reason in printed.getvalue(), status == 3)
+
+    def test_exit_1_accepts_a_message_only_if_the_sender_confirms_the_queue(self) -> None:
+        inbox = self.notice_inbox()
+        _ = (self.root / "status").write_text("1")
+        path, tip = self.unpublished_copy(1)
+        head = checkout_safety.CheckedRetiredHead(tip, self.source, True)
+        broken = self.root / "broken_sender.py"
+        _ = broken.write_text('raise RuntimeError("disk full")\n')
+        for script, rows, sent_to in (
+                (broken, [], [""]),
+                (session_send.SEND_SCRIPT, [path], [f"staff:{duty_holder_fixture(staff.Duty.KEPT_BRANCHES, 'bob').id}"])):
+            with (self.subTest(script=script.name), mock.patch.object(session_send, "SEND_SCRIPT", script),
+                  redirect_stdout(io.StringIO()) as printed):
+                retired = sweep.RetiredBuildSweep(
+                    build_folders.build_root(), frozenset({"unit"}), sweep.SweepNotices(), heads={path: head},
+                    rows={path: sweep.RetiredBuildStep.COPY})
+                retired.announce()
+                self.assertEqual(list(retired.rows), rows, printed.getvalue())
+                self.assertEqual("RuntimeError: disk full" in printed.getvalue(), script == broken)
+                self.assertEqual([notice.sent_to for notice in sweep.pending_rescues()], sent_to)
+        self.assertEqual(len(inbox.read_text().splitlines()), 1)
+
+    def test_failed_save_keeps_its_folder_and_the_others_continue(self) -> None:
+        inbox = self.notice_inbox()
+        heads: dict[Path, checkout_safety.CheckedRetiredHead] = {}
+        for number in (1, 2, 3):
+            path, tip = self.unpublished_copy(number)
+            heads[path] = checkout_safety.CheckedRetiredHead(tip, self.source, True)
+        locked, wrong, good = heads
+        lock = self.source / ".git" / (worktrees.discarded_ref("unit-1", heads[locked].commit) + ".lock")
+        lock.parent.mkdir(parents=True)
+        lock.touch()
+        _ = worktrees.git(self.source, "update-ref", worktrees.discarded_ref("unit-2", heads[wrong].commit), self.commit)
+        retired = sweep.RetiredBuildSweep(build_folders.build_root(), frozenset({"unit"}), sweep.SweepNotices(),
+                                          heads=heads, rows=dict.fromkeys(heads, sweep.RetiredBuildStep.COPY))
+        with redirect_stdout(io.StringIO()) as printed, redirect_stderr(io.StringIO()):
+            retired.announce()
+        self.assertEqual(list(retired.rows), [good])
+        for path, reason in ((locked, "cannot lock ref"), (wrong, "does not hold")):
+            row, = (line for line in printed.getvalue().splitlines() if str(path) in line)
+            self.assertIn(f"kept {str(path)!r}: {checkout_safety.WorktreeKeepReason.RESCUE_FAILED.value}", row)
+            self.assertIn(reason, row)
+        message, = inbox.read_text().splitlines()
+        self.assertIn("1 build folder has commits that are not on main.", message)
+        self.assertIn(heads[good].commit, message)
+        retired.require_told(good, heads[good])
+
+    def test_accepted_message_counts_without_its_mark_and_a_bad_record_keeps_the_folder(self) -> None:
+        inbox = self.notice_inbox()
+        path, first = self.unpublished_copy(1)
+        _ = (path / "source.txt").write_text("later work")
+        later = commit_repository(path, "Later work")
+        heads = [checkout_safety.CheckedRetiredHead(commit, self.source, True) for commit in (first, later)]
+
+        def retired_sweep() -> sweep.RetiredBuildSweep:
+            return sweep.RetiredBuildSweep(
+                build_folders.build_root(), frozenset({"unit"}), sweep.SweepNotices(), heads={path: heads[1]},
+                rows={path: sweep.RetiredBuildStep.COPY})
+
+        retired = retired_sweep()
+        retired.rescue(path, heads[0], preview=False)
+        keeper = duty_holder_fixture(staff.Duty.KEPT_BRANCHES, "bob").id
+        recipients = [duty_alert.Recipient(keeper), duty_alert.Recipient(keeper, staff.Duty.KEPT_BRANCHES)]
+        with (mock.patch.object(sweep, "saved_commit_recipient", side_effect=recipients),
+              mock.patch.object(sweep.RescueNotice, "mark_sent", side_effect=OSError("disk full")),
+              redirect_stdout(io.StringIO()) as printed, redirect_stderr(io.StringIO()) as errors):
+            retired.announce()
+        self.assertEqual((printed.getvalue(), list(retired.rows)), ("", [path]))
+        self.assertEqual(errors.getvalue().count("lint sweep: cannot mark "), 2)
+        self.assertIn("disk full", errors.getvalue())
+        message, = inbox.read_text().splitlines()
+        self.assertIn(f"No staff row holds {staff.Duty.KEPT_BRANCHES};", message)
+        self.assertIn("1 build folder has commits that are not on main.", message)
+        self.assertIn(f"{first} Work in copy 1", message)
+        self.assertIn(f"{later} Later work", message)
+        retired.require_told(path, heads[1])
+
+        for record in sweep.rescue_directory().glob("*.json"):
+            _ = record.write_text("{}")
+        retired = retired_sweep()
+        with redirect_stderr(io.StringIO()) as errors:
+            retired.announce()
+        self.assertIn("cannot verify", errors.getvalue())
+        reasons = checkout_safety.WorktreeKeepReason
+        for head, reason in ((heads[1], reasons.COMMIT_UNTOLD), (heads[0], reasons.HEAD_CHANGED)):
+            with self.assertRaisesRegex(finished_output.CopyCheckoutKept, reason.value):
+                retired.require_told(path, head)
+            self.assertEqual(retired.notices.kept_checkouts[path], reason)
 
     def test_retired_copy_with_a_commit_that_no_message_named_stays(self) -> None:
         inbox = self.notice_inbox()

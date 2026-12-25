@@ -20,8 +20,8 @@ class RetiredUnit:
     name: str
     former_names: tuple[str, ...]
     retired_ns: int
-    # The staff ID that the unit reported to. A record without it has no known showrunner.
-    parent: str = ""
+    # The showrunner that the unit reported to. An empty ID means that no showrunner is known.
+    parent: staff.StaffId = staff.StaffId("")
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,7 @@ def _read(path: Path) -> RetiredUnit:
     if not isinstance(parent, str) or (parent and not staff_record.valid_staff_id(parent)):
         raise ValueError("invalid parent staff ID")
     return RetiredUnit(identity, _unit_name(fields["name"]),
-                       tuple(_unit_name(name) for name in cast(list[object], former)), retired, parent)
+                       tuple(_unit_name(name) for name in cast(list[object], former)), retired, staff.StaffId(parent))
 
 
 def record_retirement(row: staff.StaffRow) -> None:
@@ -127,7 +127,7 @@ def _publish(row: staff.StaffRow) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not stat.S_ISDIR(path.parent.lstat().st_mode):
         raise ValueError(f"{path.parent} is not a directory")
-    parent = row.parent.id if isinstance(row.parent, staff.ReportsTo) else ""
+    parent = row.parent.id if isinstance(row.parent, staff.ReportsTo) else staff.StaffId("")
     record = RetiredUnit(row.id, _unit_name(row.name), tuple(map(_unit_name, row.former_names)), time_ns(), parent)
     if not atomic_file.create_text_atomic(path, json.dumps(asdict(record)) + "\n"):
         prior = _read(path)
@@ -165,11 +165,11 @@ def read_records() -> RetirementHistory:
     return RetirementHistory(tuple(records), tuple(problems))
 
 
-def parent_of(name: str) -> str:
-    """Return the staff ID that the last retired unit of this name reported to, or an empty string."""
+def parent_of(name: str) -> staff.StaffId:
+    """Return the showrunner of the last retired unit of this name. An empty ID means that no showrunner is known."""
     records = [record for record in read_records().records
                if name.casefold() in (known.casefold() for known in (record.name, *record.former_names))]
-    return max(records, key=lambda record: record.retired_ns).parent if records else ""
+    return max(records, key=lambda record: record.retired_ns).parent if records else staff.StaffId("")
 
 
 def free_names() -> CleanupNames:
