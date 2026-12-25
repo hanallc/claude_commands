@@ -325,7 +325,9 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
         producer, changed, replacement = target.id, time, ""
     elif isinstance(target, review_items.ReviewItem):
         keeper, identity = staff.StaffId(""), row
-        producer, changed, replacement = target.owner, target.times.updated, ""
+        # A change with no date gives no time of its last update.
+        updated = target.times.updated
+        producer, changed, replacement = target.owner, updated if isinstance(updated, datetime) else time, ""
     else:
         keeper, identity = target
         item = list_records.load(keeper, identity)

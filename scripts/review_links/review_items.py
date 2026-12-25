@@ -367,11 +367,31 @@ def open_view(show: str) -> bool:
     return show in ('open', 'Open', 'For you', 'for-you', 'for you')
 
 
+class NoReviewDate(Enum):
+    ABSENT = 'no date'
+
+
+type ReviewDate = datetime | NoReviewDate
+
+
 @dataclass(frozen=True)
 class ReviewTimes:
-    filed: datetime
-    updated: datetime
+    filed: ReviewDate
+    updated: ReviewDate
     later: datetime | NoLaterTime = NoLaterTime()
+
+    @property
+    def revision(self) -> str:
+        """Identify the last update. The text is empty if the item has no date."""
+        return self.updated.isoformat() if isinstance(self.updated, datetime) else ''
+
+
+@dataclass(frozen=True)
+class UndatedReviewLine:
+    """A log line of a change that records no time for the line."""
+
+    who: str
+    words: str
 
 
 @dataclass(frozen=True)
@@ -635,6 +655,8 @@ class ReviewItem:
     followup_log_copies: tuple[FollowupLogCopy, ...] = ()
     moved_report: list_destination.ListDestination | investigation.NoListDestination = investigation.NoListDestination.ABSENT
     question_answer_due: QuestionAnswerStatus | StaffAnswerDue = QuestionAnswerStatus.NO_ANSWER_DUE
+    # These lines come before each line of `log`.
+    undated_log: tuple[UndatedReviewLine, ...] = ()
 
     def retry_change_ask(self) -> bool:
         return self.type == ReviewType.CHANGE and self.state == ReviewState.OPEN and self.actions == ('question',)
@@ -791,6 +813,10 @@ def aware(value: datetime, zone: ZoneInfo) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=zone)
 
 
+def aware_date(value: ReviewDate, zone: ZoneInfo) -> ReviewDate:
+    return aware(value, zone) if isinstance(value, datetime) else value
+
+
 def dated_review_log(text: str, zone: ZoneInfo) -> tuple[ReviewLog, ...]:
     return tuple(replace(event, time=aware(event.time, zone)) if event.time.tzinfo is None else event
                  for event in review_events.decode(text))
@@ -798,13 +824,11 @@ def dated_review_log(text: str, zone: ZoneInfo) -> tuple[ReviewLog, ...]:
 
 def normalize_times(item: ReviewItem, zone: ZoneInfo) -> ReviewItem:
     times, rank = item.times, item.urgency
-    if (times.filed.tzinfo is not None and times.updated.tzinfo is not None
-            and (not isinstance(times.later, datetime) or times.later.tzinfo is not None)
-            and (rank.due is None or rank.due.tzinfo is not None)
-            and (rank.marked is None or rank.marked.tzinfo is not None)
+    if (all(not isinstance(value, datetime) or value.tzinfo is not None
+            for value in (times.filed, times.updated, times.later, rank.due, rank.marked))
             and all(event.time.tzinfo is not None for event in item.log)):
         return item
-    return replace(item, times=ReviewTimes(aware(times.filed, zone), aware(times.updated, zone),
+    return replace(item, times=ReviewTimes(aware_date(times.filed, zone), aware_date(times.updated, zone),
         aware(times.later, zone) if isinstance(times.later, datetime) else times.later),
         log=tuple(replace(event, time=aware(event.time, zone)) for event in item.log),
         urgency=replace(rank, due=None if rank.due is None else aware(rank.due, zone),
@@ -913,8 +937,17 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         handed_at = aware(handed_at, zone)
     if isinstance(answered_at, datetime):
         answered_at = aware(answered_at, zone)
-    filed = entry.since.replace(tzinfo=zone) if entry.since is not None else datetime(1970, 1, 1, tzinfo=zone)
-    logs = [ReviewLog(filed, name(source, members), 'Filed for your check')]
+    filed = entry.since.replace(tzinfo=zone) if entry.since is not None else NoReviewDate.ABSENT
+    logs: list[ReviewLog] = []
+    undated: list[UndatedReviewLine] = []
+
+    def add_line(who: str, words: str, request_id: str = '') -> None:
+        if isinstance(filed, datetime):
+            logs.append(ReviewLog(filed, who, words, request_id))
+        else:
+            undated.append(UndatedReviewLine(who, words))
+
+    add_line(name(source, members), 'Filed for your check')
     saved_log = dated_review_log(row.get('Review log', ''), zone)
     words = {' '.join(entry.words.split()).casefold() for entry in saved_log}
     validating = state == ReviewState.VALIDATING
@@ -922,7 +955,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     validation_at = next((index for index in range(len(saved_log)-1, -1, -1)
                           if saved_log[index].words.partition(':')[0] == 'validate'), None)
     if slots.validation_requested and validation_at is None:
-        logs.append(ReviewLog(filed, 'nate', validation_log_label('validate', validator_name)))
+        add_line('nate', validation_log_label('validate', validator_name))
     request = slots.question
     status_time = question_path.answer_time(answered_at, saved_log)
     question_at = -1
@@ -944,8 +977,8 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
                                 for event in saved_log)
             validation_exchanges.add(prompt.casefold())
         if question_at < 0 and not legacy_prompt:
-            logs.append(ReviewLog(filed, 'nate', validation_log_label(prompt, validator_name)
-                                  if validating and not feedback else prompt, request.question_id))
+            add_line('nate', validation_log_label(prompt, validator_name)
+                     if validating and not feedback else prompt, request.question_id)
 
         if isinstance(request, delivery_state.AnsweredQuestion):
             answer = 'Answer: ' + request.answer
@@ -957,12 +990,17 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
             if not feedback:
                 validation_exchanges.add(answer.casefold())
             if answer_at < 0 and not legacy_answer:
-                if not validating or not feedback:
-                    body_answer_events.add(len(logs))
-                logs.append(ReviewLog(answered_at if isinstance(answered_at, datetime) else filed,
-                                      name(answered_by or identity, members), validation_log_label(answer, validator_name)
-                                      if validating and not feedback else answer,
-                                      question_path.answer_log_id(request.question_id)))
+                answer_stamp = answered_at if isinstance(answered_at, datetime) else filed
+                answerer = name(answered_by or identity, members)
+                answer_words = validation_log_label(answer, validator_name) if validating and not feedback else answer
+                if isinstance(answer_stamp, datetime):
+                    if not validating or not feedback:
+                        body_answer_events.add(len(logs))
+                    logs.append(ReviewLog(answer_stamp, answerer, answer_words,
+                                          question_path.answer_log_id(request.question_id)))
+                else:
+                    # The card shows the words of an answer that is not part of a validation.
+                    undated.append(UndatedReviewLine(answerer, answer_words if validating else 'Answered'))
     if validating and isinstance(status_time, datetime):
         boundary_times = [] if handed_at is None else [handed_at]
         if validation_at is not None:
@@ -982,7 +1020,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         if words.isdisjoint((verdict_words, f'closed: {verdict_words}')) and not any(
                 event.words.startswith(saved_forms) for event in saved_log):
             # The Verdict cell does not name its author. Only the log does.
-            logs.append(ReviewLog(filed, '', verdict))
+            add_line('', verdict)
     for index, event in enumerate(saved_log):
         if (index == answer_at and isinstance(request, delivery_state.AnsweredQuestion)
                 and event.words == 'Answer: ' + request.answer and (not validating or not isinstance(request, CompletedFeedback))):
@@ -996,7 +1034,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     after = entry.after if '/' in entry.after else prefix+'/'+entry.after if entry.after else ''
     local = path.absolute() == current.absolute()
     return ReviewItem(item_changes.qualified(prefix, row['#']), shown, ReviewType.CHANGE, identity, source,
-        row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
+        row['Change'], state, ReviewTimes(filed, max((event.time for event in logs), default=NoReviewDate.ABSENT)), tuple(logs),
         () if item_changes.native(row['#']) and not item_changes.moved() else ('question',) if retry_ask
         else ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
         else ('works', 'not works', 'feedback') if state == ReviewState.WAITING and isinstance(
@@ -1007,7 +1045,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         row['#'] if local else item_changes.qualified(prefix, row['#']), change_review.prerequisite_key(entry.after, path, current),
         entry.value, change_review.describe(row, record=members),
         review_events.waiting_why(slots.waiting_why), answer_time=status_time,
-        body_answer_events=frozenset(body_answer_events))
+        body_answer_events=frozenset(body_answer_events), undated_log=tuple(undated))
 
 
 def change_queue_name(doc: Path, members: staff.StaffSnapshot, current: Path, below: bool = False) -> str:
@@ -2573,9 +2611,15 @@ def read_sent_proposal(selection: ExactReviewRecord, previous: Issue, members: s
     return normalize_times(item, zone)
 
 
+def order_date(item: ReviewItem) -> datetime:
+    """Order an item with no date as the oldest. Do not show this value."""
+    filed = item.times.filed
+    return filed if isinstance(filed, datetime) else datetime(1970, 1, 1, tzinfo=user_zone())
+
+
 def entry(item: ReviewItem) -> urgency.Entry[ReviewItem]:
     """Use the existing queue keys for pins, moves and prerequisites."""
-    return urgency.Entry(item.queue_key,item,item.urgency,item.times.filed,item.value,item.queue_after)
+    return urgency.Entry(item.queue_key,item,item.urgency,order_date(item),item.value,item.queue_after)
 
 
 def ordered(items: list[ReviewItem], sources: list[Path] | None, zone: ZoneInfo) -> list[ReviewItem]:
@@ -3023,7 +3067,7 @@ def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: st
     else:
         owner = scope if isinstance(scope,staff.StaffRow) else unit_lookup.doc_owner(scope,members)
         queue = urgency.scope_queue('investigation-'+owner.id,below)
-    return queue,[urgency.Entry(item.queue_key,next_item_text(item),item.urgency,item.times.filed.replace(tzinfo=None),
+    return queue,[urgency.Entry(item.queue_key,next_item_text(item),item.urgency,order_date(item).replace(tzinfo=None),
         item.value,item.queue_after) for item in selected]
 
 

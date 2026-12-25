@@ -968,7 +968,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertIn(f'investigation/{waiting.owner}/{waiting.id}', {entry['key'] for entry in entries})
         self.assertEqual(set(entries[0]), {'key', 'id', 'type', 'owner', 'sourceOwner', 'ownerName',
                                         'title', 'state', 'filed', 'updated', 'hiddenUntil', 'sourceName', 'urgency', 'ownerHtml', 'sourceHtml'})
-        self.assertEqual([entry['updated'] for entry in entries], [item.times.updated.isoformat() for item in active])
+        self.assertEqual([entry['updated'] for entry in entries], [item.times.revision for item in active])
         encoded = review_page.index_json(entries)
         self.assertNotIn('<', encoded)
         self.assertNotIn('&', encoded)
@@ -2996,7 +2996,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             before = results()
         self.assertEqual(results(), before, 'Counts, /next and The List keep the same results.')
         now = datetime.now(user_zone())
-        expected_news = frozenset(item.key+'/'+item.times.updated.isoformat() for item in review_items.read(self.root)
+        expected_news = frozenset(item.key+'/'+item.times.revision for item in review_items.read(self.root)
                                   if item.for_you(now) and review_page.listed_in_review(item))
         self.assertEqual(review_page.waiting_items(console.NewsRequest(self.root)), expected_news,
                          'Console news and the nav new mark keep the same records and revisions.')
