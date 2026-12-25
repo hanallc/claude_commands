@@ -409,7 +409,14 @@ The `sweep_*` keys control the build sweep.
 
 | Key | Meaning |
 | --- | --- |
+| `folder_min_age_seconds` | No code reads this key. |
 | `folder_remove_after_seconds` | Idle time before the temporary sweep lists these entries: an empty folder directly in `/tmp`, a copy whose task starts with `landed:`, and an entry of a temporary or run root with no end record. |
+| `folder_idle_depth` | No code reads this key. |
+| `folder_idle_entry_limit` | No code reads this key. |
+| `folder_rg_files_per_call` | No code reads this key. |
+| `folder_start_lines` | No code reads this key. |
+| `folder_start_bytes` | No code reads this key. |
+| `folder_state_dir` | No code reads this key. |
 | `sweep_doc_index_mib` | Maximum size of the rustdoc merge index in MiB. |
 | `sweep_proc_locks_reads` | Number of process lock reads before a lock is absent. |
 | `sweep_dep_info_head_bytes` | Maximum bytes read from a dependency file header. |
@@ -452,6 +459,7 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | `test_max_hours` | Maximum age of a labelled test Hana. |
 | `unlabelled_max_minutes` | Maximum age of a test Hana without labels. |
 | `stop_grace_seconds` | Time between TERM and KILL. |
+| `clone_max_hours` | No code reads this key. |
 
 
 ## scratch.conf

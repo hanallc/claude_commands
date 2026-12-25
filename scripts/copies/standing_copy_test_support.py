@@ -165,7 +165,10 @@ command_timeout_seconds=600
 trusted_home_folders=rust worktrees
 trusted_home_prefix=.claude
 """)
-        _ = write_config_fixture(configuration / "lint.conf", "sweep_max_tree_depth=3\n")
+        _ = write_config_fixture(configuration / "lint.conf", f"""\
+folder_state_dir={home / '.local/state/folder-sweep'}
+sweep_max_tree_depth=3
+""")
         _ = write_config_fixture(configuration / "build_steps.conf", "names.integrate=integrate\n")
         _ = write_config_fixture(configuration / "build_targets.conf",
             "lanes.claude-aws.claude_commands=16\nlanes.natedev.hana.gpu_tests=2\n")
