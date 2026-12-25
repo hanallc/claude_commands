@@ -630,6 +630,41 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual(limits, [review_page.SNAPSHOT_WAIT_SECONDS, review_page.SNAPSHOT_WAIT_SECONDS - 10])
         submit.assert_not_called()
 
+    def test_the_wait_after_the_list_filing_uses_the_limit_of_the_save(self) -> None:
+        view, now = record_store.ListView(), 0.0
+        self.addCleanup(record_store.show_lists_from(lambda: view))
+        key = self.question()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        body = self.card_body(before, key, 'answer', 'Use the wide layout.')
+        limits: list[float] = []
+
+        def file_answer() -> review_items.ReviewItem:
+            nonlocal view, now
+            now += 10
+            view = record_store.ListView(released=Path('/stop'))
+            return before.records[key]
+
+        def expire(_ready: Callable[[], bool], timeout: float) -> bool:
+            nonlocal now
+            limits.append(timeout)
+            now += timeout
+            return False
+
+        action = review_page.ReviewActionSave(change_page.NoMessageDelivery(), 'answer sent', words_saved=True,
+                                              file_answer=file_answer)
+        condition = cast(threading.Condition, vars(cache)['_condition'])
+        # The present thread is alive, so the save waits as it does for the worker.
+        with (patch.object(cache, '_thread', threading.current_thread()),
+              patch.object(condition, 'wait_for', side_effect=expire),
+              patch.object(time, 'monotonic', side_effect=lambda: now),
+              patch.object(review_page, 'submit_snapshot', return_value=action),
+              self.assertLogs(review_page.__name__, level='WARNING')):
+            saved = cache.save(body, self.status)
+        self.assertTrue(saved.words_saved)
+        self.assertEqual(limits, [review_page.SNAPSHOT_WAIT_SECONDS - 10])
+
     def test_review_checks_sources_after_a_save_before_serving_the_next_read(self) -> None:
         # Establish the Question registry and List stores before the four saves.
         initial = self.question('Initial layout?')

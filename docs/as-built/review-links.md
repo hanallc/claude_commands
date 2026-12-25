@@ -597,7 +597,7 @@ After 5 seconds, a waiting read also returns the kept snapshot.
 The first snapshot for a List view has a separate 15-second limit.
 A save waits for this snapshot before it takes the save lock, because the worker publishes under that lock.
 If the List view changes before the save gets the lock, the save releases the lock and waits again.
-The 15-second limit covers all these waits of one save.
+The 15-second limit starts with the save and covers all these waits.
 The page and version response indicate a pending check until the worker succeeds.
 This rule includes saves from Studio, Mockups and other console pages.
 Studio reads only the requested Question keys when links are missing from the snapshot.
