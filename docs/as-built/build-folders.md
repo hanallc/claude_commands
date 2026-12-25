@@ -6,6 +6,8 @@ All cleanup tools keep `roots.archive` and its contents, even when a repository 
 
 Verify checks Cargo output placement before it runs Cargo metadata or starts a build.
 Verify keeps an existing target under the configured build root, including worktree output links and numbered copy targets.
+For a task clone, the default output is `<clone>/target`, also when the clone is directly in the build root. `copy_record.is_build_clone` proves the clone.
+The output goes when the clone goes. Verify makes no `.verify` folder for a task clone.
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
 Verify uses the repository name `verify` when it cannot use the Git origin name.
 The allocation records the Verify process and updates the use stamp.
