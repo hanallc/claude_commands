@@ -260,6 +260,11 @@ class CheckedEntry:
     root_identity: Identity
     ancestors: tuple[tuple[int, str, Identity], ...]
     mount: str
+    # Git data in TEST_REPOSITORIES does not keep the entry.
+    allows_test_repositories: bool = False
+
+    def allows_git(self, folder: Path) -> bool:
+        return self.allows_test_repositories and folder.is_relative_to(self.path / TEST_REPOSITORIES)
 
     def recheck(self) -> None:
         """Verify the same directory entries below the build root."""
@@ -800,7 +805,8 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                 try:
                     names = os.listdir(folder)
                     in_saved_git = saved_git and path.is_relative_to(checked.path / ".git")
-                    if not (in_saved_git or session):
+                    in_tests = isinstance(checked, CheckedEntry) and checked.allows_git(path)
+                    if not (in_saved_git or session or in_tests):
                         git_names = {child.casefold() for child in names}
                         if saved_git and path == checked.path and ".git" in names:
                             git_names.discard(".git")
@@ -975,6 +981,8 @@ class WalkStopped(OSError):
 
 # The reason that keeps a build folder with Git work.
 GIT_METADATA = "the folder contains Git metadata"
+# The tests of cargo-berth make Git repositories here, below a build output. Only the kind cargo-berth-output removes them.
+TEST_REPOSITORIES = Path("tmp/cargo-berth-templates")
 
 
 def _never_stop() -> bool:
@@ -994,9 +1002,10 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
 class Survey:
     """What one walk of an entry records (List 2901).
 
-    size is the allocated bytes of the entries below the root, and newest is the newest change time of the root
-    and its entries, in nanoseconds. A walk with no checked entry also records the device and mount of each folder
-    and any Git metadata, so accept_survey can check the entry later with no second walk.
+    size is the allocated bytes of the entries below the root, with each hard-linked file one time. newest is the
+    newest change time of the root and its entries, in nanoseconds. A walk with no checked entry also records the
+    device and mount of each folder and any Git metadata, so accept_survey can check the entry later with no second
+    walk. test_repositories tells that only TEST_REPOSITORIES holds Git data that would keep the entry.
     """
 
     fingerprint: str
@@ -1005,16 +1014,18 @@ class Survey:
     root: tuple[int, ...]
     mounts: frozenset[tuple[int, str]]
     has_git: bool
+    test_repositories: bool
 
 
 def refuse_near_git(checked: CheckedEntry) -> None:
     """Refuse a folder with .git at its top or below its tmp folder, before a slow walk (List 2901).
 
     This reads only names and follows no link. The walk of survey still checks each other place, so a folder that
-    this look cannot read goes on to that walk.
+    this look cannot read goes on to that walk. It does not enter TEST_REPOSITORIES when the entry allows Git data there.
     """
     stop_requested = WALK_STOP.get()
     root = str(checked.path)
+    skipped = str(checked.path / TEST_REPOSITORIES) if checked.allows_test_repositories else ""
     waiting = [root]
     while waiting:
         if stop_requested():
@@ -1027,21 +1038,31 @@ def refuse_near_git(checked: CheckedEntry) -> None:
             continue
         if any(name.casefold() == ".git" for name, _, _ in children):
             raise ChangedEntry(GIT_METADATA)
-        waiting += [path for name, path, is_folder in children if is_folder and (folder != root or name == "tmp")]
+        waiting += [path for name, path, is_folder in children
+                    if is_folder and path != skipped and (folder != root or name == "tmp")]
 
 
-def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
-    """Record the identity, size and newest change of each entry without following links."""
+BARE_REPOSITORY_NAMES = frozenset({"HEAD", "objects", "refs"})
+
+
+def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False) -> Survey:
+    """Record the identity, size and newest change of each entry without following links.
+
+    With refuse_bare, a folder that has the names of a bare Git repository also counts as Git data.
+    When the entry allows Git data in TEST_REPOSITORIES and has some, a bare repository at another place keeps it, also
+    without refuse_bare.
+    """
     digest = hashlib.sha256()
     size = 0
     newest = 0
     root: tuple[int, ...] = ()
     mounts: set[tuple[int, str]] = set()
-    has_git = False
+    has_git = in_tests = other_bare = False
+    linked: set[tuple[int, int]] = set()
     stop_requested = WALK_STOP.get()
 
     def visit(parent: int, name: str, relative: str) -> None:
-        nonlocal size, newest, root, has_git
+        nonlocal size, newest, root, has_git, in_tests, other_bare
         if stop_requested():
             raise WalkStopped("a stop signal")
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -1049,7 +1070,10 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
         newest = max(newest, info.st_mtime_ns)
         if relative == ".":
             root = _stamp(info)
-        else:
+        elif stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+            size += info.st_blocks * 512
+        elif (inode := (info.st_dev, info.st_ino)) not in linked:
+            linked.add(inode)
             size += info.st_blocks * 512
         if stat.S_ISDIR(info.st_mode):
             descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -1062,11 +1086,17 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
                     raise ChangedEntry("folder changed during assessment")
                 with os.scandir(descriptor) as entries:
                     names = sorted(entry.name for entry in entries)
+                git = any(child.casefold() == ".git" for child in names)
+                bare = BARE_REPOSITORY_NAMES.issubset(names)
+                if git or bare:
+                    if checked is not None and checked.allows_git(path / relative):
+                        in_tests = in_tests or git or refuse_bare
+                    elif bare and refuse_bare or git and checked is not None:
+                        raise ChangedEntry(GIT_METADATA)
+                    else:
+                        has_git = has_git or git
+                        other_bare = other_bare or bare
                 for child in names:
-                    if child.casefold() == ".git":
-                        if checked is not None:
-                            raise ChangedEntry(GIT_METADATA)
-                        has_git = True
                     visit(descriptor, child, f"{relative}/{child}")
                 if _stamp(os.fstat(descriptor)) != _stamp(info):
                     raise ChangedEntry("folder changed during assessment")
@@ -1086,7 +1116,9 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
             visit(parent, path.name, ".")
         finally:
             os.close(parent)
-    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git)
+    if in_tests and other_bare:
+        raise ChangedEntry(GIT_METADATA)
+    return Survey(digest.hexdigest(), size, newest, root, frozenset(mounts), has_git, in_tests)
 
 
 def fingerprint(path: Path, checked: CheckedEntry | None = None) -> str:

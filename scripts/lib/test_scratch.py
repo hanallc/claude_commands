@@ -3257,12 +3257,13 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
         def restore_during_lock(
             path: Path, parent: int, stack: ExitStack, layout: build_folders.FixedFolderRemovalLayout, *,
             wait: bool, repair_access: bool = False, legacy_stage: bool = True, probe_fds: list[int] | None = None,
+            inspect: Callable[[Path, set[str], set[str]], None] | None = None,
         ) -> build_folders.RefusedRemovalLease | None:
             if path == staged:
                 (missing / "info").mkdir(parents=True)
                 _ = (missing / "info/alternates").write_text(f"{source / '.git/objects'}\n")
             return hold(path, parent, stack, layout, wait=wait, repair_access=repair_access,
-                        legacy_stage=legacy_stage, probe_fds=probe_fds)
+                        legacy_stage=legacy_stage, probe_fds=probe_fds, inspect=inspect)
 
         with (mock.patch.object(build_folders, "hold_child_leases_at", restore_during_lock),
               self.assertRaisesRegex(scratch.ScratchError, f"borrowed: {borrower}")):
