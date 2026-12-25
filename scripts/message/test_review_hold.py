@@ -497,6 +497,18 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         self.assertIn(f"--on-unit-active={review_hold.batch_retry_seconds()}s", callback.arguments)
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
+    def test_session_start_without_a_group_starts_the_scan_only_for_courier_work(self) -> None:
+        self.director_config(4096)
+        hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+        main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+        for needed in (False, True):
+            with (self.subTest(needed=needed), mock.patch.object(staff, "needs_courier_scan", return_value=needed),
+                  mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                  mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": "new", "source": "startup"})))):
+                main()
+            self.assertEqual((self.root / "producer-timers").exists(), needed)
+        _ = self.scan_timer()
+
     def test_director_retry_starts_before_it_stops_an_old_timer_during_its_scan(self) -> None:
         self.director_config(4096)
         old = self.root / "director-group-retry-linux.timer"

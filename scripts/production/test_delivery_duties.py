@@ -13,10 +13,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import override
+from types import SimpleNamespace
+from typing import cast, override
 from unittest.mock import patch
 
-from scripts.lib import atomic_file, boot_identity, build_folders
+from scripts.lib import atomic_file, boot_identity, build_folders, conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -419,6 +420,62 @@ class CourierIndexNoticeTests(StaffTestCase):
             self.assertEqual(self.refresh(), "staff: no new cargo-courier index: "
                              + "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin\n")
 
+    def test_the_scan_builds_a_failed_index_again(self) -> None:
+        state = self.record.with_name(courier_index.FAULT_STATE)
+        _ = self.record.write_text('{"schema": 2, "rows": []}')
+        staff.check_courier_work()
+        self.assertEqual(self.builds, 0)
+        self.build_error = "bad record"
+        _ = self.refresh()
+        with self.record.with_name("staff.json.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            staff.check_courier_work()
+        self.assertEqual((self.builds, self.notices), (1, []))
+        with redirect_stderr(io.StringIO()):
+            staff.check_courier_work()
+        self.assertEqual((self.builds, len(self.notices)), (2, 1))
+        self.build_error = ""
+        staff.check_courier_work()
+        self.assertEqual((self.builds, state.exists()), (3, False))
+
+    def test_the_scan_builds_an_index_older_than_the_record_one_time(self) -> None:
+        index = self.record.with_name(courier_index.COURIER_INDEX)
+        _ = self.record.write_text('{"schema": 2, "rows": []}')
+        _ = index.write_text("{}")
+        os.utime(self.record, (200, 200))
+        os.utime(index, (199, 199))
+        run = subprocess.run
+
+        def build(*arguments: object, **options: object) -> object:
+            os.utime(index, (200, 200))
+            return cast(Callable[..., object], run)(*arguments, **options)
+
+        with patch.object(subprocess, "run", build):
+            staff.check_courier_work()
+            staff.check_courier_work()
+        self.assertEqual(self.builds, 1)
+
+    def test_only_a_notice_that_ends_with_0_in_time_counts_as_sent(self) -> None:
+        def end(code: int | None) -> Callable[[float], int]:
+            def wait(limit: float) -> int:
+                if code is None:
+                    raise subprocess.TimeoutExpired("notice", limit)
+                return code
+            return wait
+
+        for code, is_sent in ((0, True), (1, False), (None, False)):
+            with self.subTest(code=code):
+                notice = cast("subprocess.Popen[bytes]", cast(object, SimpleNamespace(wait=end(code))))
+                self.assertEqual(courier_index.ends_well(notice, 0.0), is_sent)
+        self.assertFalse(courier_index.ends_well(None, 0.0))
+
+    def test_a_machine_without_the_program_and_the_index_keeps_no_failure(self) -> None:
+        self.build_error = "bad record"
+        _ = self.refresh()
+        with patch.object(shutil, "which", return_value=None):
+            self.assertEqual(self.refresh(), "")
+        self.assertFalse(self.record.with_name(courier_index.FAULT_STATE).exists())
+
     def test_a_private_record_starts_nothing(self) -> None:
         self.build_error = "bad record"
         with patch.dict(os.environ, {"STAFF_FILE": str(self.record)}):
@@ -680,6 +737,121 @@ class CourierDueTests(StaffTestCase):
                          + "Its held mail can wait. Staff writes start it again until it ends with 0.\n"
                          + f"The errors are in {self.record.with_name(courier_index.COURIER_LOG)}\n"
                          + f"Run this command by hand: cargo-courier wake --mailbox staff-{self.member}")
+
+    def scan(self, *, is_sent: bool = True) -> int:
+        """Return the number of notices that one tick of the scan timer starts. It starts no program and changes no record."""
+        self.starts, count, before = [], len(self.notices), self.record.read_bytes()
+        with patch.object(courier_index, "ends_well", return_value=is_sent):
+            staff.check_courier_work()
+        self.assertEqual((self.starts, self.record.read_bytes()), ([], before))
+        return len(self.notices) - count
+
+    def test_the_scan_sends_one_notice_and_a_staff_write_starts_the_file_again(self) -> None:
+        self.save_boot()
+        since = self.now
+        self.assertEqual(self.change(self.give_mailbox), [self.wake()])
+        # A new boot is work for a staff write only.
+        self.boot = "boot-2"
+        self.now = since + courier_index.DUE_NOTICE_SECONDS - 1
+        self.assertEqual(self.scan(), 0)
+        self.now += 1
+        self.assertEqual((self.scan(), self.scan()), (1, 0))
+        self.now += courier_index.NOTICE_PAUSE_SECONDS
+        self.assertEqual(self.scan(), 0)
+        self.assertEqual(self.notices[0][0], f"courier-due:staff-{self.member}:{since}")
+        self.assertEqual(self.change(), [["restore"], self.wake()])
+
+    def test_a_notice_that_is_not_sent_is_tried_one_time_in_each_period(self) -> None:
+        self.save_boot()
+        since, period = self.now, courier_index.DUE_NOTICE_SECONDS
+        _ = self.change(self.give_mailbox)
+        # The first write of a period comes before the scan, after it, or with a start 10 s before the period.
+        for first_write, write_is_first in ((0, True), (0, False), (290, False)):
+            with self.subTest(first_write=first_write, write_is_first=write_is_first):
+                self.now, self.notices = since, []
+                courier_index.add_wakes(self.record, [self.member])
+                tries: list[int] = []
+                for age in range(0, 4 * period, 10):
+                    self.now, count = since + age, len(self.notices)
+                    is_write = age % 300 == first_write
+                    if is_write and write_is_first:
+                        self.assertEqual(self.change(), [self.wake()])
+                    if age % 30 == 0:
+                        _ = self.scan(is_sent=False)
+                    if is_write and not write_is_first:
+                        # The time of a failed try stops a start for one pause.
+                        self.assertEqual(self.change(), [] if len(self.notices) > count else [self.wake()])
+                    tries += [age] * (len(self.notices) - count)
+                self.assertEqual(tries, [period, 2 * period, 3 * period])
+                self.assertEqual({key for key, _ in self.notices}, {f"courier-due:staff-{self.member}:{since}"})
+
+    def test_the_scan_repairs_a_damaged_file_and_sends_the_next_notice(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        damaged = self.due("restore")
+        _ = damaged.write_bytes(b"\xff\xfe")
+        self.now += courier_index.DUE_NOTICE_SECONDS
+        self.assertEqual(self.scan(), 1)
+        self.assertTrue(damaged.read_text().startswith(f"{self.now} "))
+
+    def test_the_notice_of_the_scan_names_the_mailbox_and_the_cause(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        due, log = self.due(f"staff-{self.member}"), self.record.with_name(courier_index.COURIER_LOG)
+        since = self.now
+        self.now += courier_index.DUE_NOTICE_SECONDS
+        _ = log.write_text("first\nno such mailbox\n")
+        for program, last_start, log_time, cause in (
+            (None, since, since + 1, "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin"),
+            ("/fixture/cargo-courier", 0, since + 1, "no start was made"),
+            ("/fixture/cargo-courier", since, since + 1,
+             "no start ended with 0. The last line of the log is: no such mailbox"),
+            ("/fixture/cargo-courier", since, since - 1, "no start ended with 0"),
+        ):
+            os.utime(due, (last_start, last_start))
+            os.utime(log, (log_time, log_time))
+            with self.subTest(cause=cause), patch.object(shutil, "which", return_value=program):
+                self.assertEqual(self.scan(), 1)
+                self.assertEqual(self.notices[-1][1], "cargo-courier did not complete the wake of the mailbox "
+                                 + f"staff-{self.member} in 10 minutes. The cause: {cause}\n"
+                                 + "Its held mail can wait. cargo-courier or a staff write starts it again.\n"
+                                 + f"The errors are in {log}\n"
+                                 + f"Run this command by hand: cargo-courier wake --mailbox staff-{self.member}")
+
+    def test_a_staff_write_with_an_older_row_list_keeps_a_new_wake(self) -> None:
+        self.save_boot()
+        name = f"staff-{self.member}"
+        courier_index.add_wakes(self.record, [self.member])
+        courier_index.start_due(self.record, [], [])
+        self.assertTrue(self.due(name).exists())
+        courier_index.start_due(self.record, [self.member], [])
+        self.assertEqual(self.starts, [self.wake()])
+
+    def test_the_scan_removes_the_old_file_of_no_member_but_not_with_a_wrong_machine_setting(self) -> None:
+        self.save_boot()
+        _ = self.change(self.give_mailbox)
+        old = self.due("staff-gone")
+        _ = old.write_text(f"{self.now} word\n")
+        os.utime(old, (0, 0))
+        self.now += courier_index.DUE_NOTICE_SECONDS
+        with (patch.object(staff, "same_worktree_host", side_effect=conf.Unusable("no machine")),
+              self.assertRaises(conf.Unusable)):
+            _ = self.scan()
+        self.assertTrue(old.exists())
+        self.assertEqual((self.scan(), old.exists()), (1, False))
+
+    def test_only_the_staff_machine_or_a_machine_with_a_member_needs_the_scan(self) -> None:
+        self.assertTrue(staff.needs_courier_scan())
+        with patch.object(staff, "is_owner", return_value=False):
+            self.assertFalse(staff.needs_courier_scan())
+            _ = self.change(self.give_mailbox)
+            self.assertTrue(staff.needs_courier_scan())
+            with (patch.object(staff, "same_worktree_host", side_effect=conf.Unusable("no machine")),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertFalse(staff.needs_courier_scan())
+            self.assertEqual(errors.getvalue(), "staff: cargo-courier is not started: no machine\n")
+        with patch.dict(os.environ, {"STAFF_FILE": str(self.record)}):
+            self.assertFalse(staff.needs_courier_scan())
 
     def test_a_due_file_without_a_time_still_starts(self) -> None:
         self.save_boot()

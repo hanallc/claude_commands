@@ -1471,7 +1471,7 @@ def main(argv: list[str] | None = None) -> int:
     if _director_command(arguments):
         return _run_director_command(arguments)
     if arguments == ["_retry-director-groups"]:
-        return scan_director_group_recovery()
+        return retry_waiting_mail()
     if len(arguments) in (2, 3) and arguments[0] == "_pilot-intent-active":
         try:
             _, key, *profile = arguments
@@ -3951,6 +3951,18 @@ def report_missing_journal(identity: staff.StaffId, record: staff.StaffSnapshot)
                              send.queue_path(target), record)
         return 1
     return pending
+
+
+def retry_waiting_mail() -> int:
+    """Do the cargo-courier work first, then scan the director groups. The time limit of the groups starts with their scan."""
+    courier_failed = False
+    try:
+        staff.check_courier_work()
+    except Exception as error:
+        # A cargo-courier fault must not stop the director groups.
+        courier_failed = True
+        print(f"cargo-courier scan: {error}", file=sys.stderr, flush=True)
+    return scan_director_group_recovery() or int(courier_failed)
 
 
 def scan_director_group_recovery() -> int:

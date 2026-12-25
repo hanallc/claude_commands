@@ -625,6 +625,7 @@ If a director group timer cannot start, the new message uses normal delivery.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
 Session start checks for saved groups, unreadable files and retirement journals.
 If any need attention, it arms the shared scan timer.
+It also arms the timer if `staff.needs_courier_scan` is true: always on the machine that writes the staff record, and on another machine for its own cargo-courier members.
 For a director with a saved group, it also starts immediate delivery with `shutdown.py _release-director-groups STAFF-ID`.
 A new retry request arms the scan even before the group file exists.
 Both legacy commands arm the retry timer before they stop their own timer.
@@ -641,6 +642,8 @@ For the Mac timer, run `systemctl --user stop 'director-group-retry-darwin*.time
 After rollback, the old timers return only when a session starts with a saved group.
 The timer stays active when no group waits.
 The launcher checks batch files, retirement journals and staff mailboxes before it loads the delivery code.
+It also checks for an owed notice about cargo-courier, a failed index build and an index older than the staff record. The scan does this work first, before the time limit of the groups starts (see `staff-accessors.md`).
+A fault in one part does not stop the other part.
 A missing folder counts as empty. The scan reports a folder that it cannot read.
 The scan retries the owners in parallel and reports each error immediately.
 The first scan starts after 30 seconds.
