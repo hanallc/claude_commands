@@ -2079,7 +2079,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.parts(), (False, True, True, True))
         marker = sweep.worktree_end_marker(landed)
         marker.parent.mkdir(parents=True, exist_ok=True)
-        gone = "the checkout is gone, and no sweep started its removal"
+        gone = "the checkout is gone, and no started removal of a sweep is open"
         for case, started, kind, reason in (
             ("same kind", plain, plain, ""), ("same kind", equal, equal, ""),
             ("other kind", plain, equal, f"a sweep started its removal as the kind {plain.value}"),

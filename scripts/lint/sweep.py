@@ -6266,7 +6266,7 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> G
             try:
                 started = WorktreeEnd.read(worktree_end_marker(path)).kind
             except FileNotFoundError:
-                return StayingWorktree("the checkout is gone, and no sweep started its removal")
+                return StayingWorktree("the checkout is gone, and no started removal of a sweep is open")
             if started is not kind:
                 return StayingWorktree(f"a sweep started its removal as the kind {started.value}")
         output = worktrees.output_folder(record)
