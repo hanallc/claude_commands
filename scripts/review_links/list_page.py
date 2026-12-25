@@ -12829,7 +12829,9 @@ function bindFeedbackForm(form,view=tableView){
      throw new Error(result.reason || 'HTTP '+response.status);
     }
     typedTell=action==='tell' && result?.words_receipt===true;
-    if(saved && !typedTell && (usesWords || questionRead)) clearSavedDraft(stampAtSubmit,attempt.words);
+    // After the receipt, the server keeps the words and offers a failed delivery again.
+    if(saved && !typedTell && (usesWords || questionRead) || carriesActionWords && result?.words_receipt===true)
+     clearSavedDraft(stampAtSubmit,attempt.words);
     stale=!currentRequest();
     if(!latestRequest()) return;
     delete item.dataset.undoPending;
@@ -12930,7 +12932,8 @@ function bindFeedbackForm(form,view=tableView){
     if(clearsPriority) return;
     priority?.confirm(result);
     if(staysInPlace) releaseFromShow(item);
-    if(result.words_receipt){
+    // A kept reply has no receipt, so the check reads it.
+    if(result.words_receipt || carriesActionWords && result.kept){
      void checkActionWords(item,submission,data,{check:result.delivery,typedTell,view});
     }else if(result.send_failure && carriesActionWords){
      hold.restore();
@@ -13408,7 +13411,7 @@ function bindOpenActionWordsRetries(key){
   if(item?.dataset.key===key) bindActionWordsRetries(item,view);
  }
 }
-function confirmTell(key,record){
+function clearSavedWords(key,record){
  // The saved words can name the pictures that the box shows only as pictures.
  const sent=record.data.get('words') ?? record.preview?.words;
  if(!sent) return;
@@ -13498,7 +13501,7 @@ async function restoreSavedWordsRetries(item,source,retry,view=tableView){
       void checkActionWords(item,null,record.data,{priority:true});
      continue;
     }
-    if(record.typedTell) confirmTell(key,record);
+    if(record.typedTell) clearSavedWords(key,record);
     if(record.go){forgetGoWords(record.data);answerNotice(item,'',true,record.data.get('ask'),true);}
     records.delete(id);
    }
@@ -13626,6 +13629,7 @@ const goMissing=({what,failed})=>what+' Not sent to '+failed.join(', ')+'.';
 async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,confirmed,
  typedTell=false,sending=retry || typedTell,priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=go ? goWordsId(data) : data.get('request'),ask=go ? data.get('ask') : identity;
+ const replied=Boolean(check);
  readingSavedWords.get(key)?.add(identity);
  if(go) keepGoWords(data);
  const latestKey=key+'\n'+identity,latest={};
@@ -13696,6 +13700,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const prioritySaved=priorityProof && result.priority_outcome==='saved' && result.words_receipt===true;
  const priorityDelivered=prioritySaved && result.words_delivery==='delivered';
  const saveUnconfirmed=priority && !prioritySaved && !priorityRefused;
+ // A lost reply left the words in the box. This check can prove their save.
+ if(!go && !typedTell && !replied && (priority ? prioritySaved : result.words_receipt)) clearSavedWords(key,{data});
  const message=priorityRefused ? 'The priority request did not apply.' :
   saveUnconfirmed ? 'The server has not confirmed the priority save.' :
   prioritySaved && !priorityDelivered ? (result.send_failure || 'The sender has not confirmed delivery.') :
@@ -13721,7 +13727,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  if(view.openItem!==active) bindActionWordsRetries(active,view);
  if(typedTell){
   if(!keep){
-   confirmTell(key,checking);
+   clearSavedWords(key,checking);
    refreshAfterListSave(true);
   }else{
    // followTell repeats a failed status read, so only a Retry that the server did not take shows its error.
