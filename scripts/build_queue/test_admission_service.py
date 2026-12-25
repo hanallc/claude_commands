@@ -187,7 +187,7 @@ class PlacementStatusTests(unittest.TestCase):
                 + "lanes.hana-gpu.hana=2\nlanes.hana-gpu.hana.gpu_tests=1\n")
             _ = (fixture.root / "cloud_gate.conf").write_text(
                 "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n")
-            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
 
             def submit(kind: Literal["check", "test"], command: tuple[str, ...]) -> wire.Reply:
                 fixture.allow_next_start()
@@ -224,7 +224,7 @@ class PlacementStatusTests(unittest.TestCase):
             _ = (fixture.root / "cloud_gate.conf").write_text(
                 "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n"
                 + "# whole: 1..\nhana_gpu_runs_per_region=1\n")
-            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
 
             claim_regions: tuple[tuple[str, Pinned], ...] = ()
 
@@ -10891,7 +10891,7 @@ class RoomAndSlotTests(unittest.TestCase):
                 owner = wire.Owner(request.owner.pid, request.owner.start_time)
                 lint = replace(fixture.request(owner=owner, episode="local-lint", need=9 * GIB, step=step, run=run),
                                plan=records.StepPlan(2, 2))
-                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
                 request = replace(request, run=run, plan=lint.plan, profile=lint.profile, route=PinnedTarget("hana-gpu"),
                     constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
                         command=command, command_kind="lint", candidates=(placement.PlacementCandidate(destination),)))
@@ -11432,7 +11432,7 @@ class RoomAndSlotTests(unittest.TestCase):
 
         request = placement_request(fixture)
         scope = request.constraints.candidates[0].destination.scope
-        destination = placement.PlacementDestination("ssh", "hana-gpu", "fixture-gpu", scope, 1)
+        destination = placement.PlacementDestination("ssh", "hana-gpu", "fixture-gpu", scope)
         assignment = placement.PlacementAssignment(request.episode, "attempt", destination,
             request.constraints.source_key, request.owner, request.constraints.session, request.since)
         claim = placement.assigned_claim_reference(assignment)
@@ -11452,7 +11452,7 @@ class RoomAndSlotTests(unittest.TestCase):
             "pid": holder.pid, "proc_start": holder.start_time, "what": "Hana GPU fixture",
             "since": datetime.fromtimestamp(fixture.clock.now(), UTC).isoformat(), "worktree": str(fixture.root),
             "submitting_session": claim_state.session_id(assignment.session), "repo_name": scope.name,
-            "repo_key": scope.key, "slot": destination.slot, "remote_host": destination.host,
+            "repo_key": scope.key, "remote_host": destination.host,
             "instance_generation": "fixture",
         })
         return key
@@ -11815,7 +11815,7 @@ class RoomAndSlotTests(unittest.TestCase):
             with self.subTest(kind=kind, job=recorded_job, call=call), PlacementFixture() as fixture:
                 request = placement_request(fixture)
                 destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                    request.constraints.candidates[0].destination.scope, 1)
+                    request.constraints.candidates[0].destination.scope)
                 route = PinnedTarget(destination.target)
                 request = replace(request, route=route,
                     constraints=replace(request.constraints, candidates=(placement.PlacementCandidate(destination),),
@@ -16823,7 +16823,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                         "execution_transport=hana-gpu\nspot_candidate_regions=us-east-1\n"
                         + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
                     destination = placement.PlacementDestination("ssh", target, target,
-                        RepositoryScope("hana", HANA_REPOSITORY), 1)
+                        RepositoryScope("hana", HANA_REPOSITORY))
                     remote = replace(remote, route=PinnedTarget(target), constraints=replace(remote.constraints,
                         candidates=(placement.PlacementCandidate(destination),), selection=placement.PinnedHost(target)))
                     _ = publish_candidate(fixture, remote)

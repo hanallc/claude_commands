@@ -371,13 +371,11 @@ PlacementProvider = Literal["local", "mac", "ssh", "scaler"]
 
 @dataclass(frozen=True)
 class PlacementDestination:
-    """The destination holds its provider, target, host, claim scope, and slot."""
+    """The destination holds its provider, target, host, and claim scope."""
     provider: PlacementProvider
     target: str
     host: str
     scope: ClaimScope
-    # Programs with and without this value compare the same assignment, because the next change removes it.
-    slot: int = field(default=0, compare=False)
 
 
 def is_gate_guest_destination(destination: PlacementDestination) -> bool:

@@ -2978,7 +2978,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             output.on_event("done")
             output.held = False
         destination = answer.assignment.destination
-        print("\t".join((destination.provider, destination.target, destination.host, str(destination.slot),
+        print("\t".join((destination.provider, destination.target, destination.host,
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
     except OutageHandOff as outage:

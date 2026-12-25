@@ -476,7 +476,7 @@ class GateRegistryContractTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             _ = write_config_fixture(fixture.root / "build_targets.conf",
                 "targets=fixture-home\nkind.fixture-home=local\nplatform.fixture-home=linux\nenabled.fixture-home=on\n")
-            destination = placement.PlacementDestination("ssh", "fixture-home", "fixture-linux", RepositoryScope("claude"), 1)
+            destination = placement.PlacementDestination("ssh", "fixture-home", "fixture-linux", RepositoryScope("claude"))
             assignment = placement.PlacementAssignment("episode", "attempt", destination,
                 execution_identity.SourceKeyKnown("key"), placement.SubmittingOwner("host", 1, "1"), NoOwningSession(), 1)
             result = gate.GateRun((), 0, 0, tests_reused=True)
@@ -490,7 +490,7 @@ class GateRegistryContractTests(unittest.TestCase):
             self.assertEqual(guest.call_args.kwargs["assignment"], assignment)
 
     def test_gate_refuses_an_ssh_assignment_outside_the_guest_scope(self) -> None:
-        destination = placement.PlacementDestination("ssh", "fixture-ssh", "fixture-linux", RepositoryScope("hana"), 1)
+        destination = placement.PlacementDestination("ssh", "fixture-ssh", "fixture-linux", RepositoryScope("hana"))
         assignment = placement.PlacementAssignment("episode", "attempt", destination,
             execution_identity.SourceKeyKnown("key"), placement.SubmittingOwner("host", 1, "1"), NoOwningSession(), 1)
         with self.assertRaisesRegex(gate.GateAssignmentRefused, "does not support the assigned provider ssh"):

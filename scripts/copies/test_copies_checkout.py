@@ -611,7 +611,7 @@ class StandingTests(StandingCopyFixture):
             payload = Path(os.environ["BUILDLOG_PLACEMENT_FILE"]).read_bytes()
             Path(sys.argv[2]).write_bytes(payload)
         """)
-        target = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", WHOLE_MAC, 1)
+        target = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest", WHOLE_MAC)
         owner = placement.SubmittingOwner("fixture", os.getpid(), "123")
         source = execution_identity.SourceKeyKnown("fixture-source")
         session = NoOwningSession()

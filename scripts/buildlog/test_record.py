@@ -1334,7 +1334,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
                     recorder.ssh_attempt({
                         "call_id": call_id, "target": "mac" if caller == "verify-mac" else "aws",
                         "repo_identity": "https://example.org/source", "queued_at": START,
-                        "departed_at": START + 1, "slot": 1, "outcome": "passed",
+                        "departed_at": START + 1, "outcome": "passed",
                         "completion": "confirmed", "cleanup": "confirmed", "unresolved_count": 0,
                         "evidence_at": START + 2,
                     })
@@ -1604,7 +1604,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             recorder.ssh_attempt({
                 "call_id": CALL_ID, "target": target,
                 "repo_identity": "github.com/example/hana",
-                "queued_at": START, "departed_at": START + 100, "slot": 2,
+                "queued_at": START, "departed_at": START + 100,
                 "outcome": outcome, "completion": completion,
                 "cleanup": "unconfirmed", "unresolved_count": 2,
                 "evidence_at": START + 150,
@@ -1619,8 +1619,8 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         self.assertEqual([(row["target"], row["outcome"]) for row in attempts],
                          [("aws", "failed"), ("aws", "lost"), ("spare", "declined"), ("aws", "no_tests")])
         for row in attempts:
-            self.assertEqual((row["call_id"], row["queued_at"], row["departed_at"], row["slot"]),
-                             (CALL_ID, START, START + 100, 2))
+            self.assertEqual((row["call_id"], row["queued_at"], row["departed_at"]),
+                             (CALL_ID, START, START + 100))
             self.assertEqual((row["cleanup"], row["unresolved_count"], row["evidence_at"]),
                              ("unconfirmed", 2, START + 150))
         final = next(row for row in rows if row["kind"] == "call")
