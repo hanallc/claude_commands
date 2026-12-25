@@ -1707,11 +1707,12 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             print(f"{row.name}: folder move deferred while {', '.join(workers)} runs; rerun when idle")
             return False
         _report_stopped_members(members, live)
+        if showrunner is not None and not move_source:
+            # A failed report must not start the rollback below.
+            _report_interrupted_showrunner_move(row)
         if move_complete:
             if isinstance(branch, str):
                 _sync_and_push_moved_branch(folder, branch)
-            if showrunner is not None:
-                _report_interrupted_showrunner_move(row)
             _ = _unlock_move(folder, unit)
             return True
         changed = False
@@ -1838,8 +1839,6 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                 showrunner_changes.resume_timers()
                 _ = _unlock_move(folder, unit)
                 showrunner_finished = True
-                if not move_source:
-                    _report_interrupted_showrunner_move(row)
                 return True
             if isinstance(branch, str) and checked_out_branch(folder) != branch:
                 _ = git(folder, "branch", "-m", branch)

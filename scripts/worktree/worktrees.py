@@ -2665,9 +2665,9 @@ def relocate_linked_checkout(old: Path, new: Path, identity: FolderIdentity, *, 
                 _rename_copy_directory(new, old, identity)
                 _repair_linked_checkout(git_entry, old, timeout=timeout)
             except Exception as failure:
-                folder = old if identity.matches(old) else new
+                folder, other = (old, new) if identity.matches(old) else (new, old)
                 raise Refused(1, f"{error}; the checkout is at {folder}, but its Git registration is wrong. "
-                              + f"Run the same move again to repair it: {failure}") from error
+                              + f"Run the same move again to repair it. {other} must be absent: {failure}") from error
         raise
 
 

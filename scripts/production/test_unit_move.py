@@ -2149,6 +2149,25 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
             self.assertNotIn(timer.name, result.stderr)
         self.assertNotIn("locked", self.git("worktree", "list", "--porcelain"))
 
+    def test_a_failed_timer_report_leaves_the_moved_checkout_in_place(self) -> None:
+        from scripts.agents import worker_lifecycle
+
+        self.live = False
+        stop_before_git_repair(self.showrunner.id, self.old_checkout, self.new_checkout, relative=False)
+        for error in (FileNotFoundError("the timer went away"), worker_lifecycle.OperationDeadlineExpired("the deadline ended")):
+            with (self.subTest(error=error), self.native_session(),
+                  mock.patch.object(unit_move, "_report_interrupted_showrunner_move", side_effect=error)):
+                failed = self.move_showrunner()
+                self.assertIn(str(error), failed.stderr)
+                self.assertTrue(self.new_checkout.is_dir())
+                self.assertFalse(os.path.lexists(self.old_checkout))
+        with self.native_session():
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        doc = staff.LiveDoc(remote.local_machine(), self.new_checkout / self.doc_relative)
+        self.assertEqual(staff.by_id(self.showrunner.id), replace(self.showrunner, doc=doc))
+        self.assertNotIn("locked", self.git("worktree", "list", "--porcelain"))
+
     def test_showrunner_move_preserves_document_timer_conf_and_state(self) -> None:
         document_before = self.doc.read_bytes()
         state_before = self.state_snapshot()
