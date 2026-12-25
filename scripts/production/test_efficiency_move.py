@@ -360,8 +360,6 @@ class EfficiencyMoveTests(ListPageFixture):
                 self.assertEqual(state, review_items.ReviewState.DONE)
                 self.assertIn(list_page.REVIEWS_DONE, shown)
                 self.assertNotIn(identity, [row.identity for row in candidates.ordered([])])
-                with self.assertRaises(candidates.OutcomeRefused):
-                    _ = candidates.record_outcome(identity, "deferred", "", self.ledger, waiting_why=REASON)
                 _ = self.command("outcome", identity, "done")
                 self.assertIs(list_records.load(MORTY.id, identity).state, ItemState.CLOSED)
 

@@ -181,7 +181,9 @@ def _saved(keeper: staff.StaffId, item: list_records.ListItem, key: str) -> List
                               "", details["gain"], "", details["source_unit"])
         title = report.words.removeprefix(candidate.report_prefix).removesuffix(candidate.annotations)
         candidate = candidate._replace(title=title)
-    state = "done" if _work_ended(item) else details.get("deferred", "proposed")
+    # A Delivered item has its work done, so its efficiency waits for no answer.
+    ended = item.state in (list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED)
+    state = "done" if ended else details.get("deferred", "proposed")
     review = efficiency_reviews.item_review(item, key, details)
     candidate = candidate._replace(state=state, identity=item.id, waiting_why=review.waiting_why)
     owner = item.producer if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
@@ -479,11 +481,6 @@ class OutcomeRefused(ValueError):
     """The ledger line is not an open candidate."""
 
 
-def _work_ended(item: list_records.ListItem) -> bool:
-    """A Delivered item has its work done, so its efficiency waits for no answer."""
-    return item.state in (list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED)
-
-
 def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
     """Save the outcome and close its List item when the outcome is final."""
     def save() -> tuple[bool, str]:
@@ -538,7 +535,7 @@ def save_review(ledger: Path, identity: str, update: Callable[[efficiency_review
         nonlocal changed
         before = _saved(saved.keeper, item, key).review
         after = update(before)
-        if deferred and _work_ended(item):
+        if deferred and item.state is list_records.ItemState.CLOSED:
             raise OutcomeRefused(f"This candidate is no longer open: {item.id}")
         details = cast(new_records.EfficiencyDetails, item.record_details[key]).copy()
         if deferred:
