@@ -518,7 +518,7 @@ class RemoteFile(NamedTuple):
 
 
 class RemoteFolderPending(NamedTuple):
-    """No shot of this run has needed a folder on another machine."""
+    """This run has no folder on another machine now."""
 
 
 class RemoteFolder(NamedTuple):
@@ -1888,17 +1888,19 @@ def capture(session: Session, params: dict[str, object]) -> ShotReply:
     deadline = time.monotonic() + hana_shot_settings.number("resend_seconds")
     capture_timeout = hana_shot_settings.number("capture_timeout_seconds")
     while True:
-        session.capture_unanswered = True
+        if isinstance(session.remote_folder, RemoteFolder) and session.remote_folder.holder.poll() is not None:
+            raise Failure(f"the SSH connection to {session.remote} ended, so the folder for the shot is gone there")
         try:
-            reply = cast(ShotReply, session.brp.call("brp_extras/screenshot", params, timeout=capture_timeout))
-            session.capture_unanswered = False
-            return reply
+            return cast(ShotReply, session.brp.call("brp_extras/screenshot", params, timeout=capture_timeout))
         except BrpCallError as exc:
-            session.capture_unanswered = False
             if "already in progress" not in exc.message or time.monotonic() > deadline:
                 raise
             time.sleep(session.frame_seconds())
             session.wait_for_mac()
+        except BaseException:
+            # Hana can still write this shot. A later answer is not about it, so nothing clears this.
+            session.capture_unanswered = True
+            raise
 
 
 def png_size(path: Path) -> tuple[int, int]:
@@ -1922,8 +1924,11 @@ def remote_file(session: Session) -> RemoteFile | None:
     if session.remote is None:
         return None
     folder = session.remote_folder
-    if isinstance(folder, RemoteFolderPending) or folder.holder.poll() is not None:
+    if isinstance(folder, RemoteFolder) and folder.holder.poll() is not None:
         # A folder whose holder ended is gone there, so the run needs a new one.
+        end_remote_folder(folder, session.settings, capture_unanswered=False)
+        folder = RemoteFolderPending()
+    if isinstance(folder, RemoteFolderPending):
         folder = session.remote_folder = remote_folder(session.remote, session.settings)
     session.remote_shots += 1
     return RemoteFile(session.remote, f"{folder.path}/{session.remote_shots}.png")
