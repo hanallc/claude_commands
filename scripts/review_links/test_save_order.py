@@ -159,9 +159,6 @@ class SaveOrderTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=all")
             if fault != "outage":
                 _ = browser.command("Emulation.setUserAgentOverride", {"userAgent": FIRST_TAB}, first_session)
-                if fault == "unanswered":
-                    # Only the first tab has the short time limit. The newer save then waits for its answer.
-                    self.configure(undo)
                 browser.open_fixture_tab()
                 self.open_studio_review_fixture(origin, "#show=all")
                 _ = browser.command("Page.bringToFront", {}, first_session)
@@ -172,20 +169,22 @@ class SaveOrderTests(ListPageFixture):
                     self.configure(1)
                 else:
                     self.assertTrue(lost.acquire(timeout=TEST_HANG_GUARD_SECS))
-                if fault in ("503", "refused", "damaged"):
-                    # The second tab repeats the older save. The newer save waits for that repeat only if the entry has a failure.
-                    self.wait_for("saveOutbox.waiting()[0].failedAt")
                 if fault == "outage":
                     self.reload_studio()
                     # The older save now waits longer for its next repeat than a new save does.
                     self.assertTrue(lost.acquire(timeout=TEST_HANG_GUARD_SECS) and lost.acquire(timeout=TEST_HANG_GUARD_SECS))
+            # At the front, the second tab copies the older save and repeats it. Each tab then writes its own copy.
+            # The newer save sends the older one first only if the browser has its failure or its Undo.
+            # Wait until the second tab reads that record, so that each copy has it.
+            self.wait_for(f"saveOutbox.waiting()[0]?.{'hold' if fault == 'none' else 'failedAt'}")
+            if fault == "unanswered":
+                # Only the older save has the short time limit. The newer save then waits for its answer.
+                self.configure(undo)
             _ = browser.command("Page.bringToFront", {}, browser.session)
             _ = self.studio_evaluate("""window.failed=[];addEventListener('console-save-failed',({detail})=>{
  failed.push(new URLSearchParams(JSON.parse(localStorage.getItem('console-save:'+detail.id)).body).get('action'));
 });""")
             if fault in ("silent", "unanswered"):
-                # A save on its way does not hold a newer save. Wait for its first timeout.
-                self.wait_for("saveOutbox.waiting()[0].failedAt")
                 # Do the next try at once.
                 _ = self.studio_evaluate("addEventListener('console-save-failed',()=>setTimeout(()=>dispatchEvent(new Event('online'))));")
             if fault == "unanswered":
