@@ -57,6 +57,28 @@ class PlanPanelTests(ListPageFixture):
         _ = plan_document.save_document(MORTY.id, plan.id, path, "draft")
         return path
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_approval_takes_an_answered_plan_out_at_the_press(self) -> None:
+        plan = self.add("Prepare the build", ItemState.NEW, item_type=ItemType.PLAN)
+        _ = self.document(plan, "### Item 3 — Draft\n**After:** none\n")
+        plan = self.answer_question_on(plan)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.studio_review_check(f"const item=row({plan.number});" + r"""
+ const send=window.fetch.bind(window);
+ let refuse;
+ window.fetch=(path,options={})=>options.method!=='POST' ? send(path,options) : new Promise(resolve=>{
+  refuse=()=>resolve(Response.json({reason:'Disk full.'},{status:400}));
+ });
+ const detail=await openRow(item);
+ check(item.getClientRects().length,'The plan starts in Answered.');
+ detail.querySelector('button[value="approve-plan"]').click();
+ check(!item.getClientRects().length,'Approval takes the plan out at the press.');
+ await until(()=>refuse);
+ refuse();
+ await until(()=>item.getClientRects().length && item.textContent.includes('Disk full.'));
+""")
+
     def test_counted_pill_filter_and_member_table(self) -> None:
         cases: tuple[tuple[str, tuple[ItemState, ...], str, str, str], ...] = (
             ("Active", (ItemState.QUEUED, ItemState.WORKING), "Working", "working", "0 of 2 closed"),
@@ -325,6 +347,28 @@ class PlanPanelTests(ListPageFixture):
         self.assertNotIn('value="approve-plan"', self.detail(plan))
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
         self.assertNotIn("plan_count", list_page.action_state(MORTY.id, closed, status=status))
+
+    def test_a_moved_plan_shows_the_buttons_only_after_a_document_change(self) -> None:
+        plan = self.add("Release", ItemState.QUEUED, item_type=ItemType.PLAN)
+        texts = line(2, "Draft", owner=OWNER.name), line(3, "Publish", owner=OTHER.name)
+        for text in (texts[0], "".join(texts)):
+            path = self.document(plan, text)
+            self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
+            revision = hashlib.sha256(text.encode()).hexdigest()
+            _ = the_list.record_plan_move(MORTY.id, plan.id, revision, the_list.NotRecorded.NO_ANSWER, source="Owner move")
+            self.assertNotIn('value="approve-plan"', self.detail(plan))
+        changed = "".join(texts) + line(4, "Review", owner=OWNER.name)
+        _ = path.write_text(changed, encoding="utf-8")
+        self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
+        press = list_records.PlanApproved(hashlib.sha256(changed.encode()).hexdigest(), "Add to queue")
+        _ = the_list.record_plan_approval(MORTY.id, plan.id, press)
+        self.assertNotIn('value="approve-plan"', self.detail(plan))
+        pressed = list_records.load(MORTY.id, plan.id)
+        self.assertEqual(plan_document.document(pressed), path)
+        self.assertEqual(the_list.record_plan_approval(MORTY.id, plan.id, press), pressed)
+        # The press replaced the moved text, so a return to that text is a new change.
+        _ = path.write_text("".join(texts), encoding="utf-8")
+        self.assertEqual(self.detail(plan).count('value="approve-plan"'), 2)
 
     def test_old_model_omits_plan_controls_styles_and_script(self) -> None:
         plan = self.add("Release", item_type=ItemType.PLAN)
@@ -632,7 +676,7 @@ class PlanPanelTests(ListPageFixture):
  await until(()=>recordDetails(row(1)).querySelectorAll('[value="approve-plan"]:enabled').length===2);
  check(recordIsOpen(row(1)),'A document change must restore both buttons in the open Plan.');
  const item=row(1),cell=item.querySelector('.list-row [data-label="State"]');
- check(cell.textContent.includes('0 of 2 closed'),'The Plan must show its count before Close item.');
+ check(cell.textContent.includes('0 of 3 closed'),'The Plan must show its count before Close item.');
  const send=window.fetch.bind(window);
  let release,received;
  const hold=new Promise(resolve=>{release=resolve;});
@@ -649,7 +693,8 @@ class PlanPanelTests(ListPageFixture):
  try{
   recordDetails(item).querySelector('[value="remove"]').click();
   check((await saved).item_state==='Closed','Close item must save the Closed state.');
-  await paint();
-  check(!cell.textContent.includes('0 of 2 closed'),'Close item must clear the count before a refresh.');
+  // The page reads the reply after this script does. The held reads prove that no refresh clears the count.
+  await until(()=>!cell.textContent.includes('0 of 3 closed'),
+   new Promise(resolve=>setTimeout(resolve,10000,'Close item must clear the count before a refresh.')));
  }finally{release();}
 """)

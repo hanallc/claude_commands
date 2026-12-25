@@ -28,6 +28,7 @@ Apply only the cited contracts from `commands/unit/direct.md`; do not enter its 
 | <WritePromptContract/>, <MergeWorkerCommands/>, <MergeWorkerPaths/> | `docs/direct/write_prompt_contract.md` |
 | <AuthorizationContract/> | `docs/direct/authorization.md` |
 | <RestartTakeover/> | `docs/direct/restart_takeover.md` |
+| <TurnTraffic/>, before each message you send | `commands/message.md` |
 
 Apply <MergeCheckpoint/>, <CIPoint/>, and <PromoteMain/> from `commands/showrunner/produce.md` at their named steps.
 

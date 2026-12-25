@@ -338,12 +338,12 @@ It can retire a prompt observed before the stop and preserves a prompt first obs
 Stall-watch retries a failed retirement.
 A move reuses the prepared launch and pane when they identify the same live unit.
 Before launch, Herdr checks that the selected pane contains its empty shell.
-Herdr resets the keyboard mode on the shell terminal before each Ctrl-G.
-It writes the reset and a random title together.
+Before each Ctrl-G, Herdr turns off both extended key modes on the shell terminal: the Kitty keyboard protocol and xterm `modifyOtherKeys`.
+It writes both resets and a random title together.
 It waits for the pane to report that title, then restores the printable characters of the previous title.
 If the terminal lookup or write fails, Herdr prints a warning and sends Ctrl-G.
 Ctrl-G clears unfinished shell input.
-If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
+If the last line ends in `3;5u` or `103~`, Herdr repeats the reset and Ctrl-G.
 For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
 If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
 The error names the missing step.
@@ -609,19 +609,24 @@ The command uses `--group` when the legacy report names a group.
 The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
-The batch keeps the showrunner notices and sends a phone alert for members that still need help.
+The batch keeps the showrunner notices and sends alert 82 for members that still need help.
+Alert 82 is one urgent message to the holder of the `move-faults` duty. The phone gets no alert.
+The message shows the group, the account to leave, the next account, the qualified names, the cause and the command to retry pending moves.
 A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
 An alert error does not stop the move.
-The push shows qualified names and gives a short command to retry pending moves.
-If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
-The group and target identify the phone push for repeat suppression.
-For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
+The group, the target, the pending sessions and their causes identify the message for repeat suppression.
+The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
-A standalone resume failure uses a keyed `accounts.restart_failed` push.
-If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+A start that fails after an account move sends alert 82 to the `move-faults` duty holder and no phone push.
+The stay check that a move starts names its batch. Without that name, an unfinished move request of the session is the proof.
+The target of the request must be the account of the failure. With no such record, the failure has no known move.
+The next account and the resume command name the target of the move. The session can come up on another account.
+A failure that was already delivered causes no staff read and no request read.
+A resume failure without a known move uses a keyed `accounts.restart_failed` push.
+If the account has 0% left, that push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
 A session of a test kind or with a test name sends no phone push, for a failed start or for a pending move.
 One message from `accounts` goes to the holder of the `account-faults` duty.
 For a failed start, it names the session, the account and the reset time if the account has 0% left.
@@ -654,6 +659,10 @@ Supply the staff ID or unique name of an active unit, showrunner, or producer. A
 Use `agents retire NAME --duty-to STAFF` to retire a holder.
 Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
 Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
+Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.
+A change of the staff between this check and a later move can still refuse that move. The earlier duties then stay with their new holders.
+If no member can hold all duties, the text lists the eligible staff for each duty.
 For producer retirement, `--to PRODUCER` selects the recipient of open List items.
 
 Retirement reads process facts on the worktree host.
@@ -731,7 +740,7 @@ Live units keep their build and workspace folders.
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
-Before removal, the command saves the retired unit's current and former names in its retirement record.
+Before removal, the command saves the retired unit's current and former names and the staff ID of its showrunner in its retirement record.
 The staff row and the copy cleanup receipt protect the names during removal.
 An old journal alone contains no unit names. If no proof exists, the command reports this and keeps the build folders.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
@@ -1612,6 +1621,7 @@ The record holds only rows that a restart starts:
 - `code_mode.role_mode()` gives the mode of a unit or showrunner: Code Mode, unless `[code_mode]` in `config/models.conf` has `false` for its role. The `code_mode` mark of a staff row gives Code Mode also with `false`.
 - An ordinary conversation of such a row changes to Code Mode at its next `agents restart`, `agents resume` or account move. The row needs no mark. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally, also when the role has `false`.
   The change costs one full read of the old transcript and the takeover opening of the new conversation. The read of a conversation in Code Mode stops at its last mode entry, near the end of the file.
+  Claude writes `left` in the mode entry when a Code Mode conversation starts one time without Code Mode. That conversation stays ordinary, so `transcript_mode()` reads it as ordinary and its next restart starts a new Code Mode session.
   An unavailable transcript keeps the conversation and prints one anomaly line. The start continues.
   The `accounts.py exec` command and terminal relaunch use plain resume.
   A director on Codex needs no takeover and keeps its conversation.

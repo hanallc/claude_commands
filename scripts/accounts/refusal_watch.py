@@ -35,10 +35,10 @@ ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import conf, file_lock, registry_rows
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.lib.user_zone import user_zone
-from scripts.accounts import accounts, moves, next_moves, refusals, role_map
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusals, role_map
 from scripts.agents import stop_results
 from scripts.production import showrunners, staff
-from scripts.whoami import account
+from scripts.whoami import account, quota_alert
 from scripts.whoami import agent_accounts
 from scripts.whoami.note_file import NumberedAccountLabel, canonical_label
 from scripts.whoami import usage_store, weekly_windows
@@ -160,6 +160,8 @@ class WatchState(TypedDict):
     sessions: dict[str, WatchedSession]
     notices: dict[str, str]
     auto_move_notices: NotRequired[dict[str, str]]
+    # The reason that alert 82 last sent for each queued head.
+    move_fault_notices: NotRequired[dict[str, str]]
     auto_move_holds: NotRequired[dict[str, HoldStarted]]
 
 
@@ -179,6 +181,7 @@ class WatchStateDocument(TypedDict):
     sessions: dict[str, WatchedSession]
     notices: dict[str, str]
     auto_move_notices: NotRequired[dict[str, str]]
+    move_fault_notices: NotRequired[dict[str, str]]
     auto_move_holds: NotRequired[dict[str, HoldStartedDocument]]
 
 
@@ -375,6 +378,10 @@ def _load_state() -> WatchState:
     if isinstance(raw_auto_notices, dict):
         result["auto_move_notices"] = {key: value for key, value in cast(dict[str, object], raw_auto_notices).items()
                                        if isinstance(value, str)}
+    raw_faults = held.get("move_fault_notices")
+    if isinstance(raw_faults, dict):
+        result["move_fault_notices"] = {key: value for key, value in cast(dict[str, object], raw_faults).items()
+                                        if isinstance(value, str)}
     raw_holds = held.get("auto_move_holds")
     if isinstance(raw_holds, dict):
         holds: dict[str, HoldStarted] = {}
@@ -444,6 +451,8 @@ def _state_document(state: WatchState) -> WatchStateDocument:
     document = WatchStateDocument(sessions=state["sessions"], notices=state["notices"])
     if "auto_move_notices" in state:
         document["auto_move_notices"] = state["auto_move_notices"]
+    if "move_fault_notices" in state:
+        document["move_fault_notices"] = state["move_fault_notices"]
     if "auto_move_holds" in state:
         document["auto_move_holds"] = {
             name: _hold_document(hold)
@@ -493,6 +502,12 @@ def _watch_lock() -> Generator[None]:
         yield
 
 
+def _forget_head_notices(state: WatchState, entry_id: str) -> None:
+    """A later block of the same entry sends its notices again."""
+    _ = state.get("auto_move_notices", {}).pop(entry_id, None)
+    _ = state.get("move_fault_notices", {}).pop(entry_id, None)
+
+
 def _clear_queued_move_state(holds: set[str], notices: set[str]) -> None:
     if not holds and not notices:
         return
@@ -501,7 +516,7 @@ def _clear_queued_move_state(holds: set[str], notices: set[str]) -> None:
     for entry_id in holds:
         _ = state.get("auto_move_holds", {}).pop(entry_id, None)
     for entry_id in notices:
-        _ = state.get("auto_move_notices", {}).pop(entry_id, None)
+        _forget_head_notices(state, entry_id)
     if state != original:
         _save_state(state)
 
@@ -526,7 +541,6 @@ class LockedNextMoveEdit:
                          and entry.id in prior_modes and prior_modes[entry.id] != entry.hold_mode}
         _clear_queued_move_state(discarded | changed_modes, discarded)
         if discarded:
-            from scripts.whoami import quota_alert
             with quota_alert.state_file() as quota_state:
                 for entry_id in discarded:
                     _ = quota_state.get("workers_move_notices", {}).pop(entry_id, None)
@@ -994,16 +1008,14 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
     return list(owners.values())
 
 
-def _notify_no_room(text: str, now: datetime) -> bool:
-    from scripts.whoami import quota_alert
-    config = quota_alert.load_config()
-    return quota_alert.deliver_notice([quota_alert.Job("", recipient.address, recipient.message(text), "refusal")
-        for recipient in quota_alert.recipients(config)], now.isoformat())
+def _notify_no_room(text: str, now: datetime, *, left_out: str = "") -> bool:
+    """Tell each recipient. The left-out address gets alert 82 for the same event."""
+    jobs = [quota_alert.Job("", recipient.address, recipient.message(text), "refusal")
+            for recipient in quota_alert.recipients(quota_alert.load_config(), left_out or None)]
+    return bool(left_out and not jobs) or quota_alert.deliver_notice(jobs, now.isoformat())
 
 
 def _notify_other_family_refusal(state: WatchState, session_id: str, entry_id: str, text: str, now: datetime) -> bool:
-    from scripts.whoami import quota_alert
-
     key = f"group-family:{session_id}:{entry_id}"
     if key in state["notices"]:
         return False
@@ -1026,25 +1038,167 @@ def _blocked_head_line(rule: AutoMoveRule, reason: BlockedHeadReason) -> str:
     return blocked_next_move_line(rule.group, rule.to, rule.entry_id, reason)
 
 
-def _notify_blocked_head(rule: AutoMoveRule, reason: BlockedHeadReason, now: datetime) -> bool:
-    return notify_blocked_next_move(rule.group, rule.to, rule.entry_id, reason, now)
+GroupMembers = Mapping[accounts.ClaudeGroup, list[accounts.LiveGroupMember]]
+NO_GROUP_MEMBERS: GroupMembers = {}
+
+
+def _sessions_on_account(members: Iterable[accounts.LiveGroupMember], account_label: str) -> tuple[str, ...]:
+    return tuple(member.name or member.session_id for member in members
+                 if accounts.claude_config_label(member.config_dir) == account_label)
+
+
+def _blocked_head_fault(rule: AutoMoveRule, account_label: str, targets: tuple[str, ...], cause: str,
+                        members: GroupMembers, *, happened: str = "the queued move did not start.") -> move_faults.MoveFault:
+    names = _sessions_on_account(members.get(rule.group, ()), account_label)
+    return move_faults.MoveFault(
+        happened, cause, f"Start the move by hand: accounts.py move {rule.group} <claudeN>",
+        group=rule.group, accounts_to_leave=(account_label,), next_account=", ".join(targets), sessions=names)
+
+
+def _fault_cause(blocked: Iterable[tuple[AutoMoveRule, BlockedHeadReason]]) -> str:
+    """Identify the cause for alert 82. A newer reading time or quota reset time of a target is the same cause."""
+    def cause(reason: BlockedHeadReason) -> str:
+        if isinstance(reason, TargetReadingUnavailable):
+            return type(reason).__name__
+        if isinstance(reason, TargetPreparationRefused) and reason.quota_summary:
+            return blocked_next_move_reason_key(TargetPreparationRefused(reason.quota_summary))
+        return blocked_next_move_reason_key(reason)
+
+    return "|".join(rule.to + cause(reason) for rule, reason in blocked)
+
+
+def _fault_key(entry_id: str, cause: str) -> str:
+    return f"move-fault:{entry_id}:{cause}"
+
+
+def _waiting_move_cause(entry: next_moves.ClaudeGroupMove, account_label: str, problem: str, now: datetime) -> str:
+    """The cause of a blocked move for alert 82. It is empty when this watch acts on the move now or already sent the cause."""
+    account_config = accounts.read_account_settings()
+    rule = AutoMoveRule.from_entry(entry)
+    selection = _read_group_selection(rule.group)
+    state = _load_state()
+    try:
+        check = _check_auto_move(rule, selection, now, _current_saved_hold(state.get("auto_move_holds", {}), rule, selection),
+                                 now, account_config, dry_run=True, moved_groups=NO_MOVED_GROUPS,
+                                 source_readings=_READ_LOCAL_AUTO_MOVE_SOURCES, weekly_limit=False)
+        # A due move that falls back to the present account leaves the queue with no other notice.
+        falls_back = isinstance(check.action, AutoMoveTargetSelected) and selection.account != rule.to
+        if not isinstance(check.action, AutoMoveNotDue) and not falls_back:
+            return ""
+        if account_label in rule.fallback_targets:
+            # The targets before the present account are the cause.
+            before = rule.fallback_targets[:rule.fallback_targets.index(account_label)]
+            rule = replace(rule, fallback_targets=before)
+        chosen = _choose_auto_move_target(rule, account_label, now, account_config, dry_run=True)
+    except refusals.RefusalsError:
+        chosen = rule
+    cause = _fault_cause(chosen.reasons if isinstance(chosen, BlockedAutoMoveTargets)
+                         else ((rule, TargetAccountUnavailable(problem)),))
+    return "" if state.get("move_fault_notices", {}).get(entry.id) == cause else cause
+
+
+def send_waiting_move_faults(notes: Iterable[quota_alert.AgentNote], now: datetime) -> list[str]:
+    """Send alert 82 for the queued moves of these accounts that cannot run or that nobody can check.
+
+    It leaves out the moves that this watch reports now. Each cause goes out once for an entry or an account.
+    A failed send stays due until the next pass.
+    """
+    lines: list[str] = []
+    for note in notes:
+        try:
+            coverage = quota_alert.queued_move_coverage(note, now)
+            lines += _send_history_fault(note, coverage.unknown_groups)
+            for move in coverage.blocked:
+                cause = _waiting_move_cause(move.entry, note.label, move.problem, now)
+                if not cause or _quota_check_sent(move.entry.id, cause):
+                    continue
+                rule = AutoMoveRule.from_entry(move.entry)
+                try:
+                    members: GroupMembers = accounts.live_group_members()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"{rule.group}: cannot read the sessions for the move fault: {error}", file=sys.stderr)
+                    members = NO_GROUP_MEMBERS
+                trigger = next_moves.format_next_move_trigger(move.entry)
+                fault = _blocked_head_fault(rule, note.label, (rule.to, *rule.fallback_targets),
+                                            f"{move.problem}. The trigger of the move is {trigger}.", members,
+                                            happened="the queued move cannot run.")
+                sent = move_faults.send(fault, _fault_key(rule.entry_id, cause))
+                if sent:
+                    queued = {entry.id for entry in next_moves.read_next_moves()}
+                    with quota_alert.state_file() as state:
+                        kept = {entry_id: saved for entry_id, saved in state.get("waiting_move_faults", {}).items()
+                                if entry_id in queued or entry_id.startswith(quota_alert.MOVE_HISTORY_FAULT)}
+                        state["waiting_move_faults"] = {**kept, rule.entry_id: cause}
+                lines.append(f"quota move fault {note.label}: {move.problem}: {'sent' if sent else 'not delivered'}")
+        except (OSError, RuntimeError, ValueError) as error:
+            lines.append(f"quota move fault {note.label}: {' '.join(str(error).splitlines())}")
+    return lines
+
+
+def _send_history_fault(note: quota_alert.AgentNote, groups: tuple[accounts.ClaudeGroup, ...]) -> list[str]:
+    """Send alert 82 once for these groups while the move history cannot tell if their queue entries are used.
+
+    No groups means that there is no such fault. The quota check removes the record when the history can be read.
+    """
+    fault_id, cause = f"{quota_alert.MOVE_HISTORY_FAULT}{note.label}", f"unreadable:{','.join(groups)}"
+    if not groups or _quota_check_sent(fault_id, cause):
+        return []
+    problem = quota_alert.MOVE_HISTORY_UNAVAILABLE
+    journal = role_map.groups_file().with_name("roles.jsonl")
+    sent = move_faults.send(move_faults.MoveFault(
+        "the queued moves of a low account cannot be checked.",
+        f"{problem}. {note.label} has {quota_alert.percent(note, whole=True)} left.",
+        f"Repair the move history {journal}. Then check the next move of each group.",
+        group=", ".join(groups), accounts_to_leave=(note.label,)), _fault_key(fault_id, cause))
+    if sent:
+        with quota_alert.state_file() as state:
+            state.setdefault("waiting_move_faults", {})[fault_id] = cause
+    return [f"quota move fault {note.label}: {problem}: {'sent' if sent else 'not delivered'}"]
+
+
+def _quota_check_sent(entry_id: str, cause: str) -> bool:
+    """Tell if the quota check sent alert 82 for this cause before the move was due."""
+    with quota_alert.state_file() as state:
+        return state.get("waiting_move_faults", {}).get(entry_id) == cause
 
 
 def _record_blocked_head(state: WatchState, rule: AutoMoveRule, reason: BlockedHeadReason,
-                         now: datetime, dry_run: bool, *,
+                         now: datetime, dry_run: bool, *, account_label: str, members: GroupMembers = NO_GROUP_MEMBERS,
+                         fault_only: bool = False,
                          other_targets: tuple[tuple[AutoMoveRule, BlockedHeadReason], ...] = ()) -> str:
+    """Send alert 82 and the notice of recipients once for each entry and reason. Each one keeps its own record.
+
+    With `fault_only`, only alert 82 goes out.
+    """
     blocked = ((rule, reason), *other_targets)
     line = "; ".join(_blocked_head_line(candidate, cause) for candidate, cause in blocked)
-    if not dry_run:
-        notices = state.setdefault("auto_move_notices", {})
-        fingerprint = "|".join(candidate.to + blocked_next_move_reason_key(cause) for candidate, cause in blocked) if other_targets else blocked_next_move_reason_key(reason)
-        if notices.get(rule.entry_id) != fingerprint:
-            _ = notices.pop(rule.entry_id, None)
-            head = next((entry for entry in next_moves.read_next_moves() if entry.group == rule.group), None)
-            if (isinstance(head, next_moves.ClaudeGroupMove) and head.id == rule.entry_id and head.to == rule.to
-                    and head.fallback_targets == rule.fallback_targets):
-                if (_notify_no_room(line, now) if other_targets else _notify_blocked_head(rule, reason, now)):
-                    notices[rule.entry_id] = fingerprint
+    if dry_run:
+        return line
+    fingerprint = "|".join(candidate.to + blocked_next_move_reason_key(cause) for candidate, cause in blocked) if other_targets else blocked_next_move_reason_key(reason)
+    fault_cause = _fault_cause(blocked)
+    faults = state.setdefault("move_fault_notices", {})
+    records = [(faults, fault_cause)]
+    if not fault_only:
+        records.append((state.setdefault("auto_move_notices", {}), fingerprint))
+    due = [(record, value) for record, value in records if record.get(rule.entry_id) != value]
+    if not due:
+        return line
+    for record, _value in due:
+        _ = record.pop(rule.entry_id, None)
+    head = next((entry for entry in next_moves.read_next_moves() if entry.group == rule.group), None)
+    if not (isinstance(head, next_moves.ClaudeGroupMove) and head.id == rule.entry_id and head.to == rule.to
+            and head.fallback_targets == rule.fallback_targets):
+        return line
+    for record, value in due:
+        if record is faults:
+            fault = _blocked_head_fault(rule, account_label, tuple(candidate.to for candidate, _ in blocked), line, members)
+            sent = _quota_check_sent(rule.entry_id, value) or move_faults.send(fault, _fault_key(rule.entry_id, value))
+        elif other_targets:
+            sent = _notify_no_room(line, now, left_out=move_faults.receiver())
+        else:
+            sent = notify_blocked_next_move(rule.group, rule.to, rule.entry_id, reason, now, left_out=move_faults.receiver())
+        if sent:
+            record[rule.entry_id] = value
     return line
 
 
@@ -1283,7 +1437,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         weekly_groups.add(head.group)
         limit = WeeklyLimitMove(head, selection_checks[head.group],
                                 moves.MovePreparation(trigger_started, dict(step_times)))
-        lines.extend(run_auto_moves(now, dry_run=dry_run, account_config=account_config, weekly_limits=(limit,)))
+        lines.extend(run_auto_moves(now, dry_run=dry_run, account_config=account_config, weekly_limits=(limit,),
+                                    members=all_members))
         if not dry_run:
             state = _load_state()
             original_state = deepcopy(state)
@@ -1395,8 +1550,6 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 continue
         if (group_name != "ungrouped" and isinstance(target := accounts.group_label(selected_groups, group_name), str)
                 and not refusals.applies_to_family(account_refusal.family, family := group_families[group_name])):
-            from scripts.whoami import quota_alert
-
             assert isinstance(account_refusal.family, refusals.ModelFamily) and isinstance(family, refusals.ModelFamily)
             text = (f"{session['name']} refused on {account_refusal.family.name.title()} until {quota_alert.reset_display(reset)}"
                     + f"; {group_name} launch on {family.name.title()} and stay on {target}.")
@@ -1437,6 +1590,11 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
 
     busy_groups: set[accounts.ClaudeGroup] = set()
     no_room_groups: set[accounts.ClaudeGroup] = set()
+    if not proof_group:
+        for name in accounts.CLAUDE_GROUPS:
+            if f"group:{name}" not in groups:
+                # The refusal ended. An equal refusal inside the repeat time of move.alert_repeat_minutes sends nothing.
+                _ = state["notices"].pop(f"move-fault:{name}", None)
     if not dry_run and state != original_state:
         _save_state(state)
     for login, group in groups.items():
@@ -1518,8 +1676,22 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                     notice_key = login if isinstance(group[0][1], ProofRefusal) else source_login.casefold()
                     if state["notices"].get(notice_key) != fingerprint:
                         _ = state["notices"].pop(notice_key, None)
-                        if _notify_no_room(text, now):
+                        if _notify_no_room(text, now, left_out="" if group_name == "ungrouped" else move_faults.receiver()):
                             state["notices"][notice_key] = fingerprint
+                    fault_key = f"move-fault:{group_name}"
+                    # A changed use number is the same fault. A move, another account or another window is a new one.
+                    selected_by = selection_checks[group_name].move_id if group_name != "ungrouped" else ""
+                    fault_cause = ":".join((source, selected_by if isinstance(selected_by, str) else "",
+                                            *sorted({refusals.window_name(refused.window) for _, _, refused in group})))
+                    if group_name != "ungrouped" and state["notices"].get(fault_key) != fault_cause:
+                        _ = state["notices"].pop(fault_key, None)
+                        fault = move_faults.MoveFault(
+                            "a refused group did not move.", text,
+                            f"When an account has quota, start the move by hand: accounts.py move {group_name} <claudeN>",
+                            group=group_name, accounts_to_leave=(source,),
+                            sessions=_sessions_on_account(all_members.get(group_name, ()), source))
+                        if move_faults.send(fault, f"{fault_key}:{fault_cause}"):
+                            state["notices"][fault_key] = fault_cause
                     if state != before_decision:
                         _save_state(state)
                 continue
@@ -1603,7 +1775,8 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     if not proof_group:
         before_rules = dict(selected_groups)
         lines.extend(run_auto_moves(now, dry_run=dry_run, moved_groups=frozenset(moved_groups | busy_groups),
-                                    account_config=account_config, skip_groups=frozenset(weekly_groups)))
+                                    account_config=account_config, skip_groups=frozenset(weekly_groups),
+                                    members=all_members))
         if not dry_run:
             selected_groups = accounts.group_accounts()
             moved_groups.update(group for group in accounts.CLAUDE_GROUPS
@@ -1612,12 +1785,6 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
             original_state = deepcopy(state)
     if not proof_group:
         skipped = frozenset(moved_groups | waiting_groups | no_room_groups | busy_groups)
-        if not dry_run:
-            # The Mac age rule covers a plan that is not saved, so the save never stops this pass.
-            try:
-                _save_completion_plan(now, selected_groups, skipped, stale_after)
-            except (OSError, ValueError) as error:
-                lines.append(f"group completion: the completion plan is not saved: {error}")
         lines.extend(_complete_groups(now, dry_run=dry_run, selected_groups=selected_groups, skipped=skipped, state=state,
                                       refusals_of=lambda ids: {session_id: detected[session_id] for session_id in ids
                                                                if session_id in detected},
@@ -1759,158 +1926,6 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
     return lines
 
 
-@dataclass(frozen=True)
-class PlannedCompletion:
-    """One group that natedev permits another machine to complete."""
-
-    target: str
-    cause: moves.MoveCause
-    why: str
-    selected_at: datetime | None
-    selection_id: str = ""
-    previous_selection: moves.PreviousGroupSelection | None = None
-
-
-@dataclass(frozen=True)
-class CompletionPlan:
-    at: datetime
-    groups: Mapping[accounts.ClaudeGroup, PlannedCompletion]
-
-
-class PlannedCompletionDocument(TypedDict):
-    target: str
-    cause: moves.MoveCause
-    why: str
-    selected_at: NotRequired[str]
-    selection_id: NotRequired[str]
-    previous_selection: NotRequired[dict[str, object]]
-
-
-class CompletionPlanDocument(TypedDict):
-    at: str
-    groups: dict[str, PlannedCompletionDocument]
-
-
-def _save_completion_plan(now: datetime, selected_groups: accounts.GroupAccounts,
-                          skipped: frozenset[accounts.ClaudeGroup], stale_after: timedelta) -> None:
-    """Save the groups that this pass would complete, for the machines that natedev does not run."""
-    candidates: dict[accounts.ClaudeGroup, tuple[GroupSelection, PlannedCompletionDocument]] = {}
-    for group_name, target in _eligible_groups(selected_groups, skipped).items():
-        transition = accounts.group_transition(group_name)
-        if isinstance(transition, accounts.NoGroupTransition):
-            continue
-        # Omit groups whose refusal evidence cannot be read.
-        try:
-            if _target_refused(target, group_name, now, stale_after):
-                continue
-        except (accounts.AccountsError, OSError, ValueError):
-            continue
-        entry = PlannedCompletionDocument(target=target, cause=accounts.move_origin_fields(transition.origin)["cause"],
-                                          why=_completion_why(group_name, target, transition), selection_id=transition.move_id)
-        if transition.at is not None:
-            entry["selected_at"] = transition.at.isoformat()
-        previous = moves.read_previous_selection(group_name, transition.move_id)
-        if previous is not None:
-            entry["previous_selection"] = moves.encode_previous_group_selection(previous)
-        candidates[group_name] = (GroupSelection(target, transition), entry)
-
-    groups: dict[str, PlannedCompletionDocument] = {}
-    with ExitStack() as claims:
-        for group_name, (selection, entry) in candidates.items():
-            try:
-                _ = claims.enter_context(_write_for_selection(group_name, selection, completion=True))
-            except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
-                continue
-            groups[group_name] = entry
-        _atomic_json(role_map.completion_plan_file(), CompletionPlanDocument(at=now.isoformat(), groups=groups))
-
-
-def decode_completion_plan(text: str) -> CompletionPlan:
-    value = cast(object, json.loads(text))
-    if not isinstance(value, dict):
-        raise ValueError("completion plan must contain an object")
-    fields = cast(dict[str, object], value)
-    at, raw_groups = fields.get("at"), fields.get("groups")
-    if not isinstance(at, str) or not isinstance(raw_groups, dict):
-        raise ValueError("invalid completion plan")
-    groups: dict[accounts.ClaudeGroup, PlannedCompletion] = {}
-    for group_name, raw in cast(dict[str, object], raw_groups).items():
-        group: accounts.ClaudeGroup | None = next((known for known in accounts.CLAUDE_GROUPS if known == group_name), None)
-        if group is None or not isinstance(raw, dict):
-            raise ValueError("invalid completion plan group")
-        entry = cast(dict[str, object], raw)
-        target, cause, why, selected_at = entry.get("target"), entry.get("cause"), entry.get("why"), entry.get("selected_at")
-        selection_id = entry.get("selection_id", "")
-        if (not isinstance(target, str) or cause not in ("refusal", "credits off", "by hand", "auto")
-                or not isinstance(why, str) or not isinstance(selected_at, (str, type(None)))
-                or not isinstance(selection_id, str)):
-            raise ValueError("invalid completion plan group")
-        groups[group] = PlannedCompletion(target, cause, why,
-                                          _aware_time(selected_at) if selected_at is not None else None, selection_id,
-                                          moves.decode_previous_group_selection(group, entry["previous_selection"])
-                                          if "previous_selection" in entry else None)
-    return CompletionPlan(_aware_time(at), groups)
-
-
-def _aware_time(text: str) -> datetime:
-    at = datetime.fromisoformat(text)
-    if at.tzinfo is None:
-        raise ValueError("completion plan time needs a zone")
-    return at
-
-
-def complete_local_groups(now: datetime, *, max_age: timedelta,
-                          account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
-    """Complete this machine's off-target group members from natedev's current completion plan.
-
-    Each machine reads only its own registry, so it moves only the members that it runs.
-    It writes no group selection. The move batch reads the current group account again under the row lock.
-    """
-    from scripts.agents import stop_resume
-    stop_resume.complete_late_resumes()
-    account_config = accounts.read_account_settings(account_config)
-    with herdr.process_action():
-        trigger_started = monotonic()
-        observed = accounts.live_group_members()
-        preparation = moves.MovePreparation(trigger_started, {
-            moves.MoveStep.MEMBER_DISCOVERY: monotonic() - trigger_started})
-        if not any(observed.values()):
-            return []
-        try:
-            plan = decode_completion_plan(role_map.ssh_role_map(("completion-plan-read",)))
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            reason = str(error).splitlines()[0] if str(error) else type(error).__name__
-            return [f"group completion: the completion plan is unavailable: {reason}"]
-        if now - plan.at > max_age:
-            return [f"group completion: the completion plan from {plan.at.isoformat()} is too old"]
-        lines: list[str] = []
-        with _watch_lock():
-            state = _load_state()
-            latest_requests = None
-            for group_name, planned in plan.groups.items():
-                if not planned.selection_id:
-                    continue
-                members = _available_group_members(_completion_members(
-                    observed, group_name, planned.target, state,
-                    lambda ids: session_refusals(ids, account_config=account_config)))
-                if not members:
-                    continue
-                if latest_requests is None:
-                    latest_requests = _latest_claude_requests(moves.read_moves())
-                members = [session for session in members
-                           if not _stays_on_its_account(session, latest_requests, planned.target, planned.selected_at)]
-                if not members:
-                    continue
-                if _completion_owned(group_name, planned.selection_id, lines):
-                    continue
-                with moves.use_move_preparation(preparation):
-                    outcomes = accounts.move_sessions(tuple(session.session_id for session in members), planned.target,
-                        why=planned.why, cause=planned.cause, intent=moves.SelectedGroupMove(
-                            group_name, planned.selection_id, previous_selection=planned.previous_selection))
-                lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
-        return lines
-
-
 # Preserve the watcher API while sharing replay evidence with quota_alert.
 RecordedAutoMoves = role_map.RecordedAutoMoves
 UnreadableAutoMoveHistory = role_map.UnreadableAutoMoveHistory
@@ -2048,7 +2063,7 @@ def _choose_auto_move_target(rule: AutoMoveRule, current_account: str, now: date
             elif refusals.blocking(held_refusals, "claude", login, family, target, checked_at) is not None:
                 reason = TargetUnresolvedRefusal()
             elif isinstance(usage := accounts.claude_move_usage_refusal(label, target, checked_at), accounts.MoveRefused):
-                reason = TargetPreparationRefused(usage.reason)
+                reason = TargetPreparationRefused(usage.reason, usage.quota_summary)
             elif needs_fable:
                 if isinstance(fable, refusals.NoWindow):
                     reason = TargetAccountUnavailable("no readable Fable weekly window")
@@ -2173,7 +2188,7 @@ def _chosen_auto_move(rule: AutoMoveRule, account: str, now: datetime, account_c
 def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check: AutoMoveCheck,
                            state: WatchState, now: datetime, account_config: conf.ConfigRead,
                            claim: accounts.GroupSelectionClaim | PreviewSelection, preparation: moves.MovePreparation,
-                           *, weekly_limit: bool) -> list[str]:
+                           *, weekly_limit: bool, members: GroupMembers) -> list[str]:
     action = check.action
     dry_run = isinstance(claim, PreviewSelection)
     before = deepcopy(state)
@@ -2188,11 +2203,14 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         lines = [f"{rule.group}: unchanged"] if dry_run else []
         if not dry_run:
             _remove_auto_move_entries(frozenset({rule.entry_id}))
-            _ = state.get("auto_move_notices", {}).pop(rule.entry_id, None)
+            _forget_head_notices(state, rule.entry_id)
     elif isinstance(action, BlockedAutoMoveTargets):
+        assert isinstance(selection.account, str)
         blocked_rule, reason = action.reasons[0]
-        lines = [reason.reason if not rule.fallback_targets and isinstance(reason, TargetAccountUnavailable)
-                 else _record_blocked_head(state, blocked_rule, reason, now, dry_run, other_targets=action.reasons[1:])]
+        log_only = not rule.fallback_targets and isinstance(reason, TargetAccountUnavailable)
+        line = _record_blocked_head(state, blocked_rule, reason, now, dry_run, account_label=selection.account, members=members,
+                                    fault_only=log_only, other_targets=action.reasons[1:])
+        lines = [reason.reason if isinstance(reason, TargetAccountUnavailable) and log_only else line]
     else:
         assert isinstance(selection.account, str)
         why = f"auto: {rule.entry_id}"
@@ -2210,7 +2228,8 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
             if isinstance(reading, refusals.FreshReading):
                 admission = accounts.claude_move_usage_refusal(action.to, reading, checked_at)
         if isinstance(admission, accounts.MoveRefused):
-            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
+            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason, admission.quota_summary), checked_at, False,
+                                          account_label=selection.account, members=members)]
         else:
             trigger = (f"{selection.account} reached its weekly limit" if weekly_limit else
                        f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
@@ -2240,7 +2259,7 @@ def _start_scheduled_move(rule: AutoMoveRule, action: AutoMoveRule, source: str,
         except moves.GroupAdmissionClosed:
             transition = None
         _remove_auto_move_entries(frozenset({rule.entry_id}))
-        _ = state.get("auto_move_notices", {}).pop(rule.entry_id, None)
+        _forget_head_notices(state, rule.entry_id)
         _ = state.get("auto_move_holds", {}).pop(rule.entry_id, None)
         _save_state(state)
         if transition is None:
@@ -2282,7 +2301,7 @@ def _replay_auto_moves(rules: list[AutoMoveRule], state: WatchState, now: dateti
             _remove_auto_move_entries(consumed)
             for entry_id in consumed:
                 _ = state.get("auto_move_holds", {}).pop(entry_id, None)
-                _ = state.get("auto_move_notices", {}).pop(entry_id, None)
+                _forget_head_notices(state, entry_id)
             if state != before:
                 _save_state(state)
     return AutoMoveReplay(consumed, frozenset(deferred))
@@ -2291,7 +2310,8 @@ def _replay_auto_moves(rules: list[AutoMoveRule], state: WatchState, now: dateti
 def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceReadings, dry_run: bool = False,
                    weekly_limits: tuple[WeeklyLimitMove, ...] = (),
                    skip_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS,
-                   moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
+                   moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS,
+                   members: GroupMembers = NO_GROUP_MEMBERS) -> list[str]:
     """Apply log entries after the refusal pass while holding the log lock."""
     account_config = accounts.read_account_settings(account_config)
     if socket.gethostname().split(".", 1)[0] != role_map.ROLE_MAP_HOST:
@@ -2309,7 +2329,7 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
     original = deepcopy(state)
     heads = _auto_move_heads(rules)
     head_ids = {rule.entry_id for rule in heads.values()}
-    for hold_ids in (state.get("auto_move_holds", {}), state.get("auto_move_notices", {})):
+    for hold_ids in (state.get("auto_move_holds", {}), state.get("auto_move_notices", {}), state.get("move_fault_notices", {})):
         for entry_id in set(hold_ids) - head_ids:
             del hold_ids[entry_id]
     if not dry_run and state != original:
@@ -2338,7 +2358,7 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
                 if limit is not None and not dry_run and _completion_owned(rule.group, moves.AnyGroupSelection(), lines):
                     continue
                 lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim, preparation,
-                                                    weekly_limit=limit is not None))
+                                                    weekly_limit=limit is not None, members=members))
         except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
             continue
     return lines
@@ -2349,18 +2369,23 @@ def run_auto_moves(now: datetime, *, dry_run: bool = False,
                    source_readings: AutoMoveSourceReadings = _READ_LOCAL_AUTO_MOVE_SOURCES,
                    weekly_limits: tuple[WeeklyLimitMove, ...] = (),
                    skip_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS,
-                   moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
-    """Consume entries under the log lock. Supplied source readings use account labels."""
+                   moved_groups: frozenset[accounts.ClaudeGroup] = NO_MOVED_GROUPS, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS,
+                   members: GroupMembers = NO_GROUP_MEMBERS) -> list[str]:
+    """Consume entries under the log lock. Supplied source readings use account labels.
+
+    The members are those that the caller has read. They name the sessions of a move fault.
+    """
     account_config = accounts.read_account_settings(account_config)
     if socket.gethostname().split(".", 1)[0] != role_map.ROLE_MAP_HOST:
         return []
     if dry_run:
         return _run_auto_moves_locked(now, dry_run=True, moved_groups=moved_groups,
                                       source_readings=source_readings, account_config=account_config,
-                                      weekly_limits=weekly_limits, skip_groups=skip_groups)
+                                      weekly_limits=weekly_limits, skip_groups=skip_groups, members=members)
     with next_moves.next_moves_lock():
         return _run_auto_moves_locked(now, moved_groups=moved_groups, source_readings=source_readings,
-                                      account_config=account_config, weekly_limits=weekly_limits, skip_groups=skip_groups)
+                                      account_config=account_config, weekly_limits=weekly_limits, skip_groups=skip_groups,
+                                      members=members)
 
 
 def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
@@ -2397,9 +2422,7 @@ def _login_probes(now: datetime, dry_run: bool, account_config: conf.ConfigRead)
         result = accounts.renew_login(named.label, account_config=account_config)
         accounts.save_login_renewal_attempt(named.label, accounts.LoginRenewalAttempt(now, result))
         lines.append(f"{named.label} login renewed" if isinstance(result, accounts.LoginRenewed)
-                     else f"{named.label} login renewal failed: {result.detail}"
-                     if isinstance(result, accounts.LoginRenewalFailed)
-                     else f"{named.label} login probe refused: {result.detail}")
+                     else f"{named.label} login renewal failed: {result.detail}")
     return lines
 
 

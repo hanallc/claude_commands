@@ -17,6 +17,9 @@ import unittest
 from unittest import mock
 
 from scripts.lib import build_folders, finished_output, removal_approval, removal_guard, target_leftovers
+from scripts.lib.checkout_test_support import moving_checkout
+from scripts.lib.process_supervisor import run as managed_run
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import session_sweep, sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import gate, retired_units
@@ -40,7 +43,7 @@ class SweepArgumentTests(unittest.TestCase):
                 self.assertEqual(sweep.main([flag]), 0)
             self.assertTrue(printed.getvalue().startswith("usage: sweep.py"))
             for form in ("--dry-run", "--floor-only", "--host", "--target-dir", "rebuilds", "hand-check",
-                         "prove", "approve", "first-run", "--unused-folders", "--switch-removal-list"):
+                         "prove", "approve KIND", "approve --words", "first-run", "stop", "--unused-folders", "--switch-removal-list"):
                 self.assertIn(form, printed.getvalue())
             self.assertEqual(errors.getvalue(), "")
             assess.assert_not_called()
@@ -63,6 +66,23 @@ class SweepArgumentTests(unittest.TestCase):
                   mock.patch.object(sweep, "main", main)):
                 self.assertEqual(sweep.run_command(argv), 7)
             self.assertEqual(calls, order)
+
+    def test_a_cleanup_run_starts_again_when_its_checkout_moves_during_the_start(self) -> None:
+        installed = moving_checkout(self.home, "scripts/lint/sweep.py",
+                                    'prog="sweep.py --unused-folders"', 'prog="new code"')
+        for step, starts, status, text in (
+            (f"scripts.production.gate {installed.new}", 2, 2, "new code: error: unrecognized arguments: --unknown"),
+            ("lock fail", 1, 1, "lint sweep: fixture lock failure"),
+        ):
+            with self.subTest(step=step):
+                installed.arrange(step)
+                result = managed_run([sys.executable, "-IB", *installed.arguments("--unused-folders", "--unknown")],
+                                     cwd=self.home, env={**os.environ, "XDG_STATE_HOME": str(self.home / "state")},
+                                     timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn(text, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(len(installed.starts.read_text().splitlines()), starts)
 
     def test_invalid_arguments_stop_before_a_pass_or_list(self) -> None:
         for argv, diagnostic in (
@@ -160,7 +180,10 @@ class SweepArgumentTests(unittest.TestCase):
         digest = hashlib.sha256(full.read_bytes()).hexdigest()
         self.assertIn(f"first_run_sha256: {digest}", printed.getvalue())
         self.assertIn("total: 2 rows", printed.getvalue())
-        self.assertIn(printed.getvalue(), approved)
+        listed, request, _ = printed.getvalue().partition("after nate's yes: ")
+        self.assertTrue(request)
+        self.assertIn(listed, approved)
+        self.assertNotIn(request, approved)
         self.assertEqual(status, 0, errors)
         write.assert_called_once_with(removal_approval.RemovalKind.OLD_UNIT, "Approve the listed rows.", digest, full)
 

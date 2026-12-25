@@ -215,6 +215,7 @@ class AttemptLost:
 
 
 MAC_OUTAGE_WAIT = "the Mac must answer before the run can start"
+RETRY_DEADLINE_WAIT = "retry deadline has not passed"
 
 
 TerminalAttemptOutcome = (AttemptCompleted | PrelaunchRefused | AttemptDeclined
@@ -371,7 +372,8 @@ class PlacementDestination:
     target: str
     host: str
     scope: ClaimScope
-    slot: int = 0
+    # Programs with and without this value compare the same assignment, because the next change removes it.
+    slot: int = field(default=0, compare=False)
 
 
 def is_gate_guest_destination(destination: PlacementDestination) -> bool:
@@ -717,6 +719,16 @@ PLACEMENT_REASON_TEXT = {
 }
 GATE_SPENDING_REASONS = {"daily_limit": "the daily spending limit has no room for this gate now",
                          "monthly_limit": "the monthly spending limit has no room for this gate now"}
+
+
+# An absent Mac changes between the first four reasons, and the run log names that wait one time.
+_MAC_WAIT_TEXT = {**dict.fromkeys(("unreachable", "backoff", RETRY_DEADLINE_WAIT, MAC_OUTAGE_WAIT), "the Mac does not answer"),
+                  "blocked": "the Mac is blocked"}
+
+
+def machine_wait_text(target: str, reason: str) -> str:
+    """Give the run log words for a wait on one machine, or an empty text when the reason has no words."""
+    return _MAC_WAIT_TEXT.get(reason, "") if target == "mac" else ""
 
 
 def candidate_reason_words(reason: str) -> str:

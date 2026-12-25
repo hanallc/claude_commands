@@ -695,7 +695,7 @@ def stop_with_reason(
         if index_stop:
             # Index the run before it can outlive its supervisor.
             pending_stop.touch(exist_ok=True)
-            stopping["stop_pass_requested"] = True
+            stopping["run_stop_committed"] = True
         signaled = False
         try:
             try:
@@ -1041,7 +1041,7 @@ def _stop_slice_command(
             if not recovered_commit:
                 if refused:
                     del record["scope_error"]
-                record.update(stop_reason=reason, stop_pass_requested=True)
+                record.update(stop_reason=reason, run_stop_committed=True)
                 if stop_notice_id:
                     record["stop_notice_id"] = stop_notice_id
             if new_hold_request:

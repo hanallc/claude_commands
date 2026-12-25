@@ -10,9 +10,10 @@ from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message.send import delivery_copy_limit
 from scripts.production import list_destination, list_exchange, update_registration
 from scripts.production import followers, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production import list_records as r
@@ -22,7 +23,7 @@ from scripts.production.test_list_workflows import KEEPER, PROOF
 from scripts.production.test_not_before import turn
 from scripts.production.test_the_list import START
 from scripts.production.test_work_read import TASK
-from scripts.review_links import answer_sources, list_page, staff_names, test_answer_sources
+from scripts.review_links import answer_sources, change_page, list_page, notice_alerts, staff_names, test_answer_sources
 
 LATER = START + timedelta(hours=1)
 LAST = LATER + timedelta(hours=1)
@@ -219,7 +220,7 @@ class SavedFollowerTests(unittest.TestCase):
             notice, = notices(r.load(KEEPER, item.id))
             self.assertEqual(self.fixture.notices.count((RUNNER.id, notice.words)), 1)
 
-    def test_timed_out_notice_stays_pending_and_next_item_runs(self) -> None:
+    def test_stopped_notice_counts_and_alerts_and_next_item_runs(self) -> None:
         first = self.follower("Check the title", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
         second = self.follower("Check the units", ItemState.QUEUED, marks=r.NO_ITEM_MARKS)
         with patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit):
@@ -227,21 +228,29 @@ class SavedFollowerTests(unittest.TestCase):
         limit = test_the_list.scheduled_send_seconds()
         self.fixture.send_patch.stop()
 
-        def send(command: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+        def send(command: list[str], *, timeout: float, input: str, **options: object) -> subprocess.CompletedProcess[str]:
             del options
             self.assertGreater(timeout, 0)
             self.assertLessEqual(timeout, limit)
-            if first.title in command[command.index("--text") + 1]:
+            if first.title in input:
                 raise subprocess.TimeoutExpired(command, timeout)
             return subprocess.CompletedProcess(command, 0, "SENT: delivered", "")
 
-        errors = io.StringIO()
-        with patch.object(subprocess, "run", new=send), redirect_stderr(errors):
-            turn(LATER)
-        self.assertIn(first.id, errors.getvalue())
-        pending, = notices(r.load(KEEPER, first.id))
-        sent, = notices(r.load(KEEPER, second.id))
-        self.assertEqual((pending.state, sent.state), ("pending", "sent"))
+        copies = delivery_copy_limit()
+        run = Mock(side_effect=send)
+        with (patch.object(subprocess, "run", new=run),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            for count in range(1, copies + 2):
+                turn(LATER + timedelta(minutes=count))
+                pending, = notices(r.load(KEEPER, first.id))
+                sent, = notices(r.load(KEEPER, second.id))
+                self.assertEqual((pending.state, sent.state), ("pending", "sent"))
+                path = self.fixture.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(pending.request, RUNNER.id)
+                self.assertEqual(notice_alerts.read(path).stops, count)
+                self.assertEqual(alert.call_count, int(count >= copies))
+        failure, = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
+        self.assertEqual(failure.recipient, RUNNER.id)
+        self.assertEqual(run.call_count, copies + 2)
 
     def test_no_repair_without_a_later_end(self) -> None:
         task = self.fixture.add("Send the chart", changes={

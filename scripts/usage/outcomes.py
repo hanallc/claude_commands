@@ -275,7 +275,7 @@ def save_reading(db: sqlite3.Connection, record: dict[str, object], *,
                  origin: ReadingOrigin = ReadingOrigin.LIVE) -> int:
     account = record.get("account")
     at = parse_timestamp(record.get("at"))
-    if not isinstance(account, str) or at is None:
+    if not isinstance(account, str) or at is None or "http_status" in record:
         return 0
     if "fable_remaining" in record and record.get("remaining") is None and record.get("credits") is None:
         return 0
