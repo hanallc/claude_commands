@@ -1,5 +1,7 @@
 """Check the warning when Claude starts without a session folder."""
 
+from collections.abc import Callable
+import importlib
 import json
 import os
 import subprocess
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 
 from scripts.lib import file_lock, session_folder
 from scripts.lint.memory_test_support import write_config_fixture
@@ -20,8 +23,7 @@ class SessionStartTempRootTests(unittest.TestCase):
         hook = Path(__file__).with_name("session-start-temp-root.py")
         published = root / "exports"
         environment = {**os.environ, "TMPDIR": str(root), "CLAUDE_SESSION_FOLDER": "",
-                       "SESSION_TEMP_ROOT": str(session_root), "CLAUDE_ENV_FILE": str(published),
-                       "SESSION_FORMER_ROOT": str(root / "former")}
+                       "SESSION_TEMP_ROOT": str(session_root), "CLAUDE_ENV_FILE": str(published)}
         for source in ("startup", "compact"):
             with self.subTest(source=source):
                 result = subprocess.run([sys.executable, str(hook)], env=environment, capture_output=True,
@@ -29,7 +31,17 @@ class SessionStartTempRootTests(unittest.TestCase):
                     text=True, check=True)
                 warning = "session temp root: Claude started without a session folder in TMPDIR"
                 self.assertEqual(result.stderr.splitlines(), [warning] if source == "startup" else [])
-                self.assertEqual(published.read_text(), f"export TMPDIR={root / 'former' / 'fixture'}\n")
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(published.read_text().splitlines(), [
+                    f"export TMPDIR={session_root / 'checkout/unit/tmp'}", "export CLAUDE_SESSION_FOLDER=checkout"])
+
+    def test_a_former_export_does_not_stay_in_effect(self) -> None:
+        exports = Path(self.enterContext(tempfile.TemporaryDirectory())) / "exports"
+        export = cast(Callable[[Path, dict[str, str]], None], importlib.import_module("scripts.hooks.session-start-temp-root").export)
+        for folder in ("a", "b", "a", "a"):
+            export(exports, {"TMPDIR": folder, "OTHER": "c"})
+        self.assertEqual(exports.read_text().splitlines(),
+                         ["export TMPDIR=a", "export OTHER=c", "export TMPDIR=b", "export TMPDIR=a"])
 
     def test_a_helper_session_gets_no_folder_and_no_warning(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

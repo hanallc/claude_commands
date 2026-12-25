@@ -192,10 +192,11 @@ A send to a test role with `--delivery-id` and without `--once-per-key` also has
 After the result line, `send.py` prints `SEND_HANDOFF`, `SEND_ID`, `SEND_STATE` and `SEND_ACTION` when `cargo-courier` gives them.
 For a test role with `--delivery-id`, a `PENDING` result says `delivery '<id>' is uncertain`.
 
-An announcement of the user and the pause notice of `agents pause` go to `cargo-courier` as urgent mail, so a pause or a batch does not hold them. An announcement also has `--human`, so the repeat rule does not hold it.
+An announcement of the user and the pause notice of `agents pause` go to `cargo-courier` as urgent mail, so a pause or a batch does not hold them. They also have `--human`, so the repeat rule does not refuse them.
 
 - If `cargo-courier` refuses or fails an announcement, the outbox keeps it. The report of the announcement lists the session as not reached, and the text arrives later.
-- If `cargo-courier` refuses or fails a pause notice, the outbox does not keep it, because a late notice could stop a member after its pause. The reader for failed messages gets it, and `agents pause` prints one line.
+- If `cargo-courier` refuses or fails a pause notice, the outbox does not keep it, because a late notice could stop a member after its pause. The reader for failed messages gets it.
+- `agents pause` prints one line with the result for each pause notice without a proof of arrival, also when `cargo-courier` saved it.
 - If `cargo-courier` saves a pause notice and delivers it after the resume, the member can stop at its prompt. A new message starts it again.
 
 A resume message with a key is refused, because `cargo-courier` cannot keep its rules. `agents resume` sends a transferred member the text as urgent mail without a key.

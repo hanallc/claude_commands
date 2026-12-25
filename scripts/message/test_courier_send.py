@@ -419,14 +419,14 @@ class CourierSendTests(CourierSendFixture):
         _ = self.pause_recipient()
         self.set_mailbox()
         notice = ("--from", "shutdown", "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE)
-        for flags, body, human, saved in ((("--announcement",), BODY, ["--human"], [BODY]), (notice, review_hold.PAUSE_NOTICE, [], [])):
+        for flags, body, saved in ((("--announcement",), BODY, [BODY]), (notice, review_hold.PAUSE_NOTICE, [])):
             for answer, outcome in ((CONFIRMED, "sent"), (SAVED, "kept"), (REFUSED, "kept"), (FAILED, "kept"), (UNCERTAIN, "pending")):
                 with self.subTest(body=body, answer=answer.text):
                     self.answer(answer)
                     result = self.send_report(*flags)
                     self.assertEqual(result.outcome, outcome, result.detail)
                     call, = self.calls()
-                    self.assertEqual((call.arguments[-1 - len(human):], call.body), (["--urgent", *human], body))
+                    self.assertEqual((call.arguments[-2:], call.body), (["--urgent", "--human"], body))
                     not_delivered = answer in (REFUSED, FAILED)
                     waiting, copies = self.take(send.outbox_identity(MEMBER)), self.take(reader)
                     self.assertEqual([entry["text"] for entry in waiting], saved if not_delivered else [])
