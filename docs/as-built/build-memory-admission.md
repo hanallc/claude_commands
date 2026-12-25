@@ -2410,6 +2410,8 @@ This includes absolute Rust toolchain, cargo bin, and Nix paths under direnv, sy
 Matches include building cargo verbs from the shared set in `hold_applies.py`, nextest, compilers, clippy-driver, cargo-tile-real, and session-owned rust-analyzer.
 They also include Python unittest, pytest, `test_*.py`, basedpyright, and shells that run `test_*.sh`.
 Mac coordination scripts, version probes, cargo lookup verbs, and basedpyright-langserver continue.
+The type check hook (`post-tool-use-basedpyright.py`) does not start basedpyright while a natedev holder file exists.
+It says "not checked: build hold", also to the session that owns the hold.
 
 The sole holder's runs continue.
 Its `--keep <pid>` list and descendants continue after PID and start-time checks.
@@ -2656,6 +2658,7 @@ While `/` has less free than `sweep_free_floor_gib.<host>` in `config/lint.conf`
   With the live `/tmp/claude` root, it also checks `/dev/shm` (`MEMORY_ROOT`, List 2673), where agents make hand folders with mktemp.
   There it judges only an entry this user owns that is no link and has no `MEMORY_SYSTEM_PREFIXES` name (`lttng-ust-wait-`, `sem.`).
   Such an entry takes the 4-hour rule and the process-use and git checks. The sweep only lists it; removal is by hand.
+  It does not judge `test-runs`, the parent of the `r*` folders of the style tests. The next style test removes the folder of a stopped test.
   It checks legacy `-`-prefixed project folders in each `/tmp/claude-<uid>` folder the user owns.
   It also checks them in each `/session/<name>/unit/tmp/claude-<uid>` folder the user owns, where natedev keeps most session scratch. A session that started before List 5699 keeps its tree in `/session/<name>/claude-<uid>`, which the sweep also reads. A missing or unreadable parent holds none.
   This leaves Claude Code's `bash-edit-diff/` folder in place.
@@ -3110,11 +3113,16 @@ The showrunner of the merge unit gets the one Kill message, with that command. W
 A CI row offers Kill when its step has a `GitHubRun`: the repository, the run id and the run attempt.
 The runners on natedev use a pinned copy that sends no run, and the Mac reader cannot read the run of the user `hana-ci`.
 For such a row, `ci_runs.py` finds the run through the running jobs at GitHub.
+It reads the jobs of each run with the status `in_progress` or `queued`.
+GitHub gives a run the status `queued` while one of its jobs waits for a runner, also when its other jobs run.
 A job owns the row when it runs on the machine and the runner of the row, started at or before the row, and was still running after the row started.
 A Mac row records no runner, so exactly one of our Mac jobs must match.
 The feed asks GitHub only while such a row with no known job is on the page, and at most once in `memory_feed.mac_activity_refresh_seconds`.
 It saves one answer, `ci-runner-jobs.json`, in the feed folder. Each page view and the page server use that answer.
 Without an answer, the row has no Kill.
+`ci.py` finds `gh` and `github-warm-status` in `PATH` first, then in the profile folders, because the `PATH` of the feed service has neither.
+When a read fails, the feed writes one line with the cause to stderr. A missing program and a cold sign-in have different texts.
+The feed writes the line again only when the cause changes, or for the first fault after a good read.
 At confirmation the server reads that attempt at GitHub.
 Exactly one running job must have the runner and the machine of the row, and a start at or before the start of the row.
 The server then runs `gh run cancel`, which cancels each job of the run.

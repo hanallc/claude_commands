@@ -916,7 +916,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     filed = entry.since.replace(tzinfo=zone) if entry.since is not None else datetime(1970, 1, 1, tzinfo=zone)
     logs = [ReviewLog(filed, name(source, members), 'Filed for your check')]
     saved_log = dated_review_log(row.get('Review log', ''), zone)
-    words = {entry.words.casefold() for entry in saved_log}
+    words = {' '.join(entry.words.split()).casefold() for entry in saved_log}
     validating = state == ReviewState.VALIDATING
     validator_name = name(identity, members) if validating else ''
     validation_at = next((index for index in range(len(saved_log)-1, -1, -1)
@@ -976,12 +976,13 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
                 status_time.timestamp() <= stamp.timestamp() for stamp in boundary_times):
             status_time = question_path.NO_ANSWER_TIME
     if verdict := row.get('Verdict', ''):
-        withdrawn = verdict == change_review.WITHDRAWN
-        saved_forms = ('feedback sent:', *((change_review.WITHDRAWAL_PREFIX,) if withdrawn else ()))
-        if words.isdisjoint((verdict.casefold(), f'closed: {verdict}'.casefold())) and not any(
+        saved_forms = ('feedback sent:', *((change_review.WITHDRAWAL_PREFIX,) if verdict == change_review.WITHDRAWN else ()))
+        # The table strips the cell. The log keeps the white space of the form.
+        verdict_words = ' '.join(verdict.split()).casefold()
+        if words.isdisjoint((verdict_words, f'closed: {verdict_words}')) and not any(
                 event.words.startswith(saved_forms) for event in saved_log):
-            # Only the log names who withdrew a change.
-            logs.append(ReviewLog(filed, '' if withdrawn else 'nate', verdict))
+            # The Verdict cell does not name its author. Only the log does.
+            logs.append(ReviewLog(filed, '', verdict))
     for index, event in enumerate(saved_log):
         if (index == answer_at and isinstance(request, delivery_state.AnsweredQuestion)
                 and event.words == 'Answer: ' + request.answer and (not validating or not isinstance(request, CompletedFeedback))):
