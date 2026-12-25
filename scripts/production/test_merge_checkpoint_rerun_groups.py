@@ -389,6 +389,38 @@ class MergeGroupRerunTests(MergeGroupRerunFixture):
         self.assertEqual(item, "L1")
         self.assertTrue(change_review.entry_added(self.entries(), "L1", merge), self.entries())
 
+    def test_a_row_on_main_by_a_direct_push_keeps_all_saved_items(self) -> None:
+        # The last commit names only L2. The first commit of the row names L1.
+        alpha = self.row("alpha", 1, additional_item=2)._replace(item="L2")
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(alpha)
+            _ = self.git("push", "origin", f"{alpha.commit}:main", cwd=self.other)
+            _ = self.push_main_change("src/main.txt", "New main.\n")
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        member, = self.group().members
+        self.assertEqual(member.entry_receipts, (f"L1 {alpha.commit}", f"L2 {alpha.commit}"))
+
+    def test_a_row_on_main_drops_the_item_of_a_joined_commit_that_main_had(self) -> None:
+        gamma = self.row("gamma", 3)
+        alpha = self.row("alpha", 1, ancestor=gamma)
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_checkpoint, "_run_group_gate", side_effect=Killed), self.assertRaises(Killed):
+                _ = self.batch(alpha)
+            saved, = self.group().members
+            self.assertEqual(saved.items, ("L1", "L3"))
+            writer = self.root / "main-writer"
+            _ = self.git("worktree", "add", "--detach", str(writer), self.origin_tip())
+            for row in (gamma, alpha):
+                _ = self.git("merge", "--no-ff", "-m", f"Merge {row.unit}", row.commit, cwd=writer)
+            _ = self.git("push", "origin", "HEAD:main", cwd=writer)
+            merge = self.git("rev-parse", "HEAD", cwd=writer)
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        member, = self.group().members
+        self.assertEqual(member.entry_receipts, (f"L1 {merge}",))
+
     def test_a_started_group_refuses_a_changed_list_item_and_keeps_its_items(self) -> None:
         beta = self.row("beta", 1, names_item=False)
         fixture_list_items(self.env, 2)

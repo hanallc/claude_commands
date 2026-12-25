@@ -73,7 +73,7 @@ class ApplyLabelsTests(ReassessmentFixture):
         self.assertEqual(self.apply(approval), [])
         self.assertEqual({name: self.loaded(ordinary).labels[name] for name in fields}, fields)
         new = proposal_issue.NewProposal(OWNER.id, "New label", "Use the menu.",
-            {"fields": {"project": ["hana"], "proposed_by": [OWNER.id]}}).file()
+            {"fields": {"project": ["hana"], "proposed_by": [OWNER.id]}}, list_records.ItemType.PROPOSAL).file()
         self.assertEqual({issue.path for issue in vault.load_open_issues(self.issues)}, {ordinary, new.path})
         self.assertCountEqual([issue.path for issue in vault.load_scoring_issues(self.issues)], [style, ordinary, new.path])
         self.assertIn(vault.SkippedIssue(closed, "not open"), vault.load_rated_issues(self.issues).skipped)

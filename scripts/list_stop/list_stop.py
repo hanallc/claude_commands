@@ -71,6 +71,12 @@ class ListStop:
         """The change passed its check. The List stays stopped until the release or the recovery."""
         self._save(StopState.SWITCHED)
 
+    def files_to_restore(self) -> tuple[Path, ...]:
+        """Give the named files that a recovery writes. There are none if the recovery restores nothing."""
+        if self.record.state in (*NOTHING_CHANGED, StopState.RELEASED):
+            return ()
+        return backup.named_files(self.record.backup)
+
     def recover(self) -> None:
         """Go back by the saved state. Before the change starts there is nothing to restore."""
         if self.record.state is StopState.RELEASED:

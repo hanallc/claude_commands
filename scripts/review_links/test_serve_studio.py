@@ -1,7 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
 from scripts.build_queue import kill_action, memory_files
-from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, unapplied_saves
+from scripts.review_links import go_ledger, review_link, review_save_bug, sequence_unlinks, sequence_view, unapplied_saves
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_settings, plan_approval, plan_press, list_exchange, change_review, change_routing, investigation, new_records, record_store,
@@ -158,22 +158,21 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertFalse(cache.current(page))
 
             fresh = replace(snapshot, list_detail_records=details)
-            notify = Mock()
-            watch = Mock(spec=studio_cache.SourceWatch, notify=notify)
-            reviews.on_review_publication = cache.wake_worker
-            with patch.object(cache, "watch", watch), patch.object(reviews, "_rebuild", return_value=fresh):
+            wake = Mock()
+            reviews.on_review_publication = wake
+            with patch.object(reviews, "_rebuild", return_value=fresh):
                 reviews.start()
                 reviews.invalidate()
                 reviews.synchronize()
                 self.assertIs(reviews.get(), fresh)
                 self.assertEqual(fresh.version, snapshot.version)
-                notify.assert_called()
+                wake.assert_called()
 
     def test_studio_worker_checks_kept_pages_after_review_checks_the_save(self) -> None:
         class StudioWorker(studio_cache.StudioPageCache):
             @override
-            def _warm_once(self, *, check_clock: bool = True) -> None:
-                super()._warm_once(check_clock=check_clock)
+            def _warm_once(self) -> None:
+                super()._warm_once()
                 passed.set()
 
         for row in ("unchanged", "changed", "refresh", "failure", "start", "stopped", "replay", "uninitialized"):
@@ -194,7 +193,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     return renders[-1]
 
                 compare = Mock(wraps=self.server.studio_inputs)
-                studio = StudioWorker(render, self.server.studio_inputs, interval=10, warm_inputs=compare,
+                studio = StudioWorker(render, compare, interval=10,
                                       defer_comparison=reviews.defer_studio_comparison)
                 _ = stack.callback(studio.close)
                 reviews.readers.studio = studio.readers.studio
@@ -206,7 +205,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     renders.clear()
                 if row == "replay":
                     reader.last_read -= 600
-                    reader.last_build = -math.inf
                     reviews.readers.review.last_read -= 600
                 with studio.record_save() if row == "replay" else studio.saving():
                     if row != "uninitialized":
@@ -235,7 +233,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 if row == "replay":
                     self.assertFalse(reviews.readers.review.active())
                     self.assertFalse(reader.active())
-                    self.assertEqual(reader.idle_delay(), 0)
+                compare.reset_mock()
+                # The save woke the worker before its start. A second pass for that wake could end the next wait early.
+                reader.ready.clear()
                 studio.start()
                 self.assertTrue(passed.wait(1))
                 if row in ("start", "stopped", "replay", "uninitialized"):
@@ -257,7 +257,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertIs(reviews.linked_records(), list_page.LinkedReviewRead.FROM_DISK)
                 else:
                     self.assertIs(reviews.linked_records(), reviews.retained().records)
-                compare.assert_called_once_with()
+                # The check reads the inputs, and a render reads them again.
+                self.assertEqual(compare.call_count, 1 if row == "unchanged" else 2)
                 self.assertEqual(renders, [] if row == "unchanged" else [b"saved"])
                 self.assertEqual(studio.read("").body, record.read_bytes())
 
@@ -266,10 +267,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         folder = self.root / "list"
         target = sequence_unlinks.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
         held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time() + 30)
-        sequence = list_page.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc))
+        sequence = sequence_view.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc), {}, {})
 
         def render(_root: Path, *, held_unlinks: sequence_unlinks.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
-            shown = replace(sequence, held_unlinks=held_unlinks.get(folder, ()))
+            holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until)
+                          for unlink in held_unlinks.get(folder, ()))
+            shown = replace(sequence, held_unlinks=holds)
             return shown.version.encode()
 
         def build(query: str) -> bytes:
@@ -308,8 +311,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             budgets.append(deadline - started)
             return refresh(query, started, started, continuation)
 
-        # The background worker must not render the writes of this test.
+        # The background worker must not render the writes of this test: not after a save, and not as its first render.
         with (patch.object(cache, "build", build), patch.object(cache, "defer_comparison", return_value=True),
+              patch.object(cache, "_start_tried", math.inf),
               patch.object(self.server, "item_delivery_pending", return_value=True),
               patch.object(serve.ReviewLinksHandler, "studio_delivered_seen", return_value='["seen"]')):
             kept = self.request(path, headers=DOCUMENT_NAVIGATION)
@@ -1564,7 +1568,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
         with self.list_stop():
             reply = self.request(path)
             self.assertEqual((reply.status, json.loads(reply.body)), (
-                503, {"ok": False, "text": "The List is stopped. Check this Go again after the release."}))
+                503, {"ok": False, "text": "The List is stopped. Run the same command again after the release."}))
             self.assertFalse(go_ledger.read(self.root, entry.stem)["used"])
         self.assertEqual(self.request(path).status, 200)
         self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
@@ -1656,12 +1660,15 @@ window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([me
 const content=document, rowIn=()=>drawing ? row : null, recordDetails=()=>null, listRequestSignal=()=>undefined;
 const listRequestSeconds=()=>1, startListSave=()=>{saving++;}, refreshAfterListSave=()=>{};
 let saving=0;
+const readAnswer=()=>({repeat(){},undo(){},end(){}});
 """ + list_page.TAG_SCRIPT + """
 const key='keeper/L1', replies={red:Promise.withResolvers(),blue:Promise.withResolvers(),read:Promise.withResolvers()};
 const reading=Promise.withResolvers();
 tagRequests.set(key,{request:'request',token:'token'});
+let signings=0;
 window.fetch=(url,options)=>{
  if(options.method==='POST') return replies[options.body.get('words')].promise;
+ if(String(url).includes('?tag-fields=')){signings++;return Promise.resolve(Response.json({request:'request',token:'token'}));}
  reading.resolve();
  return replies.read.promise;
 };
@@ -1686,11 +1693,11 @@ window.fetch=(url,options)=>{
  await quick;
  replies.red.resolve(Response.json({tags:['blue','red']}));
  await slow;
- await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size])});
+ await submit('/results',{method:'POST',body:JSON.stringify([saved,...late,refused,row.dataset.tags,saving,tagSaves.size,signings])});
 })().catch(error=>submit('/results',{method:'POST',body:JSON.stringify([String(error)])}));
 </script>"""
         self.assertEqual(firefox_probe_results(probe.encode()),
-                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0]])
+                         [[True, "", '["blue"]', "The red tag is refused.", '["blue","red"]', 0, 0, 2]])
 
     def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
         for legacy in (False, True):
@@ -2587,24 +2594,22 @@ window.fetch=(url,options)=>{
         review = origin + review_page.PAGE_PATH
         saved = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + "?type=for-you"})
         check = r"""
-const frame=document.querySelector('iframe[data-console-page="review"]');
-const doc=frame ? frame.contentDocument : document;
+const doc=document;
 return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribute('aria-pressed'),
  doc.querySelector('[data-review]')?.dataset.show,doc.querySelector('[data-review-notice]')?.textContent,
- !decodeURIComponent(location.href+doc.location.href).match(/for-you|rebuild\/mac|action\//),
- !frame || !frame.hidden];
+ !decodeURIComponent(location.href).match(/for-you|rebuild\/mac|action\//)];
 """
         with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
             with browser.page(review + "#type=for-you&show=all", 1440, 900, dark=True):
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True])
                 _ = browser.command("WebDriver:ExecuteAsyncScript", {
                     "script": """const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});
 location.hash='type=for-you&show=open';""", "args": []})
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True])
                 _ = browser.command("WebDriver:ExecuteAsyncScript", {
                     "script": """const done=arguments[1];addEventListener('hashchange',()=>done(true),{once:true});
 location.hash='type=for-you&show=all&filter-key='+encodeURIComponent(arguments[0]);""", "args": [question]})
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "all", "", True])
                 _ = browser.script("window.consoleNavigate(arguments[0]);", ["?type=for-you&item=action%2F" + str(uuid4())])
                 browser.wait_for_load(origin + "/console/" + FOR_YOU_QUERY)
                 self.assertEqual(browser.script("return new URL(location.href).searchParams.get('page');", []), "studio")
@@ -2623,14 +2628,7 @@ return [new URL(location.href).searchParams.get('page'),
  [...document.querySelectorAll('iframe')].some(child=>child.contentDocument.querySelector('#console-shell'))];
 """, ["studio", "true", False])
             with browser.page(saved, 1440, 900, dark=True):
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
-                _ = browser.command("WebDriver:ExecuteAsyncScript", {
-                    "script": """const done=arguments[0],frame=document.querySelector('iframe[data-console-page=review]');
-delete frame.openNeedsMe;
-delete frame.dataset.reviewPath;
-frame.contentWindow.addEventListener('hashchange',()=>done(true),{once:true});
-frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
-                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True, True])
+                self.assert_page_facts(browser, check, [review_page.PAGE_PATH, "true", "open", "", True])
 
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:
         case = self.review_fixture()
@@ -2786,8 +2784,9 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               patch.object(serve.ReviewLinksServer, "server_bind", autospec=True, side_effect=check_bind) as observed,
               patch.object(serve.ReviewLinksServer, "serve_forever") as serve_requests,
-              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO())):
             self.assertEqual(serve.main(["--port", "0"]), 0)
+        self.assertRegex(output.getvalue(), r"review-links: serving .*\nreview-links start: .*, Accounts program [\d.]+\n")
         observed.assert_called_once()
         serve_requests.assert_called_once()
 
@@ -2832,7 +2831,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
                 self.assertTrue(reply_proofs.read(saved.details.proof_identity(saved.id)).reply == proof)
             bind(server)
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        with (patch.object(staff, "is_owner", return_value=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(staff, "authority_snapshot", side_effect=staff.StaffUnreadable("Authority unavailable")) as authority,
               patch.object(serve, "loaded_module_stamps", return_value={}),
@@ -2877,7 +2876,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         _ = saved.path.write_bytes(legacy)
         shutil.rmtree(record_store.state_root() / "review-folders")
 
-        with (patch.object(staff, "is_owner", return_value=False),
+        with (patch.object(staff, "is_owner", return_value=True),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())) as authority,
               patch.object(serve, "loaded_module_stamps", return_value={}),

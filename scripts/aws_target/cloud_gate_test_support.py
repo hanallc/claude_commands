@@ -8,14 +8,14 @@ from pathlib import Path
 import subprocess
 from typing import cast, override
 
-from scripts.aws_target import gate_box, ledger, machines, s3_presign
+from scripts.aws_target import gate_box, ledger, machines, s3_presign, style_tools
 from scripts.aws_target.aws_target import AwsUnavailable
 from scripts.aws_target.ledger_test_support import account_reply
 from scripts.production.gate_routes import GateJobResult, GateRun
 
 
 def fixture_request(now: float) -> dict[str, object]:
-    return {'attempt': 'attempt', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
+    return {'style_commits': {'style': 'b' * 40}, 'attempt': 'attempt', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
             'origin': '/private/origin', 'modules': ['scripts/fixture/test_ok.py'],
             'expires': int(now) + 1200, 'module_time_limit_s': 1800, 'source_key': 'source/private.bundle'}
 
@@ -33,6 +33,18 @@ def fixture_result(now: float, status: int = 0, *, commit: str = 'commit', tree:
     record = gate_box.completion_record(run, 'attempt', commit, tree, 'fixture-guest', now, now + 1, 'gate')
     return {'attempt': 'attempt', 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
             'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run), 'record': record, 'gate_s': 1.0}
+
+
+def fixture_pack(state: Path, commit: str = 'b' * 40, *, repo: Path | None = None) -> Path:
+    """Give the fixture and its children the same pin and pack."""
+    if repo is not None:
+        config = repo / 'config/style_reader.conf'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        _ = config.write_text(f'{style_tools.KEY}={commit}\n')
+    pack = style_tools.path(state, commit)
+    pack.parent.mkdir(parents=True, exist_ok=True)
+    _ = pack.write_bytes(b'fixture style pack')
+    return pack
 
 
 class FakeGateAws:

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -64,6 +65,8 @@ DRAFT_ID = re.compile(r"r2-[0-9a-f]{32}")
 BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
 LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
+# A words box with pictures and no words saves this line.
+PICTURE_MARKER = re.compile(r"\s*Image:\s*")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
 
 
@@ -80,6 +83,7 @@ def title_for_kind(kind: SubmissionKind, words: str) -> str:
 def submission_title(words: str, *, limit: int = 120) -> str:
     """Use the first nonempty line. Include the ellipsis in the limit."""
     line = next(line.strip() for line in words.splitlines() if line.strip())
+    line = re.sub(rf"(^|: ){PICTURE_MARKER.pattern}$", r"\1Picture", line)
     if len(line) <= limit:
         return line
     end = limit - 1
@@ -3146,14 +3150,40 @@ def read_attached_page_screenshot(target: ScopedSubmissionKey, request: new_item
     return new_item_dialog.PageScreenshot(image, new_item_dialog.PageViewport(request.width, request.height, request.dark))
 
 
-def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
-    """Find the current native note and get its proof for a saved delivery."""
+def _located_reply(key: str) -> LocatedSubmission:
+    """Find the current native note for a saved delivery."""
     scoped = read_submission_key(key)
     address = _request_address(scoped.kind, scoped.recipient_id, scoped.request_id)
     located = locate_native_submission(address, _request_hint(address))
     if not isinstance(located, LocatedSubmission) or located.destination.id != scoped.item_id:
         raise reply_tokens.UnavailableReplyToken("Cannot find the note for this reply token.")
-    proof = located.details.reply_proof
+    return located
+
+
+@dataclass(frozen=True)
+class QuestionReply:
+    """The first agent that can answer a New item question, and its answer command. It has no reply code."""
+    receiver: staff.StaffId
+    command: str
+
+
+def list_question_reply(key: str) -> QuestionReply | None:
+    """Return the reply of a question that waits on the List. Each other item type keeps its reply code."""
+    if read_submission_key(key).kind is not SubmissionKind.QUESTION:
+        return None
+    path = _located_reply(key).destination.path
+    # With no active List producer the question has no List item, so the answer command cannot find it.
+    if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
+        return None
+    newest_reply = cast(Callable[[Path], tuple[staff.StaffId, str] | None],
+                        import_module("scripts.production.the_list").newest_question_reply)
+    found = newest_reply(path)
+    return QuestionReply(*found) if found is not None else None
+
+
+def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
+    """Get the proof of the current native note."""
+    proof = _located_reply(key).details.reply_proof
     if not isinstance(proof, reply_tokens.ReplyTokenProof):
         raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
     return proof
@@ -3631,10 +3661,109 @@ def _question_proof_owners(path: Path, roots: Mapping[staff.StaffId, tuple[Path,
                  any(path.is_relative_to(archive) for archive in record_store.archive_folders(folders)))
 
 
+# Increase this number when the move can find a proof that the version before it left in a note.
+_PROOF_MOVE_VERSION = 1
+# The kernel sets the change time of a file from a clock that advances only at each tick, at most 10 ms late.
+# One second is above that, and it adds only the notes of one second.
+_CHANGE_TIME_MARGIN_NS = 1_000_000_000
+
+
+def _clock_ns() -> int:
+    return time.time_ns()
+
+
+def proof_move_fact_path() -> Path:
+    """This file says that a complete move or check left no legacy proof to move in the stores of this state folder."""
+    return record_store.state_root() / "review-reply-proofs-moved.json"
+
+
+def _proof_move_coverage() -> dict[str, object]:
+    """Name what a complete move covers. The state folder needs no name, because it holds the file."""
+    return {"version": _PROOF_MOVE_VERSION, "vaults": [str(vault) for vault in record_store.configured_review_vaults()]}
+
+
+def _new_proof_move_fact() -> dict[str, object]:
+    """Make the fact before the scan. A note or a vault that changes during the scan is then newer than the fact."""
+    return {**_proof_move_coverage(), "checked_ns": _clock_ns() - _CHANGE_TIME_MARGIN_NS}
+
+
+def _save_proof_move_fact(fact: dict[str, object]) -> None:
+    try:
+        atomic_file.write_text_atomic(proof_move_fact_path(), json.dumps(fact) + "\n")
+    except OSError as error:
+        # The scan is complete. Without this fact, the next start does the move again or reads more notes.
+        print(f"review-links reply proof fact: {error}", file=sys.stderr)
+
+
+def _proofs_moved_before() -> int | None:
+    """Return the start time of the last complete move or check of these vaults, or None without a usable fact."""
+    try:
+        saved = cast(object, json.loads(proof_move_fact_path().read_bytes()))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    coverage = cast(dict[str, object], saved)
+    checked = coverage.pop("checked_ns", None)
+    # A time in the future shows that the clock went back, so it cannot tell which notes are newer.
+    if not isinstance(checked, int) or isinstance(checked, bool) or checked > _clock_ns():
+        return None
+    return checked if coverage == _proof_move_coverage() else None
+
+
+def reply_proofs_moved() -> bool:
+    """Tell if a complete move or check covered these vaults."""
+    return _proofs_moved_before() is not None
+
+
+def _has_legacy_reply_proof(since: int, stopping: Callable[[], bool]) -> bool:
+    """Open only the notes that changed at this time or later. A restored note gets a new change time."""
+    with record_store.collect_skipped_production_backups() as skipped:
+        for path in record_store.local_review_paths():
+            if stopping():
+                return False
+            with record_store.review_scan_input(path):
+                try:
+                    if path.stat().st_ctime_ns >= since and _proof_move_header(path).fields:
+                        return True
+                except FileNotFoundError:
+                    # A note that a writer removes now and makes again is newer than the time of this look.
+                    continue
+    if skipped:
+        # A skipped backup can hide a note, so the look is not complete.
+        raise record_store.ReviewScanRefusal(min(skipped))
+    return False
+
+
+def legacy_reply_proof_returned(*, stopping: Callable[[], bool]) -> bool:
+    """Look at the changed notes without the transfer lock. A legacy proof or a failure removes the saved fact."""
+    try:
+        fact = _new_proof_move_fact()
+        returned = _has_legacy_reply_proof(_proofs_moved_before() or 0, stopping)
+    except Exception:
+        proof_move_fact_path().unlink(missing_ok=True)
+        raise
+    if returned:
+        proof_move_fact_path().unlink(missing_ok=True)
+    elif not stopping():
+        # A stopped look is not complete, so it keeps the earlier time.
+        _save_proof_move_fact(fact)
+    return returned
+
+
+def proof_failure_detail(error: Exception) -> str:
+    """Name the failed path. Another error can contain field values, so it gives no detail."""
+    return f" {error}" if isinstance(error, (ProofMoveNoteFailure, record_store.ReviewScanRefusal)) else ""
+
+
 def move_reply_proofs(discovery: staff.StaffSnapshot | LocalProofMove, *, dry_run: bool) -> tuple[int, int]:
+    """Move the proofs. A complete move of the local stores saves the fact that no legacy proof is left to move."""
+    fact = _new_proof_move_fact()
     report = _run_reply_proof_move(discovery, dry_run=dry_run)
     if report.refusals:
         raise OSError("\n".join(map(str, report.refusals)))
+    if isinstance(discovery, LocalProofMove) and not dry_run and not report.skipped_backups:
+        _save_proof_move_fact(fact)
     return report.summary.notes, report.summary.fields
 
 

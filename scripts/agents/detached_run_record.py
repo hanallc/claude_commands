@@ -21,10 +21,9 @@ class StopFields(TypedDict, total=False):
     stop_reason: str
     scope_error: str
     hold_stop_requests: list[str]
-    # Older supervisors read only stop_pass_requested. The next commit changes
-    # the write to run_stop_committed after those supervisors exit.
-    stop_pass_requested: Literal[True]
+    # Writers set run_stop_committed. Saved records of older runs have stop_pass_requested.
     run_stop_committed: Literal[True]
+    stop_pass_requested: Literal[True]
 
 
 def stop_committed(record: Mapping[str, object]) -> bool:

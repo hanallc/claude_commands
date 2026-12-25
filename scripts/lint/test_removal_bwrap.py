@@ -18,6 +18,7 @@ from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, BuildMount, RemovalSandbox
+from scripts.lint import sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import floor_claims
 
@@ -99,6 +100,7 @@ root = Path("/build/proof")
 source = home / "rust/proof"
 staff = home / "staff.json"
 data = json.loads(staff.read_text())
+data["rows"][0]["duties"] = ["kept-branches"]
 data["rows"][1]["duties"] = ["build-folder-sweep-alerts"]
 unit = data["rows"][-1]
 data["rows"].append(dict(unit, id="s00000000021", name="exited",
@@ -148,7 +150,8 @@ ref = "refs/rescue/discarded/ahead-1/" + tip[:12]
 inbox = home / "inbox"
 (home / "receive.py").write_text('''import sys
 from pathlib import Path
-Path.home().joinpath("inbox").write_text(sys.argv[sys.argv.index("--text") + 1])
+with Path.home().joinpath("inbox").open("a") as inbox:
+    print(sys.argv[sys.argv.index("--text") + 1], file=inbox)
 ''')
 
 kind = removal_approval.RemovalKind.RETIRED_UNIT_BUILD
@@ -164,8 +167,10 @@ sweep.session_send.SEND_SCRIPT = Path.home() / "receive.py"
 def claim(event, args):
     if event == "os.remove" and args[0] == "prodnames.lock":
         assert "STAFF_OPERATION_FD" not in os.environ
-    if event == "os.rename" and Path(args[1]).name == sweep.FULL_SWEEP_REPORT:
-        Path("/build/proof/unknown/late.keep").touch()
+    late = Path("/build/proof/unknown/late.keep")
+    # The first publication of the list comes after the judgment and before the first removal.
+    if event == "os.rename" and Path(args[1]).suffix == ".jsonl" and not late.exists():
+        late.touch()
         Path("/build/proof/unknown/changed.lock").write_text("private data")
         staff = Path.home() / "staff.json"
         data = json.loads(staff.read_text())
@@ -229,7 +234,7 @@ assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["g
 assert git("rev-parse", ref) == tip and git("rev-parse", ref + "^") == first
 assert git("show", ref + ":file") == "second" and git("show", ref + "^:file") == "private"
 message = inbox.read_text()
-assert "Keep this commit" in message and "Keep the second commit" in message, message
+assert first + " Keep this commit" in message and tip + " Keep the second commit" in message, message
 branch = next(line for line in message.splitlines() if line.startswith("git -C "))
 subprocess.run(shlex.split(branch), check=True)
 assert git("rev-parse", "refs/heads/ahead-1") == tip
@@ -244,6 +249,117 @@ assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["g
 text = run("--unused-folders")
 assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"], paths["busy"]}, text
 private.chmod(0o700)
+"""
+
+
+SAVED_COMMIT_PROOF = r"""
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+checkout = Path(sys.argv[1])
+sys.path.insert(0, str(checkout))
+from scripts.lib import build_copies
+from scripts.lib.git_test_support import commit_repository
+from scripts.lint import sweep
+from scripts.production import retired_units
+
+home = Path.home()
+root = Path("/build/proof")
+source = home / "rust/proof"
+staff = home / "staff.json"
+data = json.loads(staff.read_text())
+producer, showrunner = data["rows"][0], data["rows"][1]
+showrunner["duties"] = ["build-folder-sweep-alerts"]
+other = dict(id="s00000000031", parent=None, kind="producer", name="other", duties=["kept-branches"])
+data["rows"].append(other)
+staff.write_text(json.dumps(data))
+with (home / "config/producer_map.conf").open("a") as rows:
+    print(f"{showrunner['id']} = {producer['id']}", file=rows)
+records = retired_units.record_folder()
+records.mkdir(parents=True)
+(source / "file").write_text("main")
+commit = commit_repository(source, "Create the source")
+subprocess.run(["git", "-C", source, "update-ref", "refs/remotes/origin/main", commit], check=True)
+tips = {}
+for index, name in enumerate(("one", "two", "lone", "clean")):
+    identity = f"s{index:011d}"
+    record = dict(staff_id=identity, name=name, former_names=[], retired_ns=1)
+    if name in ("one", "two"):
+        record["parent"] = showrunner["id"]
+    (records / (identity + ".json")).write_text(json.dumps(record))
+    with build_copies.take_copy(source, commit, showrunner="proof", unit=name, work="test", purpose="test",
+                                selection=build_copies.ExactCopyRequest(1)) as copy:
+        if name != "clean":
+            (copy.path / "file").write_text(name)
+            tips[name] = commit_repository(copy.path, "Work of " + name)
+
+(home / "receive.py").write_text('''import json, sys
+from pathlib import Path
+to, text = (sys.argv[sys.argv.index(name) + 1] for name in ("--to", "--text"))
+present = sorted(path.parent.name for path in Path("/build/proof").glob("*/1"))
+with Path.home().joinpath("inbox").open("a") as inbox:
+    print(json.dumps([to, text, present]), file=inbox)
+failing = Path.home() / "failing"
+sys.exit(3 if failing.exists() and failing.read_text() == to else 0)
+''')
+program = '''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lint import sweep
+sweep.session_send.SEND_SCRIPT = Path.home() / "receive.py"
+sys.exit(sweep.main(["--unused-folders", *sys.argv[2:]]))
+'''
+
+def run(*args):
+    result = subprocess.run([sys.executable, "-c", program, str(checkout), *args], cwd=home, capture_output=True,
+                            text=True, timeout=45)
+    text = result.stdout + result.stderr
+    assert not result.returncode, text
+    inbox = home / "inbox"
+    messages = [json.loads(line) for line in inbox.read_text().splitlines()] if inbox.exists() else []
+    inbox.unlink(missing_ok=True)
+    return text, messages
+
+def copies():
+    return sorted(path.parent.name for path in root.glob("*/1"))
+
+def refs():
+    return subprocess.check_output(["git", "-C", source, "for-each-ref", "refs/rescue"], text=True)
+
+every = ["clean", "lone", "one", "two"]
+text, messages = run("--dry-run")
+assert not messages and not refs() and copies() == every, (text, messages)
+
+mapped, fallback = "staff:" + producer["id"], "staff:" + other["id"]
+(home / "failing").write_text(mapped)
+text, messages = run()
+assert sorted(to for to, _, _ in messages) == sorted((mapped, fallback)), (text, messages)
+assert all(present == every for _, _, present in messages), messages
+assert copies() == ["one", "two"], text
+for name in ("one", "two"):
+    assert f"kept '{root / name / '1'}': the message about its commit {tips[name]} failed" in text, text
+    assert tips[name] in refs()
+alone, = (sent for to, sent, _ in messages if to == fallback)
+assert tips["lone"] + " Work of lone" in alone and "Work of one" not in alone, alone
+
+(home / "failing").unlink()
+text, messages = run()
+(to, sent, present), = messages
+assert to == mapped and present == ["one", "two"], messages
+for name in ("one", "two"):
+    ref = f"refs/rescue/discarded/{name}-1/{tips[name][:12]}"
+    assert f"{root / name / '1'} (unit {name})\n{tips[name]} Work of {name}\nSaved in {source} as {ref}." in sent, sent
+    subprocess.run(shlex.split(next(line for line in sent.splitlines() if line.endswith(ref))), check=True)
+    branch = subprocess.check_output(["git", "-C", source, "rev-parse", f"refs/heads/{name}-1"], text=True)
+    assert branch.strip() == tips[name], branch
+assert not copies() and not list(sweep.rescue_directory().glob("*.json")), text
+text, messages = run()
+assert not messages, messages
+print(sent)
 """
 
 
@@ -619,6 +735,13 @@ assert result.removed > 0, result
     def test_retired_build_sweep_requires_free_names_and_approval(self) -> None:
         sandbox = self.sandbox()
         result = sandbox.python("-c", RETIRED_BUILD_PROOF, str(LINUX_CHECKOUT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Bubblewrap")
+    def test_retired_build_sweep_tells_each_producer_before_it_removes_a_folder(self) -> None:
+        sandbox = self.sandbox()
+        sandbox.write_proof(sweep.RETIRED_BUILD_RULE.record)
+        result = sandbox.python("-c", SAVED_COMMIT_PROOF, str(LINUX_CHECKOUT))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_build_sweep_removes_only_the_reviewed_build_form(self) -> None:

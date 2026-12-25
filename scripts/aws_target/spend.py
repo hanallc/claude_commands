@@ -215,28 +215,6 @@ def read_spend(settings_path: Path, directory: Path, instant: int, last_day: str
         return aws_config.MeasurementUnavailable(str(error))
 
 
-def _read_spend_settings(settings_path: Path, directory: Path, instant: int
-                         ) -> aws_config.SpendingSettings | aws_config.MeasurementUnavailable:
-    """Check the evidence that makes the spend report readable."""
-    inputs = measurement.read_inputs(aws_config.account_settings_path(), directory)
-    snapshot = measurement.read_measurement(settings_path, directory, instant, inputs=inputs)
-    return _spend_settings(inputs.settings, snapshot)
-
-
-def read_today_spend(settings_path: Path, directory: Path, instant: int
-                     ) -> ledger.DailySpend | aws_config.MeasurementUnavailable:
-    """Read the current UTC day's spend with the full report's evidence checks."""
-    try:
-        settings = _read_spend_settings(settings_path, directory, instant)
-        if isinstance(settings, aws_config.MeasurementUnavailable):
-            return settings
-        today = datetime.fromtimestamp(instant, UTC).date()
-        day, = ledger.CostLedger(directory).spend_days(settings, instant, only_day=today)
-        return day
-    except (OSError, ValueError, ArithmeticError) as error:
-        return aws_config.MeasurementUnavailable(str(error))
-
-
 def month_spend(days: Sequence[ledger.DailySpend], today: date, pace_days: int) -> MonthSpend | None:
     """Calculate month to date and forecast from recent days with a bill."""
     today_key = today.isoformat()

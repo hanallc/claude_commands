@@ -238,9 +238,10 @@ The command releases the checkout's Berth reservations before removal. A release
 Workers use numbered copies for tests and proofs that need source copies.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 Workers use `scratch.py new --worker [--name <word>]` only for downloads and files unrelated to builds, tests, gates, or source copies.
-Names have the form `<showrunner>-<unit>-<worker>-<suffix>[-<word>]` under `TMPDIR`.
+Names have the form `<showrunner>-<unit>-<worker>-<suffix>[-<word>]` in the temporary folder of the worker's session (`unit/tmp`).
+The folder is in `TMPDIR` when `TMPDIR` is in that session folder or when the worker has no session folder.
 `scratch.worker_task(staff_id) -> str` names their shared task.
-`scratch.end(task)` removes folders for that exact task and permits retries.
+`scratch.end(task)` records the end, lists the folders of that exact task for manual removal, and permits retries.
 The DONE handler attempts cleanup before pane closure.
 A cleanup failure adds one line to the director notice and permits closure.
 Remote temporary files and folders also require a context-managed lifetime or an ended scratch task.

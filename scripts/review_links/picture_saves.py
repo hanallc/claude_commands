@@ -7,14 +7,16 @@ import json
 import re
 import sys
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlsplit
 
 from scripts.build_queue import admission_wire, kill_action
-from scripts.production import list_destination, list_records, staff, the_list
+from scripts.production import list_destination, list_records, producer_map, staff, the_list
 from scripts.review_links import (
-    change_page, images, list_page, new_item_dialog, review_actions, review_items, review_submissions, send_hold,
+    change_page, image_store, images, list_page, new_item_dialog, review_actions, review_items, review_submissions, send_hold,
 )
 
 # Serialize uploads for one hold without blocking word saves during image validation.
@@ -43,14 +45,43 @@ def _destination(root: Path, path: str, fields: dict[str, str], reply: dict[str,
         if isinstance(answer := reply.get("picture_answer"), str):
             return send_hold.AnswerPicture(kind="answer", image=image, answer=answer)
     if row := fields.get("row"):
+        if (fields.get("outcome") == "question"
+                and (question := _question(row, lambda: _review_place(root, row), fields.get("feedback", "")))):
+            return send_hold.ReviewPicture(kind="review", row=row, question=question)
         return send_hold.ReviewPicture(kind="review", row=row)
     if isinstance(address := reply.get("list_key"), str):
         keeper, _, item = address.partition("/")
     else:
         keeper, item = fields.get("keeper", ""), fields.get("id", "")
     if keeper and item:
+        if (fields.get("action") == "question"
+                and (question := _question(f"{keeper}/{item}", lambda: list_destination.ListDestination(
+                    staff.StaffId(keeper), int(item.removeprefix("L"))), fields.get("words", "")))):
+            return send_hold.ListPicture(kind="list", keeper=keeper, item=item, question=question)
         return send_hold.ListPicture(kind="list", keeper=keeper, item=item)
     raise ValueError("Unknown picture destination.")
+
+
+def _question(name: str, find: Callable[[], list_destination.ListDestination | review_items.ReviewItem], words: str) -> str:
+    """Name the question that these words saved, so that the item shows the picture with it. A fault keeps the destination."""
+    try:
+        place = find()
+        if not isinstance(place, list_destination.ListDestination):
+            return ""
+        return the_list.latest_question_id(list_records.load(place.keeper, f"L{place.number}"), words)
+    except (OSError, ValueError, KeyError, RuntimeError, staff.StaffRefused) as error:
+        print(f"Studio picture question fault for {name}: {error}", file=sys.stderr)
+        return ""
+
+
+def _review_place(root: Path, row: str) -> list_destination.ListDestination | review_items.ReviewItem:
+    destination = the_list.review_fallback_destination(row)
+    if not isinstance(destination, list_destination.ListDestination):
+        item = review_items.read_reply_target(root, row, staff.snapshot())
+        destination = review_actions.review_destination(item)
+        if not isinstance(destination, list_destination.ListDestination):
+            return item
+    return destination
 
 
 def batch(root: Path, count: str, saved: send_hold.PendingFile, response: send_hold.HeldResponse) -> send_hold.PictureBatch:
@@ -75,25 +106,91 @@ def _send(recipient: staff.StaffId, label: str, key: str, line: str) -> None:
         raise OSError("Studio could not deliver the picture.")
 
 
-def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: str, *, failed: bool) -> None:
-    if target["kind"] == "submission":
-        scoped = new_item_dialog.read_submission_key(target["submission"])
-        with review_submissions.scoped_submission(scoped) as located:
-            recipient = located.destination.owner
-            saved = located.saved()
-        place = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
-        if failed and isinstance(place, list_destination.ListDestination):
-            # The item shows no picture, so its log names the picture and the reason.
-            _list_notice(place.keeper, f"L{place.number}", key, line)
-        else:
-            _send(recipient, scoped.item_id, key, line)
-        return
+@dataclass(frozen=True)
+class _ItemPlace:
+    """The List item that has the words of a picture."""
+
+    keeper: staff.StaffId
+    item: str
+
+
+@dataclass(frozen=True)
+class _StaffPlace:
+    """The person who has the words of a picture outside the List."""
+
+    owner: staff.StaffId
+    label: str
+
+
+def _item_place(destination: list_destination.ListDestination) -> _ItemPlace:
+    return _ItemPlace(destination.keeper, f"L{destination.number}")
+
+
+def _submission_places(target: send_hold.FiledSubmission) -> tuple[_StaffPlace, _ItemPlace | the_list.NextNumber]:
+    """Return the recipient of a New item and its List item, if it has one."""
+    scoped = new_item_dialog.read_submission_key(target["submission"])
+    with review_submissions.scoped_submission(scoped) as located:
+        recipient = _StaffPlace(located.destination.owner, scoped.item_id)
+        saved = located.saved()
+    place = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+    return recipient, _item_place(place) if isinstance(place, list_destination.ListDestination) else place
+
+
+def _place(root: Path, target: send_hold.ListPicture | send_hold.ReviewPicture | send_hold.KillPicture) -> _ItemPlace | _StaffPlace:
     if target["kind"] == "kill":
-        _send(staff.StaffId(target["recipient"]), "Builds Kill " + target["reference"], key, line)
-        return
+        return _StaffPlace(staff.StaffId(target["recipient"]), "Builds Kill " + target["reference"])
+    if target["kind"] == "list":
+        return _ItemPlace(staff.StaffId(target["keeper"]), target["item"])
+    place = _review_place(root, target["row"])
+    if isinstance(place, list_destination.ListDestination):
+        return _item_place(place)
+    return _StaffPlace(place.owner, target["row"])
+
+
+def alert_owner(root: Path, target: send_hold.PictureDestination) -> tuple[staff.StaffId | producer_map.NoRow, str]:
+    """Name the person who gets the alert for a missing picture, and the item.
+
+    A missing or damaged record has no owner. A Review picture also has no owner when the scan of the List is
+    incomplete, because one damaged row must not stop the alert. Another read fault goes to the caller,
+    which tries again.
+    """
+    label = "none"
+    try:
+        match target["kind"]:
+            case "unknown":
+                return producer_map.NO_ROW, target["path"]
+            case "question" | "answer":
+                label = target["image"]
+                record = image_store.read_record(image_store.images_root(root) / target["image"])
+                place = _StaffPlace(staff.StaffId(record["owner"]), label)
+            case "submission":
+                label = target["submission"]
+                recipient, item = _submission_places(target)
+                place = item if isinstance(item, _ItemPlace) else recipient
+            case "review":
+                label = target["row"]
+                place = _place(root, target)
+            case "list" | "kill":
+                place = _place(root, target)
+                label = place.item if isinstance(place, _ItemPlace) else place.label
+        if isinstance(place, _StaffPlace):
+            return place.owner, place.label
+        listed = list_records.load(place.keeper, place.item)
+        return listed.producer, f"{place.item} {listed.title}"
+    except (FileNotFoundError, list_records.IncompleteListScan, ValueError, KeyError, RuntimeError) as error:
+        print(f"Studio picture alert: no owner for {label}: {error}", file=sys.stderr)
+        return producer_map.NO_ROW, label
+
+
+def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: str, *, failed: bool) -> None:
     if target["kind"] == "question":
-        recipient = images.attach_question_picture(root, target["image"], target["question"], key, line)
-        _send(recipient, target["image"] + "/" + target["question"], key, line)
+        record = images.attach_question_picture(root, target["image"], target["question"], key, line)
+        if (label := record.get("list_item")) is not None:
+            keeper = images.linked_image_keeper(record, label)
+            if any(saved.question_id == target["question"] for saved in list_records.load(keeper, label).questions):
+                _list_notice(keeper, label, key, line, question=target["question"], receiver=staff.StaffId(record["owner"]))
+                return
+        _send(staff.StaffId(record["owner"]), target["image"] + "/" + target["question"], key, line)
         return
     if target["kind"] == "answer":
         for recipient in images.attach_answer_picture(root, target["image"], target["answer"], line):
@@ -103,24 +200,29 @@ def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: st
         # A repeat cannot find a destination. The picture stays saved, and the log gives its place.
         print(f"Studio picture fault: no destination for {target['path']}. {line}", file=sys.stderr)
         return
-    if target["kind"] == "review":
-        row = target["row"]
-        destination = the_list.review_fallback_destination(row)
-        if not isinstance(destination, list_destination.ListDestination):
-            item = review_items.read_reply_target(root, row, staff.snapshot())
-            destination = review_actions.review_destination(item)
-            if not isinstance(destination, list_destination.ListDestination):
-                _send(item.owner, row, key, line)
-                return
-        owner, label = destination.keeper, f"L{destination.number}"
+    question = ""
+    if target["kind"] == "submission":
+        recipient, item = _submission_places(target)
+        # The item shows no picture that failed, so its log names the picture and the reason.
+        place = item if failed and isinstance(item, _ItemPlace) else recipient
     else:
-        owner, label = staff.StaffId(target["keeper"]), target["item"]
-    _list_notice(owner, label, key, line)
+        place = _place(root, target)
+        if target["kind"] != "kill":
+            question = target.get("question", "")
+    if isinstance(place, _ItemPlace):
+        _list_notice(place.keeper, place.item, key, line, question=question)
+    else:
+        _send(place.owner, place.label, key, line)
 
 
-def _list_notice(owner: staff.StaffId, label: str, key: str, line: str) -> None:
-    item_record = list_records.load(owner, label)
-    feedback = list_records.PageFeedback(key, f"{label}\n{line}", action="action-words", recipient=item_record.producer)
+def _list_notice(owner: staff.StaffId, label: str, key: str, line: str, *, question: str = "",
+                 receiver: staff.StaffId | None = None) -> None:
+    """Send the picture line to the producer, and to the person who got the words of the question."""
+    item = list_records.load(owner, label)
+    asked = tuple(saved.recipient_id(owner) for saved in item.questions if saved.question_id == question)
+    subject = the_list.question_picture_label(label, question) if question else label
+    feedback = list_records.PageFeedback(key, f"{subject}\n{line}", action="action-words", recipient=receiver or item.producer,
+                                         additional_recipients=() if receiver else asked)
     if the_list.save_feedback(owner, label, feedback).state != "sent":
         list_page.deliver(review_actions.ListFeedbackDelivery(owner, label, key))
 

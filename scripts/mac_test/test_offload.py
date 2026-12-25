@@ -39,7 +39,7 @@ from scripts.mac_test import (
     checkout_processes, claim_state, eligibility, fix_return, floor_claims, mac_queue_run, mac_queue_worker, mac_test,
     mac_transport, nextest_log, offload, offload_folder_record,
 )
-from scripts.build_queue import admission_protocol as wire, placement, queue_snapshot
+from scripts.build_queue import admission_client, admission_protocol as wire, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_hold import override_guard
@@ -877,6 +877,38 @@ class OffloadSettingsTests(unittest.TestCase):
                 self.assertIn(field, result.splitlines())
                 placement_report.assert_called_once()
                 attempt_record.assert_called_once()
+
+    def test_a_direct_run_that_is_replaced_or_has_a_refused_replace_ends_with_status_2_and_no_traceback(self) -> None:
+        result = self.root / "result"
+        replaced = admission_client.RunReplaced("Replaced: a newer run of queue took the place of this run.")
+        broken = io.StringIO()
+        broken.write = mock.Mock(side_effect=BrokenPipeError("The reader of stderr left"))
+        for error, stderr, expected, traced in (
+                (admission_client.ReplacementRefused("--replace 11:22 names no waiting run of unit queue"),
+                 io.StringIO(), 2, False),
+                (replaced, io.StringIO(), 2, False),
+                (replaced, broken, 2, False),
+                (admission_client.PlacementRefused("fixture refusal"), io.StringIO(), 75, True)):
+            _ = result.write_text("mac=passed\n")
+            with (self.subTest(reason=error.reason, broken=stderr is broken),
+                  mock.patch.object(sys, "argv", ["offload", "run", "--repo-root", str(self.root), "--call-id", "call",
+                                                  "--result", str(result)]),
+                  redirect_stderr(stderr) as errors,
+                  mock.patch.object(override_guard, "refuse_overrides"),
+                  mock.patch.object(copies, "source_owner", return_value="fixture"),
+                  mock.patch.object(offload, "holder_session", return_value="fixture"),
+                  mock.patch.object(offload, "restore_ignored_interrupt_default"),
+                  mock.patch.object(offload, "submit_direct_placement", side_effect=error),
+                  mock.patch.object(offload, "run_offload", side_effect=AssertionError("The refused run started")),
+                  mock.patch.object(offload, "report_offload_completion") as completion):
+                self.assertEqual(offload.main(), expected)
+                completion.assert_called_once()
+                self.assertFalse(result.exists())
+            self.assertEqual("Traceback" in errors.getvalue(), traced)
+            if not traced:
+                # The client printed the refusal, but not the line of a replaced run.
+                printed = f"{error}\n" if error is replaced and stderr is not broken else ""
+                self.assertEqual(errors.getvalue(), printed)
 
     def test_after_verdict_time_adds_the_trim_time_only_to_runs_that_trim(self) -> None:
         _ = write_config_fixture(self.settings, "leftover_timeout_s=10\nfloor_sweep_timeout_s=180\n", template="mac_test")
@@ -2941,6 +2973,12 @@ class BackoffReadTests(unittest.TestCase):
                 with self.subTest(backoff=type(backoff).__name__):
                     self.assertEqual(eligibility.mac_step_eligibility(config, root, "hana", "nextest",
                                                                   backoff=backoff, mac_repository=mirror), expected)
+
+    def test_a_mac_that_is_off_refuses_a_step_with_a_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            _ = (Path(directory) / "build_targets.conf").write_text("enabled.mac=off\nlanes.mac.hana=1\n")
+            self.assertEqual(eligibility.mac_step_eligibility(conf.read("build_targets"), Path(directory), "hana", "nextest"),
+                             eligibility.IneligibleMacStep("off"))
 
     def test_a_backoff_written_just_after_a_probe_starts_survives_its_good_answer(self) -> None:
         """A record written after the probe start is newer than the start, so the good answer keeps it."""

@@ -20,6 +20,8 @@ FORMER_COPIES_ROOT = Path("/tmp/claude/copies")
 COPIES_ENV = "SCRATCH_COPIES_ROOT"
 RECORD = ".scratch.json"
 TEMPORARY_GATE_RECORD = ".gate-copy.json"
+CLONE_DEPTHS = (1, 3)
+"""A task clone is <build>/<repo>/<unit>/<name>. An old clone is <build>/clone-<name>."""
 SNAPSHOT_ORIGIN = "snapshot-origin.json"
 """The binding that `copies.py run` writes beside the snapshot checkout of a request."""
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -159,21 +161,33 @@ def copy_folder(path: Path) -> Path | None:
 
 
 def is_build_clone(folder: Path, *, removal: Registered | None = None) -> bool:
-    """Check the task record of a direct child of the build root."""
-    if folder.parent != build_root() or folder.is_symlink():
-        return False
+    """Check the task record of a clone in a unit folder, or directly in the build root under an old name."""
+    return isinstance(build_clone_record(folder, removal=removal), Registered)
+
+
+def build_clone_record(folder: Path, *, removal: Registered | None = None) -> Registered | NotRegistered:
+    """Read the record that proves a task clone. The record must name this exact folder."""
+    build = build_root()
+    depth = len(folder.relative_to(build).parts) if folder.is_relative_to(build) else 0
+    # An old session folder in the build root has the same depth and its own rules.
+    if depth not in CLONE_DEPTHS or folder.is_relative_to(build / "session") or folder.is_symlink():
+        return NotRegistered()
     record = read_record(folder / RECORD)
     if isinstance(record, NotRegistered) and removal is not None:
         record = removal
-    return (isinstance(record, Registered) and record.fields.get("test_hana_clone") is True
-            and record.fields.get("clone_path") == str(folder))
+    if (not isinstance(record, Registered) or record.fields.get("test_hana_clone") is not True
+            or record.fields.get("clone_path") != str(folder)):
+        return NotRegistered()
+    return record
 
 
 def in_build_clone(path: Path) -> bool:
     """Check the clone and all paths inside it."""
     build = build_root()
-    return (path != build and path.is_relative_to(build)
-            and is_build_clone(build / path.relative_to(build).parts[0]))
+    if not path.is_relative_to(build):
+        return False
+    parts = path.relative_to(build).parts
+    return any(is_build_clone(build.joinpath(*parts[:depth])) for depth in CLONE_DEPTHS if len(parts) >= depth)
 
 
 def record_path(folder: Path) -> Path | None:
@@ -198,14 +212,11 @@ def record_path(folder: Path) -> Path | None:
     return None
 
 
-def _private_folder(path: Path) -> bool:
-    """Whether a real folder belongs to this user and no one else can write in it."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
-    try:
-        status = os.fstat(descriptor)
-    finally:
-        os.close(descriptor)
-    return status.st_uid == os.getuid() and not status.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+def is_private_folder(path: Path) -> bool:
+    """Whether a real folder, not a link, belongs to this user and no one else can write in it."""
+    status = path.lstat()
+    return (stat.S_ISDIR(status.st_mode) and status.st_uid == os.getuid()
+            and not status.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
 
 
 def _read_regular_json(path: Path) -> object:
@@ -286,7 +297,7 @@ def snapshot_source(folder: Path) -> RecordedCopySource | NoRecordedCopySource:
     It names its own checkout and a full commit id, so it proves only that folder and commit.
     """
     try:
-        if not _private_folder(folder.parent):
+        if not is_private_folder(folder.parent):
             return NoRecordedCopySource()
         raw = _read_regular_json(folder.parent / SNAPSHOT_ORIGIN)
     except (OSError, UnicodeError, ValueError):

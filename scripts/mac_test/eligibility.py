@@ -5,6 +5,7 @@ build_targets asks this module first. A refused step never imports offload.py.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 import os
@@ -107,6 +108,11 @@ class DefaultMacSettings:
 
 
 DEFAULT_MAC_SETTINGS = DefaultMacSettings()
+
+
+def deletes_build_output(values: Mapping[str, str]) -> bool:
+    """natedev deletes old build output on this target. A settings file with no key keeps the deletion on."""
+    return values.get("delete_build_output", "on") == "on"
 
 
 @dataclass(frozen=True)

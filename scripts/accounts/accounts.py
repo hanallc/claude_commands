@@ -1571,7 +1571,7 @@ def check_claude_launch_credit(home: Path | agent_accounts.ClaudeConfigHome, now
 
 
 def _prepared_account(
-    label: str, now: datetime, *, resume: bool, repair: bool, starts_session: bool = True,
+    label: str, now: datetime, *, resume: bool, repair: bool, checks_credit: bool = True,
 ) -> PreparedAccount | AccountRefused:
     del resume
     label = note_file.canonical_label(label)
@@ -1582,7 +1582,7 @@ def _prepared_account(
         else:
             parsed = numbered_account_label(label, "claude")
             selected = NamedAccount(parsed.label, account_dir(parsed.label))
-        if starts_session:
+        if checks_credit:
             check_claude_launch_credit(selected.dir, now)
     except AccountsError as error:
         return AccountRefused(str(error))
@@ -1723,20 +1723,12 @@ class LoginProbeExpired(LoginRenewalFailed):
 
 
 @dataclass(frozen=True)
-class LoginProbeRefused:
-    """The launch check refused the probe because credit use is off and no weekly usage is left."""
-    detail: str
-
-
-@dataclass(frozen=True)
 class LoginProbeExpiryRetired:
     """A later login end supersedes the probe expiry."""
 
 
-LoginProbeResult = LoginRenewed | LoginRenewalFailed | LoginProbeRefused
+LoginProbeResult = LoginRenewed | LoginRenewalFailed
 LoginRenewalResult = LoginProbeResult | LoginProbeExpiryRetired
-_RENEWAL_OUTCOMES: dict[str, type[LoginRenewalFailed] | type[LoginProbeRefused]] = {
-    "failed": LoginRenewalFailed, "refused": LoginProbeRefused}
 
 
 @dataclass(frozen=True)
@@ -1757,8 +1749,7 @@ def login_renewal_record(attempt: LoginRenewalAttempt) -> dict[str, str]:
         if (previous_end := agent_accounts.login_end_iso(attempt.result.previous_end)) is not None:
             record["previous_end"] = previous_end
         return record
-    outcome = "failed" if isinstance(attempt.result, LoginRenewalFailed) else "refused"
-    return {"at": attempt.at.isoformat(), "outcome": outcome, "detail": attempt.result.detail}
+    return {"at": attempt.at.isoformat(), "outcome": "failed", "detail": attempt.result.detail}
 
 
 def login_renewals_file() -> Path:
@@ -1782,6 +1773,9 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
             stamp = datetime.fromisoformat(at)
             if stamp.tzinfo is None:
                 return {}
+            if outcome == "refused":
+                # An older version refused this probe, so no probe ran.
+                continue
             result: LoginRenewalResult
             if outcome == "renewed":
                 result = LoginRenewed()
@@ -1792,8 +1786,8 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
                 if not isinstance(login, str) or not login:
                     return {}
                 result = LoginProbeExpired(login, agent_accounts.login_end_from_iso(item.get("previous_end")))
-            elif outcome in _RENEWAL_OUTCOMES:
-                result = _RENEWAL_OUTCOMES[outcome](detail)
+            elif outcome == "failed":
+                result = LoginRenewalFailed(detail)
             else:
                 return {}
             attempts[label] = LoginRenewalAttempt(stamp, result)
@@ -1865,6 +1859,11 @@ def claude_login_expiry(label: str, login: str, end: agent_accounts.LoginEndKnow
     return ClaudeLoginExpiry.UNPROVEN
 
 
+# A read is held or rate limited only after its check that the login token is current.
+CLAUDE_LOGIN_TOKEN_CURRENT = (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD,
+                              agent_accounts.UsageReadOutcome.RATE_LIMITED_429)
+
+
 def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginProbeResult:
     """Run a quiet probe, then keep its new usage reading. Never expose probe output."""
     account_config = read_account_settings(account_config)
@@ -1886,11 +1885,6 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
     except OSError:
         return LoginRenewalFailed("probe could not start")
     if probe.returncode != 0:
-        # The exec wrapper prints its refusal last. Accept only the quota line.
-        if probe.returncode == 2:
-            line = (probe.stderr or b"").rstrip(b"\r\n").rsplit(b"\n", 1)[-1].rstrip(b"\r")
-            if _CLAUDE_WEEKLY_CREDIT_LINE.fullmatch(line):
-                return LoginProbeRefused(line.decode("ascii"))
         if claude_login_cli.reports_expiry(probe.stdout) or claude_login_cli.reports_expiry(probe.stderr):
             return LoginProbeExpired(expected.login, previous_end)
         if probe.returncode == 2:
@@ -1898,12 +1892,15 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
                 _ = resolve_program("claude")
             except FileNotFoundError as error:
                 return LoginRenewalFailed(str(error))
-        return LoginRenewalFailed(f"probe exited with status {probe.returncode}")
+    # A probe can renew the token and still end with an error status, as at the weekly limit.
+    failed = LoginRenewalFailed(f"probe exited with status {probe.returncode}")
     try:
         report = agent_accounts.claude_live(directory)
         usage_store.save([report], datetime.now(timezone.utc))
     except (OSError, ValueError, RuntimeError):
-        return LoginRenewalFailed("usage could not be read")
+        return LoginRenewalFailed("usage could not be read") if probe.returncode == 0 else failed
+    if probe.returncode != 0:
+        return LoginRenewed() if report.usage_read_outcome in CLAUDE_LOGIN_TOKEN_CURRENT else failed
     if (report.usage_read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE
             or isinstance(report.weekly_read_skip, agent_accounts.StaleTokenSkip)):
         return LoginRenewalFailed("usage still shows no login token"
@@ -1935,7 +1932,9 @@ def exec_account(label: str, arguments: list[str], *, probe: bool = False, accou
                 "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
             }))
         else:
-            prepared = prepare_claude_launch(label, resume="--resume" in arguments, starts_session=starts_session)
+            # A login renewal must start its probe at the weekly limit. Only that start renews the token.
+            prepared = prepare_claude_launch(label, resume="--resume" in arguments,
+                                             checks_credit=starts_session and not probe)
     else:
         prepared = PreparedAccount({LAUNCH_ACCOUNT_REQUEST: label}, frozenset())
     environment = launch_shell_environment(Path.cwd())
@@ -2947,22 +2946,20 @@ def finish_group_batch(group: ClaudeGroup, record: moves.TrackedMove, *, startup
     moves.write_move_progress(ended)
 
 
-def recover_local_group_batches(group: ClaudeGroup | None = None, batch_id: str = "") -> None:
+def recover_local_group_batches(group: ClaudeGroup) -> None:
     """Finish Mac batches whose owners died and report their results to the host."""
     if role_map.is_role_map_host():
         return
-    for candidate in CLAUDE_GROUPS if group is None else (group,):
-        for batch in moves.tracked_group_batches(candidate):
-            if (isinstance(batch.ended, datetime) or moves.group_batch_live(batch)
-                    or (batch_id and batch.progress.batch_id != batch_id)):
+    for batch in moves.tracked_group_batches(group):
+        if isinstance(batch.ended, datetime) or moves.group_batch_live(batch):
+            continue
+        with moves.group_admission_lock(group):
+            try:
+                record = moves.read_tracked_move(batch.progress.batch_id)
+            except FileNotFoundError:
                 continue
-            with moves.group_admission_lock(candidate):
-                try:
-                    record = moves.read_tracked_move(batch.progress.batch_id)
-                except FileNotFoundError:
-                    continue
-                if isinstance(record.ended, moves.MoveNotEnded) and not moves.group_batch_live(record):
-                    finish_group_batch(candidate, replace(record, progress=moves.visible_move_progress(record)))
+            if isinstance(record.ended, moves.MoveNotEnded) and not moves.group_batch_live(record):
+                finish_group_batch(group, replace(record, progress=moves.visible_move_progress(record)))
 
 
 def _check_group_admission(group: ClaudeGroup, batch_id: str, selection_id: str) -> None:
@@ -3309,13 +3306,13 @@ def _claude_role_selection(group: ClaudeGroup, label: str, *,
     return NamedAccount(label, directory)
 
 
-def prepare_claude_launch(label: str, *, resume: bool, starts_session: bool = True) -> PreparedAccount:
+def prepare_claude_launch(label: str, *, resume: bool, checks_credit: bool = True) -> PreparedAccount:
     """Prepare the account or report its refusal."""
-    if starts_session:
+    if checks_credit:
         prepared = prepared_account(label, resume=resume)
     else:
         prepared = _prepared_account(label, datetime.now(timezone.utc), resume=resume, repair=True,
-                                     starts_session=False)
+                                     checks_credit=False)
     if isinstance(prepared, AccountRefused):
         raise AccountsError(prepared.reason)
     return prepared
@@ -3403,11 +3400,11 @@ def multiple_accounts_configured() -> bool:
     return bool(_existing_named_accounts())
 
 
-def checked_named_accounts(*, allow_shared_repair: bool = True) -> list[NamedAccount]:
+def checked_named_accounts() -> list[NamedAccount]:
     """Every existing named account fit for a live reading or launch."""
     return [named for named in _existing_named_accounts()
             if isinstance(_inspect_account_directory(
-                named, _account_note(named.label), allow_shared_repair=allow_shared_repair,
+                named, _account_note(named.label), allow_shared_repair=True,
             ), AccountDirectoryReady)]
 
 
@@ -3505,8 +3502,8 @@ def claude_login(directory: Path) -> str:
     return ""
 
 
-def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.ClaudeAccountsInUse:
-    """Freeze readable accounts; usage-only selection repairs no links and reads no sessions."""
+def claude_account_selection() -> agent_accounts.ClaudeAccountsInUse:
+    """Freeze the readable accounts and the accounts of live sessions."""
     from scripts.message import sessions
 
     read = cache(account.claude_account)
@@ -3516,13 +3513,13 @@ def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.Clau
                   if isinstance(default, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin))
                   else account.ConfigOnlyHome())
     named_accounts: list[agent_accounts.CheckedNamedClaudeAccount] = []
-    for named in checked_named_accounts(allow_shared_repair=not usage_only):
+    for named in checked_named_accounts():
         identity = account_identity(named.dir, read=read)
         if isinstance(identity, agent_accounts.NumberedAccount):
             named_accounts.append(agent_accounts.CheckedNamedClaudeAccount(note_file.canonical_label(named.label), named.dir, identity))
     live_logins: set[str] = set()
     live_directories: dict[Path, None] = {}
-    for session in (() if usage_only else sessions.live_sessions()):
+    for session in sessions.live_sessions():
         identity = account.account_of(session["pid"], home_state=home_state, read=read)
         setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
         directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
@@ -8519,7 +8516,7 @@ def weekly_unread_text(row: StatusRow, weekly: WeeklyNotReadSince, zone: tzinfo,
         if expiry is not ClaudeLoginExpiry.UNPROVEN:
             reason = "login expired"
         elif (attempt is not None and not _reset_after_attempt(attempt, row.stored_weekly_reset, now)
-              and isinstance(attempt.result, (LoginRenewalFailed, LoginProbeRefused))):
+              and isinstance(attempt.result, LoginRenewalFailed)):
             reason = "login failed"
         else:
             reason = "login renewal due"
@@ -8551,8 +8548,7 @@ def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, acc
         weekly_cell = weekly_unread_text(row, weekly, zone, checked_at, account_config=account_config)
     else:
         weekly_cell = weekly.cell if isinstance(weekly, StatusUnavailable) else f"{weekly:.0f}%"
-    failed = (row.read_outcome != agent_accounts.UsageReadOutcome.OK
-              and not renewal_waits_for_reset(row, checked_at))
+    failed = row.read_outcome != agent_accounts.UsageReadOutcome.OK
     if isinstance(read, StatusUnavailable):
         read_cell = read.cell
     else:
@@ -8613,23 +8609,9 @@ def _role_spans(role: str, selected: bool, colors: dict[str, str]) -> list[Board
 def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead) -> bool:
     if isinstance(row.weekly_left_percent, WeeklyNotReadSince):
         return False
-    if renewal_waits_for_reset(row, reading.checked_at):
-        return isinstance(row.read_at, datetime) and row.on_credits != "stale"
     return (isinstance(row.read_at, datetime) and not _reading_is_old(row.read_at, reading.checked_at, account_config=account_config)
             and row.on_credits != "stale"
             and row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD))
-
-
-def renewal_waits_for_reset(row: StatusRow, now: datetime) -> bool:
-    """A refusal can keep the old reading current only until the weekly reset."""
-    if isinstance(row.weekly_left_percent, WeeklyNotReadSince):
-        return False
-    if isinstance(row.login_ends_at, agent_accounts.LoginEndKnown) and row.login_ends_at.at <= now:
-        return False
-    if row.read_outcome not in CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
-        return False
-    attempt = login_renewal_attempts().get(row.label)
-    return attempt is not None and isinstance(attempt.result, LoginProbeRefused)
 
 
 def compact_account_time(at: datetime, zone: tzinfo, now: datetime) -> str:
@@ -9164,6 +9146,12 @@ def is_test_login(login: str) -> bool:
 NO_STARTUP_FAILURE = agent_accounts.NoCodexStartupFailure()
 
 
+def _renewed_after_read_attempt(attempt: LoginRenewalAttempt | None, row: StatusRow) -> bool:
+    """The stored token failure is older than a successful renewal."""
+    return (attempt is not None and isinstance(attempt.result, LoginRenewed)
+            and (isinstance(row.attempted_at, StatusUnavailable) or attempt.at > row.attempted_at))
+
+
 def _read_failure_problem(row: StatusRow, zone: tzinfo,
                           startup: agent_accounts.CodexStartupStatus = NO_STARTUP_FAILURE, *, now: datetime, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> list[StatusProblem]:
     account_config = read_account_settings(account_config)
@@ -9176,14 +9164,17 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
     last_attempt = (f"last read attempted at {stamp(row.attempted_at)}"
                     if isinstance(row.attempted_at, datetime) else "the attempt time is not recorded")
     failed_probe = ""
-    waits_for_reset = False
     end = row.login_ends_at
     attempt = (login_renewal_attempts().get(row.label) if row.tool == "claude" and (
         row.read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE or isinstance(end, agent_accounts.LoginEndKnown)) else None)
     expiry = claude_login_expiry(row.label, row.login, end, row.read_outcome, attempt, now, retire_probe=True)
-    match row.read_outcome:
+    read_outcome = row.read_outcome
+    if read_outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE and _renewed_after_read_attempt(attempt, row):
+        # The token is good. The next usage read replaces the stored failure.
+        read_outcome = agent_accounts.UsageReadOutcome.HELD
+    match read_outcome:
         case agent_accounts.UsageReadOutcome.STALE_TOKEN | agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
-            cause = ("no login token" if row.read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
+            cause = ("no login token" if read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
                      else "login token expired")
             if expiry is ClaudeLoginExpiry.PROBE:
                 cause, step = "the probe reports an expired login", ""
@@ -9191,8 +9182,6 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                     and not isinstance(attempt.result, LoginProbeExpired)):
                 failed_probe = f"a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
                 cause, step = f"{failed_probe}; login state unknown", ""
-            elif attempt is not None and isinstance(attempt.result, LoginProbeRefused):
-                waits_for_reset, step = not isinstance(row.weekly_left_percent, WeeklyNotReadSince), ""
             else:
                 step = "start a session on it"
         case agent_accounts.UsageReadOutcome.REFUSED_401:
@@ -9215,7 +9204,7 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
         reading_problems.append(StatusProblem(subject, "usage unavailable",
             ProblemCause("startup", f"Codex did not start at {agent_accounts.codex_home_display(startup.home)}; {previous}"),
             ProblemStep(f"run {startup.setup_command} and try again" + (f"; {step}" if step else "")), True))
-        if row.read_outcome in (agent_accounts.UsageReadOutcome.ERROR, agent_accounts.UsageReadOutcome.OK,
+        if read_outcome in (agent_accounts.UsageReadOutcome.ERROR, agent_accounts.UsageReadOutcome.OK,
                               agent_accounts.UsageReadOutcome.HELD):
             return reading_problems
     if row.tool == "claude" and _label_is(row.label, "claude") and expiry is not ClaudeLoginExpiry.UNPROVEN:
@@ -9225,16 +9214,14 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
             cause += f"; {failed_probe}"
         return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("signed out", cause),
             ProblemStep(claude_login_cli.step(row.label)), True)]
-    if waits_for_reset:
-        return reading_problems
-    if row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD):
+    if read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD):
         if isinstance(row.read_at, datetime) and _reading_is_old(row.read_at, now, account_config=account_config):
             reading_problems.append(StatusProblem(subject, "usage reading is old",
                 ProblemCause("usage", f"last good read at {stamp(row.read_at)}"),
                 ProblemStep("run accounts.py status to refresh usage"), True))
         return reading_problems
     failure: status_note.UsageFailure = status_note.UsageAlertRule.HOLD_ONLY
-    if isinstance(row.attempted_at, datetime) and row.read_outcome in (
+    if isinstance(row.attempted_at, datetime) and read_outcome in (
             agent_accounts.UsageReadOutcome.RATE_LIMITED_429, agent_accounts.UsageReadOutcome.REFUSED_401,
             agent_accounts.UsageReadOutcome.ERROR):
         # A claim changes the attempt time before it replaces the previous result.
@@ -11897,7 +11884,6 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     _ = commands.add_parser("trust", help="trust configured folders in every Claude home")
     _ = commands.add_parser("migrate-accounts-state", help="move the local account document to the state folder")
     _ = commands.add_parser("role-map-read")
-    _ = commands.add_parser("completion-plan-read")
     stop_move = commands.add_parser("stop-move", help="stop admission to a group move")
     _ = stop_move.add_argument("group", choices=CLAUDE_GROUPS)
     for action in ("group-completion-paused", "group-move-check", "group-move-stopped",
@@ -12067,32 +12053,6 @@ def has_move_target(label: str, family: Literal["claude", "codex"]) -> bool:
     return _label_is(label, family) and isinstance(_account_note(label), ExpectedAccountLogin)
 
 
-def _completion_plan_for_current_selection() -> str:
-    try:
-        text = role_map.completion_plan_file().read_text(encoding="utf-8")
-    except OSError as error:
-        raise AccountsError(f"accounts: no completion plan: {error.strerror or error}") from error
-    value = cast(object, json.loads(text))
-    if not isinstance(value, dict):
-        raise ValueError("invalid group completion plan")
-    plan = cast(dict[str, object], value)
-    groups = plan.get("groups")
-    if not isinstance(groups, dict):
-        raise ValueError("invalid group completion plan")
-    planned = cast(dict[str, object], groups)
-    current_groups = read_role_map(fresh=True).groups
-    removed = False
-    for group in CLAUDE_GROUPS:
-        candidate = planned.get(group)
-        if isinstance(candidate, dict):
-            selection = cast(dict[str, object], candidate).get("selection_id")
-            if (moves.completion_paused(group, current_groups)
-                    or selection != moves.completion_selection_id(current_groups, group)):
-                _ = planned.pop(group)
-                removed = True
-    return json.dumps(plan) + "\n" if removed else text
-
-
 def recorded_move_route(machine: str) -> machines.MachineAlias | None:
     """Resolve the route to the machine that ran the batch."""
     if not machine or machine == _move_machine():
@@ -12162,7 +12122,7 @@ class ConsoleWorkersMove(Protocol):
     def __call__(self, target: str, *, initiator: str) -> None: ...
 
 
-_GROUP_MOVE_COMMANDS = ("completion-plan-read", "stop-move", "group-completion-paused",
+_GROUP_MOVE_COMMANDS = ("stop-move", "group-completion-paused",
                         "group-move-check", "group-move-stopped", "group-move-register",
                         "group-move-close", "group-move-report", "group-move-recover",
                         "console-move-back", "group-move-back-start", "group-move-retry-start")
@@ -12198,9 +12158,6 @@ def _group_move_command(options: CommandLine, account_config: conf.ConfigRead) -
         return 0
     if not role_map.is_role_map_host():
         raise AccountsError(f"accounts: the group move authority is {role_map.ROLE_MAP_HOST}")
-    if action == "completion-plan-read":
-        print(_completion_plan_for_current_selection(), end="")
-        return 0
     group = cast(ClaudeGroup, options.group)
     if action == "group-completion-paused":
         print("yes" if group_completion_paused(group) else "no")

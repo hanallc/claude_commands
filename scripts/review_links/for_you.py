@@ -444,7 +444,8 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             if saved is not None:
                 destination, item = saved
                 if (item.state is list_records.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
-                        and the_list.parking_active(item.parked_until, now))):
+                        and the_list.parking_active(item.parked_until, now))
+                        or the_list.nate_waits_for_team(item)):
                     continue
                 exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
                 if any(exchange.exchange_id == episode and exchange.answer is not list_exchange.QuestionWithoutAnswer.OPEN
@@ -807,13 +808,16 @@ def read(config: Path | None = None, *,
         change = changes.get(machine)
         reason = (rebuild_row.changes_for_display(visible_answer, machine, change, records_by_machine.get(machine, ())).text()
                   if include_card_details else "")
+        comparison_current = (not answer.comparison_cache_stale and machine not in answer.unavailable_observed_needs
+                              and bool(answer.current_expected_path(machine)))
+        running_revision = change.active_revision if include_card_details and comparison_current and change else ""
         rows.append(ForYouRow(
             f"rebuild/{machine}", "rebuild", f"Rebuild {machine}", "rebuild", machine, working_directories.get(machine, ""),
             ", ".join(dict.fromkeys(request.requested_by for request in active if request.requested_by)),
             reason, "; ".join(dict.fromkeys(request.waits for request in active)) or "Not recorded",
             active[0].created_at if active else occurrence.found_at, "open", "automatic", active,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
-            requesters=senders, card_kind=REBUILD_CARD,
+            requesters=senders, running_revision=running_revision, card_kind=REBUILD_CARD,
             occurrence=occurrence.card_id))
     unread_stores = tuple(part for part, result in ((ForYouCountPart.ACTIONS, actions_count),
                                                     (ForYouCountPart.REBUILD_REQUESTS, requests_count))

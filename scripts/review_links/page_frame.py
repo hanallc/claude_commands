@@ -125,8 +125,8 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
-                         "placement_disk", "rebuilds", "review", "settings", "studio", "workflow"))
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "machines", "placement_disk",
+                         "rebuilds", "review", "settings", "studio", "workflow"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -588,11 +588,14 @@ PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PA
 const failedPages=new Set();
 const pageSaveFetch=window.fetch.bind(window);
 class PageSaveRefusal extends Error{}
+// The server marks a failed action that it does not repeat. The page sends one fault report for it.
+class PageActionFault extends Error{}
 async function pageSaveReply(response){
  let reply;
  try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
  if(response.ok) return reply;
  const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
+ if(reply?.fault) throw new PageActionFault(reason);
  throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
 }
 async function reportPageSave(page,report,command=false){
@@ -1770,6 +1773,7 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 })();'''
 
 UNREADABLE_SAVE = "The server response is unreadable."
+UNCONFIRMED_SAVE = "The server did not confirm the save."
 
 # A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.
 SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.
@@ -1928,7 +1932,7 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    const summary=repair?.state==='accepted' && !result.send_failure
     ? (result.delivery_pending ? 'Saved. Delivery is pending.' : 'Saved. The sender has not confirmed delivery.')
     : response?.ok && result && !result.send_failure
-     ? (result.no_message ? 'Saved.' : sent)
+     ? (result.no_message || receiver===null ? 'Saved.' : sent)
      : result?.send_failure || result?.reason || result?.error || 'The send result is unavailable.';
    text.textContent=(late ? 'Too late to undo. ' : '')+summary;
    countdown.cancel();toast.hidden=false;
@@ -1999,8 +2003,23 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
+let clicked;
+document.addEventListener('click',event=>{
+ clicked=event.target.closest?.('button');
+ queueMicrotask(()=>{clicked=undefined;});
+},true);
+function includesTypedWords(body,control){
+ const scope=control?.closest('form,[data-item],[data-list-item],dialog') || document;
+ const boxes=scope.querySelectorAll('textarea[name],input[type=text][name],input[name]:not([type])');
+ if(!boxes.length) return false;
+ let submitted=body;
+ if(!(body instanceof URLSearchParams)){
+  try{submitted=new URLSearchParams(JSON.parse(body));}catch{return false;}
+ }
+ return [...boxes].some(box=>box.value.trim() && submitted.getAll(box.name).includes(box.value));
+}
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,keepRefusal,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,group,keepRefusal,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -2013,13 +2032,14 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=init.keepalive!==false && body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
- const control=document.activeElement;
+ const control=clicked || document.activeElement;
  const row=control?.closest('[data-item],[data-list-item]');
  const item=itemName ?? row?.dataset.key ?? row?.dataset.item ?? document.title;
- const button=buttonName ?? undoLabel ?? (control?.closest('button')?.textContent.trim() ||
-  headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || '');
- const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button || document.title,
-  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal);
+ const pressed=control?.closest('button');
+ const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
+  undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
+ const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),keepRefusal,hasWords ?? includesTypedWords(init.body,control),group);
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});
@@ -2055,7 +2075,9 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  try{
   onStored?.(entry.stored);
-  const signal=init.signal ? AbortSignal.any([closing.signal,init.signal]) : closing.signal;
+  // A keepalive request must continue after the page closes.
+  const ends=[!keepalive && closing.signal,init.signal].filter(Boolean);
+  const signal=ends.length ? AbortSignal.any(ends) : undefined;
   const response=await saveOutbox.send(entry,{...init,signal,keepalive},held,onPending && (async pending=>{
    if(!await onPending(await pending.json())) return false;
    if(typeof undo==='function') await undo(pending,true);
@@ -2139,8 +2161,12 @@ function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
    const key=CSS.escape(card.dataset.key);
    motion=document.querySelector('[data-record-motion-key="'+key+'"]');
   }
-  card.toggleAttribute('data-send-held',held);
-  motion?.toggleAttribute('data-send-held',held);
+  // Only the latest hold of a card shows it again.
+  if(held) card.latestHold=setHeld;
+  if(card.latestHold===setHeld){
+   card.toggleAttribute('data-send-held',held);
+   motion?.toggleAttribute('data-send-held',held);
+  }
   changed?.(held);
   return true;
  }

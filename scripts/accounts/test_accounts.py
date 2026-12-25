@@ -14,6 +14,7 @@ from pathlib import Path
 
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
+from scripts.lib.socket_test_support import checkout_socket_directory
 from scripts.herdr import herdr_types
 from scripts.whoami.account_test_support import store_usage
 from scripts.whoami.note_file import note_name
@@ -3291,13 +3292,32 @@ class AccountsTests(unittest.TestCase):
         local = reset.astimezone(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d %H:%M %z")
         reason = "accounts: claude3 has credit use off and no weekly usage left. " + f"Weekly usage resets at {local}."
         with patch.object(accounts, "launch_shell_environment") as shell:
-            for arguments in (("claude3",), ("claude3", "-p", "hello"), ("--probe", "claude3", "-p", "hello")):
+            for arguments in (("claude3",), ("claude3", "-p", "hello"), ("claude3", "--resume", "conversation")):
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(self.run_cli("exec", *arguments), (2, "", reason + "\n"))
+            _ = (self.home / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"emailAddress": "credit-check@example.invalid"}}))
+            for arguments in (("claude",), ("--probe", "claude", "-p", "hello")):
                 with self.subTest(arguments=arguments):
                     self.assertEqual(self.run_cli("exec", *arguments), (2, "", reason + "\n"))
         shell.assert_not_called()
 
-        _ = (self.home / ".claude.json").write_text(
-            json.dumps({"oauthAccount": {"emailAddress": "credit-check@example.invalid"}}))
+        with patch.object(os, "execvpe") as launch:
+            self.assertEqual(self.run_cli("exec", "--probe", "claude3", "-p", "hello"), (0, "", ""))
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[1][-2:], ["-p", "hello"])
+        self.assertEqual(launch.call_args.args[2]["CLAUDE_PROBE_SESSION"], "1")
+
+        identity = staff.StaffId("credit-unit")
+        member = staff.StaffRow(identity, "unit", "credit-unit", staff.StaffRoot(), current_session=identity)
+        configured = member_launch.ConfiguredLaunch(note_file.NumberedAccountLabel("claude", 3),
+            member_launch.ModelId("fixture"), member_launch.Effort("high"))
+        with (self.subTest(start="staff"), patch.object(accounts, "_launch_member", return_value=member),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(os, "execvpe") as launch):
+            self.assertEqual(self.run_cli("exec", "claude3"), (2, "", reason + "\n"))
+        launch.assert_not_called()
+
         named_home = str(self.home / ".claude3")
         claude = str(self.home / ".local/bin/claude")
         login_variables = {"CLAUDE_CODE_OAUTH_TOKEN": "fixture-oauth",
@@ -9030,20 +9050,6 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertEqual(rows[1][2:], ("", *("unavailable",) * 2, "—", "—", "—*", "—"))
         self.assertEqual(self.live_reads.call_count, 2)
 
-    def test_usage_only_selection_reads_local_accounts_without_repairs_or_sessions(self) -> None:
-        from scripts.message import sessions
-
-        self.login_directory("claude2", "desktop@example.invalid")
-        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-        with (patch.object(sessions, "live_sessions", side_effect=AssertionError("live session inventory")),
-              patch.object(accounts, "_shared_repair_problems", side_effect=AssertionError("shared link repair")),
-              patch.object(subprocess, "run", side_effect=AssertionError("external process"))):
-            selection = accounts.claude_account_selection(usage_only=True)
-        self.assertEqual([named.label for named in selection.named_accounts], ["claude2"])
-        self.assertEqual(selection.live_directories, ())
-        self.assertEqual(selection.live_logins, frozenset())
-        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
-
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_a_refresh_without_session_credentials_keeps_a_good_reading_but_marks_its_age(self) -> None:
         self.login_directory("claude2", "desktop@example.invalid")
@@ -9134,8 +9140,9 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             with self.subTest(detail=detail), patch.object(subprocess, "run", side_effect=error):
                 self.assertEqual(accounts.renew_login("claude2"), accounts.LoginRenewalFailed(detail))
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 7, b"private", b"private")):
+            self.live_reads.assert_not_called()
             self.assertEqual(accounts.renew_login("claude2"), accounts.LoginRenewalFailed("probe exited with status 7"))
-        self.live_reads.assert_not_called()
+        self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
         self.live[accounts.account_dir("claude2")] = agent_accounts.Report("Claude",
             email="idle@example.invalid", usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
@@ -9146,14 +9153,52 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             self.assertEqual(accounts.renew_login("claude2"),
                              accounts.LoginRenewalFailed("usage still shows no login token"))
 
-    def test_a_probe_refused_by_the_weekly_credit_check_is_not_a_failed_renewal(self) -> None:
-        _ = self.seed_claude_credit_check()
-        code, _, reason = self.run_cli("exec", "--probe", "claude3", "-p", "hello")
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], code, b"private output", b"private detail\n" + reason.encode())) as probe:
-            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginProbeRefused(reason.rstrip("\n")))
+    def test_the_weekly_credit_check_does_not_refuse_a_login_renewal_probe(self) -> None:
+        login = "credit-check@example.invalid"
+        now, reset = self.seed_claude_credit_check(age_minutes=2)
+        self.live[accounts.account_dir("claude3")] = agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.OK, quotas=[agent_accounts.Quota("Weekly", 100, reset)])
+
+        def run_probe(command: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
+            with patch.object(os, "execvpe") as launch:
+                code, _, error = self.run_cli(*command[2:])
+            self.assertEqual((code, error), (0, ""))
+            launch.assert_called_once()
+            return subprocess.CompletedProcess(command, 1, b"private output", b"private detail")
+
+        with patch.object(subprocess, "run", side_effect=run_probe) as probe:
+            self.assertEqual(accounts.renew_login("claude3"), accounts.LoginRenewed())
         probe.assert_called_once()
-        self.live_reads.assert_not_called()
+        self.live_reads.assert_called_once_with(accounts.account_dir("claude3"))
+        saved = usage_store.load()[login]
+        assert "weekly" in saved
+        self.assertEqual(saved["weekly"]["left"], 0)
+        self.assertGreater(datetime.fromisoformat(saved["weekly"]["at"]), now - timedelta(minutes=1))
+
+    def test_login_renewal_reads_usage_after_a_probe_with_an_error_status(self) -> None:
+        login = "idle@example.invalid"
+        self.login_directory("claude2", login)
+        directory = accounts.account_dir("claude2")
+        ended = subprocess.CompletedProcess([], 1, b"private", b"private")
+        outcomes = agent_accounts.UsageReadOutcome
+        failed = accounts.LoginRenewalFailed("probe exited with status 1")
+        for outcome, expected in ((outcomes.STALE_TOKEN, failed), (outcomes.NO_LOGIN_TOKEN, failed),
+                                  (outcomes.REFUSED_401, failed), (outcomes.ERROR, failed),
+                                  (outcomes.RATE_LIMITED_429, accounts.LoginRenewed()),
+                                  (outcomes.HELD, accounts.LoginRenewed())):
+            self.live[directory] = agent_accounts.Report("Claude", email=login, usage_read_outcome=outcome)
+            with self.subTest(outcome=outcome), patch.object(subprocess, "run", return_value=ended):
+                self.assertEqual(accounts.renew_login("claude2"), expected)
+        self.live[directory] = agent_accounts.Report("Claude", email=login, usage_read_outcome=outcomes.OK,
+            quotas=[agent_accounts.Quota("Weekly", 100, datetime.now(timezone.utc) + timedelta(days=1))])
+        self.live_reads.reset_mock()
+        with patch.object(subprocess, "run", return_value=ended):
+            self.assertEqual(accounts.renew_login("claude2"), accounts.LoginRenewed())
+        self.live_reads.assert_called_once_with(directory)
+        saved = usage_store.load()[login]
+        assert "weekly" in saved
+        self.assertEqual(saved["weekly"]["left"], 0)
+        self.assertEqual(usage_store.latest_read_outcome(saved), outcomes.OK)
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_missing_login_token_status_with_and_without_a_failed_probe_on_both_machines(self) -> None:
@@ -9221,6 +9266,50 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_command_on_the_mac_gives_the_same_sign_in_step_as_on_natedev(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.login_directory("claude2", "ended@example.invalid")
+        self.login_directory("claude4", "idle@example.invalid")
+        (accounts.accounts_home() / ".claude3").mkdir()
+        (accounts.accounts_home() / ".codex2").mkdir()
+        usage_store.save([
+            agent_accounts.Report("Claude", email="ended@example.invalid",
+                usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN,
+                login_ends_at=agent_accounts.LoginEndKnown(now - timedelta(hours=1))),
+            agent_accounts.Report("Claude", email="idle@example.invalid",
+                usage_read_outcome=agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN)], now)
+        cache = role_map.role_map_cache_file()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        _ = cache.write_text(json.dumps({"at": now.isoformat(), "map": {"groups": {"units": "claude3"}, "workers": "codex2"}}))
+        _ = role_map.groups_file().write_text(json.dumps({"units": "claude3"}))
+        _ = worker_names.migrated_accounts_state(self.home).file.write_text(json.dumps({"workers": "codex2"}))
+        sign_in = re.compile(r"login in a terminal|/login|codex login|start a session|sign in|logged-in desktop")
+        faults = ("claude2: usage unavailable; login ended at", "claude3: not logged in",
+                  "claude4: usage unavailable; no login token")
+        destination = accounts.NamedAccount("claude3", accounts.accounts_home() / ".claude3")
+        texts: dict[bool, list[list[str]]] = {False: [], True: []}
+        # The live read comes last because it replaces the stored readings.
+        for flags in (("--stored",), ("--stored", "--json"), ()):
+            for on_mac, seen in texts.items():
+                with (self.subTest(on_mac=on_mac, flags=flags),
+                      patch.object(role_map, "is_role_map_host", return_value=not on_mac),
+                      patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline"))):
+                    refusal = accounts._move_target_sign_in_refusal(destination).reason  # pyright: ignore[reportPrivateUsage]
+                    self.assertIn("claude3 has no sign-in on this machine; sign in first.", refusal)
+                    seen.append([refusal])
+                    if flags:
+                        seen.append(list(accounts.read_status(source=accounts.StoredUsageOnly()).hand_steps))
+                    code, output, error = self.run_cli("status", *flags)
+                    self.assertEqual((code, error), (0, ""))
+                    for fault in faults if flags else faults[1:2]:
+                        self.assertIn(fault, output)
+                    lines = (cast(list[str], cast(dict[str, object], json.loads(output))["problems"])
+                             if "--json" in flags else output.splitlines())
+                    seen.append([line for line in lines if sign_in.search(line)])
+        self.assertTrue(all(texts[False]), texts[False])
+        self.assertEqual(texts[True], texts[False])
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_failed_login_probe_keeps_unknown_and_future_ends_out_of_hand_steps(self) -> None:
         login = "idle@example.invalid"
         self.login_directory("claude2", login)
@@ -9283,7 +9372,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                 response = send.RelayTransportResponse(1, "\n".join(map(json.dumps, events)),
                     "", "fixture", send.RelayRequestNotForwarded())
                 self.assertEqual(send._relay_token_login(response), RelayLogin.FAILED)  # pyright: ignore[reportPrivateUsage]
-        self.live_reads.assert_not_called()
+        self.live_reads.assert_called_once_with(accounts.account_dir("claude2"))
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
     def test_newer_future_login_end_supersedes_probe_expiry(self) -> None:
@@ -9311,7 +9400,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
-    def test_past_stored_login_end_is_a_hand_step_even_when_the_probe_is_refused(self) -> None:
+    def test_past_stored_login_end_is_a_hand_step_after_a_failed_probe(self) -> None:
         login = "idle@example.invalid"
         self.login_directory("claude2", login)
         now = datetime.now(timezone.utc)
@@ -9321,7 +9410,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
         path = accounts.login_renewals_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        attempt = accounts.LoginRenewalAttempt(now, accounts.LoginProbeRefused("quota refused"))
+        attempt = accounts.LoginRenewalAttempt(now, accounts.LoginRenewalFailed("probe exited with status 1"))
         _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
         reading = accounts.read_status(source=accounts.StoredUsageOnly())
         self.assertTrue(any("login ended at" in step and "Run claude2 login" in step for step in reading.hand_steps))
@@ -9332,34 +9421,73 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         self.assertFalse(row["read_ok"])
         self.live_reads.assert_not_called()
 
-    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
-    def test_an_expired_token_whose_probe_the_credit_check_refused_shows_no_problem_or_step(self) -> None:
-        self.login_directory("claude2", "idle@example.invalid")
-        at = datetime(2026, 10, 22, 15, 11, tzinfo=timezone.utc)
-        usage_store.save([agent_accounts.Report("Claude", email="idle@example.invalid",
-            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], at)
-        path = accounts.login_renewals_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
-                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
-        attempt = accounts.LoginRenewalAttempt(at, accounts.LoginProbeRefused(detail))
-        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
-        self.assertEqual(accounts.login_renewal_attempts(), {"claude2": attempt})
-        code, output, error = self.run_cli("status", "--stored")
-        self.assertEqual((code, error), (0, ""))
-        self.assertNotIn("claude2: usage unavailable", output)
-        self.assertNotIn("/login", output)
-        self.assertNotIn("start a session", output)
+    def seed_expired_token_at_zero(self, *, attempted_at: datetime) -> datetime:
+        """Save claude3 at 0% with credit use off and an expired login token."""
+        login = "credit-check@example.invalid"
+        now, _ = self.seed_claude_credit_check(age_minutes=2)
+        usage_store.save([agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], now)
+        with usage_store.read_lock():
+            readings = usage_store.load()
+            readings[login]["attempted_at"] = attempted_at.isoformat()
+            usage_store.write(readings)
+        return now
+
+    def claude3_problems(self) -> str:
         reading = accounts.read_status(source=accounts.StoredUsageOnly())
-        self.assertFalse(any("claude2" in step for step in reading.hand_steps))
-        code, output, error = self.run_cli("status", "--stored", "--json")
-        self.assertEqual((code, error), (0, ""))
-        problems = cast(list[str], cast(dict[str, object], json.loads(output))["problems"])
-        self.assertFalse(any(problem.startswith("claude2:") for problem in problems), problems)
-        self.live_reads.assert_not_called()
+        return "\n".join(note for note in (*reading.notes, *reading.hand_steps) if "claude3" in note)
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)
-    def test_a_reading_that_a_refused_probe_cannot_renew_counts_as_current(self) -> None:
+    def test_a_renewal_with_a_held_or_busy_read_shows_no_failed_probe(self) -> None:
+        outcomes = agent_accounts.UsageReadOutcome
+        for outcome in (outcomes.HELD, outcomes.RATE_LIMITED_429):
+            with self.subTest(outcome=outcome):
+                now = self.seed_expired_token_at_zero(attempted_at=datetime.now(timezone.utc) - timedelta(minutes=2))
+                self.live[accounts.account_dir("claude3")] = agent_accounts.Report("Claude",
+                    email="credit-check@example.invalid", usage_read_outcome=outcome)
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"")):
+                    result = accounts.renew_login("claude3")
+                accounts.save_login_renewal_attempt("claude3", accounts.LoginRenewalAttempt(now, result))
+                problems = self.claude3_problems()
+                for text in ("probe", "login", "start a session"):
+                    self.assertNotIn(text, problems)
+                self.assertEqual(result, accounts.LoginRenewed())
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_renewal_after_the_stored_read_attempt_hides_the_session_step(self) -> None:
+        for minutes, hidden in ((5, True), (-5, False)):
+            with self.subTest(minutes=minutes):
+                attempted = datetime.now(timezone.utc) - timedelta(minutes=10)
+                _ = self.seed_expired_token_at_zero(attempted_at=attempted)
+                accounts.login_renewals_file().unlink(missing_ok=True)
+                accounts.save_login_renewal_attempt("claude3", accounts.LoginRenewalAttempt(
+                    attempted + timedelta(minutes=minutes), accounts.LoginRenewed()))
+                problems = self.claude3_problems()
+                if hidden:
+                    self.assertEqual(problems, "")
+                else:
+                    self.assertIn("login token expired; start a session on it", problems)
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_an_old_refused_probe_record_is_skipped_and_permits_a_probe_at_once(self) -> None:
+        now = self.seed_expired_token_at_zero(attempted_at=datetime.now(timezone.utc) - timedelta(minutes=2))
+        path = accounts.login_renewals_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        renewed = accounts.LoginRenewalAttempt(now, accounts.LoginRenewed())
+        _ = path.write_text(json.dumps({
+            "claude2": accounts.login_renewal_record(renewed),
+            "claude3": {"at": now.isoformat(), "outcome": "refused",
+                        "detail": "accounts: claude3 has credit use off and no weekly usage left."}}))
+        problems = self.claude3_problems()
+        for text in ("probe", "login state unknown", "Run claude3 login"):
+            self.assertNotIn(text, problems)
+        attempts = accounts.login_renewal_attempts()
+        self.assertEqual(attempts, {"claude2": renewed})
+        self.assertEqual(accounts.next_login_renewal(attempts.get("claude3"), accounts.NoResetKnown(), now,
+                                                     timedelta(hours=1)), now)
+
+    @patch.object(accounts, "is_test_login", new=provider_fixture_login)
+    def test_a_failed_probe_does_not_keep_a_reading_current(self) -> None:
         self.login_directory("claude2", "idle@example.invalid")
         read = datetime.now(timezone.utc) - timedelta(days=2)
         usage_store.save([self.reading("idle@example.invalid", None,
@@ -9368,17 +9496,15 @@ with path.with_name(path.name + ".lock").open("a") as lock:
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], read + timedelta(days=1))
         path = accounts.login_renewals_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        for result, current in ((accounts.LoginProbeRefused("refused"), True),
-                                (accounts.LoginRenewalFailed("probe exited with status 7"), False)):
-            attempt = accounts.LoginRenewalAttempt(read + timedelta(days=1), result)
-            _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
-            with self.subTest(result=type(result).__name__):
-                code, output, error = self.run_cli("status", "--stored", "--json")
-                self.assertEqual((code, error), (0, ""))
-                document = cast(accounts.StatusDocument, json.loads(output))
-                row, = (row for row in document["accounts"] if row["label"] == "claude2")
-                self.assertIs(row["read_ok"], current)
-                self.assertEqual(row["weekly_left_percent"], 0)
+        failed = accounts.LoginRenewalFailed("probe exited with status 7")
+        attempt = accounts.LoginRenewalAttempt(read + timedelta(days=1), failed)
+        _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
+        code, output, error = self.run_cli("status", "--stored", "--json")
+        self.assertEqual((code, error), (0, ""))
+        document = cast(accounts.StatusDocument, json.loads(output))
+        row, = (row for row in document["accounts"] if row["label"] == "claude2")
+        self.assertIs(row["read_ok"], False)
+        self.assertEqual(row["weekly_left_percent"], 0)
         reset = read + timedelta(hours=47, minutes=50)
         last_read = read + timedelta(hours=25)
         usage_store.save([self.reading("idle@example.invalid", None,
@@ -9392,7 +9518,7 @@ with path.with_name(path.name + ".lock").open("a") as lock:
         for at, reason in ((reset - timedelta(minutes=5), "login renewal due, next try now"),
                            (after, f"login failed, next try {retry:%H:%M}")):
             with self.subTest(at=at):
-                attempt = accounts.LoginRenewalAttempt(at, accounts.LoginProbeRefused("refused"))
+                attempt = accounts.LoginRenewalAttempt(at, failed)
                 _ = path.write_text(json.dumps({"claude2": accounts.login_renewal_record(attempt)}))
                 _, output, _ = self.run_cli("status", "--stored", "--json")
                 document = cast(accounts.StatusDocument, json.loads(output))
@@ -10821,7 +10947,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                              overrides="# whole: 1..300\nmove.stop_margin_seconds=10\n",
                              settings=conf.settings, decimal=conf.decimal, explicit=True)
         _ = account_file.write_text("\n".join(lines) + "\n")
-        system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
+        system_root = Path(self.enterContext(checkout_socket_directory()))
         _ = write_pane_move_staff_settings(config, system_root=system_root)
         _ = (config / "detached_runs.conf").write_text(
             "# whole: 1..\nprocess_check_seconds=5\n"

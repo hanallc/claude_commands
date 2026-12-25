@@ -90,7 +90,7 @@ class FolderAuditTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        configuration = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         environment = config_environment(configuration)
         _ = write_config_fixture(configuration / "build_folders.conf", "roots.system=/tmp\n"
             + f"roots.build={configuration / 'build'}\nroots.build.natedev={configuration / 'build'}\n"
@@ -875,7 +875,7 @@ class FolderAuditTests(unittest.TestCase):
         self.assertFalse(clone.exists())
 
         ended = self.clone_folder("ended", 3, build=True)
-        self.assertEqual(ended.parent, self.root / "build")
+        self.assertEqual(ended.parent, self.root / "build/clones/.clone")
         self.assertEqual(tmp_sweep.git_work(ended), tmp_sweep.GitWork.SAVED)
         self.assertGreater(scratch.holds()[str(ended)]["ended"], 0)
         for mac in (False, True):
@@ -887,6 +887,30 @@ class FolderAuditTests(unittest.TestCase):
                 self.assertIn((ended, folder_audit.listed()), [(entry.path, entry.outcome) for entry in found])
                 self.assertEqual((ended / "asset").read_text(), "saved source")
                 self.assertEqual((ended / "target/build").read_text(), "build output")
+
+        def stop_after_the_record(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False,
+                                  metadata_last: Collection[str] = ()) -> None:
+            self.assertTrue(repair_access)
+            self.assertEqual(metadata_last, (copy_record.RECORD,))
+            (tree.path / copy_record.RECORD).unlink()
+            raise RuntimeError("stopped after the record")
+
+        with (unittest.mock.patch.object(build_folders.CheckedRemovalTree, "remove", stop_after_the_record),
+              self.assertRaisesRegex(RuntimeError, "stopped after the record")):
+            _ = scratch.remove_task_copy(ended, "gate:ended", time.time())
+        self.assertFalse((ended / copy_record.RECORD).exists())
+        self.assertTrue(scratch.pending_build_clone(ended))
+        with unittest.mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(ended.parent)}):
+            self.assertTrue(folder_audit.is_clone(ended))
+        for mac in (False, True):
+            with self.subTest("only the removal mark names the clone", mac=mac):
+                found = folder_audit.audit(
+                    self.rust, [], frozenset[str](), time.time() + DAY, files=[], removing=True,
+                    proc=str(self.root / "proc"), sockets=str(self.root / "unix"), mac=mac,
+                    free_space=lambda _: 0)
+                self.assertNotIn(ended, [entry.path for entry in found])
+                self.assertEqual((ended / "asset").read_text(), "saved source")
+                self.assertTrue(scratch.removal_mark(ended).is_file())
 
     def test_canonical_clone_paths_keep_private_tmp_lsof_and_hold_guards(self) -> None:
         private_tmp = self.root / "macfs" / "private" / "tmp"

@@ -6,27 +6,32 @@ import json
 import os
 import shutil
 import weakref
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from collections.abc import Generator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event, current_thread
 from typing import cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.lib import urgency
+from scripts.lib import conf, file_lock, urgency
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review as review, change_routing, delivery_store, item_changes, next_item
 from scripts.production import list_exchange, list_records as records, list_settings, new_records, old_changes, record_store, the_list
+from scripts.production import staff, unrouted_alert, update_registration
 from scripts.production.item_refs import Visible
+from scripts.production.staff_test_support import production_staff_record
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
-from scripts.review_links import change_page, image_store, review_actions, review_events, review_later
-from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
+from scripts.review_links import answer_sources, change_page, image_store, review_actions, review_events, review_later
+from scripts.review_links.list_page_test_support import DWIGHT, MORTY, OWNER, ListPageFixture
 
 
 class ItemWrites(ListPageFixture):
@@ -54,9 +59,9 @@ class ItemWrites(ListPageFixture):
     def saved(self) -> records.ListItem:
         return records.load(MORTY.id, self.identity)
 
-    def native(self) -> str:
+    def native(self, producer: str = OWNER.id) -> str:
         return item_changes.save(self.path, self.identity, "New switch.", {
-            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "bcdef123" + "0" * 32,
+            "check": delivery_store.ENTRY_CHECK, "producer": producer, "merge": "bcdef123" + "0" * 32,
             "listing": self.path.name, "live": "2026-12-21", "image": "", "production": "Studio",
             "from_record": True, "urgency": "", "request": "second"}, False)["#"]
 
@@ -302,6 +307,52 @@ class ItemWrites(ListPageFixture):
         events = review_events.decode(result["Review log"])
         self.assertEqual((events[0].who, events[-1].words), (OWNER.name, "Reopened: Try again."))
 
+    def test_link_moves_the_full_record(self) -> None:
+        """The key moved without its record, and a native key stayed on both items."""
+        native = self.native()
+        hana = item_changes.save(self.path.with_name("change-review - hana.md"), self.identity, "Old switch.", {
+            "check": delivery_store.ENTRY_CHECK, "producer": OWNER.id, "merge": "", "listing": "change-review - hana.md",
+            "live": "2026-11-14", "image": "", "production": "Studio", "from_record": False, "urgency": "",
+            "request": ""}, False, key="hana/D1")
+        self.assertEqual(hana["#"], "D1")
+        review.record_review_log(self.path, native, ASK.words, self.root, feedback_request_id=SLOT)
+        target = self.add("Check the other switch")
+        self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}))
+        for key in (KEY, native, "hana/D1"):
+            with self.subTest(key):
+                before = item_changes.cells(self.saved(), key)
+                arguments = ["link", target.id, "--review-key", key, "--source", "morty"]
+                self.assertEqual(the_list.main(arguments), 0)
+                source, after = self.saved(), records.load(MORTY.id, target.id)
+                self.assertNotIn(key, source.reviews)
+                self.assertEqual(item_changes.cells(source, key), {})
+                self.assertEqual(item_changes.cells(after, key), {**before, "Item": target.id})
+                self.assertEqual(item_changes.index().holders[key], target.id)
+                self.assertEqual(the_list.main(arguments), 0)
+                self.assertEqual((self.saved(), records.load(MORTY.id, target.id)), (source, after))
+
+    def test_link_finishes_an_interrupted_transfer(self) -> None:
+        native, target = self.native(), self.add("Check the other switch")
+        self.enterContext(patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}))
+        arguments = ["link", target.id, "--review-key", KEY, "--review-key", native, "--source", "morty"]
+        save = the_list.save_change_text
+
+        def stop_at_source(store: record_store.NumberedRecords, item: records.ListItem, text: record_store.RecordText) -> None:
+            if item.id == self.identity:
+                raise InterruptedError
+            save(store, item, text)
+
+        with patch.object(the_list, "save_change_text", stop_at_source):
+            self.assertEqual(the_list.main(arguments), 1)
+        self.assertIn(KEY, self.saved().record_details)
+        self.assertIn(KEY, records.load(MORTY.id, target.id).record_details)
+        self.assertEqual(the_list.main(arguments), 0)
+        after = records.load(MORTY.id, target.id)
+        for key in (KEY, native):
+            self.assertEqual(item_changes.cells(self.saved(), key), {})
+            self.assertNotIn(key, self.saved().reviews)
+            self.assertEqual(item_changes.cells(after, key)["Item"], target.id)
+
     def test_transfer(self) -> None:
         native = self.native()
         target = self.add("Check the other switch")
@@ -448,6 +499,11 @@ class ItemWrites(ListPageFixture):
         result = item_changes.cells(self.saved(), KEY)
         self.assertEqual((result["Verdict"], result["Item"]), (review.WITHDRAWN, self.identity))
         self.assertEqual(review.entry_keys(), {(self.identity, "bbbbbb12")})
+
+    def test_entry_keys_after_a_person_withdrew_the_rows(self) -> None:
+        for number, reason in (("C1", "Wrong item"), (self.native(), r"Wrong \| item <br> here")):
+            self.assertTrue(review.withdraw_row(self.path, number, reason, MOMENT, self.root))
+        self.assertEqual(review.entry_keys(), {(self.identity, merge) for merge in ("abcdef12", "bbbbbb12", "bcdef123")})
 
     def test_take_back_batch(self) -> None:
         native = self.native()
@@ -756,7 +812,7 @@ class ItemWrites(ListPageFixture):
                     saved = records.load(MORTY.id, item.id)
                     projected = item_changes.cells(saved, key)
                     self.assertEqual(review.current_verdict(projected),
-                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected))
+                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected, fault_pressed=True))
                     entry, = review_events.decode(projected["Review log"])
                     self.assertEqual(entry.words, expected)
                     if form == "item":
@@ -764,9 +820,9 @@ class ItemWrites(ListPageFixture):
                         row = {"Review log": review_events.encode((dated,)), "Verdict": "works"}
                         for day in ("2026-12-01", "", "unknown"):
                             self.assertEqual(review.current_verdict({**row, "Date": day}),
-                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words))
+                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words, fault_pressed=True))
                         self.assertEqual(review.current_verdict({**row, "Date": "2026-12-02"}),
-                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works"))
+                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works", fault_pressed=False))
                     self.assertEqual(len(records.change_verdicts(saved, key)), int(form == "item"))
                     self.assertEqual(records.item_reports(saved), records.item_reports(published))
                     self.assertEqual((saved.reviews, saved.producer), (published.reviews, published.producer))
@@ -828,6 +884,21 @@ class ItemWrites(ListPageFixture):
             review.record_close_verdicts(MORTY.id, self.identity, [native])
         self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
 
+    def test_close_tells_the_missing_agent_holder(self) -> None:
+        native = self.native(DWIGHT.id)
+        _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, OWNER.id)
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, MORTY.id)
+        _ = staff.set_hold(DWIGHT.id, staff.Exited(MOMENT.isoformat(), "nate", "The work ended."))
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=unrouted-alerts\n")
+        with (production_staff_record(), patch.object(unrouted_alert, "send_message") as send,
+              patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            review.record_close_verdicts(MORTY.id, self.identity, [native])
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], "works")
+        send.assert_called_once()
+        self.assertEqual(cast(str, send.call_args.args[0]), f"staff:{MORTY.id}",
+                         "Close sent the alert to the unrouted-alerts holder.")
+
     def test_close_completes_an_open_check(self) -> None:
         native = self.native()
         _ = review.mark_row(self.path, native, MOMENT, self.root)
@@ -859,6 +930,111 @@ class ItemWrites(ListPageFixture):
                 assert isinstance(result, review.VerdictSaved)
                 self.assertIn(f"already has this verdict ({day})", result.lines[0])
                 self.assertEqual(self.saved(), before)
+
+    def answered_staff_question(self) -> tuple[records.ListItem, str]:
+        """File a staff question with a linked Change. Its answer is not on the List yet, so the close saves the item last."""
+        def write(log: str) -> update_registration.QuestionRecord:
+            record = update_registration.QuestionRecord(record_store.default_question_folder(MORTY.id) / "which-switch.md",
+                MORTY.id, OWNER.id, update_registration.OutstandingItem(
+                    since=MOMENT.strftime("%Y-%m-%dT%H:%M"), text="Choose a switch", asked_by=OWNER.id,
+                    question="Which switch?", review_log=log), "open")
+            update_registration.write_question_record(record)
+            return record
+
+        record = write("")
+        answer_sources.file_saved_question(record, staff.snapshot(), required=True)
+        route = the_list.exchange_reservation(update_registration.staff_question_source_key(record))
+        assert isinstance(route, the_list.ExchangeDestination)
+        self.assertEqual(route.destination.keeper, MORTY.id)
+        self.identity = f"L{route.destination.number}"
+        native = self.native()
+        _ = write(review_events.encode((review_events.ReviewLog(MOMENT, "nate", "answer: The blue switch."),)))
+        return self.saved(), native
+
+    def close_staff_question(self) -> records.ListItem:
+        with (patch.object(change_routing.StaffRouting, "production", return_value=self.root),
+              patch.object(review, "end_row_scratch", return_value=[])):
+            return the_list.close(MORTY.id, self.identity, "The blue switch.", source=OWNER.name,
+                                  assigned_to=the_list.ListCloseCaller(OWNER, False))
+
+    def test_a_staff_question_close_and_an_added_change_both_end(self) -> None:
+        _, native = self.answered_staff_question()
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"light")
+        change = Visible("New light", "Press it", "A green light.", image=image_store.register_change(shot))
+        image_lock = self.root.resolve() / "reviews/.change-image-references.lock"
+        adding = Event()
+        closer = current_thread()
+        image_references, record_verdicts = review.image_reference_lock, review.record_close_verdicts
+        added: list[Future[list[str]]] = []
+
+        @contextmanager
+        def images() -> Generator[None]:
+            if current_thread() is closer:
+                with image_references():
+                    yield
+                return
+            if file_lock.probe_existing_exclusive(image_lock) is file_lock.LockAvailability.HELD:
+                adding.set()
+            with image_references():
+                adding.set()
+                yield
+
+        def add() -> list[str]:
+            return review.append_rows(self.path, [change], MOMENT.date(), "", self.root, producers=[MORTY.id],
+                                      record=staff.snapshot(), bind_items=True)
+
+        def record_after_the_add_waits(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+            # The close holds the destination lock here.
+            added.append(worker.submit(add))
+            added[0].add_done_callback(lambda _: adding.set())
+            self.assertTrue(adding.wait(TEST_HANG_GUARD_SECS))
+            record_verdicts(keeper, identity, reviews)
+
+        # The limit ends the wait for the image lock when the new Change holds it and waits for the destination lock.
+        with (patch.object(review, "image_reference_lock", images),
+              patch.object(review, "record_close_verdicts", record_after_the_add_waits),
+              ThreadPoolExecutor(1) as worker, file_lock.wait_limit(2)):
+            closed = self.close_staff_question()
+            line, = added[0].result(TEST_HANG_GUARD_SECS)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertIn("New light", line)
+        self.assertEqual(item_changes.cells(self.saved(), native).get("Verdict"), "works")
+
+    def test_a_change_linked_before_the_locks_of_a_staff_question_close_keeps_the_lock_order(self) -> None:
+        linked, native = self.answered_staff_question()
+        before = replace(linked, reviews=(), record_details={})
+        load, owner_lock = records.load, update_registration.filed_staff_question_lock
+        root = self.root.resolve() / "reviews"
+        held: list[file_lock.LockAvailability] = []
+
+        def load_before_the_link(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> records.ListItem:
+            return load(keeper, identity, sources=sources) if held or identity != linked.id else before
+
+        @contextmanager
+        def lock_owner(owner: staff.StaffId, filename: str) -> Generator[None]:
+            held.extend(file_lock.probe_existing_exclusive(root / name)
+                        for name in (".review-link-delivery.lock", ".change-image-references.lock"))
+            with owner_lock(owner, filename):
+                yield
+
+        with (patch.object(records, "load", load_before_the_link),
+              patch.object(update_registration, "filed_staff_question_lock", lock_owner)):
+            closed = self.close_staff_question()
+        self.assertEqual(held, [file_lock.LockAvailability.HELD] * 2)
+        self.assertIs(closed.state, records.ItemState.CLOSED)
+        self.assertEqual(item_changes.cells(self.saved(), native).get("Verdict"), "works")
+
+    def test_answer_read_takes_the_image_lock_without_a_lists_folder(self) -> None:
+        root = self.root.resolve() / "reviews"
+        locks = (root / ".review-link-delivery.lock", root / ".change-image-references.lock")
+        for folder in (self.path.parent, self.root / "missing"):
+            with self.subTest(folder=folder.name), patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(folder)}):
+                with review.linked_answer_read_lock(root):
+                    self.assertEqual([file_lock.probe_existing_exclusive(lock) for lock in locks],
+                                     [file_lock.LockAvailability.HELD] * 2)
+                self.assertEqual([file_lock.probe_existing_exclusive(lock) for lock in locks],
+                                 [file_lock.LockAvailability.AVAILABLE] * 2)
 
     def test_close_hidden(self) -> None:
         native = self.native()

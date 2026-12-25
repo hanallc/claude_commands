@@ -637,6 +637,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
             for item in configuration.rows):
         rows = [row for row in rows if not _has_named_profile(row, record, configuration)]
     owners, changes = _default_edit(role, model, target, configuration)
+    rows, left_out = _without_locked_rows(rows, target.kind)
     if revalidate:
         edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=role.kind)
         registry_ok = _report_default_save(models_registry.apply_group_profile_edit(edit))
@@ -660,10 +661,18 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
             reason = ("the account move uses the new model and effort if it restarts this unit"
                       if row.id in moves_after_save else result.reason)
             print(f"{row.name}: {reason}")
+    for text in left_out:
+        print(text)
     if failed or not registry_ok:
         return 1
     print("100 percent")
     return 0
+
+
+def _without_locked_rows(rows: list[staff.StaffRow], family: str) -> tuple[list[staff.StaffRow], list[str]]:
+    """Leave out each unit that delivers mail for another family, and say why."""
+    locks = {row.id: staff.delivery_locks(row, leaving_for=family) for row in rows}
+    return ([row for row in rows if not locks[row.id]], [lock.left_out for row in rows for lock in locks[row.id]])
 
 
 def _has_named_profile(row: staff.StaffRow, record: staff.StaffSnapshot,
@@ -986,6 +995,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     key = edit.rows.changes[-1].key if edit is not None else _preview_key(profile_key)
     source = key if source_key == profile_key else _preview_key(source_key)
     native_family = actual.kind
+    for lock in staff.delivery_locks(enrolled, leaving_for=target.kind) if enrolled is not None else ():
+        raise ValueError(lock.refusal)
     if enrolled is not None and not is_test_kind(enrolled.kind):
         if scheduled:
             raise ValueError("Only test members can schedule a move.")
@@ -1156,7 +1167,9 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
         account=account, requested_account=target.account, account_verified=not reason, eligible=not reason, reason=reason,
         actual_profile=_profile_values(actual), profile=_profile_values(settings), revision=configuration.revision,
         request_id=request_id, preview_id=_role_preview_id(role, target, request_id), actual_account=current)
-    rows = _live_role_rows(record, role, configuration)
+    rows, left_out = _without_locked_rows(_live_role_rows(record, role, configuration), settings.kind)
+    if left_out:
+        preview["left_out"] = left_out
     inherits = frozenset(row.id for row in rows)
     if role.kind == "worker":
         # A new account moves all workers. The same account restarts only the workers of this role.

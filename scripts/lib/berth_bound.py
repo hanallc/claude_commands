@@ -10,6 +10,8 @@ BOUND_PHASE_ENVIRONMENT = "UNIT_BERTH_BOUND"
 BERTH_HOOK_SECONDS = 30
 # The time that stays for the last answer before the caller ends the hook.
 ANSWER_SECONDS = 5
+# The part of ANSWER_SECONDS in which the shell hook can clear its record of the checked paths.
+CLEAR_SECONDS = 2
 # The time that the edit hook has for its own steps in Claude. Claude waits much longer, so a slow check can finish.
 CLAUDE_EDIT_SECONDS = 90
 

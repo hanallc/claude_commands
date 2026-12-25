@@ -116,7 +116,7 @@ class RepositoryKeyTests(unittest.TestCase):
 
         scope = claim_state.target_claim_scope(paths, str(clone))
 
-        self.assertEqual(scope, claim_state.RepositoryScope("project", str(self.root.resolve())))
+        self.assertEqual(scope, claim_state.RepositoryScope("project", "https://github.com/nate/project"))
 
     def test_attempt_without_commits_or_origin_records_unknown_identity(self) -> None:
         log_root = self.root.parent / "buildlog"

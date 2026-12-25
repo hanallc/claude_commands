@@ -17,11 +17,10 @@ from uuid import uuid4
 
 from datetime import datetime
 
-from scripts.accounts import accounts, moves
+from scripts.accounts import accounts, move_faults, moves
 from scripts.accounts.move_test_support import MoveWorld
 from scripts.agents import stop_resume
 from scripts.message import sessions
-from scripts.notify.push_texts import RenderedPush
 from scripts.lib import unit_runs
 from scripts.production import staff, worker
 
@@ -188,37 +187,33 @@ print("released", flush=True)
             self.assertEqual(held.waited_for, "the check of the session tabs")
             self.assertEqual((first.account, second.account), ("claude1", "claude1"))
 
-    def test_scheduled_failures_before_and_after_a_wait_each_reach_the_phone_once(self) -> None:
+    def test_scheduled_failures_before_and_after_a_wait_each_reach_the_move_faults_duty_once(self) -> None:
         with MoveWorld() as world, ExitStack() as holder:
             dec16_world(world, 2)
             first, second = world.sessions.values()
             _ = holder.enter_context(staff.slot_operation(second.session_id, second.name))
             errors = io.StringIO()
-            delivered: dict[str, str] = {}
+            delivered: dict[str, tuple[str, ...]] = {}
 
-            def send(push: RenderedPush, key: str, *, require_sent: bool) -> bool:
-                self.assertTrue(require_sent)
-                if key in delivered:
-                    return False
-                delivered[key] = push.values["body"]
+            def send(fault: move_faults.MoveFault, key: str) -> bool:
+                self.assertNotIn(key, delivered)
+                delivered[key] = fault.sessions
                 return True
 
             def release(_deadline: float) -> bool:
                 self.assertEqual(len(delivered), 1, errors.getvalue())
-                self.assertIn(first.name, next(iter(delivered.values())))
+                self.assertEqual(next(iter(delivered.values())), (first.name,))
                 holder.close()
                 return True
 
             with (redirect_stderr(errors), patch.object(stop_resume, "_record_launches", side_effect=OSError("fixture failure")),
-                  patch.object(stop_resume, "_send_move_push", side_effect=send) as sender,
+                  patch.object(move_faults, "send", side_effect=send) as sender,
                   patch.object(stop_resume, "_await_row_operation", side_effect=release) as pause):
                 self.scheduled_move(world)
             pause.assert_called_once()
             _ = self.assert_ended(world, 0, 2)
             self.assertEqual(sender.call_count, 2)
-            self.assertEqual(len(delivered), 2)
-            for member in (first, second):
-                self.assertEqual(" ".join(delivered.values()).count(member.name), 1)
+            self.assertEqual(list(delivered.values()), [(first.name,), (second.name,)])
 
     def test_a_failed_alert_does_not_end_the_wait_and_the_final_alert_retries_it(self) -> None:
         for fault in (OSError("fixture alert error"), False):
@@ -232,7 +227,7 @@ print("released", flush=True)
                     return True
 
                 with (patch.object(stop_resume, "_record_launches", side_effect=[OSError("fixture failure"), None]),
-                      patch.object(stop_resume, "_send_move_push", side_effect=[fault, True]) as sender,
+                      patch.object(move_faults, "send", side_effect=[fault, True]) as sender,
                       patch.object(stop_resume, "_await_row_operation", side_effect=release) as pause):
                     self.scheduled_move(world)
                 pause.assert_called_once()
@@ -240,7 +235,7 @@ print("released", flush=True)
                 self.assertEqual((first.account, second.account), ("claude5", "claude1"))
                 self.assertEqual(sender.call_count, 2)
                 self.assertEqual(sender.call_args_list[0], sender.call_args_list[1])
-                self.assertIn(first.name, cast(RenderedPush, sender.call_args.args[0]).values["body"])
+                self.assertEqual(cast(move_faults.MoveFault, sender.call_args.args[0]).sessions, (first.name,))
 
     def test_a_group_move_of_47_sessions_ends_with_all_moved(self) -> None:
         # Dec 16 13:10 +07: the automatic move of the 47 units off claude5.

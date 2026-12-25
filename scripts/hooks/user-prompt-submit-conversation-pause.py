@@ -9,6 +9,7 @@ except FileNotFoundError:
 
 import json
 import sys
+from datetime import UTC, datetime
 from typing import TypedDict, cast
 
 from scripts.hooks.hook_budget import print_hook_error, run_hook_with_budget
@@ -22,6 +23,7 @@ class PromptPayload(TypedDict, total=False):
 
 
 def main(*, budgeted: bool = False) -> None:
+    started_at = datetime.now(UTC)
     payload = cast(PromptPayload, json.loads(sys.stdin.read()))
     try:
         from scripts.hooks.compaction_marker import clear
@@ -45,6 +47,7 @@ def main(*, budgeted: bool = False) -> None:
             lambda: conversation_pause.read_scheduled_prompts(session_id),
         )
         submitted = prompt_steps.SubmittedPrompt(session_id, prompt, source, payload.get("transcript_path", ""))
+        prompt_steps.record_courier_prompt(submitted, started_at)
         prompt_steps.record_arrival(submitted)
         now = conversation_pause.now_epoch()
         if source is conversation_pause.PromptSource.SCHEDULED:
