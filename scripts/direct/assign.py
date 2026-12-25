@@ -886,6 +886,8 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
             chosen = staff_worker.select_worker(parent.id, role, record, additional_runs=(run,))
         if not isinstance(chosen, staff.WorkerName):
             return staff_worker.startup_result(staff.WorkerName.parse(role), chosen)
+        if refusal := staff_worker.task_refusal(worker_admission.find_worker(record, parent.id, chosen.value)):
+            refuse(f"{chosen.value}: {refusal}")
         if not role.startswith("astra-"):
             binding = bind_assignment_worker(args, record, parent, chosen, role, env)
             if isinstance(binding, worker_panes.StartRefused):
@@ -1243,6 +1245,9 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
         if isinstance(hold, worker_panes.Kept):
             print(hold.blocker, file=sys.stderr)
             return staff_worker.ExitCode.BUSY
+        if refusal := staff_worker.task_refusal(
+                worker_admission.find_worker(staff.snapshot(), parent.id, target.name.value)):
+            return staff_worker.startup_result(target.name, worker_panes.AdmissionRefused(refusal))
         try:
             with staff.reviewer_startup(parent):
                 current = launch(target, policy, lock=hold, phase="astra-review")

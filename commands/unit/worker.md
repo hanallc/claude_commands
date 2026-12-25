@@ -9,7 +9,7 @@ The caller's native identity selects the parent.
 Use the supplied arguments: `$ARGUMENTS`.
 
 1. Use `list [open|closed|all] [--json] [--all-parents]` to inspect workers. The default shows open panes.
-2. Use `add <role> [--name <name>] [--json]` to get a worker. Without a name, it gives an idle worker of the role first and a new name only when none is free. With the name of an existing worker, it opens that worker. A new name becomes the idle worker or the lowest free number of the role, and one line says so.
+2. Use `add <role> [--name <name>] [--json]` to get a worker. Without a name, it gives an idle worker of the role first and a new name only when none is free. With the name of an existing worker, it opens that worker. It does not open a paused or exited worker: it prints the `agents resume` command and exits 2. A new name becomes the idle worker or the lowest free number of the role, and one line says so.
 3. Use `end <name>` to close a worker and remove its row after confirmed closure.
 4. Use `restore` to reopen only workers with active dispatches on their recorded native sessions.
 5. Use `check` to list workers without running or resumable evidence.
@@ -35,7 +35,8 @@ Pane launchers call `assign <role> <prompt-file>` with these options:
 - `--early-ready <sentinel>` for a review with two stages
 
 Use `impl`, `test`, `fix`, or `review` as the explicit role.
-Selection uses the first idle or resumable worker in role-number order.
+Selection uses the first idle or resumable worker in role-number order. It skips a paused or exited worker.
+An assign by name to a paused or exited worker prints the `agents resume` command and exits 2. A retry of its open pass does the same.
 The first standard assignment creates the default team.
 Each assign opens a new pass and submits its prompt, even with a prompt file that ran before.
 `worker.py restore` retries an open pass with no delivered prompt through `assign.sh --retry-pass`.

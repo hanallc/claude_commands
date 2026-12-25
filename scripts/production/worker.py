@@ -1640,6 +1640,17 @@ def _admit_completion(row: staff.StaffRow, recovery: CompletionRecovery) -> Exit
     return ExitCode.OK
 
 
+def repeats_completed_pass(session_dir: Path, selection: pass_recorder.DispatchSelection) -> bool:
+    """Tell if the selected task repeats a completed pass. Such a repeat sends only the notice of the pass."""
+    return (isinstance(selection.action, pass_recorder.MatchedDispatch)
+            and progress_history.dispatch_completed(session_dir, selection.slot, selection.action.instance_id))
+
+
+def task_refusal(row: staff.StaffRow | None) -> str:
+    """Give the reason why a task does not start this worker, or nothing. Its session can still run."""
+    return staff.held_worker_reason(row) if row is not None and staff.is_held_worker(row) else ""
+
+
 def admit_dispatch(parent: StaffId, name: WorkerName | progress_history.DispatchTargetAtUse, role: WorkerRole, prompt: Path, *,
                    session_dir: Path, slot: str, phase: str, launcher_command: list[str],
                    work: progress_history.DispatchWork, prompt_source: Path | bytes, record: staff.StaffSnapshot,
@@ -1793,6 +1804,10 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         if isinstance(selection, ExitCode):
             return selection
         matched = selection.action
+        # The worker can pause between its selection and its lock. The refusal keeps an open pass as it is.
+        if (refusal := task_refusal(row)) and not repeats_completed_pass(session_dir, selection):
+            print(f"{name.value}: {refusal}", file=sys.stderr)
+            return ExitCode.REFUSED
         restore_instance, restore_stage = "", ""
         if row is not None and is_test_kind(row.kind):
             if dispatch_id and new_pass_instance_id is not None:
@@ -1829,9 +1844,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         fields = worker_panes.dispatch_run_fields(parent, session_dir, record=record)
         if isinstance(fields, worker_panes.AdmissionRefused):
             return startup_result(name, fields)
-        if (unit_runs.terminal_run(fields)
-                and not (isinstance(matched, progress_history.MatchedDispatch)
-                         and progress_history.dispatch_completed(session_dir, selection.slot, matched.instance_id))):
+        if unit_runs.terminal_run(fields) and not repeats_completed_pass(session_dir, selection):
             print(f"{session_dir}: the run has ended dispatch admission", file=sys.stderr)
             return ExitCode.REFUSED
         completion_notices = _completion_notices()
@@ -2613,9 +2626,9 @@ def _assignment_hold(row: staff.StaffRow, record: staff.StaffSnapshot, detached:
 def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot, *,
                   runs: unit_runs.LauncherRunDirectories | None = None, additional_runs: tuple[Path, ...] = ()) -> (
         WorkerName | worker_panes.StartRefused | worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker):
-    """Select a proved idle worker, a resumable worker, or the lowest free name."""
+    """Select a proved idle worker, a resumable worker, or the lowest free name. Skip a paused or exited worker."""
     names = [WorkerName.parse(row.name) for row in record.children(parent, "worker")
-             if _assignment_role_number(row, role)]
+             if _assignment_role_number(row, role) and not staff.is_held_worker(row)]
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
@@ -2694,7 +2707,13 @@ def add(parent: StaffId, role: WorkerRole, *, name: str = "",
             # An idle worker takes the work first; a new name only when none is free (List 2996).
             selected = select_worker(parent, role, record)
             chosen = selected if isinstance(selected, WorkerName) else _free_name(parent, role, record)
-        return worker_panes.start_or_resume(parent, chosen, role, configuration=configuration)
+        expected = worker_admission.find_worker(record, parent, chosen.value)
+        with worker_panes.worker_lock(parent, chosen, blocking=expected is None) as hold:
+            if isinstance(hold, worker_panes.Kept):
+                return worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE, hold.blocker)
+            if refusal := task_refusal(worker_admission.find_worker(staff.snapshot(), parent, chosen.value)):
+                return worker_panes.AdmissionRefused(refusal)
+            return worker_panes.start_or_resume(parent, chosen, role, lock=hold, configuration=configuration)
 
 
 @herdr.pane_evidence_run()

@@ -924,6 +924,7 @@ The result of a detached run stays in the queue until the worker resumes.
 An account move also does not start a paused or exited worker. The next `agents resume <worker>` starts it on the new account. An open switch can keep its own account. `accounts.md` describes this move.
 
 `agents resume <worker>` checks no-worker mode and the holds on worker starts first. Then it ends the pause or the exit, and starts the worker.
+The saved command of an open pass repeats only after this, because an assignment refuses a paused or exited worker.
 This order applies to each worker, with or without a task or a program change. It also applies to a worker that waits for a detached run.
 If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
 A change that starts and then fails can leave the pause ended.
