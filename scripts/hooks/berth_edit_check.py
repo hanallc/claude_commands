@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.berth import work_name
-from scripts.berth.holders import DefaultOrder, default_order_notice, default_orders
+from scripts.berth.holders import DefaultOrder, KnownHolders, UncountedHolders, default_order_notice, default_orders
 from scripts.direct import phase_reservation
 from scripts.lib import berth_board, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
@@ -28,17 +28,17 @@ class Overlap:
     """Changed paths that another holder has. No claim and no order were recorded for them."""
 
     paths: tuple[str, ...]
-    holders: str
+    holders: KnownHolders | UncountedHolders
     unclaimed: Unclaimed = Unclaimed()
 
 
-def _overlap(root: Path, scopes: list[str], holders: str) -> Overlap:
+def _overlap(root: Path, scopes: list[str], message: str) -> Overlap:
     """Name only the paths that another worktree blocks. With no answer from the board, name each path."""
     board = berth_board.read_board(root) if len(scopes) > 1 else None
     entries = board.reservations() if isinstance(board, berth_board.Board) else ()
     foreign = [entry for entry in entries if entry.holder_worktree_root.resolve() != root.resolve()]
     blocked = tuple(scope for scope in scopes if any(entry.blocks_foreign(scope) for entry in foreign)) or tuple(scopes)
-    return Overlap(blocked, holders)
+    return Overlap(blocked, UncountedHolders(message))
 
 
 def _refusal(answer: phase_reservation.CheckAnswer) -> str:

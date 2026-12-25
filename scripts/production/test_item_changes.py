@@ -807,7 +807,7 @@ class ItemWrites(ListPageFixture):
                     saved = records.load(MORTY.id, item.id)
                     projected = item_changes.cells(saved, key)
                     self.assertEqual(review.current_verdict(projected),
-                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected))
+                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected, fault_pressed=True))
                     entry, = review_events.decode(projected["Review log"])
                     self.assertEqual(entry.words, expected)
                     if form == "item":
@@ -815,9 +815,9 @@ class ItemWrites(ListPageFixture):
                         row = {"Review log": review_events.encode((dated,)), "Verdict": "works"}
                         for day in ("2026-12-01", "", "unknown"):
                             self.assertEqual(review.current_verdict({**row, "Date": day}),
-                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words))
+                                             review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, words, fault_pressed=True))
                         self.assertEqual(review.current_verdict({**row, "Date": "2026-12-02"}),
-                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works"))
+                                         review.CurrentChangeVerdict(review.ChangeVerdictKind.WORKS, "works", fault_pressed=False))
                     self.assertEqual(len(records.change_verdicts(saved, key)), int(form == "item"))
                     self.assertEqual(records.item_reports(saved), records.item_reports(published))
                     self.assertEqual((saved.reviews, saved.producer), (published.reviews, published.producer))

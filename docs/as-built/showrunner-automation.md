@@ -322,7 +322,7 @@ See <PhaseEnd/> in `docs/direct/phase_end.md` for the checkpoint, review, next l
 <NextPhase/> in `commands/unit/direct.md` uses the headings of the current plan.
 A moved owner finishes a phased plan through <RunSummary/> before it selects work from the List.
 The showrunner does not select its next item: a moved owner takes its top ready item.
-Nate answers the found-work question of a moved owner. The showrunner settles add-ons only for an owner that did not move.
+A moved owner asks nate about found work while it writes the plan. After development starts, it files a New item. The showrunner settles add-ons only for an owner that did not move.
 
 - For an outside plan, the unit stages neither the plan nor its `-next.md` file and skips the shrink commit.
   For a plan inside the repository, `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan and an approved next-items file.
@@ -1026,6 +1026,8 @@ The page shows the time of each log entry beside its source.
 The command refuses a `--source` that ends with a clock time.
 The List producer can use every command.
 A unit or showrunner can update the latest status, next step and ETA of its own item.
+It can also use `--title` on its own item that nate filed with New item, until the first title change.
+After any title change, only the producer, the List producer or nate can change the title.
 The owner update marks the item unread and sends no message to the producer.
 A field update on a Question leaves the unread mark.
 Other producers can add items assigned to themselves.
