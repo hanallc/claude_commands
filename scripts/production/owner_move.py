@@ -254,7 +254,8 @@ def restore(backup: Path) -> str:
         item = list_records.load(keeper, row["id"])
         changes: the_list.ItemChanges = {}
         if str(item.owner) != row["owner"]:
-            changes["owner"] = staff.StaffId(row["owner"])
+            changes["owner"] = (list_records.UnassignedOwner(row["owner"]) if row["owner"] in list_records.UnassignedOwner
+                                else staff.StaffId(row["owner"]))
             owners += 1
         if item.state.value != row["state"]:
             if item.state is list_records.ItemState.QUEUED:

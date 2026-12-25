@@ -3526,7 +3526,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             before_save(chosen)
         _save(store, item)
     if task:
-        _task_order(keeper, item, item)
+        _save_queue_order(keeper, item, item)
     return item
 
 
@@ -6007,7 +6007,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
         from scripts.production import change_review
         change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit):
-        _after_task_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
+        _after_item_write(keeper, result.before, result.item, follower=isinstance(what, _FollowerStart))
     if before_done(result.item) and (
             isinstance(result, SavedEdit) and not before_done(result.before)
             or isinstance(result, UnchangedEdit) and _new_model(keeper) and not isinstance(what, _FollowerStart)):
@@ -8659,7 +8659,7 @@ def wait_befores(keeper: staff.StaffId, numbers: set[int]) -> dict[int, ListItem
     return rows
 
 
-def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, top: bool = False) -> None:
+def _save_queue_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, top: bool = False) -> None:
     """Repair the order after the item write. The item determines queue membership."""
     owners = {row.owner for row in (before, changed) if row.state is ItemState.QUEUED}
     for owner in owners:
@@ -8679,16 +8679,18 @@ def _task_order(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, t
                   file=sys.stderr)
 
 
-def _after_task_write(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, follower: bool = False) -> None:
+def _after_item_write(keeper: staff.StaffId, before: ListItem, changed: ListItem, *, follower: bool = False) -> None:
     if (before.state is ItemState.WORKING and changed.state is ItemState.QUEUED
             and (follower or before.blocked_by != changed.blocked_by) and _new_model(keeper)):
         added = any(link not in before.blocked_by for link in changed.blocked_by)
-        _task_order(keeper, before, changed, top=added)
-    elif (ItemType.TASK in (item_type(before), item_type(changed)) and _new_model(keeper)
-            and (before.owner != changed.owner or before.blocked_by != changed.blocked_by
-                 or before.state is ItemState.QUEUED and changed.state is not ItemState.QUEUED
-                 or before.state is ItemState.CLOSED or item_type(before) != item_type(changed))):
-        _task_order(keeper, before, changed)
+        _save_queue_order(keeper, before, changed, top=added)
+    elif ((before.owner != changed.owner
+           or ItemType.TASK in (item_type(before), item_type(changed))
+           and (before.blocked_by != changed.blocked_by
+                or before.state is ItemState.QUEUED and changed.state is not ItemState.QUEUED
+                or before.state is ItemState.CLOSED or item_type(before) != item_type(changed)))
+          and _new_model(keeper)):
+        _save_queue_order(keeper, before, changed)
     for entry in changed.log[len(before.log):]:
         if isinstance(entry.what, PageFeedback) and entry.what.action == "follower-start":
             deliver_start_notice(keeper, changed.id, entry.what)
@@ -9480,7 +9482,7 @@ def save_sequence_add(keeper: staff.StaffId, identity: str, request: PageRequest
         changed = _save_sequence_links(store, changed, request)
         result = list_records.load(keeper, identity) if changed.number == item.number else item
     if order is LinkOrder.AFTER:
-        _after_task_write(keeper, added, changed)
+        _after_item_write(keeper, added, changed)
     return result
 
 
@@ -9588,7 +9590,7 @@ def save_sequence_unlink(keeper: staff.StaffId, identity: str, request: PageRequ
                 raise
         result = list_records.load(keeper, identity)
     for changed in edits:
-        _after_task_write(keeper, items[changed.number], changed)
+        _after_item_write(keeper, items[changed.number], changed)
     return result
 
 
@@ -10007,8 +10009,8 @@ def move_owner(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
         fields["owner"] = owner
         event = ItemChange(now(), FieldChange("Updated", changes), source)
         _write_projected_list_item(store, identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
-    if before is not None and item_type(before) is ItemType.TASK:
-        _task_order(keeper, before, replace(before, owner=owner))
+    if before is not None:
+        _save_queue_order(keeper, before, replace(before, owner=owner))
     return True
 
 
@@ -10894,7 +10896,7 @@ def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], requ
         plan = replace(plan, state=ItemState.QUEUED, log=(*plan.log, queued))
         _save(store, plan)
     for result in queued_members:
-        _after_task_write(keeper, result.before, result.item)
+        _after_item_write(keeper, result.before, result.item)
     return plan
 
 
