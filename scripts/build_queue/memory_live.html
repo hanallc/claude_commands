@@ -389,7 +389,10 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .error { color: var(--cap); font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
 .move-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
-.walk-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+/* nate, List 1165: the Running title and the Waiting title have the same band. A band extends --band-inset past its text. */
+:root { --title-band: color-mix(in srgb, var(--ink) 7%, transparent); --band-height: 44px; --band-inset: 8px; }
+.walk-head { display: flex; align-items: center; gap: 12px; min-height: var(--band-height); margin: 0 calc(-1 * var(--band-inset)) 8px;
+  padding: 4px var(--band-inset); border-radius: 6px; background: var(--title-band); }
 .walk-title-row { display: flex; align-items: center; gap: inherit; min-width: 0; min-height: 30px; }
 .walk-head.tokens-below { display: grid; gap: 4px 12px; }
 .walk-head.tokens-below .walk-tokens { margin-left: auto; }
@@ -456,13 +459,21 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk.beside .wrow.held .row-label { max-width: calc(var(--table-left) - var(--gap)); }
 /* A merge batch needs no memory, so its progress line runs over its empty memory track (List 2696). */
 .wrow.merge-wait .row-label .name { overflow: visible; }
-/* nate, 12-01 (List 1092): Free shows in the Waiting title row. Its bar is beside the title, and its amount is under the bar end. */
-.walk-chart .queue-head { position: relative; display: grid; grid-template-columns: var(--amt) minmax(0, 1fr); gap: var(--gap);
-  align-items: start; height: auto; min-height: 44px; padding-top: var(--row-inset); box-sizing: border-box; }
-.walk-chart .queue-head::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
+/* nate, List 1092 and List 1165: Free shows in the Waiting title row, and its amount is inside the green bar.
+   When the bar or its amount has no space beside the full title, both are on a second line. */
+.walk.free-below-title { --band-height: 60px; }
+.walk-chart .queue-head { position: relative; display: grid; grid-template-columns: var(--amt) minmax(0, 1fr); gap: 4px var(--gap);
+  align-content: center; align-items: center; height: var(--band-height); isolation: isolate; }
+.walk-chart .queue-head::before { content: ""; position: absolute; inset: 0 calc(-1 * (var(--details) + var(--band-inset))) 0 calc(-1 * var(--band-inset));
+  border-radius: 6px; background: var(--title-band); pointer-events: none; z-index: -1; }
 .walk-chart .queue-head .queue-title { grid-area: 1 / 1 / 2 / 3; line-height: var(--row-line); justify-self: start; }
-.walk-chart .queue-head .row-memory { grid-area: 1 / 2 / 2 / 3; }
-.walk-chart .queue-head.free-below-title .row-memory { margin-top: var(--row-line); }
+.walk-chart .queue-head .row-memory { grid-area: 1 / 2 / 2 / 3; position: relative; }
+.walk.free-below-title .walk-chart .queue-head .row-memory { grid-row: 2; }
+.walk-chart .queue-head .track { margin-top: 0; }
+.walk-chart .queue-head .amounts { position: absolute; inset: 0; height: auto; margin: 0; font-weight: 600;
+  line-height: var(--track-height); pointer-events: none; z-index: 2; }
+.free-amount { pointer-events: auto; }
+.free-amount.in-bar { color: color-mix(in srgb, var(--room) 12%, black); }
 .queue-title { display: flex; min-width: 0; white-space: nowrap; }
 .queue-title > :first-child { overflow: hidden; text-overflow: ellipsis; }
 .queue-title > :last-child { flex: none; white-space: pre; }
@@ -477,8 +488,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table tbody tr:not(.queue-head) > * { vertical-align: top; padding-block: var(--row-inset); line-height: var(--row-line); }
 .walk-table th:last-child, .walk-table td:last-child { padding-right: 0; }
 .walk-table tbody th { color: inherit; font-weight: 400; }
-.walk-table tr.queue-head th { color: var(--ink-2); font-weight: 600; vertical-align: top; padding-top: var(--row-inset);
-  line-height: var(--row-line); border-top: 1px solid var(--line); }
+.walk-table tr.queue-head { height: var(--band-height); }
+.walk-table tr.queue-head th { color: var(--ink-2); font-weight: 600; vertical-align: middle; padding-block: 0; line-height: var(--row-line); }
 .walk-table .duration { width: var(--duration); min-width: var(--duration); }
 .walk-table .step { width: var(--step); min-width: var(--step); }
 /* List 1060: a running row shows one machine icon, so vCPU sits close to Machine. */
@@ -601,10 +612,10 @@ body:not(:has(#review-new-item)) .row-action { display: none; }
 #merge-group-hint { margin: 9px 0 0; color: var(--merge-dialog-muted, var(--ink-2)); font-size: 12.5px; }
 .walk.beside .walk-table { position: absolute; top: 0; left: var(--table-left); }
 .walk.beside .walk-chart .queue-head .queue-title { max-width: calc(var(--table-left) - var(--queue-heading-gap)); }
-.walk.beside .walk-table :is(tr.wait-first, tr.queue-head) > * { border-top: 0; border-bottom: 0; }
-.walk.beside :is(.wrow.wait-first, .walk-chart .queue-head)::before { width: calc(100% + var(--details)); }
+.walk.beside .walk-table tr.wait-first > * { border-top: 0; border-bottom: 0; }
+.walk.beside .wrow.wait-first::before { width: calc(100% + var(--details)); }
 /* The table never moves under the chart: a pane too narrow for both scrolls the step chart sideways, never down. */
-.walk-scroll { overflow-x: auto; overflow-y: hidden; }
+.walk-scroll { overflow-x: auto; overflow-y: hidden; margin-inline: calc(-1 * var(--band-inset)); padding-inline: var(--band-inset); }
 .walk-scroll:has(> .walk.fits-width) { overflow: clip; --running-header-top: var(--page-top-height, 0px); }
 .walk-table:has(.running-header-held) { z-index: 2; }
 .walk-table thead.running-header-sticky {
@@ -2634,9 +2645,9 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     ]));
   }
   // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
+  // nate, List 557: a gate job shows no text about its work.
   const gateJob = typeof row.changes === 'string';
-  if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
-  else if (row.about) rows.push(field('', row.about, 'caption'));
+  if (row.about && !gateJob) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
   if (!waiting && row.trial_wait) {
     rows.push(...valueRows('Waits for', row.trial_wait.hover_text), field('Details', ''),
@@ -5643,6 +5654,24 @@ function fitQueueEmphasis() {
 }
 
 const FREE_LABEL_INSET = 6;
+// The Free amount is in the center of its drawn bar. When the bar is too narrow, the amount is left of the bar.
+// When the track has no space at the left, the amount is right of the bar. When the cap leaves no space there,
+// the amount starts before the track, below the title. This runs at rest and in each frame of a cap motion.
+function placeFreeAmount(band) {
+  const label = band.querySelector(".free-amount");
+  const track = band.querySelector(".track").getBoundingClientRect();
+  const line = band.parentElement.querySelector(".walk-bud");
+  const edge = line ? line.getBoundingClientRect().left + 1 : track.right;
+  const {left, right} = band.querySelector(".roomb")?.getBoundingClientRect() ?? {left:edge, right:edge};
+  const {width} = label.getBoundingClientRect();
+  const inside = right - left >= width + 2 * FREE_LABEL_INSET;
+  const before = left - FREE_LABEL_INSET - width, after = right + FREE_LABEL_INSET;
+  const start = inside ? (left + right - width) / 2 : before < track.left && after + width <= edge ? after : before;
+  label.classList.toggle("in-bar", inside);
+  label.style.left = `${start - track.left}px`;
+  return Math.min(left, start);
+}
+
 function placeMemoryBars(d) {
   const shown = shownReading(d);
   const track = $("walk").querySelector(".track");
@@ -5664,7 +5693,8 @@ function placeMemoryBars(d) {
   const chartEdge = hasCap(d) ? width * capEnd(d) : width;
   const capBox = (left, size, className) => {
     const drawn = Math.min(size, chartEdge - left);
-    return box(left, drawn, drawn < size ? `${className} over-cap` : className);
+    // Rounding can make a bar that ends at the cap longer by a small part of a pixel.
+    return box(left, drawn, size - drawn > 0.5 ? `${className} over-cap` : className);
   };
   // The rows write their labels first and read the label widths together, so all rows share one style and layout pass.
   const amountContainers = [];
@@ -5712,26 +5742,15 @@ function placeMemoryBars(d) {
       else if (!recorded(run.used)) row.querySelector(".amounts").textContent = unsampledState(run);
     }
   }
-  // List 1092: the Free amount ends FREE_LABEL_INSET px before the end of its bar.
-  const roomTrack = document.querySelector(".walk-chart .queue-head .track");
-  if (roomTrack) {
-    roomTrack.innerHTML = capBox(roomAt, room, "roomb");
-    const heading = roomTrack.closest(".queue-head");
-    const title = heading.querySelector(".queue-title");
-    const bar = roomTrack.firstElementChild;
-    heading.classList.toggle("free-below-title", Boolean(bar &&
-      bar.getBoundingClientRect().left < title.getBoundingClientRect().right + LABEL_GAP));
-    const tableHeading = $("walk").querySelector(".walk-table tr.queue-head");
-    if (tableHeading) {
-      tableHeading.style.height = heading.style.height = "";
-      const height = Math.ceil(Math.max(tableHeading.getBoundingClientRect().height, heading.getBoundingClientRect().height));
-      tableHeading.style.height = heading.style.height = `${height}px`;
-    }
-    const amounts = heading.querySelector(".amounts");
-    amounts.innerHTML = `<span class="bar-amount free-amount">Free ${esc(shown.memory.room.text)}</span>`;
-    const barEnd = roomAt + Math.max(0, Math.min(room, chartEdge - roomAt));
-    amounts.firstElementChild.style.left =
-      `${Math.max(0, barEnd - FREE_LABEL_INSET - amounts.firstElementChild.getBoundingClientRect().width)}px`;
+  const band = document.querySelector(".walk-chart .queue-head");
+  if (band) {
+    band.querySelector(".track").innerHTML = capBox(roomAt, room, "roomb");
+    band.querySelector(".amounts").innerHTML = `<span class="bar-amount free-amount">Free ${esc(shown.memory.room.text)}</span>`;
+    const freeStart = placeFreeAmount(band);
+    const title = band.querySelector(".queue-title");
+    const titleEnd = title.getBoundingClientRect().left + title.firstElementChild.scrollWidth
+      + title.lastElementChild.getBoundingClientRect().width;
+    band.closest(".walk").classList.toggle("free-below-title", freeStart < titleEnd + LABEL_GAP);
   }
   for (const row of document.querySelectorAll(".wrow.wait")) {
     const waiter = stepRow(row.dataset.tip, d);
@@ -5787,12 +5806,19 @@ function stopCapMotion() {
 
 function beginCapUpdate(movesCap = false) {
   if (!capMotion && !movesCap) return null;
-  const before = reducedCapMotion.matches ? null : capMotionParts();
+  const before = reducedCapMotion.matches ? null
+    : Object.assign(capMotionParts(), {freeBelowTitle:$("walk").classList.contains("free-below-title")});
   stopCapMotion();
   return before;
 }
 
 function moveCap(before) {
+  // A second line stays until the motion ends, so the moving bar and its amount never cover the title.
+  // fitLabels(null) then decides the lines again.
+  if (before.freeBelowTitle) {
+    $("walk").classList.add("free-below-title");
+    fitQueueEmphasis();
+  }
   const after = capMotionParts(true);
   const [seconds, easing] = getComputedStyle(document.documentElement).getPropertyValue("--memory-motion").trim().split(/\s+/);
   const timing = {duration:parseFloat(seconds) * 1000, easing};
@@ -5822,10 +5848,23 @@ function moveCap(before) {
       ], timing));
     }
   }
-  if (!motion.animations.length) return;
+  if (!motion.animations.length) {
+    if (before.freeBelowTitle) fitLabels(null);
+    return;
+  }
   capMotion = motion;
+  const band = $("walk").querySelector(".walk-chart .queue-head");
+  const followFreeBar = () => {
+    if (capMotion !== motion) return;
+    placeFreeAmount(band);
+    requestAnimationFrame(followFreeBar);
+  };
+  if (band) followFreeBar();
   Promise.all(motion.animations.map(animation => animation.finished)).then(() => {
-    if (capMotion === motion) clearCapMotion(motion);
+    if (capMotion !== motion) return;
+    clearCapMotion(motion);
+    if (before.freeBelowTitle) fitLabels(null);
+    else if (band) placeFreeAmount(band);
   }, () => {});
 }
 
@@ -5899,17 +5938,17 @@ function placeMachineFilter(before) {
   const filter = $("machine-filter");
   const head = filter.closest(".walk-head");
   const bounds = scroll.getBoundingClientRect();
-  const right = bounds.left + scroll.clientWidth;
-  const gap = parseFloat(getComputedStyle(head).columnGap);
+  const title = $("walk-title");
+  const {columnGap, paddingRight} = getComputedStyle(head);
+  const right = bounds.left + scroll.clientWidth - parseFloat(paddingRight);
+  const gap = parseFloat(columnGap);
   const width = filter.getBoundingClientRect().width;
   const tokensWidth = head.querySelector(".walk-tokens").getBoundingClientRect().width;
-  const title = $("walk-title");
   const column = table.querySelector("thead .machine").getBoundingClientRect();
   const center = column.left + column.width / 2 + scroll.scrollLeft;
   const tableLeft = table.getBoundingClientRect().left;
   const motionOffset = (before?.get("table")?.bounds.left ?? tableLeft) - tableLeft;
-  const titleWidth = title.getBoundingClientRect().width;
-  const filterRight = Math.max(bounds.left + titleWidth + gap + width, center + width / 2 + Math.max(0, motionOffset));
+  const filterRight = Math.max(title.getBoundingClientRect().right + gap + width, center + width / 2 + Math.max(0, motionOffset));
   head.classList.toggle("tokens-below", filterRight + gap > right - tokensWidth);
 
   const start = title.getBoundingClientRect().right + gap;

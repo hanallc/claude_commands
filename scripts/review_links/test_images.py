@@ -42,6 +42,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send_result
+from scripts.message.courier_result_test_support import SAVED, SUBMITTED
 from scripts.notify import review
 from scripts.production import delivery_state, goal, list_exchange, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
@@ -6081,7 +6082,8 @@ async function pasteImage(id, png, scenario) {
         for code, header in (
                 (5, "PENDING: The sender has not attempted delivery."),
                 (6, "RETRY: The delivery is in progress."),
-                (0, "SKIPPED: The key is already held for shot-owner.")):
+                (0, "SKIPPED: The key is already held for shot-owner."),
+                (SAVED.exit_code, SAVED.text), (SUBMITTED.exit_code, SUBMITTED.text)):
             with self.subTest(header=header):
                 identity = self.register()["id"]
                 directory = images.images_root(self.root)
