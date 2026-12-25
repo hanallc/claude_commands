@@ -1380,6 +1380,7 @@ class TheListTests(unittest.TestCase):
         """Add three items with each kind of link.
 
         The second item is in a Plan and is Working. The answers name the new item in each form of an answerer and a time.
+        The first item holds a change. It also names a change that it does not hold.
         """
         first, second, third = self.add("First"), self.add("Second"), self.add("Third")
         _ = the_list.update(MORTY.id, second.id, {
@@ -1394,7 +1395,11 @@ class TheListTests(unittest.TestCase):
                 (1, OWNER.id, START), (2, list_exchange.RecordedAnswerer("astra"), list_exchange.TimeNotRecorded.ABSENT)))
         store = list_records.item_store(MORTY.id)
         with store.locked():
-            the_list.save_item(store, replace(list_records.load(MORTY.id, first.id), filed_exchanges=exchanges))
+            the_list.save_item(store, replace(
+                list_records.load(MORTY.id, first.id), filed_exchanges=exchanges,
+                report=list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C13", "Check this."),
+                later_reports=(list_records.ListReport(list_records.ReportKind.CHANGE, "runner/C14", "Check that."),),
+                record_details=new_records.decode('{"runner/C13": {"merge": "abcdef12"}}')))
             the_list.save_item(store, replace(list_records.load(MORTY.id, second.id),
                                               part_of=third.number, state=list_records.ItemState.WORKING))
         return first, second, third
@@ -1405,7 +1410,12 @@ class TheListTests(unittest.TestCase):
         self.assertEqual([(cast(object, getattr(row, "part_of")), cast(object, getattr(row, "state"))) for row in full], [
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW), (third.number, list_records.ItemState.WORKING),
             (list_records.NoPlan.ABSENT, list_records.ItemState.NEW)])
+        self.assertEqual([cast(object, getattr(row, "changes")) for row in full], [("runner/C13",), (), ()])
         self.assertEqual(len(the_list.folder_links(MORTY.id)[1]), 1)
+        with patch.object(the_list, "_read_list_projection", return_value=(the_list.UnindexedListRevision.MISSING, True)):
+            with patch.object(the_list, "_projection_path", return_value=self.root / "missing"):
+                self.assertEqual(self.link_rows_after_restart()[0], full, "The item files give the same rows.")
+        self.assertEqual(self.link_rows_after_restart()[0], full)
         the_list.save_link_rows()
         saved = self.root / "state/counts/list-links.json"
         stamp = record_store.file_stamp(saved)
@@ -1435,6 +1445,8 @@ class TheListTests(unittest.TestCase):
                                     json.dumps([damaged[0], [float("inf"), *values[1:]]]))
         damaged[1] = [*values[:-2], True, values[-1]]
         boolean = json.dumps(row)
+        damaged[1] = [*values[:-3], [True], *values[-2:]]
+        changes = json.dumps(row)
         damaged[1] = [*values[:-1], "No such state"]
         unknown = json.dumps(row)
         damaged[1] = ["bad"]
@@ -1442,6 +1454,7 @@ class TheListTests(unittest.TestCase):
                                        ("zeros", "\0" * len(complete), everything), ("no head", "{}", everything),
                                        ("one bad row", json.dumps(row), {second.id}),
                                        ("a bool as the Plan", boolean, {second.id}),
+                                       ("a bool as a change key", changes, {second.id}),
                                        ("unknown state", unknown, {second.id}),
                                        ("infinite number", infinite, {second.id})):
             with self.subTest(damage=damage):

@@ -14,7 +14,7 @@ from scripts.lib import conf
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_records, list_settings, the_list
+from scripts.production import list_records, list_settings, staff, the_list
 from scripts.review_links import change_page, send_hold, serve
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
@@ -23,7 +23,7 @@ type Fault = Literal["503", "no answer", "refused", "damaged", "outage", "silent
 FIRST_TAB = "first tab"
 PRESS = """(async()=>{
  for(;;await new Promise(done=>setTimeout(done,20))){
-  const row=document.querySelector('[data-list-item]');
+  const row=document.querySelector('ROW');
   if(!recordIsOpen(row)) row.querySelector('.list-toggle').click();
   const detail=recordDetails(row),button=detail?.querySelector('BUTTON');
   if(!button || button.disabled || !button.getClientRects().length) continue;
@@ -49,9 +49,9 @@ class SaveOrderTests(ListPageFixture):
             self.assertLess(time.monotonic(), deadline, condition)
             time.sleep(0.02)
 
-    def press(self, action: str) -> None:
+    def press(self, action: str, row: str = "[data-list-item]") -> None:
         button = "[data-later-toggle]" if action == "park" else f'[data-feedback-form] [value="{action}"]:not([hidden])'
-        _ = self.studio_evaluate(PRESS.replace("BUTTON", button))
+        _ = self.studio_evaluate(PRESS.replace("ROW", row).replace("BUTTON", button))
 
     def press_in_dialog(self, steps: str) -> None:
         """Press in the item dialog. The form in the row then stays free."""
@@ -331,6 +331,58 @@ class SaveOrderTests(ListPageFixture):
 
     def test_late_park_of_a_fast_clock_does_not_undo_a_newer_unpark(self) -> None:
         self.check_late_park_of_the_same_tab(clock_days=365)
+
+    def test_late_top_during_a_send_does_not_replace_a_newer_top(self) -> None:
+        """Press Top while the form sends Unpark. Then press Top on a second item in a second tab. The first Top arrives last."""
+        newer = self.add_item()
+        older = self.add("Show the view")
+        self.configure(0)
+        _ = the_list.park(MORTY.id, older.id, NOW + timedelta(days=60), source="nate")
+        older_row, newer_row = (f'[data-list-item][data-number="{item.number}"]' for item in (older, newer))
+        arrivals = [(newer.id, "top"), (older.id, "unpark"), (older.id, "top")]
+        unpark_failed, top_failed = threading.Event(), threading.Event()
+        # A press can arrive again. The dict keeps its first place.
+        arrived: dict[tuple[str, str], None] = {}
+
+        @final
+        class Handler(serve.ReviewLinksHandler):
+            @override
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                fields = parse_qs(body.decode())
+                press = fields.get("id", [""])[0], fields.get("action", [""])[0]
+                if press in arrivals[len(arrived) + 1:]:
+                    # Each try fails until all presses before it in `arrivals` applied.
+                    self.send_error(503)
+                    (top_failed if press == (older.id, "top") else unpark_failed).set()
+                    return
+                connection, self.rfile = self.rfile, io.BytesIO(body)
+                try:
+                    super().do_POST()
+                finally:
+                    self.rfile = connection
+                if press in arrivals:
+                    arrived[press] = None
+
+        with patch.object(serve, "ReviewLinksHandler", Handler), self.studio_review_server() as origin:
+            browser, first_session = self.chrome(), self.chrome().session
+            self.open_studio_review_fixture(origin, "#show=all")
+            browser.open_fixture_tab()
+            self.open_studio_review_fixture(origin, "#show=all")
+            _ = browser.command("Page.bringToFront", {}, first_session)
+            with patch.object(browser, "session", first_session):
+                self.press("unpark", older_row)
+                self.assertTrue(unpark_failed.wait(TEST_HANG_GUARD_SECS))
+                self.press("top", older_row)
+                self.assertTrue(top_failed.wait(TEST_HANG_GUARD_SECS))
+            _ = browser.command("Page.bringToFront", {}, browser.session)
+            self.press("top", newer_row)
+            self.wait_for("!saveOutbox.waiting().length")
+        self.assertEqual(list(arrived), arrivals)
+        self.assertIs(list_records.load(MORTY.id, older.id).parked_until, list_records.NoTimestamp.UNSET)
+        producer = staff.authority_snapshot().by_id(MORTY.id)
+        assert producer is not None and isinstance(producer.top_item, staff.TopItem)
+        self.assertEqual(producer.top_item.number, newer.number)
 
     def test_damaged_save_does_not_block_a_newer_save(self) -> None:
         received, item = self.save_twice("park", "work-on-now", "damaged", undo=1)

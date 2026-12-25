@@ -3194,8 +3194,9 @@ def reply_fingerprint(kind: str, identity: tuple[str, ...], time: datetime) -> s
 
 def unread_item_replies(item: list_records.ListItem, changes: ItemChangesSection) -> UnreadItemReplies:
     """Find the replies that the List shows and can mark read."""
-    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.linked
-                   for answer in review_page.unread_linked_change_answers(change))
+    with change_store.named(change.key for change, _ in changes.linked):
+        linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.linked
+                       for answer in review_page.unread_linked_change_answers(change))
     times = list_records.unread_reply_times(item)
     if not linked or not times:
         return UnreadItemReplies(times, linked)
@@ -3448,16 +3449,17 @@ def change_card_browser(root: Path) -> change_page.ReviewBrowser | None:
 def linked_change_card(root: Path, address: str, key: str) -> str:
     members = staff.snapshot()
     zone = user_zone()
-    change = review_page.read_linked_changes(root, {key}, members, zone=zone).get(key)
-    browser = change_card_browser(root)
-    if change is None or browser is None:
-        raise review_items.ReviewRecordMissing('This change is unavailable.')
-    target = review_actions.read_linked_change_target(address, change)
-    assets: dict[str, str] = {}
-    review_page.retain_asset(change, assets)
-    return review_page.details(change, review_page.ReviewBodyInputs(
-        browser, members, conf.read('review_links').whole('review_words_rows'), assets, zone,
-        staff_names.StaffNames(members), linked_change=target), list_copy=review_page.list_review_copy(change))
+    with change_store.named((key,)):
+        change = review_page.read_linked_changes(root, {key}, members, zone=zone).get(key)
+        browser = change_card_browser(root)
+        if change is None or browser is None:
+            raise review_items.ReviewRecordMissing('This change is unavailable.')
+        target = review_actions.read_linked_change_target(address, change)
+        assets: dict[str, str] = {}
+        review_page.retain_asset(change, assets)
+        return review_page.details(change, review_page.ReviewBodyInputs(
+            browser, members, conf.read('review_links').whole('review_words_rows'), assets, zone,
+            staff_names.StaffNames(members), linked_change=target), list_copy=review_page.list_review_copy(change))
 
 
 def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames, keeper: staff.StaffId) -> str:
@@ -4309,10 +4311,15 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
                         report_evidence=report_evidence(item, reviews), investigations=tuple(reports), definition=definition)
 
 
-@change_store.session
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
                        review_records: ImmediateReviewRecords, held_unlinks: HeldSequenceUnlinks | None = None) -> bytes:
-    """Render the detail for a single List record."""
+    """Render the detail for a single List record. Read only the List items that hold its changes."""
+    with change_store.named((*entry.item.reviews, *review_page.review_detail_keys(entry.item))):
+        return _render_item_detail(root, entry, status, review_records, held_unlinks)
+
+
+def _render_item_detail(root: Path, entry: ListRecord, status: change_page.DeliveryStatus,
+                        review_records: ImmediateReviewRecords, held_unlinks: HeldSequenceUnlinks | None) -> bytes:
     definition = workflow.read()
     item = entry.item
     today = the_list.now().astimezone(user_zone())

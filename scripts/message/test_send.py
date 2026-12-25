@@ -8155,6 +8155,41 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(text.count("Read: "), int(day.startswith("Dec")))
             self.assertEqual(text.count("Sent: "), int(bool(expected)))
 
+    def test_received_shows_the_messages_of_cargo_courier(self) -> None:
+        session = str(uuid4())
+        source = self.root / ".claude/projects/private" / f"{session}.jsonl"
+        source.parent.mkdir(parents=True, exist_ok=True)
+
+        def single(name: str, day: str, first: str, rest: str) -> str:
+            return (f'<cross-session-message from="uds:/run/courier/out" from-name="courier">\n{first}\n'
+                    f'Sender native id: codex:a-1\nSender: {name}\nReply to: staff:sffffffffff0\n'
+                    f'Sent: {day} 01:12 +07\n{rest}\n\n'
+                    'Delivery ID: 01920000-0000-7000-8000-000000000009\n</cross-session-message>')
+
+        group = ('<cross-session-message from-name="courier">\nGrouped messages: 2 from tester, reviewer\n\n'
+                 '1. tester\n   Sent: 2026-12-25 01:12 +07\n   Sender native id: session:b-2\n'
+                 '   Reply to: session:b-2 on laptop\n   From tester\n\n'
+                 '2. reviewer\n   Sent: 2026-12-25 01:12 +07\n   Sender native id: codex:c-3\n'
+                 '   Reply to: unavailable\n   From reviewer\n\n'
+                 'Delivery ID: 01920000-0000-7000-8000-000000000009\n</cross-session-message>')
+        old = ('<cross-session-message from-name="relay/x">\nOld\nSender native id: unavailable\nShown sender: simone\n'
+               'Sent: 01:12 +07\nBody of Old\n</cross-session-message>')
+        write_text_atomic(source, "".join(
+            json.dumps({"type": "user", "message": {"content": text}}) + "\n"
+            for text in (single("builder", "2026-12-24", "First", "One day"),
+                         single("builder", "2026-12-25", "First", "Another day"),
+                         single("writer", "2026-12-25", "", "After an empty line"), group, old)))
+        for name, expected in (("builder", ("Sent: 2026-12-24 01:12 +07\nOne day", "Sent: 2026-12-25 01:12 +07\nAnother day")),
+                               ("writer", ("After an empty line",)), ("tester", ("From tester",)),
+                               ("reviewer", ("From reviewer",)), ("simone", ("Body of Old",))):
+            with (self.subTest(name=name),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(send.main(["received", name, "01:12"]), 0)
+                for text in expected:
+                    self.assertIn(text, output.getvalue())
+                self.assertEqual(output.getvalue().count("Sent: "), len(expected))
+
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")

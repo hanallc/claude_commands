@@ -179,7 +179,6 @@ printf '%s\\n' "$word" >> "$CALLS"
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(list(folder.glob("*")), before)
 
-        os.environ["STYLE_TEST_SELECTION_SOURCE"] = "rust"
         worktree = self.root / "names"
         _ = recorded_unit("sample-style", "names", worktree, self.repo / ".fixture-style-production.md", plan="plan.md")
         self.move(keeper, owner)
