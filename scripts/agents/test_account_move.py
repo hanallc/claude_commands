@@ -434,6 +434,9 @@ class AccountMoveTests(ShutdownTestCase):
                 ("morty: the pane changed", "morty: the pane changed."),
                 ("w1:p1: the terminal changed", "w1:p1: the terminal changed."),
                 ("git push timed out", "git push timed out."),
+                ("accounts: claude2 has no sign-in on this machine; sign in first",
+                 "claude2 has no sign-in on this machine; sign in first."),
+                ("next: cannot read profile moves: timed out", "Cannot read profile moves: timed out."),
                 ("The pane is busy.", "The pane is busy."),
                 ("is the pane open?", "Is the pane open?"),
                 ("the start waits…", "The start waits…"),
@@ -441,8 +444,8 @@ class AccountMoveTests(ShutdownTestCase):
             with self.subTest(reason=reason):
                 refused = accounts.SessionMoveRefused("held", reason)
                 self.assertEqual(accounts.move_result_short_reason(refused), short)
-                self.assertEqual(accounts.move_result_short_reason(reason), short)
-                self.assertEqual(accounts.move_result_short_reason(short), short)
+                self.assertEqual(accounts.move_reason_sentence(reason), short)
+                self.assertEqual(accounts.move_reason_sentence(short), short)
                 self.assertEqual(accounts.move_result_line(refused), f"held: not moved: {reason}")
 
     def test_group_preview_and_empty_selection_do_not_move(self) -> None:

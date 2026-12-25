@@ -54,7 +54,7 @@ class MoveReply(NamedTuple):
         reasons = self._member_reasons(state, "short_reason")
         if len(reasons) > 1:
             return f"{len(reasons)} sessions wait." if state == MoveRunState.PENDING else f"{len(reasons)} sessions."
-        return "".join(reasons) or accounts.move_result_short_reason(reason)
+        return "".join(reasons) or accounts.move_reason_sentence(reason)
 
     def _reason(self) -> str:
         return str(self.payload.get("reason") or "The move result is unavailable.")

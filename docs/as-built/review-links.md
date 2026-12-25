@@ -1922,7 +1922,7 @@ The text goes away when a different move changes the row.
 A move of all test workers shows these words beside the **Next** button of the workers.
 After a move with **Now**, the row shows **Pending:** and the reason while the controller has no final result.
 **Pending:** has the warning color. **Not moved:** and **Not removed:** have the error color.
-The row shows the short reason of the result if the result has one. If not, it shows the full reason.
+The row shows the short reason of the result if the result has one. If not, it shows the full reason without the prefix `accounts:` or `next:`.
 The reason in the row starts with a capital and ends with a period. An account name or a command keeps its small letters.
 For a session on the other machine, the reply has the short reason in a separate field.
 The row shows a maximum of three lines. A longer text ends with "…".

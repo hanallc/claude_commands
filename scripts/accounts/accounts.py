@@ -5075,28 +5075,26 @@ def move_result_line(result: SessionMoveOutcome) -> str:
 
 # A reason can start with one of these commands. A command keeps its small letters.
 _COMMAND_NAMES = frozenset(("agents", "git", "herdr", "ssh"))
+# An error text can start with the name of its command. The row does not show this prefix.
+_COMMAND_PREFIX = re.compile(r"^(?:(?:accounts|next): )+")
 # A first word with a digit, a colon or a different sign can be a name, for example codex1, morty: or w1:p1.
+# "anomaly:" and "unconfirmed:" are words, not names.
 _PLAIN_FIRST_WORD = re.compile(r"[a-z]+(?=[ ,]|$)|(?:anomaly|unconfirmed)(?=:)")
 
 
-def _reason_sentence(reason: str) -> str:
-    """Start the reason with a capital and end it with a period. A name keeps its first letter."""
-    text = reason.strip()
+def move_reason_sentence(reason: str) -> str:
+    """Start the reason with a capital and end it with a period. A name such as codex1 keeps its first letter."""
+    text = _COMMAND_PREFIX.sub("", reason.strip())
     first = _PLAIN_FIRST_WORD.match(text)
     if first is not None and first[0] not in _COMMAND_NAMES:
         text = text[0].upper() + text[1:]
     return text if not text or text.endswith((".", "?", "!", "…")) else f"{text}."
 
 
-def move_result_short_reason(result: SessionMoveOutcome | str) -> str:
-    """Tell the row of the session why its move waits. The line of the result also has the session ID and the command.
-
-    A text is the reason of a move that has no outcome here, for example from an older version on the other machine.
-    """
-    if isinstance(result, str):
-        return _reason_sentence(result)
+def move_result_short_reason(result: SessionMoveOutcome) -> str:
+    """Tell the row of the session why its move waits. The line of the result also has the session ID and the command."""
     if isinstance(result, SessionMoveRefused):
-        return _reason_sentence(result.reason)
+        return move_reason_sentence(result.reason)
     if isinstance(result, stop_results.ResumePending):
         return f"The session stopped and waits to start on {result.account}."
     if isinstance(result, moves.MoveInProgress):
