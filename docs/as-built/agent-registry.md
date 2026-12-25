@@ -393,7 +393,7 @@ Producers, showrunners and unit directors start fresh document jobs through `ass
 `/astra_review` starts a fresh read-only review for these callers.
 The caller can recover the result with `/astra_review --retry <run folder>`.
 An unregistered caller can use a standalone consultation.
-A standalone consultation without a model or an effort is refused before a pane opens, and the refusal names the missing option.
+A standalone Astra review without a model or an effort is refused before a pane opens, and the refusal names the missing option.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
