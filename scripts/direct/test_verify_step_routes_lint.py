@@ -1,6 +1,7 @@
 """Real verify step routing: lint."""
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
@@ -8,11 +9,13 @@ import unittest
 from typing import cast
 from unittest import mock
 
-from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
-from scripts.build_queue.admission_test_support import caller_admission
+from scripts.build_queue import admission_protocol as wire, admission_service as service, named_machines, placement
+from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
+from scripts.build_queue.test_place_take import REPLACED, UNIT, unit_request
 from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_pressure_reading
 
 
 class VerifyStepRoutesTests(StepSequenceFixture):
@@ -56,6 +59,67 @@ class VerifyStepRoutesTests(StepSequenceFixture):
         self.assertFalse(self.mac_rows())
 
     def test_refused_held_judgment_returns_to_lint(self) -> None:
+        _ = self.assert_refused_held_judgment_returns_to_lint("mend")
+
+    def test_refused_held_clippy_after_a_passed_mend_returns_to_lint(self) -> None:
+        _ = self.assert_refused_held_judgment_returns_to_lint("clippy")
+        # The held mend passed on the Mac before the refusal.
+        first = cast(list[str], self.mac_rows()[0]["args"])
+        self.assertEqual(first[first.index("--verb") + 1], "mend-check")
+
+    def test_refused_held_judgment_with_replace_returns_to_lint(self) -> None:
+        self.assert_replacing_lint_returns_to_natedev(hold_ends_first=False)
+
+    def test_hold_that_ends_before_the_first_request_with_replace_returns_to_lint(self) -> None:
+        self.assert_replacing_lint_returns_to_natedev(hold_ends_first=True)
+
+    def assert_replacing_lint_returns_to_natedev(self, *, hold_ends_first: bool) -> None:
+        """The lint takes the place of a waiting run, also when the queue refuses its first request."""
+        self.fixture.environment["BUILDLOG_UNIT"] = UNIT
+        admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
+        # The queue accepts the macos need of this caller only with proof. The end of the hold removes the proof.
+        admission.caller_role = lambda _pid: named_machines.NotProducer("the unit queue")
+        with admission.loop_turn():
+            admission.hold_starts()
+            run = admission.run_owner()
+            waiting = unit_request(admission, run)
+        handle = admission.server.handle_request
+        entered: list[wire.AdmitRequest] = []
+        first_replies: list[wire.Reply] = []
+        accepted: list[wire.PlacementRequest] = []
+
+        def observe(request: wire.Request,
+                    connection: service.Connection | service.NoConnection = service.NO_CONNECTION) -> list[wire.Reply]:
+            if not isinstance(request, wire.PlacementRequest) or accepted:
+                return handle(request, connection)
+            if not entered:
+                # The run to replace waits in the repository of this lint, which the first request names.
+                entered.append(replace(waiting, profile=replace(waiting.profile, repo=request.profile.repo,
+                                                                repository=request.profile.repository)))
+                first_replies.extend(handle(entered[0]))
+            replies = handle(request, connection)
+            if any(isinstance(reply, wire.Refused) for reply in replies):
+                return replies
+            accepted.append(request)
+            # With no connection the pass runs now, so the lint has the place before memory is free.
+            _ = handle(request)
+            write_pressure_reading(admission.readings.pressure_path)
+            return replies
+
+        with mock.patch.object(admission.server, "handle_request", side_effect=observe):
+            output = self.assert_refused_held_judgment_returns_to_lint(
+                "mend", "--replace", f"{run.pid}:{run.start_time}", hold_ends_first=hold_ends_first)
+        self.assertIsInstance(first_replies[0], wire.Wait)
+        self.assertIn("This run asks for macos, and the queue cannot prove it", output)
+        self.assertNotIn("The queue refused the replacement.", output)
+        with admission.loop_turn():
+            self.assertEqual(handle(entered[0]), [REPLACED])
+
+    def assert_refused_held_judgment_returns_to_lint(self, verb: str, *options: str, hold_ends_first: bool = False) -> str:
+        """The service gets the held step of this verb, the Mac refuses it, and the hold ends.
+
+        With hold_ends_first, the hold ends before the service reads the step, so the service itself refuses it.
+        """
         holder = Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other"
         holder.unlink()
         reader = Path(self.fixture.environment["LINT_CONFIG_READER"])
@@ -72,37 +136,50 @@ lint_config_enabled() {
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request
         refused: list[placement.HostSelection] = []
-        reason = "The fixture refused the held lint pass"
+        reasons = ["The fixture refused the held lint pass"]
 
         def refuse_judgment(request: wire.Request,
                             connection: service.Connection | service.NoConnection = service.NO_CONNECTION
                             ) -> list[wire.Reply]:
-            if (isinstance(request, wire.PlacementRequest)
-                    and "--fail-on-warn" in request.constraints.command
+            if (isinstance(request, wire.PlacementRequest) and not refused
+                    and verb in request.constraints.command
                     and "--fix" not in request.constraints.command):
                 refused.append(request.constraints.selection)
+                if hold_ends_first:
+                    holder.unlink()
+                    replies = previous(request, connection)
+                    reasons[:] = [reply.reason for reply in replies if isinstance(reply, wire.Refused)]
+                    return replies
+                reason, = reasons
+                caller_provider_controls(self.fixture, admission).set_host("mac", placement.TemporaryExclusion("blocked"))
+                # With no connection the pass runs now, so the run has its place before the refusal.
+                _ = previous(request)
                 holder.unlink()
                 return [wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                     placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason))]
             return previous(request, connection)
 
         with mock.patch.object(admission.server, "handle_request", side_effect=refuse_judgment):
-            result = self.run_verify("lint", "sample", "--no-cache")
+            result = self.run_verify("lint", "sample", "--no-cache", *options)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         # List 2602: a held natedev sends the judgment to the Mac; the queue proves the need from the hold.
         self.assertEqual(refused, [placement.MacOnlyHost()])
-        self.assertNotIn(reason, output)
+        reason, = reasons
+        # When the hold ends first, the held clippy step after the mend step gets the same refusal.
+        self.assertEqual(output.count(f"verify.sh: this lint step did not go to the Mac ({reason}).\n"),
+                         2 if hold_ends_first else 1, output)
         local = [event["args"] for event in self.fixture.cargo_events()]
         self.assertTrue(any(args[:1] == ["mend"] and "--fix" in args for args in local), local)
         self.assert_removed()
+        return output
 
     def test_refused_internal_mac_pin_accepts_an_unset_caller_pin(self) -> None:
         verify = Path(__file__).with_name("verify.sh")
         script = shell_functions(verify, "placement_once") + r'''
 set -eu
 unset PINNED_TARGET
-HOLD_WAIT_DIR=$PWD DOC_REPO_TOP=$PWD
+HOLD_WAIT_DIR=$PWD DOC_REPO_TOP=$PWD BUILDLOG_DIR=$PWD
 BUILDLOG_MEM_ADMIT_SCRIPT=admission-client
 PKG=sample CMD=lint PLACEMENT_SOURCE_KEY=source PLACEMENT_SESSION=session
 PLACEMENT_EPISODE=lint-episode PLACEMENT_SINCE=123
@@ -119,6 +196,64 @@ placement_once || status=$?
         result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=self.fixture.root,
                                 env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_only_a_refused_replacement_fails_the_check(self) -> None:
+        verify = Path(__file__).with_name("verify.sh")
+        script = shell_functions(verify, "placement_once", "placement_failed") + r'''
+set -eu
+unset PINNED_TARGET
+HOLD_WAIT_DIR=$PWD DOC_REPO_TOP=$PWD BUILDLOG_DIR=$PWD
+BUILDLOG_MEM_ADMIT_SCRIPT=admission-client
+PKG=sample CMD=lint PLACEMENT_SOURCE_KEY=source PLACEMENT_SESSION=session
+PLACEMENT_EPISODE=lint-episode PLACEMENT_SINCE=123
+PLACEMENT_ASSIGNMENT_FILE=$PWD/assignment PLACEMENT_GRANT_FILE=$PWD/grant
+PLACEMENT_COMMAND=(cargo mend)
+STEP_FORCE_MAC=1 LINT_LEFT_QUEUE_STATUS=79
+VERIFY_REPLACE_ARGS=(--replace 111:222)
+build_check_record_failure() { printf 'failure: %s\n' "$1"; }
+verify_helper() { printf '%b' "$TEST_REPLY"; return 2; }
+status=0
+placement_once || status=$?
+printf 'status %s, placement failed %s, next step sends: %s\n' "$status" "$PLACEMENT_FAILED" "${VERIFY_REPLACE_ARGS[*]}"
+'''
+        refused = "verify.sh: this lint step did not go to the Mac (The fixture refused lint).\n"
+        left = "status 2, placement failed 1, next step sends: --replace 111:222\n"
+        for reply, expected in (("refused\\tThe fixture refused lint\\n", refused + left),
+                                ("", "failure: The queue refused the replacement.\n" + left)):
+            with self.subTest(reply=reply):
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=self.fixture.root,
+                                        env={"PATH": os.environ["PATH"], "TEST_REPLY": reply}, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual((result.returncode, result.stdout), (0, expected))
+
+    def test_refused_mac_judgment_with_no_return_to_natedev_prints_the_reason(self) -> None:
+        verify = Path(__file__).with_name("verify.sh")
+        script = shell_functions(verify, "placement_once", "placement_failed", "judge_formatted_mac_fix",
+                                 "lint_compile_judgment", "finish_formatted_coverage_mend",
+                                 "finish_formatted_coverage_clippy") + r'''
+set -eu
+unset PINNED_TARGET
+HOLD_WAIT_DIR=$PWD DOC_REPO_TOP=$PWD BUILDLOG_DIR=$PWD
+BUILDLOG_MEM_ADMIT_SCRIPT=admission-client
+PKG=sample CMD=lint PLACEMENT_SOURCE_KEY=source PLACEMENT_SESSION=session
+PLACEMENT_EPISODE=lint-episode PLACEMENT_SINCE=123
+PLACEMENT_ASSIGNMENT_FILE=$PWD/assignment PLACEMENT_GRANT_FILE=$PWD/grant
+PLACEMENT_COMMAND=(cargo clippy)
+LINT_LEFT_QUEUE_STATUS=79 FEATURE_FLAGS=()
+verify_helper() { printf 'refused\tThe fixture refused lint\n'; return 2; }
+start_coverage_watch() { :; }
+finish_coverage_watch() { :; }
+record_formatted_mac_fix() { echo 'the lint passed'; }
+invoke_mend() { :; }
+invoke_clippy() { placement_once; }
+judge_formatted_mac_fix source
+'''
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=self.fixture.root,
+                                env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertEqual(output.count("verify.sh: this lint step did not go to the Mac (The fixture refused lint).\n"), 1, output)
+        self.assertNotIn("the lint passed", output)
 
     def test_new_hold_during_formatting_keeps_noncompiling_work_protected(self) -> None:
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()

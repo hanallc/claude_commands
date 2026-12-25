@@ -314,6 +314,11 @@ Loop/verbose only:
    ```
 
    If Berth already released the reservation, the command ends the record and releases nothing.
+   The command does the same for an outstanding reservation whose protected tip is in HEAD.
+   That reservation stays open. Berth protects the work up to its tip until the merge.
+   If later commits of the branch change the ad hoc files, the command keeps the record and lists the commits.
+   Run the printed command and retry once.
+   If the command lists the commits again, keep the record and continue with step 9.
    If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
    Continue with step 9 when the command lists these files.
    If release fails, retain the record and retry this step on recovery.
