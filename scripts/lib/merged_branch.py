@@ -75,9 +75,13 @@ class AdvertisedHeads:
     """The heads that each origin URL advertises, read once for a scan of many branches.
 
     A later push can make a read tip old. An origin deletion still checks its tip with a lease.
+    A timeout is the limit in seconds of each Git command that reads or checks the tips.
+    timed_out tells if a read of origin reached that limit.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, timeout: float | None = None) -> None:
+        self.timeout: float | None = timeout
+        self.timed_out: bool = False
         self._heads: dict[str, dict[str, str]] = {}
 
     def tip(self, run: git_merge_tree.GitRunner, ref: str, origin: str) -> str:
