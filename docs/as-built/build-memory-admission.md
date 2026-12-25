@@ -375,7 +375,7 @@ Only an open step of the claim's own repository keeps the claim busy (L3119).
 The ended step that left the claim does not, when the probe shows no start for the claim.
 The same rule holds for a claim that its own refused attempt left, for example after a lost link. The queue waits until the holder ends.
 After a takeover that did not confirm the cleanup, the steps wait until the claim goes.
-When the link failed during that takeover, a later step can take over the claim again.
+When that check gave no answer, for example after a lost link or while the Mac still holds the folder, a later step can take over the claim again.
 A normal step can take the place of a live speculative copy that can give way.
 An older Mac waiter's busy reading expires after its own `probe_timeout_s` plus `waiting_pass_seconds`.
 When both waiters want the same destination, an earlier or equal free reading from another key cannot grant the younger waiter during the hold.

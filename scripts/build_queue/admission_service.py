@@ -8676,7 +8676,8 @@ done
         A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
         Other steps wait while that step holds an open assignment on the same resource. The same rule
         holds for a Mac claim that its own refused attempt left. After a takeover that did not confirm
-        the cleanup, the steps wait until the claim goes. A lost link did not check it, so it allows a new takeover.
+        the cleanup, the steps wait until the claim goes. A check that gave no answer, for example after a lost link,
+        allows a new takeover.
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
