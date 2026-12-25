@@ -7602,7 +7602,7 @@ class ReadyStage:
     path: Path
     identity: tuple[int, int]
     has_folder: bool
-    # The stage holds test repositories of cargo-berth (removal_guard.TEST_REPOSITORIES) and no other Git data.
+    # The stage holds removal_guard.TEST_REPOSITORIES and no other Git data. A stopped removal can delete the Git data first.
     test_repositories: bool = False
 
 
@@ -7615,15 +7615,17 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
     from scripts.lib import removal_guard
 
     git: list[Path] = []
-    test_git: list[Path] = []
+    test_repositories = False
 
     def find_git(folder: Path, folders: set[str], files: set[str]) -> None:
+        nonlocal test_repositories
+        if folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES):
+            test_repositories = True
+            return
         names = folders | files
-        found = [folder / name for name in names if name.casefold() == ".git"]
+        git.extend(folder / name for name in names if name.casefold() == ".git")
         if removal_guard.BARE_REPOSITORY_NAMES <= names:
-            found.append(folder)
-        if found:
-            (test_git if folder.is_relative_to(path / removal_guard.TEST_REPOSITORIES) else git).extend(found)
+            git.append(folder)
 
     review = action is _StageAction.REVIEW
     strict = action is not _StageAction.RECOVER
@@ -7722,7 +7724,7 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                     return StageKept("cannot obtain the removal lease of a child folder")
                 if git:
                     return StageNeedsPerson(f"the stage contains Git data: {git[0]}")
-                if test_git and isinstance(action, ReadyStage) and not action.test_repositories:
+                if test_repositories and isinstance(action, ReadyStage) and not action.test_repositories:
                     return StageKept("the stage got test repositories of cargo-berth after review")
             if (original is not None or strict) and stage.removal_metadata(parent) != expected:
                 return StageKept("the stage metadata changed during the check of child folders")
@@ -7731,7 +7733,7 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                 if _folder_exists(copy_keep_file(path), directory):
                     return StageKept("the stage has a keep file")
                 if review:
-                    return ReadyStage(path, identity, original is not None, bool(test_git))
+                    return ReadyStage(path, identity, original is not None, test_repositories)
                 if action.has_folder != (original is not None):
                     return StageKept("the presence of the stage folder changed after review")
         except (OSError, ValueError) as error:

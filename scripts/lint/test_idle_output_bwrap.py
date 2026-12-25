@@ -495,29 +495,37 @@ class IdleOutputProofTests(unittest.TestCase):
         self.assertEqual({name: inventory(path) for name, path in folders.items()}, before, printed)
 
     def test_a_stopped_removal_of_test_repositories_needs_the_same_kind(self) -> None:
-        self.sandbox.write_proof(sweep.CARGO_BERTH_OUTPUT_RULE.record)
+        record = sweep.CARGO_BERTH_OUTPUT_RULE.record
         # An empty folder of worktrees shows that the repository is here.
         self.worktrees.mkdir(parents=True, exist_ok=True)
         unit = self.build / "proof/unit"
         stages: list[Path] = []
-        for name in ("only", "other"):
+        for name in ("only", "no-git-left", "other"):
+            self.sandbox.write_proof(record)
             path = berth_output(self.build, name)
             stopped = self.sandbox.python("-c", AT_REMOVAL, str(LINUX_CHECKOUT), name, "stop")
             self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
             self.assertFalse(path.exists(), stopped.stdout + stopped.stderr)
             [stage] = [path for path in unit.glob(".removing-*") if path.is_dir() and path not in stages]
             stages.append(stage)
-            self.sandbox.withdraw(BERTH)
+            if name == "no-git-left":
+                # A removal can stop after the last Git data.
+                shutil.rmtree(stage / TEMPLATES / "suite-0123")
             before = inventory(stage)
+            self.sandbox.host_path(self.sandbox.home / "sweep" / record).unlink()
+            self.assertIn(f"kept {str(UNIT / stage.name)!r}: output with test repositories of cargo-berth waits for the "
+                          + "cargo-berth-output proof record", self.sweep())
+            self.sandbox.write_proof(record)
+            self.sandbox.withdraw(BERTH)
             printed = self.sweep()
             self.assertIn(f"kept {str(UNIT / stage.name)!r}: {BERTH_WAITS}", printed)
             self.assertEqual(inventory(stage), before)
-            if name == "only":
+            if name != "other":
                 self.sandbox.approve(BERTH)
                 printed = self.sweep()
                 self.assertIn(f"removed {str(UNIT / stage.name)!r}: {sweep.BERTH_STAGE_REASON}", printed)
                 self.assertFalse(stage.exists(), printed)
-        [_, stage] = stages
+        stage = stages[-1]
         self.sandbox.approve(BERTH)
         (stage / "debug/work/.git").mkdir(parents=True)
         before = inventory(stage)

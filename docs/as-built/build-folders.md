@@ -354,7 +354,7 @@ On other platforms and in test runs, the caller removes the folder in its own pr
 
 On Linux, the full unused-folder sweep checks unfinished removals in the build root, in each repository folder and in each unit folder.
 In a unit folder, it completes only a stopped removal of worktree output. The removal of a numbered copy completes the stage of that copy.
-A stage in a unit folder whose only Git data is test repositories of cargo-berth is of the kind `cargo-berth-output` (the rule is below). It waits for the approval and the proof record of that kind.
+A stage in a unit folder that holds `tmp/cargo-berth-templates` and no other Git data is of the kind `cargo-berth-output` (the rule is below). It waits for the approval and the proof record of that kind.
 A stage in a unit folder with other Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 It lists each ready stage before it removes anything.
 In remove mode, it checks each stage again under its lock and completes one removal at a time.
@@ -512,7 +512,7 @@ Unit homes, unstarted worktrees, active use, and work that awaits publication st
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 An open worktree is a real folder with `.git` at that place. On Linux, the sweep lists its output when no build used it for `folders.unused_days` (`build_folders.unused_output_worktrees` accepts the folder form, and `finished_output.unused_output_keep` holds the complete check, List 6356).
-The row has the reason `unused output of an open worktree` and the kind `idle-worktree-output`. Only the output goes. The worktree, its commits and its changed files stay.
+Without test repositories of cargo-berth, the row has the reason `unused output of an open worktree` and the kind `idle-worktree-output`. Only the output goes. The worktree, its commits and its changed files stay.
 A commit outside `origin/main` or a changed file does not keep the output. An active staff home does not keep it. Cargo makes the output again at the next build.
 These checks run when the sweep lists the output and again before the removal, under the folder locks:
 
@@ -527,12 +527,12 @@ On Linux, Git data at exactly that place does not keep an unused output of an op
 Such an output has its own reason (`finished_output.BERTH_REASONS`) and is of the kind `cargo-berth-output`. All other checks stay the same.
 The removal checks the same again under the locks. The release of a worktree, the sweep of retired units and a removal by hand still keep such an output.
 
-The sweep assesses these outputs last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in a random order and removes each one before it assesses the next one.
+The sweep assesses the unused outputs of open worktrees last, in the time that the approved kinds leave (`sweep.sweep_idle_outputs`). It takes them in a random order and removes each one before it assesses the next one.
 The rows go on the one list of the sweep, which the sweep publishes again. At a stop request, the sweep prints the number of outputs that it did not assess. The rows on the list stay valid.
 
 The scan prints the processes that it cannot read. They keep no folder.
 On the Mac, an unused output of an open worktree gets the Git checks of the finished-worktree rule (`checkout_safety.checkout_keep_reason`) and goes on the manual list.
-If the sweep stops during a removal, the next sweep completes it.
+If the sweep stops during a removal, the next sweep completes it. A stage of the kind `cargo-berth-output` first waits for its approval and its proof record.
 After a removal, the `target` link of the worktree names no folder. The Cargo wrapper and `verify_temp.py restore-output` make the folder again before a build.
 `IdleOutputProofTests` in `scripts/lint/test_idle_output_bwrap.py` proves this rule in bubblewrap. `ExpiredFolderProofTests` proves both modes with a numbered copy in use.
 For each output that stays whole, the sweep lists the target folder parts that no later build reads (`target_leftovers`, L2828):
@@ -631,7 +631,7 @@ The removal guard must accept the path. The sweep takes the folder locks without
 5. A waiting or running build step in the published queue view builds in the folder, in a child or in a parent. An absent or unreadable view, or a view older than its `fresh_until` time, keeps every folder. The Mac does not use this check.
    A step that arrives and is admitted between two view writes can be absent for about 2 seconds; the Cargo lock, folder lease and process scan still apply.
 
-Without `--dry-run`, the sweep writes each free finished folder to a removal list with the reason `finished build folder` and a fingerprint.
+Without `--dry-run`, the sweep writes each free finished folder to a removal list with a fingerprint. Without test repositories of cargo-berth, the reason is `finished build folder`.
 `removal.mode` in `config/build_folders.conf` sets what happens next. The default `report` removes nothing.
 With `remove`, the sweep applies the published list through `removal_guard.remove_list`. The published list is the record, and it exists before the first removal.
 Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.

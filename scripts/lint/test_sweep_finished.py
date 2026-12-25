@@ -158,7 +158,7 @@ class FinishedFolderTests(unittest.TestCase):
             build_top=self.build, names=removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"})),
             mount_reader=lambda: (Path("/"), self.build))
 
-        def check(path: Path) -> int | removal_guard.Kept:
+        def check(path: Path) -> finished_output.AssessedFolder | removal_guard.Kept:
             return finished_output.check_whole_folder(
                 guard, path, removal_guard.ListMode.PRINT_ONLY, "idle build folder", check_use=lambda path, guard: "")
 
@@ -174,7 +174,7 @@ class FinishedFolderTests(unittest.TestCase):
                 self.assertEqual(locks.called, not near)
         (plain / "tmp/empty").mkdir(parents=True)
         (plain / "tmp/link").symlink_to(self.build / "proof/unit/top", target_is_directory=True)
-        self.assertIsInstance(check(plain), int)
+        self.assertIsInstance(check(plain), finished_output.AssessedFolder)
 
     def test_a_stop_signal_ends_a_folder_walk_and_the_later_steps(self) -> None:
         """List 2901: the sweep was killed 90 s after its stop signal, while it walked folders or sent notices."""
@@ -389,6 +389,14 @@ class FinishedFolderTests(unittest.TestCase):
             self.assertEqual(scan.unreadable_process_pids, (17,))
             self.assertEqual(finished_worktrees.remove_output(folder), "")
         self.assertFalse(folder.exists())
+
+    def test_a_worktree_release_keeps_an_output_with_test_repositories_of_cargo_berth(self) -> None:
+        folder = self.finished_output_for_removal()
+        (folder / removal_guard.TEST_REPOSITORIES / "suite-0123/template/4567/.git").mkdir(parents=True)
+        with build_folders.authorized_removal_parent(folder) as parent:
+            result = finished_output.remove_finished_output(folder, parent=parent)
+        self.assertEqual(result, removal_guard.Kept(removal_guard.GIT_METADATA))
+        self.assertTrue(folder.is_dir())
 
     def kernel_hidden_process(self, folder: Path) -> Path:
         (self.proc / "self").mkdir()

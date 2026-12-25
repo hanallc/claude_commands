@@ -2366,12 +2366,11 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
     if kind is removal_approval.RemovalKind.RETIRED_UNIT_BUILD:
         return removal_guard.Kept("only the retired unit sweep can remove this folder")
-    if fault := removal_approval.approval_fault(kind):
+    if fault := (berth_output_fault() if kind is removal_approval.RemovalKind.CARGO_BERTH_OUTPUT
+                 else removal_approval.approval_fault(kind)):
         return removal_guard.Kept(fault)
     if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
         return removal_guard.Kept("old build output waits for the build-output proof record")
-    if kind is removal_approval.RemovalKind.CARGO_BERTH_OUTPUT and not CARGO_BERTH_OUTPUT_RULE.proved():
-        return removal_guard.Kept(BERTH_PROOF_WAITS)
     # On the Mac each row is of the kind mac, so this check reads the reason.
     if row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON and not IDLE_WORKTREE_OUTPUT_RULE.proved():
         return removal_guard.Kept("unused output of an open worktree waits for the idle-worktree-output proof record")
@@ -6003,7 +6002,6 @@ CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value,
     f"{removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value}-removal-proof.json",
     frozenset({*finished_output.BERTH_REASONS.values(), BERTH_STAGE_REASON}))
-BERTH_PROOF_WAITS = "output with test repositories of cargo-berth waits for the cargo-berth-output proof record"
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
@@ -7162,7 +7160,8 @@ GIT_STAGE_REASON = "a stopped removal of this folder holds Git data"
 def berth_output_fault() -> str:
     """Give the reason that the kind cargo-berth-output may not remove, or an empty string."""
     return (removal_approval.approval_fault(removal_approval.RemovalKind.CARGO_BERTH_OUTPUT)
-            or ("" if CARGO_BERTH_OUTPUT_RULE.proved() else BERTH_PROOF_WAITS))
+            or ("" if CARGO_BERTH_OUTPUT_RULE.proved() else
+                "output with test repositories of cargo-berth waits for the cargo-berth-output proof record"))
 
 
 @dataclass

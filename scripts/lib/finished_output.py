@@ -667,7 +667,7 @@ class OutputUsedAgain(OSError):
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
                          lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
                          before_stage: build_folders.RemovalTreeAction | None = None,
-                         reserved_stage: Path | None = None, test_repositories: bool = False) -> ConfirmedDeletion:
+                         reserved_stage: Path | None = None) -> ConfirmedDeletion:
     freed = removed = 0
     device_bytes: dict[int, int] = {}
 
@@ -682,7 +682,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 
     def delete(staged: build_folders.CheckedRemovalTree) -> None:
         removal_guard.remove(replace(checked, path=staged.path, parent=staged.parent, name=staged.path.name),
-                             account=account, test_repositories=test_repositories)
+                             account=account)
 
     failures = 0
     fault: OSError | removal_guard.Refused | None = None
@@ -946,27 +946,22 @@ class AssessedFolder:
 def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                        *,
-                       check_use: Callable[[Path, removal_guard.RemovalGuard], str]) -> int | removal_guard.Kept:
-    """Return the assessed size or the reason the folder stays. Any Git data keeps the folder."""
-    result = _check_whole_folder(guard, path, plan, reason, check_use=check_use, test_repositories=False)
-    return result.size if isinstance(result, AssessedFolder) else result
+                       check_use: Callable[[Path, removal_guard.RemovalGuard], str],
+                       allows_test_repositories: bool = False) -> AssessedFolder | removal_guard.Kept:
+    """List one folder, or return the reason it stays. By default, any Git data keeps the folder.
 
-
-def _check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
-                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str, *,
-                        check_use: Callable[[Path, removal_guard.RemovalGuard], str],
-                        test_repositories: bool) -> AssessedFolder | removal_guard.Kept:
-    """List one folder. With test_repositories, a folder that holds test repositories gets its reason of BERTH_REASONS."""
+    With allows_test_repositories, a folder that holds test repositories gets its reason of BERTH_REASONS.
+    """
     with guard.check(path) as checked:
+        checked = replace(checked, allows_test_repositories=allows_test_repositories)
         # The folder locks and the survey each walk the whole folder, so look for Git work first (List 2901).
-        removal_guard.refuse_near_git(checked, test_repositories=test_repositories)
+        removal_guard.refuse_near_git(checked)
         with form_folder_locks(path) as lease:
             checked.recheck()
             kept = lease if isinstance(lease, str) else check_use(path, guard)
             if kept:
                 return removal_guard.Kept(kept)
-            found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON,
-                                         test_repositories=test_repositories)
+            found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON)
             if found.test_repositories:
                 reason = BERTH_REASONS[reason]
             if isinstance(plan, removal_guard.RemovalList):
@@ -984,9 +979,9 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
     """List one whole folder that passes the guard, the folder locks and the use check."""
     try:
         # Each Mac row is of the kind mac, so the Mac keeps an output with test repositories.
-        result = _check_whole_folder(
+        result = check_whole_folder(
             guard, path, plan, reason, check_use=lambda target, guard: check_use(target, guard, uses),
-            test_repositories=sys.platform == "linux" and reason in BERTH_REASONS,
+            allows_test_repositories=sys.platform == "linux" and reason in BERTH_REASONS,
         )
     except (OSError, removal_guard.Refused) as error:
         detail = removal_guard.single_line(error)
@@ -1037,11 +1032,11 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
     path = str(row.path)
     finished = row.reason in (FINISHED_REASON, FINISHED_BERTH_REASON, RETIRED_BUILD_REASON)
     idle = row.reason in (IDLE_WORKTREE_OUTPUT_REASON, IDLE_BERTH_REASON)
-    test_repositories = row.reason in BERTH_REASONS.values()
     with ExitStack() as locks:
         if parent is None:
             parent = locks.enter_context(build_folders.authorized_removal_parent(row.path, root=guard.root))
-        checked = locks.enter_context(guard.check(row.path))
+        checked = replace(locks.enter_context(guard.check(row.path)),
+                          allows_test_repositories=row.reason in BERTH_REASONS.values())
         if not os.path.samestat(os.fstat(checked.parent), os.fstat(parent.directory)):
             raise removal_guard.ChangedEntry("the build folder parent changed")
         stage = build_folders.removal_stage_path(row.path)
@@ -1071,7 +1066,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept(reason)
         if form_last_used(row.path, checked.info.st_mtime) > row.assessed_ns / 1_000_000_000:
             return removal_guard.Kept("the build folder was used after assessment")
-        row.verify(checked, test_repositories=test_repositories)
+        row.verify(checked)
         if finished:
             form = build_folders.parse_resolved_form(row.path, guard.root)
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
@@ -1086,7 +1081,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                 raise OutputUsedAgain(reason)
 
         account = remove_checked_entry(checked, lease, before_stage=check_late_use if idle else before_stage,
-                                       reserved_stage=stage, test_repositories=test_repositories)
+                                       reserved_stage=stage)
         if isinstance(account.fault, OutputUsedAgain):
             return removal_guard.Kept(removal_guard.single_line(account.fault))
         cause: Literal["budget take", "floor take", "finished worktree", "idle worktree output"] = (

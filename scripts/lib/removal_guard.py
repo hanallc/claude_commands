@@ -260,6 +260,11 @@ class CheckedEntry:
     root_identity: Identity
     ancestors: tuple[tuple[int, str, Identity], ...]
     mount: str
+    # Git data in TEST_REPOSITORIES does not keep the entry.
+    allows_test_repositories: bool = False
+
+    def allows_git(self, folder: Path) -> bool:
+        return self.allows_test_repositories and folder.is_relative_to(self.path / TEST_REPOSITORIES)
 
     def recheck(self) -> None:
         """Verify the same directory entries below the build root."""
@@ -701,11 +706,10 @@ class RemovalPass(Enum):
     DELETE = "check and remove"
 
 
-def remove(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None,
-           test_repositories: bool = False) -> None:
-    """Remove a checked build folder. With test_repositories, Git data in TEST_REPOSITORIES also goes."""
+def remove(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None) -> None:
+    """Remove a checked build folder."""
     with _hold_cleanup_changes((checked.path,)):
-        _remove(checked, BuildRemoval.BY_FORM, account, test_repositories=test_repositories)
+        _remove(checked, BuildRemoval.BY_FORM, account)
 
 
 def remove_session_folder(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None) -> None:
@@ -767,8 +771,7 @@ def _matches_cleanup_stamp(expected: tuple[int, ...], info: os.stat_result, unli
 
 
 def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanup | BuildRemoval,
-            account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE,
-            test_repositories: bool = False) -> None:
+            account: Callable[[str, os.stat_result], None] | None, *, mode: RemovalPass = RemovalPass.DELETE) -> None:
     """Remove the checked entry below the held parent descriptor."""
     checked.recheck()
     cleanup = isinstance(approval, ApprovedCleanup)
@@ -802,7 +805,7 @@ def _remove(checked: CheckedEntry | CheckedCleanupPath, approval: ApprovedCleanu
                 try:
                     names = os.listdir(folder)
                     in_saved_git = saved_git and path.is_relative_to(checked.path / ".git")
-                    in_tests = test_repositories and path.is_relative_to(checked.path / TEST_REPOSITORIES)
+                    in_tests = isinstance(checked, CheckedEntry) and checked.allows_git(path)
                     if not (in_saved_git or session or in_tests):
                         git_names = {child.casefold() for child in names}
                         if saved_git and path == checked.path and ".git" in names:
@@ -1014,15 +1017,15 @@ class Survey:
     test_repositories: bool
 
 
-def refuse_near_git(checked: CheckedEntry, *, test_repositories: bool = False) -> None:
+def refuse_near_git(checked: CheckedEntry) -> None:
     """Refuse a folder with .git at its top or below its tmp folder, before a slow walk (List 2901).
 
     This reads only names and follows no link. The walk of survey still checks each other place, so a folder that
-    this look cannot read goes on to that walk. With test_repositories, it does not enter TEST_REPOSITORIES.
+    this look cannot read goes on to that walk. It does not enter TEST_REPOSITORIES when the entry allows Git data there.
     """
     stop_requested = WALK_STOP.get()
     root = str(checked.path)
-    skipped = str(checked.path / TEST_REPOSITORIES) if test_repositories else ""
+    skipped = str(checked.path / TEST_REPOSITORIES) if checked.allows_test_repositories else ""
     waiting = [root]
     while waiting:
         if stop_requested():
@@ -1042,13 +1045,12 @@ def refuse_near_git(checked: CheckedEntry, *, test_repositories: bool = False) -
 BARE_REPOSITORY_NAMES = frozenset({"HEAD", "objects", "refs"})
 
 
-def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False,
-           test_repositories: bool = False) -> Survey:
+def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False) -> Survey:
     """Record the identity, size and newest change of each entry without following links.
 
     With refuse_bare, a folder that has the names of a bare Git repository also counts as Git data.
-    With test_repositories, Git data in TEST_REPOSITORIES does not keep the entry. A bare repository at another place
-    then keeps it, also without refuse_bare.
+    When the entry allows Git data in TEST_REPOSITORIES and has some, a bare repository at another place keeps it, also
+    without refuse_bare.
     """
     digest = hashlib.sha256()
     size = 0
@@ -1087,7 +1089,7 @@ def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool
                 git = any(child.casefold() == ".git" for child in names)
                 bare = BARE_REPOSITORY_NAMES.issubset(names)
                 if git or bare:
-                    if test_repositories and (path / relative).is_relative_to(path / TEST_REPOSITORIES):
+                    if checked is not None and checked.allows_git(path / relative):
                         in_tests = in_tests or git or refuse_bare
                     elif bare and refuse_bare or git and checked is not None:
                         raise ChangedEntry(GIT_METADATA)
@@ -1151,15 +1153,15 @@ class ListedEntry:
     fingerprint: str
     assessed_ns: int
 
-    def surveyed(self, checked: CheckedEntry, *, test_repositories: bool = False) -> Survey:
+    def surveyed(self, checked: CheckedEntry) -> Survey:
         """Walk the row once under the caller's locks, and refuse it when it changed since the list was written."""
-        found = survey(self.path, checked, test_repositories=test_repositories)
+        found = survey(self.path, checked)
         if found.fingerprint != self.fingerprint:
             raise ChangedEntry("identity or contents changed since the list was written")
         return found
 
-    def verify(self, checked: CheckedEntry, *, test_repositories: bool = False) -> None:
-        _ = self.surveyed(checked, test_repositories=test_repositories)
+    def verify(self, checked: CheckedEntry) -> None:
+        _ = self.surveyed(checked)
 
     def line(self) -> str:
         fields: dict[str, object] = {
