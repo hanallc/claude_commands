@@ -293,7 +293,8 @@ If the shared lock stays busy, the worker releases the conversation locks before
 The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
 If the release finds the shared lock busy again, the worker pauses before the next lock check.
 The first attempt reports the late messages of a director group. The repeated attempts do not report them again.
-If the last attempt finds a busy lock, the worker reports the late messages of each director conversation one more time.
+If the last attempt finds a busy lock, the worker reports the late messages of the director conversation one more time.
+A release request for one conversation reports each conversation of that director. The scan gives each conversation its own report.
 The worker keeps up to one second of the retry time for this report.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.

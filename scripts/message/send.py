@@ -1351,7 +1351,7 @@ class BatchMessageStateBusy(DirectorBatchLockBusy):
 
 
 class RepeatedReleaseBusy(DirectorBatchLockBusy):
-    """The repeats ended with a busy lock. The late messages of each director conversation are reported."""
+    """The repeats ended with a busy lock. The last report of the late messages is complete."""
 
 
 def busy_release(error: review_hold.DirectorReleaseLockBusy) -> DirectorBatchLockBusy:
@@ -12404,6 +12404,9 @@ def release_director_conversations(conversations: tuple[str, ...], *, schedule: 
     result = Result("skipped", "no director messages are due")
     blocked: Result | None = None
     for conversation in conversations:
+        if isinstance(blocked, DirectorBatchLockBusy) and time.monotonic() >= worker_lifecycle.effective_deadline():
+            # The caller needs the busy result to report the late messages.
+            return blocked
         operation_deadline.check()
         attempt = release_director_batch(conversation, schedule=schedule)
         if not schedule and isinstance(attempt, BatchMessageStateBusy):
@@ -16849,7 +16852,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
 
 
 def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result, previous_session: str = "",
-                             *, scan: bool = False) -> Result:
+                             *, scan: bool = False, report_each_conversation: bool = False) -> Result:
     if not isinstance(result, BatchMessageStateBusy):
         return result
     limit = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
@@ -16884,7 +16887,7 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
         # The first attempt cannot report a conversation that becomes busy or late during the repeats.
         with (suppress(TimeoutError), operation_deadline.within(limit),
               review_hold.try_director_release_locks(wait_for_message_state=True)):
-            for conversation in (session,) if scan else late_report_sessions(session):
+            for conversation in late_report_sessions(session) if report_each_conversation else (session,):
                 report_overdue_messages(review_hold.BatchRecipientKey.director(conversation))
         return RepeatedReleaseBusy(*result)
     return result
@@ -17162,7 +17165,7 @@ def release_inbox_batch(key: review_hold.BatchRecipientKey, args: list[str], own
                 result = release_batch_from_timer(key, unit)
             else:
                 result = release_producer_batch(key, worker=True, previous_session=previous_session)
-            result = retry_busy_message_state(key, result, previous_session)
+            result = retry_busy_message_state(key, result, previous_session, report_each_conversation=True)
             if isinstance(result, DirectorBatchLockBusy):
                 busy = result.detail
     finally:

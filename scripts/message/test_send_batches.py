@@ -5477,6 +5477,56 @@ class SendTests(SendFixture):
                 self.assertGreater(attempts.call_count, 2)
                 self.assertEqual(reported, [(key, 1), (key, attempts.call_count)])
 
+    def test_each_caller_reports_each_conversation_once_after_the_repeats(self) -> None:
+        at = self.director_batch()
+        identity = self.staff_rows["recipient"].id
+        older, recipient = keys = [review_hold.BatchRecipientKey.director(session) for session in ("older", "recipient")]
+        for key in keys:
+            _ = review_hold.keep_producer_message(
+                key, review_hold.ReviewMessage("fixture", at.timestamp(), "Late report."),
+                urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=identity)
+
+        def request() -> None:
+            with send.recipient_release_budget():
+                send.release_inbox_batch(recipient, ["release-producer-batch", recipient.value], "")
+
+        def recover() -> None:
+            with send.recipient_release_budget():
+                _ = send.release_director_conversations(("older", "recipient"), schedule=False)
+
+        # Each entry names the conversation and the number of release attempts before its report.
+        # In the first two cases, the first conversation uses all the time of the repeats.
+        callers: dict[str, tuple[Callable[[], object], list[tuple[review_hold.BatchRecipientKey, int]]]] = {
+            "worker scan": (send.release_waiting_batches, [
+                (older, 1), (recipient, 2), (older, 3), (older, 4), (recipient, 5), (recipient, 6)]),
+            "inbox request": (request, [(older, 1), (recipient, 2), (older, 3), (recipient, 3)]),
+            "recovery": (recover, [(older, 1), (older, 3), (recipient, 4), (recipient, 5)]),
+        }
+        for name, (release, expected) in callers.items():
+            elapsed = 0.0
+            reported: list[tuple[review_hold.BatchRecipientKey, int]] = []
+            with (self.subTest(caller=name),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=keys),
+                  mock.patch.object(review_hold, "record_resumed_producer_batches") as attempts):
+                def contend(*_args: object, **_options: object) -> None:
+                    nonlocal elapsed
+                    remaining = operation_deadline.remaining()
+                    elapsed += remaining if attempts.call_count % 3 == 0 else min(0.5, remaining)
+                    raise review_hold.MessageStateBusy("the lock .lock is busy")
+
+                def report(target: review_hold.BatchRecipientKey) -> None:
+                    operation_deadline.check()
+                    reported.append((target, attempts.call_count))
+
+                attempts.side_effect = contend
+                with mock.patch.object(send, "report_overdue_messages", side_effect=report):
+                    _ = release()
+                self.assertEqual(reported, expected)
+
     def test_urgent_send_does_not_wait_for_shared_state_during_a_marked_group_release(self) -> None:
         at = self.director_batch()
         self.assertEqual(self.send_director("Due report.").outcome, "kept")
