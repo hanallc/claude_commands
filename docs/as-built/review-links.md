@@ -6300,6 +6300,7 @@ All the fields of the New item dialog are also off during that wait.
 Each of these boxes, but not the wanted vCPU amounts, shows "Sending your words. Keep this page open."
 The final reply or an Undo removes this text, and the reason of a refusal shows at the usual error place of the box. A save that the browser stored does not show it.
 In Review and Mockups, the text goes away when you press Undo, before the reply.
+A Mockups card leaves when the server accepts the send, so it shows the text only until then.
 `heldFetch` shows and removes the text in the element that the box names as `closedStatus`: the line `[data-save-wait]` of the Review and Mockups answer boxes, `#kill-closed` of the Kill dialog, and the saved line of the New item dialog. The agent question box writes the text in its own `[data-save-wait]`, also in each copy that opens during the wait.
 The text stands between the box and its buttons. It is small and grey, but in the New item dialog it has the style of the saved line. `page_frame.SAVE_WAIT` and `page_frame.ANSWER_HELP_STYLE` give the line and its style to the Review, Mockups and List pages. Mockups and the agent question box show an error after the buttons, not in this line.
 `[data-save-state]`, above the form of a Review card, shows the reason of a refusal and the Undo result.
