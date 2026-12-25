@@ -7,6 +7,7 @@ except FileNotFoundError:
 
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -27,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from itertools import batched, chain
 from pathlib import Path
-from threading import get_ident
+from threading import Lock, get_ident
 from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, override
 from urllib.parse import quote, unquote
@@ -222,27 +223,94 @@ def _key_line(key: str, value: object) -> bytes:
     return (json.dumps(key) + ":" + json.dumps(value, separators=(",", ":"))).encode("ascii")
 
 
-def _read_changes(path: Path) -> tuple[dict[str, object], bytes]:
-    """Return the readable changes and the damaged lines. One bad line must not stop every send."""
+@dataclass(frozen=True)
+class KeyBaseVersion:
+    """Identify one version of a base file."""
+
+    path: Path
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def of(cls, path: Path, source: os.stat_result) -> KeyBaseVersion:
+        return cls(path, source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns, source.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class ParsedChanges:
+    """The complete lines of a changes file and their values. Do not edit the values."""
+
+    lines: bytes
+    values: dict[str, object]
+
+
+class SharedKeyFiles:
+    """Hold the last large base and its parsed changes for all threads."""
+
+    def __init__(self) -> None:
+        self.load_lock: Lock = Lock()
+        self.bases: dict[KeyBaseVersion, bytes] = {}
+        self.changes: ParsedChanges = ParsedChanges(b"", {})
+
+
+_shared_keys = SharedKeyFiles()
+
+
+def _read_base(path: Path, stream: io.BufferedReader, source: os.stat_result) -> bytes:
+    """Read each version of a large base one time in this process."""
+    if source.st_size < LARGE_KEY_FILE:
+        return stream.read()
+    version = KeyBaseVersion.of(path, source)
+    # Only a local file read occurs under this lock. The caller can hold the message state lock.
+    with _shared_keys.load_lock:
+        saved = _shared_keys.bases.get(version)
+        if saved is not None:
+            return saved
+        data = stream.read()
+        if len(data) == source.st_size and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+            _shared_keys.bases = {version: data}
+        return data
+
+
+def _read_changes(path: Path, *, share: bool = False) -> tuple[dict[str, object], bytes]:
+    """Return the readable changes and the damaged lines. One bad line must not stop every send.
+
+    With `share`, all threads use the same values. The caller must not edit them.
+    """
     try:
-        stream = path.open("rb")
+        data = path.read_bytes()
     except FileNotFoundError:
         return {}, b""
-    changes: dict[str, object] = {}
+    parsed = _shared_keys.changes if share else ParsedChanges(b"", {})
+    if not data.startswith(parsed.lines):
+        # A join removed the file that contained the parsed lines.
+        parsed = ParsedChanges(b"", {})
+    added: dict[str, object] = {}
     damaged = b""
-    with stream:
-        for line in stream:
-            if not line.endswith(b"\n"):
-                break
-            try:
-                row = cast(object, json.loads(line))
-            except (ValueError, RecursionError):
-                row = None
-            if isinstance(row, dict):
-                changes.update(cast(dict[str, object], row))
-            else:
-                damaged += line
-    return changes, damaged
+    start = end = len(parsed.lines)
+    stream = io.BytesIO(data)
+    _ = stream.seek(start)
+    for line in stream:
+        if not line.endswith(b"\n"):
+            break
+        end += len(line)
+        try:
+            row = cast(object, json.loads(line))
+        except (ValueError, RecursionError):
+            row = None
+        if isinstance(row, dict):
+            added.update(cast(dict[str, object], row))
+        else:
+            damaged += line
+    if end == start:
+        return parsed.values, b""
+    values = {**parsed.values, **added}
+    if share and not damaged:
+        _shared_keys.changes = ParsedChanges(data[:end], values)
+    return values, damaged
 
 
 def _save_damaged(directory: Path, lines: bytes) -> None:
@@ -511,8 +579,9 @@ def read_message_keys(directory: Path, *, require_readable: bool = False, state:
                     continue
                 with stream:
                     source = os.fstat(stream.fileno())
-                    data = stream.read()
-                    changes, damaged = _read_changes(directory / "keys.changes")
+                    data = _read_base(path, stream, source)
+                    large = source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER)
+                    changes, damaged = _read_changes(directory / "keys.changes", share=large)
                     if damaged and attempt < 2:
                         # A writer can replace an incomplete line during this read. The caller can hold the lock.
                         continue
@@ -522,7 +591,7 @@ def read_message_keys(directory: Path, *, require_readable: bool = False, state:
                         continue
                     if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
                         continue
-                    if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                    if large:
                         return MessageKeyRecords(data, changes, damaged=bool(damaged))
                     decoded = cast(object, json.loads(data))
                     if changes:
