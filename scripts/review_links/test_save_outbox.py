@@ -534,7 +534,7 @@ addEventListener('console-save-failed',()=>failures++);
         self.until("!document.querySelector('textarea').value && " + kept)
         self.assertEqual(self.browser.script("return failures;", []), 0)
         _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
-        self.until("!document.querySelector('textarea') && " + kept)
+        self.until("!document.querySelector('textarea') && window.saveOutbox && " + kept)
         self.refuse_pictures = False
         self.until("!saveOutbox.active.size && !localStorage.length")
         self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
