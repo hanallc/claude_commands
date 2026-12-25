@@ -17,11 +17,34 @@ Completed run folders keep their roster files.
 
 ## What it is
 
-Unit workers retain their native conversations across assignments.
+Unit workers keep their staff rows and names across assignments.
 Staff records identify each worker independently of its current session, run or account.
-A later assignment resumes the same conversation when the worker remains available.
+`worker_panes.last_pass` compares the last pass of a worker with the run and the phase of the assignment.
+An assignment with the same run and the same phase resumes the native conversation, for each role.
+A worker with the role `astra-reviewer` keeps its conversation for each assignment while its holder keeps the worker.
+An assignment with another run or another phase is new work. It starts an empty native conversation.
+New work uses the family switch path without an extract, so it sends no `/compact` and no text of the old conversation.
+The old conversation file stays on disk. The old pane closes and a new pane opens in the director's tab.
+A retry of the same pass, a restore, an account move, an answer and a run result always keep the conversation.
+A worker with no earlier pass keeps its conversation.
+A start can stop before the first prompt and leave a closed Claude worker whose session has no transcript.
+The next assignment starts a new session for that worker, because Claude cannot resume such a session.
+If that assignment has the same run and phase after a change of model family, its prompt names the extract that the stopped start saved.
+If that assignment is new work, or no extract was saved, its prompt names no extract.
+The switch record keeps `replaced_session`, the session of the last pass, from a session change until the next pass begins.
+If new work replaced that session and stopped before its pass began, a repair starts a new session, and its prompt names an extract of `replaced_session`.
+If the transcript of `replaced_session` is missing, the launcher refuses the repair with one line.
+If a Claude home is unreadable, that assignment stops and starts no session.
+A stopped pass of an earlier session does not hold a worker that has a new session.
+If the last pass or its phase is unreadable, the launcher refuses with one line and starts no session.
+A busy or unknown worker keeps its conversation, because `can_close` and the worker lock apply before the new start.
+Without `--to`, `select_worker` reads the workers of the assigned role with no hold.
+It first takes an idle worker whose last pass has this run and this phase.
+Then it takes an idle worker whose last phase is not open in this run, then the others. Each group is in role-number order.
+Thus a worker that can still get a repair keeps its conversation if another worker is free.
+If a new start fails before publication, the staff row keeps the old session. The next assignment starts again.
 Codex code review uses read-only review workers.
-Codex workers compact before an assignment if their recorded token count exceeds `unit_compact_above_tokens`.
+Codex workers compact before an assignment that continues their conversation if their recorded token count exceeds `unit_compact_above_tokens`.
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
 `worker_compact_seconds` sets the deadline for `/compact --wait --timeout` and the following turn-end wait.
@@ -538,7 +561,7 @@ A move to Claude keeps the selected Codex account.
 
 The launcher records the fixed worker id before it reports successful dispatch.
 Role and lens records describe the current assignment.
-A later assignment retains the worker identity and selects its current native session.
+A later assignment retains the worker identity. New work gives it a new native session.
 A prompt names its expected HEAD and asks the worker to read the current tree.
 Review prompts retain the Three Gods sentence and the Type Design Contract.
 
@@ -1097,7 +1120,6 @@ Daemon sessions retain their `codex:<thread>` route.
 
 Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
-`select_worker` gives the next task to the first idle worker with no hold, in role-number order.
 `worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 A worker name is a role and the lowest free number, for example `impl2`.
 `worker_for_name` applies this to `worker.py add --name` and to `assign.sh --new-worker` and `--to`.
@@ -1171,7 +1193,7 @@ A canceled pass requires no future DONE.
 A delivered STOPPED notice permits retirement if no verified late reply exists.
 The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
-The next assign resumes that thread in a new pane.
+The next assign in the same run and phase resumes that thread in a new pane. New work starts an empty thread.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
 The helper starts in `/` so the retirement check sees no helper in the unit worktree.
@@ -1290,7 +1312,8 @@ Edit detection excludes quoted text.
 
 ## Design rules
 
-Persistent conversations retain context between assignments.
+A conversation retains context between the assignments of one phase in one run.
+Each new item or phase starts an empty conversation.
 Read-only reviewers and writers have separate access policies.
 Checkpointed phases provide the comparison unit for usage reports.
 Staff owns worker identity and parent relationships.

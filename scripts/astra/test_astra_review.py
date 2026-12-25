@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
-from scripts.agents import detached_runs, remote
+from scripts.agents import detached_runs, remote, stop_resume
 from scripts.astra import astra_review  # noqa: E402
 from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture
@@ -561,6 +561,8 @@ class AstraReviewTests(StaffTestCase):
 
     def test_staff_review_saves_the_report_for_units_and_explicit_showrunner_assignments(self) -> None:
         _ = self.enterContext(patch.object(astra_review, "fresh_review_route", return_value=None))
+        # The second reviewer gets work in another run, so its earlier agent ends.
+        _ = self.enterContext(patch.object(stop_resume, "release_source", side_effect=self.fixture.fixture.release_source))
         ordinary_owner = self.fixture.fixture.parent
         for scenario in ("unit", "enrolled", "end prepared run", "end prepared run during admission",
                          "recorder state appears during start", "recover after release", "release interrupted",

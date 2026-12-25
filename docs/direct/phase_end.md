@@ -41,7 +41,7 @@ Run these steps in order for each completed loop or verbose phase:
    also beside a running phase.
 4. **Add-on check.** Run <ConsiderNextItems/>.
 5. **Worker cleanup and completion.** Run the worker half of <PhaseCleanup/> before the next launch.
-   Retain pane workers and their native conversations under <LongLivedWorkers/>.
+   Retain the staff rows of pane workers under <LongLivedWorkers/>. The next phase starts an empty conversation.
    Then run <RecordPhaseCompletion/>, including `finish-phase` and deletion of the
    inactive reservation state file before the next phase writes its own.
    Then run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/pass_end.py --session-dir <SESSION_DIR>`.
