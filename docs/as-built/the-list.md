@@ -1079,9 +1079,11 @@ The SHA-256 of the document text identifies the revision.
    An item with After entries also gets the Blocked mark and the After words in its next step.
    Each present item also becomes part of the Plan, whatever its state.
    If the item waits for the Plan, the write removes that link and gives the reason in the log.
+   This write starts no work. A Task that waited only for the Plan stays Queued without the Blocked mark until the button starts it.
    An item that is part of a different Plan stays there, and the producer gets one line.
    A line that names the Plan itself gets no link. That line ends as a fault, and the producer gets one line.
 4. Write the missing After links of each line whose item is New, Queued or Scheduled, no matter who made the item.
+   An After entry that names the Plan itself gives no link and no Blocked mark, and the producer gets one line.
    The other links, the next step and the marks of the item stay.
    For an item that this Plan made, the write also removes the After words of step 3 and their Blocked mark.
    That mark stays when the item also waits for a different condition.
@@ -1305,6 +1307,7 @@ Each holder corrects its Owner and State cells. The producer of each item settle
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
 - Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
 - `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
+  A row that does not load or that the List refuses stays as it is. The result gives the reason, the queues still go back, and the exit code is 1.
 - A row can only keep its state or move New or Working to Queued. It skips a Closed item.
 - A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
 - In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.

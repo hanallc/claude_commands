@@ -169,6 +169,50 @@ class PlanApprovalTests(unittest.TestCase):
                     self.assertEqual(plan_approval.approve(KEEPER, plan.id, text, button, REQUEST), result)
                     self.assertEqual(saved_items(), before)
 
+    def test_a_blocked_task_that_waits_only_for_the_plan_starts_only_with_the_button(self) -> None:
+        for button in BUTTONS:
+            with self.subTest(button=button), private_plan() as plan:
+                task = the_list.add(KEEPER, "Draft", owner=OWNER.id, source="nate", from_unit_queue=True, changes={
+                    "state": ItemState.QUEUED, "item_type": ItemType.TASK, "marks": frozenset({ItemMark.BLOCKED}),
+                    "blocked_by": (list_records.ItemDependency(plan.number, list_records.AFTER_CONDITION),)})
+                self.assertEqual((task.state, task.marks), (ItemState.QUEUED, {ItemMark.BLOCKED}))
+                result = plan_approval.approve(KEEPER, plan.id, line(task.number, task.title), button, REQUEST)
+                self.assertTrue(result.approved)
+                item = load(task.number)
+                self.assertEqual((item.part_of, item.blocked_by, item.marks), (plan.number, (), list_records.NO_ITEM_MARKS))
+                notices = tuple(the_list.feedback_requests(item).values())
+                if button == "Add to queue":
+                    self.assertEqual((item.state, item.working_count, notices), (ItemState.QUEUED, 0, ()))
+                    self.assertEqual(result.lines[0].result, Unchanged("Queued"))
+                else:
+                    self.assertEqual((item.state, item.working_count), (ItemState.WORKING, 1))
+                    notice, = notices
+                    self.assertEqual((result.lines[0].result, notice.recipient), (Started(notice.request), OWNER.id))
+
+    def test_an_item_does_not_wait_for_its_own_plan(self) -> None:
+        for button in BUTTONS:
+            with self.subTest(button=button), private_plan() as plan:
+                present = queued("Review")
+                _ = the_list.reserve_numbers(KEEPER, 2)
+                text = (line(plan.number, plan.title) + line(present.number, "Review", after=f"item {plan.number}")
+                        + line(3, "Draft", after=f"item {plan.number}")
+                        + line(4, "Publish", after=f'"{plan.title}", item {present.number}'))
+                result = plan_approval.approve(KEEPER, plan.id, text, button, REQUEST)
+                self.assertTrue(result.approved)
+                items = [load(number) for number in (present.number, 3, 4)]
+                self.assertEqual([the_list.after_numbers(item) for item in items], [(), (), (present.number,)])
+                self.assertEqual([(item.next_step, item.marks) for item in items], [("", list_records.NO_ITEM_MARKS)] * 3)
+                reason = f"After names item {plan.number}, which is this Plan. The item does not wait for it."
+                self.assertEqual(result.for_producer[:3],
+                                 tuple(ProducerLine(title, reason) for title in ("Review", "Draft", "Publish")))
+                self.assertEqual([issue.title for issue in result.for_producer[3:]], [plan.title])
+                states = [item.state for item in items]
+                if button == "Work on now":
+                    self.assertEqual(states, [ItemState.WORKING, ItemState.WORKING, ItemState.QUEUED])
+                else:
+                    self.assertEqual(states, [ItemState.QUEUED] * 3)
+                    self.assertEqual(queue_order.read(OWNER.id), (present.id, "L3", "L4"))
+
     def test_a_new_item_names_the_button_only_when_the_item_shows_it(self) -> None:
         for button in BUTTONS:
             with self.subTest(button=button), private_plan() as plan:
