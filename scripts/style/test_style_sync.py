@@ -198,6 +198,7 @@ class StyleSyncTests(unittest.TestCase):
             ["init", "-q", "--initial-branch=main"],
             ["config", "user.name", "Sync tests"],
             ["config", "user.email", "sync@example.invalid"],
+            ["config", "core.fsync", "none"],
             ["add", "--all"],
             ["commit", "-qm", "Initial"],
         ):
