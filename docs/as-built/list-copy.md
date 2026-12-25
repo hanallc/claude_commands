@@ -136,7 +136,8 @@ It makes one fresh copy. Before a program runs on it, `box.same_start` gives a s
 The run removes the second copy after part (a).
 `--approved <approved folder>` names the folder of the approved report. After part (a), the run compares its operations with that report.
 The command reads the approved report before it removes a file or makes a copy.
-`--report` can name the same folder. The run then compares with the old report, and the new report replaces it.
+Use another folder for `--report`. In the same folder, the new report replaces the approved report.
+A second run then compares with the report of the first run, and the page can say "Ready for your Go" for a wrong result.
 All differences are one failure on the page. Its small line names each operation and its changed parts.
 Without a compare, the page names the compare as a missing result and is not ready for Go.
 There is no compare without `--approved`, with `--cutover-only`, or if part (a) gives no operation.
