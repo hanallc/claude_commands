@@ -260,7 +260,7 @@ Alert 83, **cargo-courier stopped**, on the Alerts page sets this push to off.
 A holder must have a mailbox of `cargo-courier`. An alert that `cargo-courier` did not save has no file, so it gives no push.
 Each tick of `notifier.sh` looks for late files with that reason, and only then starts `courier_unread.py`. No other timer is necessary.
 The file `courier-unread.told` in the state folder of `send.py` has the IDs of the late alerts that nate knows. While one of them still waits for a delivery, more late alerts give no second push. After that, a new late alert gives a new push. If the push fails, the next tick sends it again.
-`cargo-courier` keeps an alert for a person when its delivery is uncertain or no try remains. Such an alert gives its one push, and it does not stop the push for a later alert.
+`cargo-courier` keeps an alert for a person when its delivery is uncertain or no try remains. Such an alert does not stop the push for a later alert. It gives no push of its own if it became late while a known alert waited.
 Alert 84, **cargo-courier alert not read**, on the Alerts page sets this push to off.
 
 A `SENT` result of a notice proves that its reader received it. A saved run result can then leave its queue.

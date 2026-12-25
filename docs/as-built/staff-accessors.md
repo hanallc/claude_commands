@@ -530,6 +530,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/maintenance/vault_save.py` | read | snapshot, LiveDoc and WrappedDoc; producer_folders names each producer document folder at the top of the vault for the first save. Duty.VAULT_SAVE_ALERTS and StaffRefused; duty_alert.recipient reads the snapshot for the duty holder. |
 | `scripts/mac_test/leftover_alert.py` | read | Duty.UNROUTED_ALERTS and StaffRefused; duty_alert.recipient reads the snapshot for the duty holder. |
 | `scripts/mac_test/mac_test.py` | read | initial_snapshot, by_id, StaffId; holder_name shows the current name of a fixed holder key, delivery_target sends to the staff id |
+| `scripts/message/courier_unread.py` | read | snapshot, `Duty.MESSAGE_OWNER_NOTICES`, duty_holder and NoDutyHolder give the holder; record_path gives the folder of the marks of a moved mailbox |
 | `scripts/message/escalate.py` | read | active, snapshot |
 | `scripts/message/failed_lookup.py` | read | snapshot |
 | `scripts/message/mailbox_guard.py` | read | MailboxOwner, UnknownMailboxOwner, StaffRow, StaffRefused, record_path, local_snapshot and local_recipient decide if send.py owns the mailbox of a member. |
