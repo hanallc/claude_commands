@@ -350,18 +350,20 @@ class CourierGuardTests(SendFixture):
         self.set_mailbox(identity=worker.id)
         log = "Log: /fixture/run.log"
 
-        def finish(after_stop: bool) -> None:
+        def finish(transferred: bool, after_stop: bool, run_stopped: bool) -> None:
             for _ in range(2):
                 with redirect_stderr(io.StringIO()):
-                    send.queue_run_result(worker.id, f"fixture-run-{after_stop}", f"{BODY}\n{log}", after_stop=after_stop,
+                    send.queue_run_result(worker.id, f"fixture-run-{transferred}-{after_stop}-{run_stopped}", f"{BODY}\n{log}",
+                                          after_stop=after_stop, run_stopped=run_stopped,
                                           result_details=f"Result: exit 3\n{log}")
 
-        for transferred, (receiver, other) in ((False, (MEMBER, reader)), (True, (reader, MEMBER))):
+        for transferred in (False, True):
             if transferred:
                 self.set_mailbox()
-            for after_stop in (True, False):
-                with self.subTest(transferred_director=transferred, after_stop=after_stop):
-                    finish(after_stop)
+            for after_stop, run_stopped in ((True, False), (False, False), (False, True), (True, True)):
+                receiver, other = (reader, MEMBER) if transferred or run_stopped else (MEMBER, reader)
+                with self.subTest(transferred_director=transferred, after_stop=after_stop, run_stopped=run_stopped):
+                    finish(transferred, after_stop, run_stopped)
                     notice, = self.queued(receiver)
                     self.assertTrue(notice["text"].endswith(f"\nResult: exit 3\n{BODY}\n{log}"), notice["text"])
                     self.assertEqual((self.queued(other), self.queued(worker.id)), ([], []))
