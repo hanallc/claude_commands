@@ -4561,7 +4561,8 @@ class PlacementTests(unittest.TestCase):
         cases = (("busy", 0, False, False, False), ("blocked", 0, False, False, False),
                  ("disk", 0, False, False, False), ("unreachable", 180, False, False, False),
                  ("disk", 0, True, False, False), ("disk", 0, False, True, False),
-                 ("busy", 0, True, False, True), ("busy", 0, False, True, True))
+                 ("busy", 0, True, False, True), ("busy", 0, False, True, True),
+                 ("unreachable", 180, False, False, True))
         for reason, delay, delayed_absence, stale_absence, foreign_claim in cases:
             with self.subTest(reason=reason, delayed_absence=delayed_absence,
                               stale_absence=stale_absence, foreign_claim=foreign_claim), PlacementFixture() as fixture:

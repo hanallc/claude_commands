@@ -543,7 +543,7 @@ def _print_placement_permission(episode: str, attempt: str) -> int:
 
     The service accepts a settled refusal after consumption only with proof that nothing of the step runs,
     so `not_started` needs no confirmed Mac cleanup. An earlier command can have ended with success.
-    The claim watcher or the next Mac step cleans a claim that stays.
+    The claim watcher releases a kept claim. After `unreachable`, the next step for the Mac can also take it over.
     """
     reply = _query(status_wire.PlacementStatusRequest(episode, attempt, include_permission=True))
     if isinstance(reply, status_wire.PlacementStatusReply) and isinstance(reply.status, status_wire.KnownPlacementStatus):

@@ -8676,7 +8676,7 @@ done
         A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
         Other steps wait while that step holds an open assignment on the same resource. The same rule
         holds for a Mac claim of an attempt that ended as unreachable, for example after a lost link.
-        After each other refusal the steps wait until the claim goes, because the Mac gave a real answer.
+        After each other refusal the steps wait until the claim goes.
         """
         from scripts.mac_test.mac_test import scopes_overlap
 

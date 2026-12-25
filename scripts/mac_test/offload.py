@@ -5624,8 +5624,11 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
         return
     if (isinstance(provider, placement.ProviderClaimReference)
             and (provider.episode, provider.attempt) != (assigned.episode, assigned.attempt)):
-        if isinstance(controller.pending, SettledDispatchOperations):
-            reason = result.reason if isinstance(result, (DeclinedMacRun, BusyMacDecline)) else "cleanup completed"
+        # The service gives launch permission only for the attempt's own claim, so no command of this attempt started.
+        # A pending start belongs to the attempt that left the claim.
+        refused = isinstance(result, (DeclinedMacRun, BusyMacDecline))
+        if refused or isinstance(controller.pending, SettledDispatchOperations):
+            reason = result.reason if refused else "cleanup completed"
             _ = admission_client.claim_failure(wire.ClaimFailure(uuid.uuid4().hex, assigned, reason, provider))
         return
     if isinstance(provider, placement.NoProviderClaim):

@@ -735,7 +735,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   A link that fails before the folder confirmation, or a time limit there, also gives `unreachable`, because the runner sends a command only after it.
   Each other missing or wrong confirmation is a lost run.
   When the claim stays, or when the link of the gate failed before a command started, the run prints one of two sentences.
-  The claim watcher or the next step for the Mac releases a kept claim. The queue can place the step before that.
+  The claim watcher releases a kept claim. After `unreachable`, the next step for the Mac can also take it over. The queue can place the step before the claim goes.
   - The clear order got no reply, or the gate link failed and the claim is released: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
   - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
   When the link of the gate failed after an earlier Cargo command ended with success, the run prints this sentence in place of the two: `mac_test: the link to the Mac failed before the next Cargo command of the step started. The step runs again from its start.`

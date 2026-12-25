@@ -1369,13 +1369,8 @@ print("placement image", flush=True)
                     self.assertEqual((runner_status, decoded.word, decoded.reason), (75, "declined", "busy"))
                     self.assertEqual(decoded.holder, "leftovers")
                     runner_reason = decoded.reason
-                    offload.report_placement_result(controller, runner, result)
-                    self.assertEqual([type(reply) for reply in replies], [wire.PlacementWait, wire.Assignment])
-                    self.assertEqual(client.main(arguments), 0)
-                    self.assertEqual(replies[-1], wire.Assignment(assignment, item=records.MISSING_ITEM))
-
-                    # The next report can finish after the start operation ends. The kept claim remains.
-                    controller.pending = offload.SettledDispatchOperations()
+                    # The start of the kept claim is still open. The refused attempt closes, and the claim stays.
+                    self.assertIsInstance(controller.pending, offload.PendingStartOperation)
                     offload.report_placement_result(controller, runner, result)
                     closed = replies[-1]
                     with fixture.loop_turn():
@@ -1396,8 +1391,7 @@ print("placement image", flush=True)
                 with redirect_stdout(io.StringIO()) as output:
                     status = client.main(arguments)
                 self.assertEqual([type(reply) for reply in replies],
-                    [wire.PlacementWait, wire.Assignment, *([wire.Assignment] if from_runner else []),
-                     wire.DispatchStatus, wire.PlacementWait])
+                    [wire.PlacementWait, wire.Assignment, wire.DispatchStatus, wire.PlacementWait])
                 waiting = replies[-1]
                 assert isinstance(waiting, wire.PlacementWait)
                 self.assertEqual((waiting.episode, waiting.since), (request.episode, request.since))
