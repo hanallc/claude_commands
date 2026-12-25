@@ -489,7 +489,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/list_copy/manifest.py` | read | `with_productions` uses `decode_authority_snapshot` on the copied staff file. It selects each local showrunner with a `LiveDoc`, including paused and exited rows. `production_merge_git` identifies each merge worktree and its branch. |
 | `scripts/list_copy/proof.py` | read | `StaffId` identifies the keeper of the items that the seal proof makes. |
 | `scripts/list_copy/validation.py` | read and write | local_snapshot, record_path, native_id, list_keeper_id, StaffId, StaffRow, ReportsTo; adds the test roles of a validation run to the staff file of the sealed copy only |
-| `scripts/list_copy/validation_flow.py` | write | Runs `staff.py set-hold` to pause and resume a test unit in the staff file of the sealed copy only. |
+| `scripts/list_copy/validation_flow.py` | write | Uses the `set-hold` command of the staff tool to pause and resume a test unit in the staff file of the sealed copy only. |
 | `scripts/list_copy/validation_work.py` | read | `StaffId` makes the path of the queue order of a test unit. It reads no staff file. |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
