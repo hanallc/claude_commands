@@ -559,7 +559,12 @@ def _close_changes(store: record_store.NumberedRecords, before: ListItem, after:
         return after
 
     def record_in_the_tables() -> None:
-        if list_records.load(store.owner, after.id).state is ItemState.CLOSED:
+        try:
+            closed = list_records.load(store.owner, after.id).state is ItemState.CLOSED
+        except (OSError, ValueError) as error:
+            print(f"{after.id}: cannot read the item to save Works for its changes: {error}", file=sys.stderr)
+            return
+        if closed:
             change_review.record_close_verdicts(store.owner, after.id, after.reviews, closer)
 
     after_locks.run_after_locks(record_in_the_tables)
@@ -5431,8 +5436,9 @@ def allocate_saved_question(record: update_registration.QuestionRecord, members:
                         if public is not existing:
                             if existing is not None:
                                 public = _work_change(store, existing, public, now(), PAGE_SOURCE)
-                                last = public.conversation.messages[-1:] if public.conversation is not None else ()
-                                public = _close_changes(store, existing, public, _sender_name(last[0].sender) if last else "")
+                                assert public.conversation is not None
+                                public = _close_changes(store, existing, public,
+                                                        _sender_name(public.conversation.messages[-1].sender))
                             _save(store, public)
                         lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
                         write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)

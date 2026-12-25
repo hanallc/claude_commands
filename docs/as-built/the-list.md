@@ -412,6 +412,7 @@ This is true for each write that closes the item: a close, an answer or an end o
 When the item holds its changes, the verdicts are in the same write as the close.
 The cleanup of the check and the scratch folders starts after the writer releases its locks.
 The log of that change names the closer: nate for a close or an answer in the Studio, or else the agent.
+The log names "the List" when the source of the close has no name.
 If the List cannot save the verdict of one change, the close still occurs and prints a warning with the cause.
 **Does not work** keeps the change open and returns the List item to **Working**.
 The List shows a failed standalone Review verdict as an open change.
