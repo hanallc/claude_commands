@@ -588,7 +588,7 @@ def records(*, include_closed: bool = False, sources: list[Path] | None = None,
 
 def awaits_check(item: list_records.ListItem) -> bool:
     """A Delivered report waits for Works or Not fixed."""
-    return item.state is list_records.ItemState.DELIVERED and isinstance(item.report, list_records.ListReport)
+    return item.state is list_records.ItemState.DELIVERED and isinstance(list_records.ask_report(item), list_records.ListReport)
 
 
 def _delivered_item_keys(entries: Iterable[ListRecord]) -> frozenset[str]:
@@ -1768,7 +1768,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + menu + '</div></div></div></form>')
     bug = list_records.item_type(entry.item) is list_records.ItemType.BUG
     study = delivered_study(entry)
-    has_report = not study and isinstance(entry.item.report, list_records.ListReport)
+    has_report = not study and isinstance(list_records.ask_report(entry.item), list_records.ListReport)
     repaired = has_report and entry.item.state is list_records.ItemState.DELIVERED
     works_shown = bug or repaired
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
@@ -2567,7 +2567,7 @@ def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, sc
     latest_status, status_time = item.latest_status, item.latest_status_time
     _, next_step = displayed_work(item, schedule)
     repair_producer_html = ""
-    if isinstance(item.report, list_records.ListReport):
+    if isinstance(list_records.ask_report(item), list_records.ListReport):
         use_repair_status = True
         use_repair_step = item.state is list_records.ItemState.WORKING and not next_step
         for entry in reversed(item.log):
@@ -3483,7 +3483,7 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
     for key in investigation.moved_keys(item):
         record = investigation.item_record(item, entry.destination, key, read_proof=False)
         report = investigation.investigation_report(item, key)
-        if report is not item.report:
+        if report is not list_records.ask_report(item):
             sections.append(review_page.section(report.kind.value, report.words))
         if record.question != report.words:
             sections.append(review_page.section("Question", record.question))
@@ -3560,8 +3560,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         latest_status = answer_state_text(item, names, entry.keeper)
         status_time = None
     delivered = the_list.delivered_status_lines(item)
-    duplicate_status = bool(delivered) or (isinstance(item.report, list_records.ListReport)
-                                           and latest_status.strip() == item.report.words.strip())
+    filed = list_records.ask_report(item)
+    duplicate_status = bool(delivered) or (isinstance(filed, list_records.ListReport)
+                                           and latest_status.strip() == filed.words.strip())
     newest_card = max((card.time for card in shown_cards if card.time is not None), default=None)
     # Item 1087: a question that is newer than the status takes the first place alone.
     question_is_newest = newest_card is not None and (status_time is None or newest_card > status_time)
@@ -3593,10 +3594,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             for exchange in item.filed_exchanges):
         description = ''
     report = ''
-    if (isinstance(item.report, list_records.ListReport)
-            and the_list.item_description(item).strip() != item.report.words.strip()):
-        heading = change_page.filing_words_heading(item.report.kind.value, the_list.item_filing(item), names)
-        report = review_page.section(heading, item.report.words)
+    if isinstance(filed, list_records.ListReport) and the_list.item_description(item).strip() != filed.words.strip():
+        heading = change_page.filing_words_heading(filed.kind.value, the_list.item_filing(item), names)
+        report = review_page.section(heading, filed.words)
     investigation_keys = frozenset(investigation.investigation_record_key(report) for report in investigations)
     if item.record_details:
         investigation_keys = investigation_keys.union(investigation.moved_keys(item))
@@ -3861,11 +3861,12 @@ def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, 
 
 
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
-    if isinstance(item.report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
-        if item.record_details and any(key in (item.report.evidence_key, item.report.original_evidence_key)
+    report = list_records.ask_report(item)
+    if isinstance(report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
+        if item.record_details and any(key in (report.evidence_key, report.original_evidence_key)
                                        for key in investigation.moved_keys(item)):
             return ""
-        return review_page.list_report_evidence(item.report, reviews)
+        return review_page.list_report_evidence(report, reviews)
     return ''
 
 
@@ -3989,7 +3990,8 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     work = work_buttons(entry)
     setting = mockup_setting(entry)
     unpause = unpause_button(entry.item)
-    repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, list_records.ListReport) else ''
+    repair = (repair_buttons(entry, members, repaired=False)
+              if isinstance(list_records.ask_report(entry.item), list_records.ListReport) else '')
     close = (CLOSE_ITEM_BUTTON if entry.item.state is not list_records.ItemState.CLOSED
              and the_list.is_refusal_question(entry.item) else '')
     if not work and not setting and not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
@@ -4528,8 +4530,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if change_unread is not None:
         attributes["unread-change"] = "true"
         attributes["change-answer-time"] = str(change_unread.timestamp())
-    if isinstance(item.report, list_records.ListReport):
-        attributes["report"] = item.report.kind.value
+    if isinstance(report := list_records.ask_report(item), list_records.ListReport):
+        attributes["report"] = report.kind.value
     if isinstance(question_kind := the_list.question_item(item), list_records.QuestionItemKind):
         attributes["question-item"] = question_kind.value
         attributes["question-update"] = the_list.question_row_revision(facts["question_updates"], change_keys)
@@ -4975,15 +4977,15 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
             state = (NotFixedReceiptState.DELIVERED if feedback.state == "sent" else NotFixedReceiptState.ACCEPTED)
         saved["not_fixed_receipt"] = NotFixedReceipt(request=request, state=state)
     has_detail = waiting or include_detail and item.state != list_records.ItemState.CLOSED
-    report = isinstance(item.report, list_records.ListReport)
+    if isinstance(item.report, list_records.ListReport):
+        saved["state_time_html"] = report_state_time(saved_item, local_today)
+    report = isinstance(list_records.ask_report(item), list_records.ListReport)
     if include_detail and item.state == list_records.ItemState.CLOSED:
         saved["detail_closed"] = True
     if not (report or has_detail or include_detail):
         return saved
     names = staff_names.StaffNames(members)
     progress = item_progress(item, names, schedule)
-    if report:
-        saved["state_time_html"] = report_state_time(saved_item, local_today)
     if report or include_detail:
         saved["next_step_html"] = progress.next_step_cell(item)
         saved["next_step_sort"] = progress.next_step.casefold()
@@ -7493,7 +7495,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "revision": revision,
         "opened": item.opened.isoformat() if isinstance(item.opened, datetime) else "",
         "unread_at": facts["unread_at"],
-        "report": item.report.kind.value if isinstance(item.report, list_records.ListReport) else "",
+        "report": report.kind.value if isinstance(report := list_records.ask_report(item), list_records.ListReport) else "",
         "report_since": facts["state_entered"],
         "question_kind": question_kind.value if isinstance(question_kind, list_records.QuestionItemKind) else "",
         "question_update": the_list.question_row_revision(question_updates, NO_CHANGE_KEYS),
@@ -7585,7 +7587,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
                                         **({"aria_description": created} if created else {}))
     title = type_icon(item.kind, model=model, definition=definition) + '<strong>' + html.escape(item.title) + '</strong>'
     state = item_state_badges(item, pill, show_saved_answer=False, definition=definition)
-    if display["report"] and display["report_since"]:
+    if isinstance(row.studio.display.report, list_records.ListReport) and display["report_since"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(display["report_since"]), today) + '</small>'
     if imported:
         if item.reviews:

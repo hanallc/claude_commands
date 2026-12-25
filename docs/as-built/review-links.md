@@ -4423,6 +4423,7 @@ The request receipt lets the browser retry if it loses the response.
 The detail of an item starts with **Description**: the ask in more detail than the title.
 Until nate saves a description, it shows the report words, or else the words that filed the item.
 The report section then leaves out the report words, so they show once.
+The words of a published change show only in the change, not in the description or the report section.
 The box shows at most eight lines and scrolls for a longer description.
 An open item shows a pencil after the heading. Select it to edit the description in a text box.
 Select **Save** or press Ctrl+Enter to save. Press Escape or select **Cancel** to discard the edit.
@@ -6144,6 +6145,8 @@ The previous question stays open with its original receiver.
 A Review Question revision includes the owner name, the answer relay, and its name.
 Review checks the legacy Question route under the owner lock and uses it for delivery.
 For a Mockups answer with a linked List item, the toast names the owner and the producer who receive the words.
+A Studio change form stays valid when only the owner or the producer of its item changes.
+For **Does not work**, the form includes the recipient IDs, and Review refuses a stale recipient and keeps the words.
 Mockups checks all pending recipients at release.
 For a new linked answer, Mockups checks the producer under the List lock before it saves the answer.
 A retry uses the producer saved with the answer.
