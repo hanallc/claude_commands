@@ -53,6 +53,18 @@ class SaveOrderTests(ListPageFixture):
         button = "[data-later-toggle]" if action == "park" else f'[data-feedback-form] [value="{action}"]:not([hidden])'
         _ = self.studio_evaluate(PRESS.replace("BUTTON", button))
 
+    def press_in_dialog(self, steps: str) -> None:
+        """Press in the item dialog. The form in the row then stays free."""
+        _ = self.studio_evaluate("""(async()=>{
+ const row=document.querySelector('[data-list-item]'),link=document.createElement('a');
+ link.dataset.listLinkedCard='';link.href='#item='+encodeURIComponent(row.dataset.key);
+ row.querySelector('.list-toggle').after(link);
+ link.click();
+ let form;
+ while(!(form=document.querySelector('[data-list-linked-overlay] [data-feedback-form]'))) await new Promise(done=>setTimeout(done,20));
+ STEPS
+})()""".replace("STEPS", steps))
+
     def configure(self, undo: int, fault: Fault = "none") -> None:
         timeout = 3 if fault in ("no answer", "silent", "unanswered") else 15
         _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo}\npage_request_timeout_seconds={timeout}\n")
@@ -61,7 +73,7 @@ class SaveOrderTests(ListPageFixture):
         """Press two actions. Return the first request of each action in order and the item after each page has its result."""
         item = self.add_item()
         self.configure(undo, fault)
-        if first == "unpark":
+        if "unpark" in (first, second):
             _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=60), source="nate")
         received: list[str] = []
         lost = threading.Semaphore(0)
@@ -164,12 +176,15 @@ class SaveOrderTests(ListPageFixture):
             second_pressed.set()
             self.press(second)
             if fault == "unanswered":
-                # The newer save leaves after three more tries of the older one, or it never leaves.
-                count = f"failed.filter(action=>action==='{second}').length"
-                self.wait_for(f"{count}>3 || {count}===3 && saveOutbox.waiting().length===1")
-                before_the_answer = list(received), list_records.load(MORTY.id, item.id)
+                # The page does not count a try without a health answer, so wait for the newer save itself.
+                newer_arrived = second_saved.wait(TEST_HANG_GUARD_SECS)
+                before_the_answer = list(dict.fromkeys(received))
                 outage_ended.set()
-                return before_the_answer
+                self.assertTrue(newer_arrived, "The newer save did not leave.")
+                # The older save now arrives.
+                self.wait_for("!saveOutbox.waiting().length")
+                self.assertIn(first, received)
+                return before_the_answer, list_records.load(MORTY.id, item.id)
             if fault == "silent":
                 self.wait_for(f"failed.filter(action=>action==='{second}').length>3 || !document.sendActive()")
                 outage_ended.set()
@@ -232,6 +247,67 @@ class SaveOrderTests(ListPageFixture):
         self.assertIs(item.state, list_records.ItemState.WORKING)
         self.assertIs(item.parked_until, list_records.NoTimestamp.UNSET)
 
+    def test_late_park_does_not_undo_a_newer_unpark(self) -> None:
+        received, item = self.save_twice("park", "unpark", "unanswered")
+        self.assertEqual(received, ["unpark"])
+        self.assertIs(item.parked_until, list_records.NoTimestamp.UNSET)
+
+    def check_late_park_of_the_same_tab(self, clock_days: int = 0) -> None:
+        """Press Park with a clock that is some days fast, then Unpark with the right clock. The first try of Park fails last."""
+        item = self.add_item()
+        self.configure(0)
+        _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=60), source="nate")
+        lost, unparked, pressed_again, parked_again = (threading.Event() for _ in range(4))
+        received: list[str] = []
+
+        @final
+        class Handler(serve.ReviewLinksHandler):
+            @override
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                action = parse_qs(body.decode()).get("action", [""])[0]
+                if action == "park" and not lost.is_set():
+                    # The first try fails only after the newer save applied.
+                    lost.set()
+                    _ = unparked.wait(TEST_HANG_GUARD_SECS)
+                    self.close_connection = True
+                    return
+                if action:
+                    received.append(action)
+                connection, self.rfile = self.rfile, io.BytesIO(body)
+                try:
+                    super().do_POST()
+                finally:
+                    self.rfile = connection
+                if action == "unpark":
+                    unparked.set()
+                if action == "park" and pressed_again.is_set():
+                    parked_again.set()
+
+        with patch.object(serve, "ReviewLinksHandler", Handler), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            _ = self.studio_evaluate(f"window.rightNow=Date.now;Date.now=()=>rightNow()+{clock_days}*864e5")
+            self.press_in_dialog("""form.querySelector('[data-later-toggle]').click();
+ form.querySelector('[data-later-preset="soon"]').click();""")
+            self.assertTrue(lost.wait(TEST_HANG_GUARD_SECS))
+            _ = self.studio_evaluate("Date.now=rightNow;document.querySelector('.list-review-close').click()")
+            self.press("unpark")
+            self.assertTrue(unparked.wait(TEST_HANG_GUARD_SECS))
+            self.wait_for("!saveOutbox.waiting().length")
+            self.assertEqual(list(dict.fromkeys(received)), ["unpark", "park"])
+            self.assertIs(list_records.load(MORTY.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
+            pressed_again.set()
+            self.press("park")
+            self.assertTrue(parked_again.wait(TEST_HANG_GUARD_SECS))
+            self.wait_for("!saveOutbox.waiting().length")
+        self.assertIsNot(list_records.load(MORTY.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
+
+    def test_late_park_of_the_same_tab_does_not_undo_a_newer_unpark(self) -> None:
+        self.check_late_park_of_the_same_tab()
+
+    def test_late_park_of_a_fast_clock_does_not_undo_a_newer_unpark(self) -> None:
+        self.check_late_park_of_the_same_tab(clock_days=365)
+
     def test_damaged_save_does_not_block_a_newer_save(self) -> None:
         received, item = self.save_twice("park", "work-on-now", "damaged", undo=1)
         self.assertEqual(received, ["park", "work-on-now", "send"])
@@ -279,18 +355,9 @@ class SaveOrderTests(ListPageFixture):
         undo = "document.querySelector('[data-send-undo]:not([hidden]) button')"
         with patch.object(serve, "ReviewLinksHandler", Handler), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
-            # Send the words from the item dialog. The form in the row then stays free.
-            _ = self.studio_evaluate("""(async()=>{
- const row=document.querySelector('[data-list-item]'),link=document.createElement('a');
- link.dataset.listLinkedCard='';link.href='#item='+encodeURIComponent(row.dataset.key);
- row.querySelector('.list-toggle').after(link);
- link.click();
- let form;
- while(!(form=document.querySelector('[data-list-linked-overlay] [data-feedback-form]'))) await new Promise(done=>setTimeout(done,20));
- form.elements.words.value='Check the view.';
+            self.press_in_dialog("""form.elements.words.value='Check the view.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
- form.querySelector('[value="tell"]').click();
-})()""")
+ form.querySelector('[value="tell"]').click();""")
             if first_answer == "at once":
                 self.wait_for(undo)
             else:

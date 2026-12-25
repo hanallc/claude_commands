@@ -6303,7 +6303,25 @@ This post ends the Undo time of the older save. A later press on that Undo shows
 A save whose Undo belongs to the same window keeps its Undo time.
 A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
 This is also true for a save of another tab or of an earlier page that this window already sends again.
-If that older save fails after the newer save left, the server can apply it after the newer save.
+If that older save fails after the newer save left, it arrives after the newer save. The next paragraph gives the result.
+
+Each save names the older presses of its browser that have no final reply, in the header `X-Save-Older`. The Mac passes this header on.
+These are all such presses, not only the saves of the group. The browser sets the list at the press, so the server compares no clock times.
+When the server applies a press that sets one of the values below, it keeps the value and this list in the hold file of the press.
+An older press of the list that sets the same value and arrives later does not apply. This stays true after a server restart.
+
+| Value | Presses |
+| --- | --- |
+| State of the item | **Park**, **Unpark**, **Add to queue**, **Work on now**, **Close** |
+| Top priority of the producer | **Top**, **Clear top** |
+| One tag of the item | Add or remove this tag |
+
+All other presses always apply, for example words, links and text edits.
+A replaced press without words ends with no notice and no note.
+A replaced press with words gets the `not-applied` note and message. A replaced **Top** that also starts work gets them too.
+When the server refuses the newer press, or an Undo ends it, the older press applies.
+The server keeps this list as long as the hold file, `save.result_keep_days` after the confirmation.
+
 If the hold file of a save is incomplete or a read of it fails, the server answers 503. This is a failure.
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
 If the older save then fails again, the newer save leaves.

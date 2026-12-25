@@ -264,6 +264,9 @@ CONSOLE_DOCUMENTS = {
 
 # Keep the old action path for open tabs and held sends.
 LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+# Park and Unpark of an item with a schedule send "schedule" and "unschedule".
+STATE_ACTIONS = frozenset(("park", "schedule", "unpark", "unschedule", "add-to-queue", "work-on-now", "remove"))
+PRIORITY_ACTIONS = frozenset(("top", "clear-top"))
 HOLD_ID_HEADER = "X-Send-Hold-Id"
 STORED_LIST_FIELDS = frozenset((b"failure_attempt", list_page.PICTURE_DELETE_SOURCE.encode()))
 FOLLOW_HOLD_PATHS = LIST_ACTION_PATHS | NEW_ITEM_PATHS | frozenset((
@@ -5166,7 +5169,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def keep_action(self, fields: dict[str, list[str]], reason: str, attempt: str = "",
                     review_hold: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE, *, status: int = 200) -> None:
         server = cast(ReviewLinksServer, self.server)
-        request = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
+        request = self.save_request_id()
         if not send_hold.valid_hold_id(request):
             self.json_response(409, {"reason": reason})
             return
@@ -5599,8 +5602,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def answer_request(self) -> str:
         """Name the send that a Changes page answer belongs to. A repeat of the send has the same name."""
-        hold = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
-        return self.review_save_attempt() or send_hold.action_id(hold)
+        return self.review_save_attempt() or send_hold.action_id(self.save_request_id())
 
     def name_older_form(self, body: bytes) -> str:
         """Name a form that has no request ID. An identical form is the same send until nate sends other words."""
@@ -6675,6 +6677,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.save_list_action(server, body, fields, attempt, stored=stored, accepted_hold=bool(repair_hold),
                                   repair_hold=repair_hold)
 
+    @staticmethod
+    def needs_note(fields: Mapping[str, list[str]]) -> bool:
+        """Tell if a replaced press has words, or starts work that the newer press did not start."""
+        action = fields["action"][0]
+        words = [] if action in list_page.ListTagAction else fields.get("words", [])
+        if any(text.strip() for text in (*words, *fields.get("schedule_words", []))):
+            return True
+        keeper = staff.StaffId(fields["keeper"][0])
+        return action == "top" and list_page.top_starts_work(keeper, list_records.load(keeper, fields["id"][0]))
+
     def release_repair_hold(self, server: ReviewLinksServer, body: str) -> None:
         """Record a Not fixed send that needs no Undo time."""
         route = urlsplit(self.path)
@@ -6719,6 +6731,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 hold_id = server.review_attempts.start_save(attempt)
             if accepted_hold and action != "delete-picture":
                 list_page.validate_held_action(body)
+            if server.send_holds.replaced(self.save_request_id(), self.path, body.encode()):
+                if not self.needs_note(fields):
+                    self.json_response(200, {"state": "saved", "kept": True, "applied": False, "words_saved": False,
+                                             "delivery_pending": False, "detail_unavailable": True})
+                    return
+                raise the_list.ActionChanged("A newer press already changed this.")
             with server.list_store_access():
                 submission, current = list_page.save_action(
                     server.root, body, server.delivery_status,
@@ -7477,6 +7495,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return send_hold.action_id(request)
         return ""
 
+    def save_request_id(self) -> str:
+        """Return the hold ID of this save, direct or replayed."""
+        return self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
+
     def hold_request_id(self) -> str:
         """Return the request ID. A repeated header names no hold."""
         request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
@@ -8179,15 +8201,39 @@ class StudioSendHolds(send_hold.Holds):
             page = fields.get("page", "")
             return frozenset((f"setting/{page if page == machines_page.PAGE else fields.get('key', '')}",))
         action = fields.get("action", "")
-        if action not in org_chart.QUEUE_ACTIONS and action not in ("top", "clear-top"):
+        if action in PRIORITY_ACTIONS:
+            return frozenset((self.priority_value(fields),))
+        if action not in org_chart.QUEUE_ACTIONS:
             return frozenset()
         try:
             item = list_records.load(staff.StaffId(fields["keeper"]), fields["id"])
         except (KeyError, OSError, ValueError):
-            return frozenset(("queue/*" if action in org_chart.QUEUE_ACTIONS else "priority/*",))
-        if action in org_chart.QUEUE_ACTIONS:
-            return frozenset((f"queue/{item.owner}",))
-        return frozenset((f"priority/{item.producer}",))
+            return frozenset(("queue/*",))
+        return frozenset((f"queue/{item.owner}",))
+
+    @staticmethod
+    def priority_value(fields: Mapping[str, str]) -> str:
+        try:
+            item = list_records.load(staff.StaffId(fields["keeper"]), fields["id"])
+        except (KeyError, OSError, ValueError):
+            return "priority/*"
+        return f"priority/{item.producer}"
+
+    @override
+    def value_set(self, path: str, body: bytes) -> str:
+        """Name the state, the top priority or the tag that a List press sets. Words always apply, so they set no value."""
+        if urlsplit(path).path not in LIST_ACTION_PATHS:
+            return ""
+        fields = dict(parse_qsl(body.decode(errors="replace")))
+        action = fields.get("action", "")
+        if action in PRIORITY_ACTIONS:
+            return self.priority_value(fields)
+        item = f'{fields.get("keeper", "")}/{fields.get("id", "")}'
+        if action in STATE_ACTIONS:
+            return f"state/{item}"
+        if action in list_page.ListTagAction:
+            return f'tag/{item}/{list_records.Tag(fields.get("words", "")).text}'
+        return ""
 
     def plan_pending(self, hold_id: str) -> bool:
         with self._lock:
