@@ -279,7 +279,7 @@ else:
         self.assertFalse((self.stub_directory / "rsync-started").exists(), result.stdout)
         self.assertEqual(fixed_registration_snapshot(self.build_root, source, records, smoke, attempt), before)
 
-    def install_fixed_folder_ssh(self, *, drop_clearance: bool) -> tuple[Path, Path]:
+    def install_fixed_folder_ssh(self, *, drop_clearance: bool, cut_link: bool = False) -> tuple[Path, Path]:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
                                  template="build_folders")
         checkout = self.root / "remote build/hana/mac"
@@ -304,6 +304,9 @@ if sys.stdin.read(1) != "\\n":
 if not Path({str(self.claim_file)!r}).exists():
     sys.exit("the provider claim disappeared before clearance")
 Path({str(holder)!r}).write_text("clearance lost" if {drop_clearance!r} else "released")
+if {cut_link!r}:
+    print("client_loop: send disconnect: Broken pipe", file=sys.stderr, flush=True)
+    sys.exit(255)
 if not {drop_clearance!r}:
     print("build_folder_cleared", flush=True)
 """)

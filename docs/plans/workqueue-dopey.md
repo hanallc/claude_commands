@@ -42,7 +42,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
   - A module that imports `staff` needs a row in `docs/as-built/staff-accessors.md`. Source: the plan of sneezy, Phase 1.
 - **Source documents:** the brief, the rules, `split.md`, `new-record-form.md` and `question-move-contract-review.md` are in `/home/natepiano/rust/hanadocs/showrunners/workqueue/`. "Plan version 7" is `/home/natepiano/rust/hanadocs/morty/work-queue-complete-plan-v7.md`.
 - **Fresh facts:** Phase 8 uses code of other units that is not on main. Before its dispatch, merge main and check its file facts.
-- **Merges:** Phases 1 to 7 are on main. Phase 8 goes alone, before the cutover.
+- **Merges:** Phases 1 to 7 are on main. Phase 8 goes alone, after the cutover.
 - **Operations (no code, not phases):**
   1. The List stop of the changes, planned for Dec 25 09:00 +07.
   2. Step 37: at the cutover, start the scan. Record each daily result, each Bug and the end.
@@ -191,7 +191,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
 
 ### Phase 8 — The pages read the queue and the new records from the backup  · status: todo
 
-**Depends on:** Phase 7 on main. Outside this plan: the rows of happy, sleepy, grumpy and sneezy with new page reads on main. It is one commit, before the cutover (workqueue, Dec 22 23:50 +07).
+**Depends on:** Phase 7 on main. Outside this plan: the rows of happy, sleepy, grumpy and sneezy with new page reads on main. It is one commit, after the cutover (workqueue, Dec 26 01:05 +07).
 
 #### Work Order
 

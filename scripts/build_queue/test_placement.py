@@ -77,7 +77,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
     def test_renamed_hana_checkout_uses_the_hana_gpu_lane(self) -> None:
         with PlacementFixture() as fixture:
             destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                RepositoryScope("checkout", HANA_REPOSITORY), 1)
+                RepositoryScope("checkout", HANA_REPOSITORY))
             initial = placement_request(fixture)
             request = replace(initial, constraints=replace(initial.constraints,
                 selection=placement.PinnedHost("hana-gpu"), hana_gpu_region=Pinned("us-east-1"),
@@ -93,7 +93,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
             fixture.free(0)
             local = local_candidate(fixture)
             box = placement.PlacementCandidate(placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                RepositoryScope("hana", HANA_REPOSITORY), 1))
+                RepositoryScope("hana", HANA_REPOSITORY)))
             step = placement_request(fixture, since=fixture.clock.now() - 60)
             step = replace(step, constraints=replace(step.constraints, candidates=(box, local)))
             _ = publish_candidate(fixture, step)
@@ -146,7 +146,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 fixture.configure(remote_decline_wait_seconds=wait_seconds)
                 fixture.free(0)
                 box = placement.PlacementCandidate(placement.PlacementDestination("ssh", target, target,
-                    RepositoryScope("hana", HANA_REPOSITORY), 1))
+                    RepositoryScope("hana", HANA_REPOSITORY)))
                 local = local_candidate(fixture)
                 answers = [limited, room]
                 asked: list[placement.SpendingRun] = []
@@ -210,7 +210,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
 
     def test_only_a_spending_limit_lets_a_hana_step_ask_aws_again(self) -> None:
         for target in ("hana-gpu", "cargo-aws"):
-            destination = placement.PlacementDestination("ssh", target, target, RepositoryScope("hana", HANA_REPOSITORY), 1)
+            destination = placement.PlacementDestination("ssh", target, target, RepositoryScope("hana", HANA_REPOSITORY))
             for reason in ("daily_limit", "monthly_limit"):
                 with self.subTest(target=target, reason=reason):
                     self.assertEqual(placement.retry_decision(destination, reason, 10, 180), placement.RetryAt(190))
@@ -232,7 +232,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
                 "execution_transport=hana-gpu\nspot_candidate_regions=us-east-1 us-east-2 us-west-2\n"
                 + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
             destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                RepositoryScope("hana", HANA_REPOSITORY), 1)
+                RepositoryScope("hana", HANA_REPOSITORY))
 
             def submit(region: str) -> tuple[wire.PlacementRequest, wire.Reply]:
                 fixture.allow_next_start()
@@ -369,7 +369,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             request = placement_request(fixture)
             scope = RepositoryScope("hana", HANA_REPOSITORY)
-            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", scope, 1)
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", scope)
             reference = placement.ProviderClaimReference("ssh", "hana-gpu", scope, "older-claim", "older-run", "attempt")
             key = placement.HostEvidenceKey(destination, request.constraints.session, request.constraints.command, "fixture")
             allowed = placement.AllowedHost()
@@ -2700,6 +2700,75 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(replacement.since, assignment.since)
                 self.assertEqual(assignment_for(fixture, request), replacement)
 
+    def test_unstarted_attempt_with_a_kept_claim_moves_to_another_machine(self) -> None:
+        for authorized in (False, True):
+            with self.subTest(authorized=authorized), PlacementFixture() as fixture:
+                request = placement_request(fixture)
+                request = replace(request, constraints=replace(request.constraints,
+                    candidates=(*request.constraints.candidates, local_candidate(fixture))))
+                if authorized:
+                    assignment = authorize_mac(fixture, request).assignment
+                else:
+                    _ = publish_candidate(fixture, request)
+                    assignment = assignment_for(fixture, request)
+                self.assertEqual(assignment.destination.provider, "mac")
+                claim = adopt_assignment(fixture, request, assignment)
+                closed, = fixture.server.handle_request(wire.ExecutionReport("lost-link", assignment, claim,
+                    execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("unreachable"),
+                    placement.DispatchPathSettled()))
+                assert isinstance(closed, wire.DispatchStatus), closed
+                self.assertEqual(closed.state, placement.ClosedAssignment("unreachable"))
+
+                granted, = fixture.server.handle_request(request)
+                assert isinstance(granted, wire.LocalPlacementGranted), granted
+                replacement = granted.assignment
+                self.assertEqual(replacement.destination.provider, "local")
+                self.assertEqual((replacement.episode, replacement.since), (assignment.episode, assignment.since))
+                self.assertNotEqual(replacement.attempt, assignment.attempt)
+
+                # The live holder of the kept claim holds the Mac for every other step.
+                evidence = fixture.provider_evidence[fixture.server.host_evidence_key(request, assignment.destination)]
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertEqual([held.reference for held in evidence.claims], [claim])
+                peer = placement_request(fixture, session=OwningSession("peer-session"))
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, peer, claims=evidence.claims)
+                waiting, = fixture.server.handle_request(peer)
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                self.assertEqual(waiting.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, peer)
+                self.assertEqual(assignment_for(fixture, peer).destination, assignment.destination)
+
+    def test_a_mac_only_step_takes_over_the_claim_of_its_lost_link(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            reference = adopt_assignment(fixture, request, assignment)
+            runner = fixture.proc.spawn()
+            holder = placement.ClaimHolderIdentity(fixture.server.host, runner.pid, runner.start_time)
+            kept = placement.AdoptedProviderClaim(reference, holder, assignment.session, assignment.destination.host, "")
+            _ = fixture.server.handle_request(wire.ExecutionReport("lost-link", assignment, reference,
+                execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("unreachable"),
+                placement.DispatchPathSettled()))
+            config = fixture.server.last_usable_configuration
+            assert isinstance(config, records.MemoryConfig)
+            fixture.clock.advance(config.remote_decline_wait_seconds)
+
+            _ = publish_candidate(fixture, request, claims=(kept,))
+            waiting, = fixture.server.handle_request(request)
+            assert isinstance(waiting, wire.PlacementWait), waiting
+            self.assertEqual(waiting.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+
+            # The claim stays. Its runner ended, so the same step can clean the Mac.
+            fixture.proc.kill(runner)
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, request, claims=(kept,))
+            replacement = assignment_for(fixture, request)
+            self.assertEqual(replacement.destination, assignment.destination)
+            self.assertNotEqual(replacement.attempt, assignment.attempt)
+
     def assert_mac_busy_report_requires_fresh_evidence(self, outcome: placement.PrelaunchRefused | placement.AttemptDeclined,
                                                        path: placement.DispatchPathState) -> None:
         with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):
@@ -4492,7 +4561,8 @@ class PlacementTests(unittest.TestCase):
         cases = (("busy", 0, False, False, False), ("blocked", 0, False, False, False),
                  ("disk", 0, False, False, False), ("unreachable", 180, False, False, False),
                  ("disk", 0, True, False, False), ("disk", 0, False, True, False),
-                 ("busy", 0, True, False, True), ("busy", 0, False, True, True))
+                 ("busy", 0, True, False, True), ("busy", 0, False, True, True),
+                 ("unreachable", 180, False, False, True))
         for reason, delay, delayed_absence, stale_absence, foreign_claim in cases:
             with self.subTest(reason=reason, delayed_absence=delayed_absence,
                               stale_absence=stale_absence, foreign_claim=foreign_claim), PlacementFixture() as fixture:

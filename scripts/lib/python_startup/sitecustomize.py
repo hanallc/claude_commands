@@ -99,6 +99,8 @@ MULTI_TEST_REFUSAL = (
 )
 _TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 _LIVE_SESSIONS_ENV = "DEVTOOLS_TEST_LIVE_SESSIONS"
+_DIRECT_LOCK_FOLDER = "direct-test"
+_CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55\n"
 _WATCHDOG_READY = b"ready\n"
 DATACLASS_CODE_FILENAME = "<string>"
 # dataclasses.py has no __future__ import, so its exec compiles with no flags.
@@ -405,20 +407,46 @@ def _record_command(descriptor: int, command: str) -> None:
     os.ftruncate(descriptor, len(data))
 
 
-def _direct_lock_root() -> str:
-    return f"/var/tmp/claude-direct-tests-{os.getuid()}"
+def _direct_lock_folder() -> str:
+    """The lock folder in the folder of the calling session, else in the TMPDIR of the caller.
+
+    The cleanup of ended session folders removes the lock with the session folder.
+    """
+    caller = _calling_agent()
+    root, session = os.environ.get(_LIVE_SESSIONS_ENV, ""), caller.partition(":")[2]
+    if root and session:
+        from pathlib import Path
+
+        try:
+            from scripts.lib.session_folder import folder_for
+        except ImportError:
+            # A test fixture can hold only the startup files.
+            pass
+        else:
+            folder = folder_for(Path(root), session)
+            if folder is not None:
+                return str(folder / _DIRECT_LOCK_FOLDER)
+    name = "-".join(filter(None, (_DIRECT_LOCK_FOLDER, caller.replace(":", "-"))))
+    return os.path.join(os.environ.get("TMPDIR") or "/tmp", name)
 
 
-def _claim_direct_test() -> int:
+def _mark_lock_folder(root: str) -> None:
+    """Write the cache tag. Without it, the cleanup keeps the session folder because of the lock file."""
+    descriptor = os.open(os.path.join(root, "CACHEDIR.TAG"), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        _ = os.write(descriptor, _CACHE_TAG)
+    finally:
+        os.close(descriptor)
+
+
+def _claim_direct_test(root: str) -> int:
+    """Hold the one lock of the calling session until this process ends."""
     import fcntl
-    import hashlib
 
-    root = _direct_lock_root()
     os.makedirs(root, mode=0o700, exist_ok=True)
     if not _private_directory(root, os.getuid()):
         raise ValueError(f"{root} is not a private directory")
-    caller = _calling_agent() or str(os.getuid())
-    path = os.path.join(root, hashlib.sha256(os.fsencode(caller)).hexdigest() + ".lock")
+    path = os.path.join(root, "lock")
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(descriptor)
@@ -428,6 +456,7 @@ def _claim_direct_test() -> int:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             _refuse_tests()
+        _mark_lock_folder(root)
         command = _agent_command()
         if command is not None:
             _record_command(descriptor, command)
@@ -452,6 +481,7 @@ def _unittest_boundary(module: ModuleType) -> None:
     started = False
     enforce_case_count = False
     direct_folder: str | None = None
+    lock_folder = ""
     caller_lock: int | None = None
     ran_case = False
 
@@ -471,13 +501,16 @@ def _unittest_boundary(module: ModuleType) -> None:
         os.register_at_fork(after_in_child=reset_after_fork)
 
     def begin() -> None:
-        nonlocal started, enforce_case_count, direct_folder
+        nonlocal started, enforce_case_count, direct_folder, lock_folder
         if not started:
             with lock:
                 if not started:
                     _prepare_test_process()
                     has_runtime_limit = runtime_test_proof.within_test_limit()
                     enforce_case_count = not has_runtime_limit and not _has_inherited_test_folder()
+                    if enforce_case_count:
+                        # The test run gets its own TMPDIR below.
+                        lock_folder = _direct_lock_folder()
                     if not has_runtime_limit:
                         direct_folder = _begin_direct_test()
                     _message_guard().share_report()
@@ -490,7 +523,7 @@ def _unittest_boundary(module: ModuleType) -> None:
             with lock:
                 if caller_lock is None:
                     try:
-                        caller_lock = _claim_direct_test()
+                        caller_lock = _claim_direct_test(lock_folder)
                     except (ImportError, OSError, ValueError) as error:
                         print(f"direct test: {error}", file=sys.stderr, flush=True)
                         raise SystemExit(1) from None

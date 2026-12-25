@@ -935,20 +935,41 @@ The console shell inlines the icons and makes no CDN, font, script, or styleshee
 
 ### Builds memory tooltip
 
-Hover over a running local Hana nextest step with a program memory trace to see Compile and Test charts.
-The charts show program memory without file cache.
-On a viewport 900 px or wider, the tooltip is 36rem wide, and each chart fills its width at the normal text size.
-Blue shows this run, and purple shows the latest whole run with the same build shape.
-Each chart has its own elapsed time axis and a dashed line for the phase reserve when known.
-The Compile chart scales this run to the past run's time axis and labels the scale.
-It shades the time when the past run compiled the final `hana` crate.
-The values show the latest sample, the past peak, and the past time above half its reserve.
-The Test chart shows **Not started** until tests start.
-The tooltip shows **No past run yet** when no whole run matches within the chart age limit.
+Hover over a running local step with a program memory trace to see one memory chart.
+Module test steps, AWS runs and Mac runs have no chart.
+Only the steps in `MEMORY_CHART_STEPS` (`scripts/lib/build_steps.py`) have a chart. A step that can run a program and records no test start, such as cargo run, cargo test or a hand made command, has none.
+The chart shows program memory without file cache. It fills the width of the tooltip at the normal text size.
+The chart has a Compile part and a Test part. Before the tests start, a run without a peak run has no Test part in the chart; the table has the Test column. Only a nextest step, in each repository, has a Test part. For all other steps, the feed sends `test` as null.
+Only Hana nextest records a test reserve. A nextest run without a recorded test start is not used as the peak run.
+Blue shows this run. Purple shows the peak run: the whole run of the same build shape with the highest memory peak inside the chart age limit.
+If two peaks are equal, the feed uses the newer run.
+The feed sends the start time of the peak run as `peak_run.started_at_ms`. The key shows it in the user's time zone, which comes from the AWS cost report.
+Without that report, the key shows the time in UTC.
+A dashed line shows the reserve of each part.
+Before the tests start, the Test part shows the test reserve of the peak run, with the source `past`.
+The parts share one time scale, but each part is at least 64 px wide.
+While the tests run, the Test part ends at the next whole minute, or at the end of the peak run if that is later.
+The **Now** line is at the last sample of the part that runs. A trace that ends before its step has no **Now** line.
+Each peak has a dot and its value in GiB.
+A shade and a bracket show the time when the peak run compiled the final `hana` crate. With two or more such times, the last label gives the total.
+The table below the chart shows Reserved, Elapsed and Now for each part. Only the part that runs has a value for Now.
+The Test column shows **not started** until the tests start.
+If the page has read the chart, the New item action adds to the item the start time of the peak run, the table values, the peak and the `hana` crate time of the peak run, and the last sample of a part that does not run.
+The tooltip shows **Past run** as **none recorded** when no whole run matches within the chart age limit. The chart then shows this run alone.
 The `feed.past_run_max_age_days` setting in `config/memory_trace.conf` applies only to the chart.
+A feed process reads each finished trace file one time. It reads a file again only after a read error, and it writes no error line. It does not open a file older than `feed.past_run_max_age_days`.
+The feed writes each chart to its own file, `program_memory/<reservation id>.json` in the Builds folder. It writes a file only when the chart changed, without a disk flush.
+The row in `memory.json` holds only the path of this file in `program_memory`. Each running row with a trace has its chart.
+In each refresh the feed writes the chart files, then `memory.json`, and then removes each chart file that `memory.json` does not name.
+A refresh that fails keeps the files of the last good reading. While no page is open, the feed changes no file.
+The web server sends a chart file with the same access rules as `report.json`. This read does not mark the Builds folder as viewed.
+A chart file that the feed cannot write or remove gives one line in the feed log in each refresh. Only the row of that chart has no chart.
 The trace worker keeps old trace files.
 On recovery, the worker saves an incomplete copy and keeps the original live trace.
-The open tooltip updates with each `memory.json` reading.
+The page reads a chart file only while the tooltip of its row is open: when the tooltip opens, and after each new `memory.json` reading.
+The tooltip has its final size and place before the chart data comes. If a read fails, it keeps the last chart of that run, or shows **Chart not available.** The next reading tries again.
+While the page is paused, an open tooltip keeps its chart. A tooltip with no chart yet reads its file one time.
+The New item dialog opens at the press. If the open tooltip has read the chart, its values go in at once. If not, they come when the read ends, if the same dialog is still open and its item is not sent. A kept draft keeps its first values. A chart read stops after one refresh interval.
 Disks uses the shared step tooltip fields.
 
 ### Review page
@@ -1349,10 +1370,10 @@ Send saves the capture intent with the native item and links the List draft to i
 The capture key belongs to the browser draft, even when The List saves a different request ID.
 The private capture store retains the snapshot until Firefox finishes or the capture expires.
 After a restart, it resumes a pending snapshot from that store.
-Firefox makes the picture with a new profile folder in `/dev/shm` (`capture_profile.py`), because Firefox waits for its profile writes and a busy disk can delay them past the 15 s limit.
-The normal temporary folder holds the profile when `/dev/shm` is missing, refuses the write or has less than 256 MB free.
+Firefox makes the picture with a new profile folder in the normal temporary folder (`capture_profile.py`).
+Firefox waits for its profile writes, so a very busy disk can delay a picture past the 15 s limit. Then the picture fails.
 The server removes the folder after each picture. The server and Firefox hold a lock on it.
-The next picture removes a folder that a stopped server left in `/dev/shm`, but only when no program holds its lock.
+The next picture removes a folder that a stopped server left in the temporary folder, but only when no program holds its lock.
 When a picture fails, the server log names the reason and the time used. The line holds no page address and no page text.
 If the screenshot is already attached, the server can restore a missing lookup from the native item.
 The item retains its page data if the screenshot is unavailable.
@@ -5737,7 +5758,6 @@ The feature-log and verdict calls run in the server process on the request's HTT
 They start no child Python process.
 They change no cwd, environment, `sys.argv`, stream or process umask, so other request threads are safe beside them.
 Each call takes its own `flock` on a new open file.
-`end_row_scratch` can still start `folder_audit.py` as a child process when a row's Cargo checkout has a build folder outside it.
 
 The all-list page returns JSON with status 200 after `change_review.save_verdict` writes the answer.
 Older selected-row pages retain their 303 response.

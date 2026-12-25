@@ -4174,7 +4174,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         local launch
         launch=$(verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" placement-status --launch-only \
             --episode "$PLACEMENT_EPISODE" --attempt "$PLACEMENT_ATTEMPT") || launch=unknown
-        # not_started: the runner reported a settled refusal: no test started and no Mac cleanup is open.
+        # not_started: the runner reported a settled refusal: nothing of the step runs. The Mac claim can stay.
         if [[ "$launch" != available && "$launch" != not_started ]]; then
             result_word=lost result_reason=cleanup_unconfirmed result_usable=1
         fi
@@ -5077,7 +5077,7 @@ placement_once() {
             placement_failed "$status"
             return "$status"
         fi
-        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
+        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST \
             PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$route"
         VERIFY_REPLACE_ARGS=()
         local metadata

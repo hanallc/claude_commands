@@ -3374,6 +3374,11 @@ def permission_key(member_id: str, machine: str, named_id: str = "") -> str:
     return key if named_id in ("", member_id) else f"{key}\t{named_id}"
 
 
+def _permission_owner(permission: wire.MachinePermission) -> wire.RunIdentity | wire.NoRun:
+    """The run that took the permission, or else the run that it pinned, or NO_RUN. That run can have ended."""
+    return permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+
+
 def permission_covers(permission: wire.MachinePermission, member_id: str, staff_id: str) -> bool:
     """True when the permission covers the caller: a worker's permission does not change the runs of the other workers (L3152)."""
     return bool(member_id) and permission.member_id == member_id and permission.named_id in ("", member_id, staff_id)
@@ -8681,14 +8686,15 @@ done
         """Keep a step off a provider resource that a retained claim still holds.
 
         A cleanup claim whose owner ended lets one step through when the probe finds no process for it.
-        Other steps wait while that step holds an open assignment on the same resource. A claim
-        with a closed refused attempt waits until the claim goes.
+        Other steps wait while that step holds an open assignment on the same resource. The same rule
+        holds for a Mac claim of an attempt that ended as unreachable, for example after a lost link.
+        After each other refusal the steps wait until the claim goes.
         """
         from scripts.mac_test.mac_test import scopes_overlap
 
         if is_box_destination(destination):
             return allowed
-        retained = tuple((attempt.provider, report.received_at) for attempt in self.assignments.values()
+        retained = tuple((attempt, report.received_at) for attempt in self.assignments.values()
             for report in (attempt.terminal_report,)
             if isinstance(attempt.state, placement.ClosedAssignment)
             and isinstance(report, placement.TerminalAttemptReport)
@@ -8702,6 +8708,11 @@ done
                            if saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
                            and same_remote_resource(saved.assignment.destination, destination))
 
+        def owner_ended(claim: placement.AdoptedProviderClaim | placement.RetainedCleanupClaim) -> bool:
+            if isinstance(claim, placement.RetainedCleanupClaim):
+                return claim.owner is placement.CleanupOwner.ENDED
+            return destination.provider == "mac" and self._confirmed_local_holder_ended(claim.holder)
+
         def taker_open(claim: placement.ProviderClaimReference) -> bool:
             # The ended step that left the claim is not a taker when the probe shows no start for the claim (L3119).
             # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
@@ -8709,13 +8720,16 @@ done
                        and not (self._left_claim(saved, claim) and self._claim_not_started(evidence, claim))
                        for saved in open_steps)
 
-        if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
-                and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open(claim.reference)
-                          or self._observed_claim_process(evidence, claim.reference))
-                     or any(claim.reference == item[0] for item in retained))
-                for claim in (*evidence.cleanup_claims, *evidence.claims)):
-            return placement.TemporaryExclusion("busy")
+        for claim in (*evidence.cleanup_claims, *evidence.claims):
+            if not scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac"):
+                continue
+            refused = tuple(attempt for attempt, _ in retained if attempt.provider == claim.reference)
+            if not refused and not isinstance(claim, placement.RetainedCleanupClaim):
+                continue
+            if (not owner_ended(claim) or taker_open(claim.reference)
+                    or self._observed_claim_process(evidence, claim.reference)
+                    or any(attempt.state != placement.ClosedAssignment("unreachable") for attempt in refused)):
+                return placement.TemporaryExclusion("busy")
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
@@ -11676,7 +11690,7 @@ done
         The end time does not change the owner (fusion 17:50 +07 Dec 18). No other run gets the permission while the owner lives.
         The caller lives, because it asks.
         """
-        run = permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+        run = _permission_owner(permission)
         return run if isinstance(run, wire.RunIdentity) and (run == caller or self._run_alive(run)) else wire.NO_RUN
 
     def _untaken_permission(self, member_id: str, staff_id: str, request: wire.PlacementRequest) -> str:
@@ -11768,9 +11782,10 @@ done
             print(f"memory admission: cannot send the permission notice: {error}", file=sys.stderr)
 
     def _machine_pin(self, request: wire.MachinePinRequest, connection: Connection | NoConnection) -> wire.MachinePin:
-        """The machine of the caller's waiting permission; the question takes nothing.
+        """The machine of the permission that the caller's run holds, or of an unused one; the question takes nothing.
 
-        verify.sh asks at each verify call, so a run can ask after a grant that found it in line. That run gets no pin (L3152).
+        verify.sh asks at each verify call, so a later step of a run reads the permission that the first step took.
+        The end time does not change that answer. A run that was in line at the grant gets no pin (L3152).
         """
         if isinstance(connection, NoConnection) or not self.machine_permissions:
             return wire.MachinePin("")
@@ -11779,15 +11794,15 @@ done
             return wire.MachinePin("")
         now, run = self.clock.now(), request.run
         older = records.run_owner(run.pid, run.start_time) if isinstance(run, wire.RunIdentity) else ""
-        waiting = [permission for permission in self.machine_permissions.values()
-                   if permission_covers(permission, role.member_id, role.staff_id)
-                   and not isinstance(permission.run, wire.RunIdentity)
-                   and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
-                        else now < permission.until and (not older or older not in permission.older))]
-        if not waiting:
+        readable = [permission for permission in self.machine_permissions.values()
+                    if permission_covers(permission, role.member_id, role.staff_id)
+                    and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
+                         else not isinstance(permission.run, wire.RunIdentity) and now < permission.until
+                         and (not older or older not in permission.older))]
+        if not readable:
             return wire.MachinePin("")
-        # A run that a permission pinned keeps that one; it does not read an older unused permission.
-        pin = next((permission for permission in waiting if permission.pinned == run), waiting[0])
+        # A run that has a permission reads that one, not an older unused permission.
+        pin = next((permission for permission in readable if _permission_owner(permission) == run), readable[0])
         return wire.MachinePin(pin.machine, pin.producer, pin.words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,

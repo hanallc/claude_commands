@@ -112,7 +112,7 @@ A machine reservation of the pinned run that fails after the `--until` time ends
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
 The record must be in the detached runs folder of that row's open run or, except for a producer, of its staff folder. A worker's record can also be in the open run folder of the unit it reports to (List 2762). The staff folder of the unit does not count for a worker.
-`verify.sh` asks the queue for the caller's waiting permission at each verify call, and sends its run (`BUILDLOG_RUN`). A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
+`verify.sh` asks the queue for the caller's permission at each verify call, and sends its run (`BUILDLOG_RUN`). The queue answers with the permission that the run holds, also after its end time, or else with an unused one. So after a step takes the permission, each later step of the `verify.sh` list has the same pin. A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
@@ -660,9 +660,7 @@ The sweep checks processes, ownership and saved work.
 It lists eligible entries for vetted manual removal and gives the reason.
 It reports a count for each reason it keeps entries.
 Tempfile-named entries, invoke/verify logs and other roots keep their
-existing rules; hand cleanup still requires end evidence. Folder audit also uses
-the shared tree change-time check (mtime and ctime) and waits 7 days without a
-change, so a recent copy with preserved mtimes stays.
+existing rules; hand cleanup still requires end evidence.
 
 Run `scripts/lib/py scripts/lint/sweep.py rebuilds --days 7` to see cold rebuild
 compile-hours by clone kind and cause: `floor take`, `budget take`, `tmp sweep`
@@ -743,7 +741,7 @@ The sweep still reads Cargo's general `build.build-dir` templates.
 The copies root is `/tmp/claude/copies` on natedev and the Mac (`roots.copies` in `build_folders.conf`).
 The root holds copies at `<pair>/<copy>`.
 The tmp sweep lists each eligible copy for vetted manual removal.
-The folder audit and scratch guard keep the root.
+The scratch guard keeps the root.
 `scratch.register_copy` writes `.scratch.json` atomically with source path and commit, copy commit, target mode, seed source, borrowed git directory, owner unit, task, land target and copy identity. A phase record also names its run directory and phase id. Registration, renew, hand-over, task end and removal use one read/change/publish path under the copy's record lock. Only `.scratch.json` and `.claude-busy` are excluded in the copy's own Git exclude file; ordinary untracked files keep the copy.
 
 Record lookup returns `Registered`, `NotRegistered` or `UnreadableRecord(reason)`. A copy's lifetime is `Live(why)`, `Ended(evidence)` or `Unknown(reason)`; cleanup removes only `Ended` copies and names the repair reason for unknown state. An open phase keeps its copy at any age; the recorder's completed, stopped and error states end it. A `landed:<unit>/<branch>` copy ends only when `origin/<branch>` is an ancestor of its recorded land target (default `origin/main`) in the recorded source checkout, whose sessions keep its refs fresh, and all copy work is saved; cleanup never fetches. The tmp sweep then requires seven days without a change. A parent stays while an existing child record borrows its Git objects.
@@ -761,7 +759,7 @@ A held lease is busy, even when no busy mark is held. The collector then creates
 A collector judges a lock file, a lease record or an unfinished lease record by its folder's lease, so it never removes a live owner's records.
 `scratch.removal_lock` also walks the folder without following links and holds every lease lock below it through deletion.
 A held lease below the folder, or an unreadable folder, is busy. `judgment_lock` does not walk, so status reads stay fast; removal makes the final call.
-The folder audit, the tmp sweep, the floor sweep and copy removal use these locks.
+The tmp sweep, the floor sweep and copy removal use these locks.
  A holder checks the present mark and removal evidence before it starts work. Shared holders can run together; a process exit releases its lock. Hana can set the same mark in a target with `flock`, without importing these scripts. `scratch.py hand-over <path> --to <unit> --task <new-task>` replaces owner and the complete task atomically and keeps the path, so child alternates and recovery records retain valid paths. One task-field function clears the old end evidence, run directory, phase id and land target; a phase hand-over supplies `--run-dir` and derives its phase id from the new task, and a landed task can supply `--land-target`.
 
 Explicit task copy removal rechecks the task under the removal lock. A hold on a copy's ancestor judges each copy separately and removes only empty containers. Before deleting a copy, cleanup records removal evidence in its pair folder, outside the tree being removed; a rerun finishes a partial deletion even after its scratch record is gone, and that copy no longer keeps a borrowed parent. The certificate records the copy identity and its directory's device and inode; a new copy at the same path discards a stale certificate instead of inheriting its end evidence.
@@ -832,8 +830,6 @@ Reports separate hosts and match comparable step kinds and rebuild classes.
 Hold events supply report evidence; coordination records determine current holds.
 
 Removal-log append, retention and readers take a separate stable lock before opening the log; retention replaces a complete temporary file, so a stopped pass keeps the rows and the next append uses the current log.
-
-Before deleting a linked worktree, the folder audit saves its source repositories beside the removal log; a rerun prunes those sources after the folder is gone and removes the record only after every prune succeeds.
 
 ## Verify commands and metadata
 

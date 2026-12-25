@@ -1271,7 +1271,6 @@ class SshAttempt(TypedDict):
     repo_identity: str
     queued_at: float
     departed_at: float
-    slot: int
     outcome: str
     completion: str
     cleanup: str
