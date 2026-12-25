@@ -1088,6 +1088,11 @@ def lint_copy_keep(output: Path) -> str:
     return ""
 
 
+def checkout_lint_copy_keep(checkout: Path) -> str:
+    """Give the reason that a lint copy keeps a checkout, which can hold its output in a real target folder."""
+    return lint_copy_keep(checkout) or lint_copy_keep(checkout / "target")
+
+
 def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                        *,
@@ -2264,7 +2269,7 @@ def check_numbered_checkout(path: Path, location: Path,
     else:
         reason = checkout_safety.inspect_checkout(
             location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP), retired=retired)
-        if not isinstance(reason, checkout_safety.WorktreeKeepReason) and (copy := lint_copy_keep(location)):
+        if not isinstance(reason, checkout_safety.WorktreeKeepReason) and (copy := checkout_lint_copy_keep(location)):
             raise CopyCheckoutKept(copy)
         if isinstance(reason, checkout_safety.CheckedRetiredHead):
             return reason

@@ -417,7 +417,7 @@ It accepts only marked build locks or empty old locks.
 It checks the lock contents and keep file again before it removes the lock and lease.
 It checks the copy lease before it asks Git about unsaved work.
 The checks for leases, locks, mounts, keep files, staff homes, borrowers and processes still apply.
-A build folder or a numbered copy that holds a lint copy stays (`finished_output.lint_copy_keep`).
+A build folder or a numbered copy that holds a lint copy stays.
 A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
 Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
 The list and the dry run show the commit count and the proposed ref.
@@ -569,6 +569,7 @@ The removal checks the same again under the locks. The release of a worktree, th
 
 A lint copy can hold source text that is in no other place. `fix_return.copy_parent` puts the copies in `package` or in `target/package` of a Cargo target folder.
 `finished_output.lint_copy_keep` looks in these two places of the output and of each real folder directly in it. It looks for the name stem `repository.LINT_COPY_FOLDER_STEM`, also in the form `.<stem>-<n>.new`. It follows no link.
+For a worktree or a numbered copy, `finished_output.checkout_lint_copy_keep` looks from the checkout and from its real `target` folder.
 Such an output stays with the reason `the folder holds a lint copy`. If the check cannot read one of these folders, the output stays also.
 The hand check and the Mac rows use the same check. A person removes the lint copy first, with its own yes ([Removal by hand](removal-by-hand.md)). Then the output can go.
 The check applies to the kinds `build-output`, `idle-worktree-output`, `cargo-berth-output`, `retired-unit-build`, `finished-worktree` and `idle-copy`, and to each target folder part (`old-unit` included).
@@ -765,7 +766,7 @@ A worktree is finished when all of these are true:
    With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
-5. The sweep only: no lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). `finish` makes the same check before its first removal.
+5. No lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). `finish` makes the same check before its first removal.
 6. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
    An open phase can have no phase folder, or no `worktree` file in it. Then the sweep compares the phase name with each worktree of the unit that owns the run.
    The names of a worktree are its short name, its recorded branch and its HEAD branch. The prefix `<unit>-` of a branch does not count.

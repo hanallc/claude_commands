@@ -249,7 +249,7 @@ def worktree_lint_copy_keep(path: Path) -> str:
         output = None if record is None else worktrees.output_folder(record)
     except (OSError, ValueError, worktree_records.Refused) as error:
         return f"cannot read the build output of the worktree: {removal_guard.single_line(error)}"
-    return finished_output.lint_copy_keep(path) or ("" if output is None else finished_output.lint_copy_keep(output))
+    return finished_output.checkout_lint_copy_keep(path) or ("" if output is None else finished_output.lint_copy_keep(output))
 
 
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,

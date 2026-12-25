@@ -2723,10 +2723,12 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_a_lint_copy_stays(self) -> None:
-        listed, late = self.idle_copy(1), self.idle_copy(2)
+        listed, late, nested = self.idle_copy(1), self.idle_copy(2), self.idle_copy(3)
         # Git status shows no empty folder.
         lint_copy = "target/package/verify-lint-copy"
+        nested_copy = "target/alt/target/package/verify-lint-copy"
         (listed / lint_copy).mkdir(parents=True)
+        (nested / nested_copy).mkdir(parents=True)
         claim = build_copies.claim_unused_build_folder
 
         def add_lint_copy(candidate: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
@@ -2737,10 +2739,11 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
         self.assertNotIn(f"listed for removal: {listed}", printed)
+        self.assertNotIn(f"listed for removal: {nested}", printed)
         self.assertIn(f"listed for removal: {late}", printed)
-        for path in (listed, late):
+        for path, copy in ((listed, lint_copy), (late, lint_copy), (nested, nested_copy)):
             self.assertIn(f"kept {str(path)!r}: {finished_output.LINT_COPY_REASON}\n", printed)
-            self.assertTrue((path / lint_copy).is_dir())
+            self.assertTrue((path / copy).is_dir())
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_commits_outside_main_stays(self) -> None:
