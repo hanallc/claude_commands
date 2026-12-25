@@ -2676,7 +2676,8 @@ async function submit(event) {
   }
 }
 const sending = () => [...pictureStates.values()].some(state => state.active);
-async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
+// The read after a send does not go through pageRefresh, so it waits for the feedback pane by itself.
+async function refresh(_supersede=false,current=()=>true,pauseForTyping=pageTypingPause(0)) {
   const own = ++refreshRequest;
   const linked = linkedRequest();
   const isCurrent = () => own === refreshRequest && current() && linked === linkedRequest();

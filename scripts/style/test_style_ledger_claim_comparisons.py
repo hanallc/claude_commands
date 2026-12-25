@@ -55,7 +55,7 @@ class ClaimComparisons(LedgerTestCase):
         tables = ("berth-claims-table", "berth-claims-index")
         work = ("berth-work-table", "berth-save-work")
         actions = ("berth-worktrees-table", "berth-save-worktree", "assign") + tables + ("berth-save-claim",) + work
-        self.compare_ticket_writers(seed, actions + (tables + work) * 2, exercise, proves=(
+        self.check_recorded_tickets(seed, actions + (tables + work) * 2, exercise, proves=(
             "berth-claims-table", "berth-claims-index", "berth-work-table", "berth-save-work",
             "berth-worktrees-table", "berth-save-worktree", "decide-claim-branch", "decide-claim-owner",
             "decide-claim-id", "decide-claim-repository", "decide-claim-work"))
@@ -82,7 +82,7 @@ class ClaimComparisons(LedgerTestCase):
 
         queue = ("berth-drops-table", "berth-queue-drop")
         actions = ("drop", "berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation", "recover")
-        self.compare_ticket_writers(seed, actions + queue * 2 + ("berth-finish-drop",) + queue + ("berth-finish-drop",),
+        self.check_recorded_tickets(seed, actions + queue * 2 + ("berth-finish-drop",) + queue + ("berth-finish-drop",),
                                     exercise, proves=("decide-pipeline-batch", "decide-pipeline-drop",
                                                       "decide-pipeline-base", "decide-pipeline-cleanup",
                                                       "berth-drops-table", "decide-claim-drop-queue"))
@@ -100,7 +100,7 @@ class ClaimComparisons(LedgerTestCase):
             again = copy.reconcile("main", "main")
             return unknown, missing, changes, again
 
-        self.compare_ticket_writers(seed, ("handoff",) * 4, exercise,
+        self.check_recorded_tickets(seed, ("handoff",) * 4, exercise,
                                     proves=("handoff/branch_point", "decide-handoff/branch", "decide-handoff/plan/reconcile"))
 
     def test_merge_evidence(self) -> None:
@@ -115,7 +115,7 @@ class ClaimComparisons(LedgerTestCase):
             copy.handoff_merged(tip)
             return copy.pending_handoffs()
 
-        self.compare_ticket_writers(seed, ("handoff",), exercise,
+        self.check_recorded_tickets(seed, ("handoff",), exercise,
                                     proves=("decide-handoff/merge", "decide-handoff/plan/first_merge"))
 
     def test_first_merge(self) -> None:
@@ -138,7 +138,7 @@ class ClaimComparisons(LedgerTestCase):
                 self.assertEqual(db.execute("SELECT merge_commit FROM handoffs").fetchall(), [(first,)])
             return copy.pending_handoffs()
 
-        self.compare_ticket_writers(seed, ("handoff",), exercise,
+        self.check_recorded_tickets(seed, ("handoff",), exercise,
                                     proves=("decide-handoff/merge", "decide-handoff/plan/first_merge"))
 
     def test_proposal(self) -> None:
@@ -154,7 +154,7 @@ class ClaimComparisons(LedgerTestCase):
             self.assertEqual(synced, ())
             return unsynced, synced, copy.unsynced_merges(issue.with_suffix(".other"))
 
-        self.compare_ticket_writers(seed, (), exercise, read_only=True,
+        self.check_recorded_tickets(seed, (), exercise, read_only=True,
                                     proves=("decide-handoff/proposal", "decide-handoff/unsynced"))
 
     def test_pipeline(self) -> None:
@@ -178,7 +178,7 @@ class ClaimComparisons(LedgerTestCase):
             self.assertEqual(changes, ("ticket 10: checkpointed -> merged", "ticket 2: checkpointed -> merged"))
             return waiting, changes, copy.ticket_merge("2"), copy.reconcile("main", "style/main")
 
-        self.compare_ticket_writers(seed, ("handoff", "merge", "merge", "handoff"), exercise, proves=(
+        self.check_recorded_tickets(seed, ("handoff", "merge", "merge", "handoff"), exercise, proves=(
             "decide-pipeline-merge", "decide-pipeline-merged", "decide-merge-pending",
             "decide-handoff/plan/open", "decide-handoff/plan/candidates", "decide-handoff/plan/order"))
 
@@ -199,7 +199,7 @@ class ClaimComparisons(LedgerTestCase):
         def exercise(copy: Ledger) -> object:
             return self.refusal(lambda: copy.check_ticket_pipeline("2")), self.refusal(lambda: copy.check_ticket_pipeline("99"))
 
-        self.compare_ticket_writers(seed, (), exercise, read_only=True, proves=("decide-pipeline-pairs",))
+        self.check_recorded_tickets(seed, (), exercise, read_only=True, proves=("decide-pipeline-pairs",))
 
     def test_staff(self) -> None:
         seed = self.ledger()
@@ -239,7 +239,7 @@ class ClaimComparisons(LedgerTestCase):
             return (owner, missing, remote, conflict, changed_owner, changed_ticket,
                     target.read_text(), copy.ticket_get("9"), copy.migrate_staff_ids())
 
-        self.compare_ticket_writers(seed, ("migrate-staff",), exercise, proves=(
+        self.check_recorded_tickets(seed, ("migrate-staff",), exercise, proves=(
             "decide-staff-bulk", "decide-staff-owners", "decide-staff-sources", "decide-staff-kind",
             "decide-staff-current", "decide-staff-ownership", "decide-staff-location", "decide-staff-reference", "decide-staff-target"))
 
@@ -260,7 +260,7 @@ class ClaimComparisons(LedgerTestCase):
                 command = cast(list[str], recorder.call_args.args[0])
                 return first, repeat, command, copy.release_held_reservation("1")
 
-        self.compare_ticket_writers(seed, ("set-tip", "handoff", "release-berth", "handoff"), exercise,
+        self.check_recorded_tickets(seed, ("set-tip", "handoff", "release-berth", "handoff"), exercise,
                                     proves=("decide-handoff/sync", "decide-handoff/release", "decide-claim-phase", "decide-style-branch", "release-berth"))
 
     def test_phase_release(self) -> None:
@@ -292,7 +292,7 @@ class ClaimComparisons(LedgerTestCase):
                 self.assertIn("already released", str(settled))
                 return empty, invalid, busy, settled
 
-        self.compare_ticket_writers(seed, ("berth-release-claim", "berth-clear-phase"), exercise, proves=(
+        self.check_recorded_tickets(seed, ("berth-release-claim", "berth-clear-phase"), exercise, proves=(
             "berth-release-claim", "berth-clear-phase", "decide-claim-merged", "decide-claim-sessions",
             "decide-claim-release-folder", "decide-claim-release-confirmed", "decide-claim-release-clear",
             "decide-claim-release-worktree", "decide-claim-release-retry"))
@@ -332,7 +332,7 @@ class ClaimComparisons(LedgerTestCase):
         queue = ("berth-drops-table", "berth-queue-drop")
         actions = ("drop",) + queue * 2 + ("berth-pending-phase",) + queue + ("berth-finish-phase",)
         actions += queue * 2 + ("berth-drop-claim", "berth-finish-drop")
-        self.compare_ticket_writers(seed, actions, exercise, proves=(
+        self.check_recorded_tickets(seed, actions, exercise, proves=(
             "berth-pending-phase", "berth-finish-phase", "decide-claim-drop", "decide-claim-dropped",
             "decide-claim-drop-runs", "decide-claim-drop-phases", "decide-claim-drop-id",
             "decide-claim-drop-recover", "decide-claim-drop-open", "decide-claim-drop-release"))
@@ -365,7 +365,7 @@ class ClaimComparisons(LedgerTestCase):
 
         actions = ("berth-worktrees-table", "berth-save-worktree", "berth-releases-table",
                    "berth-save-release", "merge", "berth-finish-release")
-        self.compare_ticket_writers(seed, actions, exercise, proves=(
+        self.check_recorded_tickets(seed, actions, exercise, proves=(
             "berth-releases-table", "berth-save-release", "decide-claim-holder", "decide-claim-holders",
             "decide-claim-current", "decide-claim-release-board", "decide-claim-release-group",
             "decide-claim-release-save", "decide-claim-release-path", "decide-claim-release-exclusions",
@@ -398,7 +398,7 @@ class ClaimComparisons(LedgerTestCase):
         tables = ("berth-claims-table", "berth-claims-index")
         work = ("berth-work-table", "berth-save-work")
         actions = ("drop",) + queue * 2 + tables + ("berth-save-claim",) + work + (queue + tables + work) * 2
-        self.compare_ticket_writers(seed, actions + ("berth-drop-claim", "berth-clear-phase", "berth-finish-drop"),
+        self.check_recorded_tickets(seed, actions + ("berth-drop-claim", "berth-clear-phase", "berth-finish-drop"),
                                     exercise, proves=("decide-claim-reference", "decide-claim-drop-checkpoint",
                                                       "decide-claim-drop-phases", "decide-claim-drop-id"))
 
@@ -428,7 +428,7 @@ class ClaimComparisons(LedgerTestCase):
                 self.assertIn("changed repositories", str(merged))
                 return deferred, merged
 
-        self.compare_ticket_writers(seed, ("merge",), exercise,
+        self.check_recorded_tickets(seed, ("merge",), exercise,
                                     proves=("decide-pipeline-release", "decide-claim-release-root"))
 
     def test_live_peer(self) -> None:
@@ -458,7 +458,7 @@ class ClaimComparisons(LedgerTestCase):
                 self.assertEqual(same, ())
                 return legacy, other, same
 
-        self.compare_ticket_writers(seed, ("assign", "berth-finish-release"), exercise, proves=(
+        self.check_recorded_tickets(seed, ("assign", "berth-finish-release"), exercise, proves=(
             "decide-claim-staff-tree", "decide-claim-branch", "decide-claim-live", "decide-claim-release-peer",
             "decide-claim-release-match", "decide-claim-release-next"))
 
@@ -497,7 +497,7 @@ class ClaimComparisons(LedgerTestCase):
                     self.assertIn("saved holder changed", str(changed))
                     return relative, conflict, orphan, changed
 
-        self.compare_ticket_writers(seed, ("berth-finish-release",), exercise, proves=(
+        self.check_recorded_tickets(seed, ("berth-finish-release",), exercise, proves=(
             "decide-claim-exact", "decide-claim-exclusions", "decide-claim-release-current",
             "decide-claim-release-exact", "decide-claim-release-reference", "decide-claim-release-ticket"))
 
@@ -528,7 +528,7 @@ class ClaimComparisons(LedgerTestCase):
         actions = ("drop",) + ("berth-drops-table", "berth-queue-drop") * 2
         actions += ("berth-claims-table", "berth-claims-index", "berth-save-claim", "berth-work-table",
                     "berth-save-work", "berth-pending-phase", "berth-finish-phase", "berth-drop-claim", "berth-finish-drop")
-        self.compare_ticket_writers(seed, actions, exercise,
+        self.check_recorded_tickets(seed, actions, exercise,
                                     proves=("decide-claim-drop-runs", "decide-claim-drop-recover"))
 
     def test_bulk_staff(self) -> None:
@@ -546,5 +546,5 @@ class ClaimComparisons(LedgerTestCase):
             self.assertEqual(copy.ticket_get("9")["unit"], str(copy.bulk_holder().id))
             return copy.ticket_get("9"), copy.migrate_staff_ids()
 
-        self.compare_ticket_writers(seed, ("migrate-staff",), exercise,
+        self.check_recorded_tickets(seed, ("migrate-staff",), exercise,
                                     proves=("decide-staff-bulk", "decide-staff-kind", "decide-staff-location"))

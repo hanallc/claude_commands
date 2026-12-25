@@ -1009,7 +1009,8 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
         button = "not works" if changes else "answer"
         address = list_page.STUDIO_CARD_PATH if changes else review_page.PAGE_PATH
         studio = {"revision": forms[key].studio, "studio_item": f"{plan.keeper}/{linked['item']}",
-                  "receiver": forms[key].studio_receiver} if changes else {}
+                  "receiver": forms[key].studio_receiver,
+                  "fault_recipients": " ".join(forms[key].studio_recipients)} if changes else {}
         cancelled = send_hold.new_hold_id()
         removed = "Undo the change proof layout."
         if changes:

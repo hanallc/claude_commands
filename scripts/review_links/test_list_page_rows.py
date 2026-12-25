@@ -723,8 +723,7 @@ class ListPageTests(ListPageFixture):
  }
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
+    def question_item_with_an_unread_answer(self) -> list_records.ListItem:
         item = self.studio_team_question()
         reply = list_exchange.Exchange(
             list_exchange.Source.SCOPED_REPLY, "submission/question/width", "followup:1",
@@ -735,6 +734,11 @@ class ListPageTests(ListPageFixture):
                                         linked=list_destination.ListDestination(MORTY.id, item.number),
                                         owner=OWNER.id, members=staff.snapshot())
         self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+        return item
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
+        item = self.question_item_with_an_unread_answer()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         with patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "?show=all")
@@ -749,6 +753,41 @@ class ListPageTests(ListPageFixture):
  button().click();
  await until(()=>row(1)?.dataset.unreadAnswer!=='true');
 """)
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_question_card_reads_the_other_answer_if_the_page_closes(self) -> None:
+        saved = threading.Event()
+        save_review = serve.ReviewLinksHandler.save_review
+
+        def save(handler: serve.ReviewLinksHandler, body: str, fields: dict[str, list[str]], attempt: str) -> None:
+            save_review(handler, body, fields, attempt)
+            saved.set()
+
+        item = self.question_item_with_an_unread_answer()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(serve.ReviewLinksHandler, "save_review", save), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            # The page gets no result of the save before it closes.
+            self.studio_review_check(r"""
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(url==='/console/studio/card' && options?.method==='POST') await new Promise(()=>{});
+  return response;
+ };
+ const item=row(1),button=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
+ check(item.dataset.unreadAnswer==='true','The item has an unread answer.');
+ await openRow(item);
+ await until(button);
+ const words=button().form.elements.feedback;
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ button().click();
+""")
+            self.assertTrue(saved.wait(TEST_HANG_GUARD_SECS))
+            self.chrome().navigate("about:blank")
         self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

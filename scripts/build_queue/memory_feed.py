@@ -6746,6 +6746,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     last_refresh_request = ""
     next_report_at = 0.0
     schedule = scheduled_runs.ScheduledRuns()
+    saved_history = configuration.output_folder / scheduled_runs.SAVED_HISTORY_NAME
     timeline = ""
     timeline_refresh = None
     timeline_due = False
@@ -6763,6 +6764,9 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     while True:
         if installed_feed_code_version(args.code_root) != LOADED_FEED_CODE_VERSION:
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
+            # A pending refresh changes the history, so the earlier save stays.
+            if timeline_refresh is None or timeline_refresh.done():
+                schedule.save(saved_history)
             return 1
         now = time.monotonic()
         if now >= next_mac_at and mac_check is None:
@@ -6816,7 +6820,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 if args.once:
                     timeline = schedule_field(schedule.refresh(datetime.now(UTC)))
                 else:
-                    timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
+                    timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC), saved_history)
             if completed is None and timeline_refresh is not None and timeline_refresh.done():
                 completed, timeline_refresh = timeline_refresh, None
             if completed is not None:
