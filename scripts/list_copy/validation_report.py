@@ -194,7 +194,7 @@ pre{white-space:pre-wrap;margin:4px 0 0}
 .card{padding:16px}
 .card>:last-child{margin-bottom:0}
 .card>table:first-child th{padding-top:0}
-.lead{font-size:18px;line-height:1.5;margin-top:12px}
+.lead{text-wrap:balance;font-size:18px;line-height:1.5;margin-top:12px}
 .verdict{font-size:18px;font-weight:600;margin-top:12px}
 .good{color:var(--room)}.bad{color:var(--error)}.warn{color:var(--warning)}
 .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}
@@ -440,16 +440,20 @@ def _time(moment: str) -> str:
     return shown_time(datetime.fromisoformat(moment), labeled=True) if moment else "not known"
 
 
-def _heading(full: FullRun, problems: Sequence[Problem], missing: Sequence[str]) -> str:
+def _heading(report: ListReport, full: FullRun, problems: Sequence[Problem], missing: Sequence[str]) -> str:
     ready = not problems and not missing and bool(full["ended"])
     verdict = "Ready for your Go." if ready else (
         f"Not ready for Go: {plural(len(problems), 'failure')}, {plural(len(missing), 'missing result')}."
         + ("" if full["ended"] else " The run ended early."))
     style = "good" if ready else "warn" if not problems and full["ended"] else "bad"
-    proposal = "With the new work queue, each item shows the step of its work, and the new buttons work."
+    completed, total = _progress(report)
+    proof = f"The test of the move passed: {completed} of {total} operations. The details are below."
+    proposal = ("With the new work queue, each item shows the step of its work, "
+                + "and you start work with the buttons Work on now and Add to queue.")
     return (f'<h1 class="page-title">{html.escape(TITLE)}</h1>'
             + _text(proposal, "lead")
-            + _text(verdict, f"verdict {style}"))
+            + _text(verdict, f"verdict {style}")
+            + (_text(proof, "note") if ready else ""))
 
 
 def _failures(problems: Sequence[Problem], missing: Sequence[str]) -> str:
@@ -719,7 +723,8 @@ def _content(folder: Path, report: ListReport, full: FullRun, lost: Sequence[str
     sent, missing_outbox = _read_outbox(folder / full["outbox"])
     missing = [*lost, *_missing_files(folder, full), *missing_outbox, *_missing_results(report, full),
                *_missing_measurements(full)]
-    first = "".join((_heading(full, problems, missing), _failures(problems, missing), _go(full), _stays(full), _answer()))
+    first = "".join((_heading(report, full, problems, missing), _failures(problems, missing), _go(full), _stays(full),
+                     _answer()))
     details = "".join((
         _stop_steps(full), _restore(full), _parts(report, full), _refusals(report), _changes(full), _lost_blocked(full),
         _watched(full), _owner_moves(full), _operations(report), _pictures(folder, full),

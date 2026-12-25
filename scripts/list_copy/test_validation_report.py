@@ -373,8 +373,10 @@ class ReportPageTests(unittest.TestCase):
         self.assertEqual(found, heading)
         self.assertEqual([words for words in re.sub("<[^>]*>", "\n", first).splitlines() if words], [
             "Move the List to the new work queue?",
-            "With the new work queue, each item shows the step of its work, and the new buttons work.",
+            "With the new work queue, each item shows the step of its work, "
+            + "and you start work with the buttons Work on now and Add to queue.",
             "Ready for your Go.",
+            f"The test of the move passed: {len(BUILT)} of {len(BUILT)} operations. The details are below.",
             "If you say Go", "The List stops for about", "1 min", "Then it starts again with the new work queue.",
             "Faults that stay after Go", "Item", "Title", "Planned repair", "6316", "A fault", "Dec 28 18:00 +07",
             "Your answer", "Tell simone Go or No in the simone tab.",
@@ -388,6 +390,21 @@ class ReportPageTests(unittest.TestCase):
         self.assertIn("The scan failed.", first)
         self.assertIn(NO_COMPARE, first)
         self.assertNotIn("<details", first)
+
+    def test_line_below_the_verdict_gives_the_counts_only_if_the_run_is_ready(self) -> None:
+        write_report(self.folder, REVISION, [passed(name) for name in BUILT[:3]], expected=3)
+        path = self.folder / "report.json"
+        report = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        _ = path.write_text(json.dumps({**report, "differences": []}), encoding="utf-8")
+        _ = (self.folder / "full.json").write_text(json.dumps(full_run()), encoding="utf-8")
+        page = write_page(self.folder).read_text(encoding="utf-8")
+        self.assertIn(f'{READY}<p class="note">The test of the move passed: 3 of 3 operations. The details are below.</p>', page)
+        failed = [OperationResult(BUILT[0], {}, [], {}, {}, ("The page failed.",)), *map(passed, BUILT[1:])]
+        for name, page in (("failure", self.page(full_run(), failed)), ("missing result", self.page(full_run(), differences=None)),
+                           ("early end", self.page({**full_run(), "ended": ""}))):
+            with self.subTest(name=name):
+                self.assertIn("Not ready for Go: ", page)
+                self.assertNotIn("The test of the move passed", page)
 
     def test_only_a_group_with_a_failure_is_open(self) -> None:
         def groups(page: str) -> list[tuple[str, str]]:
