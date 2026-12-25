@@ -10,23 +10,32 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Generator
-from contextlib import contextmanager, redirect_stdout
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest.mock import Mock, patch
 
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.showrunner_state import STATE_ROOT_ENV
 from scripts.list_copy import inside, list_copy, validation
 from scripts.list_copy.box import INSTALLED, REAL_CODE, SealedCopy
 from scripts.list_copy.inside import ScriptedRole
 from scripts.list_copy.proof import Item, Page
-from scripts.list_copy.validation_list import AnswerQuestion, FileQuestion, MoveUp, OPERATIONS, Operation, Press, Refusal, Tool
-from scripts.list_copy.validation_result import Names, NotBuilt, OperationResult, write_report
+from scripts.list_copy.validation_actions import (
+    KEEPER, PRODUCER, AnswerQuestion, BrokenWrite, FailedSend, FileQuestion, MoveUp, OldStep, Operation, Part, Press,
+    Refusal, RestoreFile, Together, Tool, WriteFile,
+)
+from scripts.list_copy.validation_list import BASE, PARTS
+from scripts.list_copy.validation_result import (
+    JoinedReport, Names, NotBuilt, OperationResult, PartResult, read_report, write_joined_report,
+    write_report,
+)
 from scripts.list_copy.wait import Failed
-from scripts.production import list_records, record_store, staff
+from scripts.production import list_records, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import item_links
 from scripts.review_links.browser_test_support import shared_firefox
@@ -36,13 +45,13 @@ def expected_rows() -> set[str]:
     """Use the row numbers from sections 2 and 4 of the work queue plan."""
     tables = {
         "rules": "1 2 3 4 5 6 7 8",
-        "readiness": "owner marks after missing cycle not_before",
+        "readiness": "owner marks.question marks.needs_me marks.paused marks.blocked after missing cycle not_before",
         "result": "1 2 3 4 5 5a 6 7 8 9 10 11",
         "take": "1 2 3 4 5",
         "wake": "1 2 3 4 5 6 7 8 9 10",
         "design": "1 1a 1b 2 3 4 5 6 7 8 9",
         "rule12": "1 2 3 4 5 6 7 8 9 10 11",
-        "approval": "1 2 3 4 5",
+        "approval": "1.now 1.queue 2.now 2.queue 3.now 3.queue 4.now 4.queue 5.now 5.queue",
         "counted": "1 2 3 4 5 6 7",
         "after": "add cycle remove delivered closed",
     }
@@ -61,37 +70,20 @@ def expected_rows() -> set[str]:
 
 
 class OperationTests(unittest.TestCase):
-    def test_each_row_has_one_action_or_a_build_step(self) -> None:
+    def test_each_row_has_one_action(self) -> None:
         rows = expected_rows()
-        # Section 5 assigns whole tables to these build steps.
-        tables = {"readiness": "23", "result": "23", "wake": "23", "rule12": "22", "approval": "22",
-                  "counted": "22", "steps": "21", "found_work": "19"}
-        missing = {row: tables[table] for row in rows if (table := row.partition(".")[0]) in tables}
-        missing.update({
-            "marks.waiting_on_question.set": "19", "marks.waiting_on_question.remove": "19",
-            "workflow.scheduled": "20", "workflow.plan": "22",
-            "rules.4": "23", "rules.5": "18", "rules.6": "26", "rules.8": "24",
-            "take.1": "23", "take.2": "18", "take.3": "23", "take.5": "18",
-            "design.1": "18", "design.1a": "22", "design.2": "18", "design.3": "18", "design.4": "18",
-            "design.5": "18", "design.6": "18", "design.7": "18", "design.8": "19", "design.9": "18",
-            "buttons.work_on_now": "18", "buttons.add_to_queue": "18", "buttons.ask_question_back": "19",
-            "buttons.turn_into": "19", "buttons.turn_into_enhancement": "20", "buttons.turn_into_bug": "20",
-        })
-        self.assertEqual({entry.name: entry.action.step for entry in OPERATIONS
-                          if isinstance(entry.action, NotBuilt)}, missing)
+        operations = [entry for part in PARTS for entry in part.operations]
+        self.assertEqual([entry.name for entry in operations if isinstance(entry.action, NotBuilt)], [])
         # These are the action values of the List page forms.
         buttons = {"buttons.works": "works", "buttons.not_fixed": "not works",
                    "buttons.close": "remove", "buttons.mark_read": "read"}
-        names = [entry.name for entry in OPERATIONS]
+        names = [entry.name for entry in operations]
         self.assertCountEqual((name for name in names if name in rows), rows)
         self.assertEqual(len(names), len(set(names)), "Each setup and follow-up action needs its own name.")
-        for entry in OPERATIONS:
+        for entry in operations:
             with self.subTest(operation=entry.name):
                 action = entry.action
-                if isinstance(action, NotBuilt):
-                    self.assertIn(entry.name, rows)
-                    self.assertFalse([name for name in names if name.startswith(entry.name + ".")])
-                elif entry.name in buttons:
+                if entry.name in buttons:
                     self.assertEqual(action, Press(f'button[name="action"][value="{buttons[entry.name]}"]'))
                 elif entry.name == "rules.2":
                     self.assertIsInstance(action, MoveUp)
@@ -104,12 +96,34 @@ class OperationTests(unittest.TestCase):
                 elif isinstance(action, Press):
                     self.assertTrue(action.selector.strip())
                 elif isinstance(action, Tool):
-                    self.assertFalse(entry.name.startswith("buttons."), "A button needs a browser press.")
+                    self.assertFalse(entry.name.startswith("buttons.") and entry.name in rows, "A button needs a browser press.")
                     self.assertTrue(action.arguments)
                     if entry.name in ("workflow.investigation", "workflow.proposal.deliver"):
                         self.assertTrue(item_links.report_link(action.arguments[action.arguments.index("--proof") + 1]))
                     if isinstance(action, Refusal):
                         self.assertTrue(action.reason.strip())
+
+    def test_each_part_uses_its_own_items_and_roles(self) -> None:
+        owners: dict[str, str] = {}
+        for part in PARTS:
+            made: set[str] = set()
+            for entry in part.operations:
+                with self.subTest(part=part.name, operation=entry.name):
+                    action = entry.action.action if isinstance(entry.action, (FailedSend, BrokenWrite)) else entry.action
+                    if isinstance(action, Together):
+                        action = action.tool
+                    if isinstance(action, Tool):
+                        self.assertIn(action.role, (PRODUCER, KEEPER, *part.roles))
+                    new = list(entry.makes)
+                    if isinstance(action, FileQuestion) or (
+                        isinstance(action, Tool) and action.arguments[0] == "add" and not isinstance(action, Refusal)
+                    ):
+                        new.append(entry.items[0])
+                    self.assertFalse(made.intersection(new))
+                    made.update(new)
+                    self.assertFalse(set(entry.items) - made)
+            for name in (*made, *part.roles):
+                self.assertEqual(owners.setdefault(name, part.name), part.name)
 
     def test_each_action_uses_items_from_earlier_additions(self) -> None:
         made: set[str] = set()
@@ -117,10 +131,8 @@ class OperationTests(unittest.TestCase):
         started: set[str] = set()
         delivered: set[str] = set()
         answered: set[str] = set()
-        for entry in OPERATIONS:
+        for entry in BASE.operations:
             action = entry.action
-            if isinstance(action, NotBuilt):
-                continue
             with self.subTest(operation=entry.name):
                 self.assertTrue(entry.items)
                 self.assertTrue(all(item.strip() for item in entry.items))
@@ -239,6 +251,24 @@ class ResultTests(unittest.TestCase):
                     "work": {"north": [{"item": "repair", "reason": f"after L{number}0"}]},
                 })
 
+    def test_random_labels_and_run_ids_get_names_from_their_operation(self) -> None:
+        for number, mark, won, lost in ((41, "a", "first", "second"), (57, "b", "second", "first")):
+            with self.subTest(number=number):
+                names = Names({number: "task", number + 1: "bug"}, {}, validation.START)
+                names.operation("take", validation.START)
+                names.runs.update({f"run-take-{won}": "run-take", f"run-take-{lost}": "run-take-lost"})
+                later = validation.START + timedelta(hours=1, seconds=int(won == "second"))
+                actual = names.normalize({
+                    "runs": f"run-take-{won} run-take-{lost}",
+                    "event": mark * 24,
+                    "error": f"/list/.L{number}.md.{number}.{mark}x_9.tmp",
+                    "words": f"items {number} and {number + 1}",
+                    "wake": f"not-before:{number}:2030-01-01T13:00:00+00:00",
+                    "at": later.isoformat(),
+                })
+                self.assertEqual(actual, {"runs": "run-take run-take-lost", "event": "id:take", "error": "/list/.task.md.tmp",
+                                          "words": "items task and bug", "wake": "not-before:task:+3600s", "at": "take+1h"})
+
     def test_outbox_preserves_the_request_without_the_session_or_style_text(self) -> None:
         names = Names({}, {}, validation.START)
         names.operation("add", validation.START)
@@ -275,9 +305,10 @@ class ResultTests(unittest.TestCase):
         write_report(folder, "abc", [
             OperationResult("add", {}, alerts, NotBuilt("23"), {"repair": {"step": NotBuilt("21")}}),
             OperationResult("move", {}, [], {}, {}, ("missing row", "page error")),
-        ])
+        ], expected=3)
         report = cast(dict[str, object], json.loads((folder / "report.json").read_text(encoding="utf-8")))
         self.assertEqual((report["revision"], report["count"], report["not_built_count"]), ("abc", 2, 2))
+        self.assertEqual(report["expected_count"], 3)
         self.assertEqual(report["not_built"], [
             {"operation": "add", "part": "work", "step": "23"},
             {"operation": "add", "part": "pages.repair.step", "step": "21"},
@@ -328,8 +359,12 @@ class ResultTests(unittest.TestCase):
             ([pair], [requests("c", "d", "d")], "press: records\npress: outbox\n"),
         ):
             with self.subTest(results=results):
-                write_report(approved, "first", baseline)
-                write_report(new, "second", results)
+                write_report(approved, "first", baseline, expected=len(baseline))
+                write_report(new, "second", results, expected=len(results))
+                for folder, seconds in ((approved, 10.0), (new, 20.0)):
+                    report = read_report(folder)
+                    write_joined_report(folder, report["revision"], [
+                        PartResult("base", 0, report["expected_count"], seconds, report)])
                 with redirect_stdout(io.StringIO()) as output:
                     status = list_copy.main(["compare", str(approved), str(new)])
                 self.assertEqual((status, output.getvalue()), (1 if expected else 0, expected))
@@ -348,30 +383,278 @@ def temporary_run(root: Path) -> Generator[validation.Validation]:
           patch.object(validation, "SEALED", root),
           patch.object(validation, "REPORT", work / "report"),
           patch.object(validation, "CLOCK_OFFSET", work / "clock-offset"),
-          patch.object(inside, "OUTBOX", outbox)):
-        pages = Mock(spec=validation.Pages, read=Mock(return_value={"state": "new"}))
+          patch.object(inside, "OUTBOX", outbox),
+          patch.object(inside, "SEND_OUTCOME", work / "send-outcome")):
+        pages = Mock(spec=validation.Pages, read=Mock(return_value={"state": "new"}),
+                     workflow=Mock(return_value={"lane": ["In progress"]}))
         yield validation.Validation({OTHER.name: ScriptedRole(OTHER)}, pages)
 
 
-class RunTests(unittest.TestCase):
+def save_item(number: int, title: str, owner: str) -> None:
+    identity = f"L{number}"
+    fields = {"id": identity, "number": str(number), "title": title, "owner": owner,
+              "state": "New", "next_step_length": "0", "latest_status_length": "0",
+              "evidence_length": "0", "done_when_length": "0"}
+    body = list_records.NEXT_STEP_SECTION + "".join(
+        record_store.section(heading) for heading in ("Latest status", "Evidence", "Done when", "Log"))
+    list_records.item_store(RUNNER.id).write(identity, fields, body)
+
+
+class WorkReadTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.fixture: test_the_list.TheListTests = test_the_list.TheListTests()
+
+    @override
+    def setUp(self) -> None:
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+
     def test_work_read_distinguishes_hidden_and_shown_items_without_a_place(self) -> None:
+        keeper = test_the_list.MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        new = self.fixture.add("New", changes={"item_type": list_records.ItemType.BUG})
+        queued = self.fixture.add("Queued", changes={"item_type": list_records.ItemType.BUG})
+        _ = the_list.queue_item(keeper, queued.id, top=False, source=RUNNER.name)
+        question = self.fixture.add("Question", changes={"item_type": list_records.ItemType.QUESTION, "owner": OTHER.id})
+        # The copied List holds items that no operation made.
+        _ = self.fixture.add("Copied", changes={"item_type": list_records.ItemType.BUG})
+        items = {record.title: Item(keeper, record.id) for record in (new, queued, question)}
+        items["Reserved"] = Item(keeper, "L999")
+        roles = {row.name: ScriptedRole(row) for row in (RUNNER, OTHER)}
+
+        def read() -> dict[str, list[tuple[object, ...]]]:
+            work = cast(dict[str, list[dict[str, object]]], validation.work_read(items, roles, tuple(roles)))
+            return {owner: [(row["item"], row["state"], row["visible"], row["place"]) for row in rows]
+                    for owner, rows in work.items()}
+
+        shown = read()
+        self.assertCountEqual(shown[RUNNER.name], [(queued.id, "queued", True, 1), (new.id, "new", True, "no place")])
+        self.assertEqual(shown[OTHER.name], [(question.id, "new", False, "no place")])
+        _ = queue_order.path(RUNNER.id).write_text("{}", encoding="utf-8")
+        self.assertIn((queued.id, "queued", True, "no place"), read()[RUNNER.name])
+
+
+class RunTests(unittest.TestCase):
+    def test_placeholders_give_the_values_of_the_operation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        empty = list_records.NoTimestamp.UNSET
+        with temporary_run(root) as run:
+            item = Item(RUNNER.id, "L41")
+            run.items["task"] = item
+            run.runs["take.1"] = "run-take.1-second"
+            values = run.placeholders(Operation("take.2", (), NotBuilt("")), validation.START)
+            words = ("task", "task", "task:Delivered", OTHER.name, "Do the task", "{number:task}", "{record:task}",
+                     "{role:" + OTHER.name + "}", '{{"at": "{at:-1h}"}}', "{at:+2d}", "{run} {run:take.1}", "{file:plan}.md")
+            self.assertEqual(values.arguments(Tool(OTHER.name, words)), (
+                "task", "L41", "L41:Delivered", OTHER.id, "Do the task", "41", str(item.path), OTHER.id,
+                '{"at": "2030-01-01T11:00:00+00:00"}', "2030-01-03T12:00:00+00:00", "run-take.2 run-take.1-second",
+                str(root / "work/files/plan.md")))
+            self.assertEqual(values.arguments(Tool(OTHER.name, ("{item:task}", "Writing"))), ("L41", "Writing"))
+            self.assertEqual(values.press(Press("#L{number:task}", refusal="{item:task}", page="#show/{item:task}")),
+                             Press("#L41", refusal="L41", page="#show/L41"))
+            for text in ("{item:other}", "{other:task}", "{run:take.9}", "{at:3h}", "{file:}", "{", '{"a": 1}'):
+                with self.subTest(text=text), self.assertRaises(Failed):
+                    _ = values.text(text)
 
-        def new_item(number: int, kind: list_records.ItemType) -> list_records.ListItem:
-            return list_records.ListItem(
-                number, kind.value, OTHER.id, OTHER.id, "", list_records.ItemState.NEW,
-                empty, list_records.EtaStatus.NOT_ASKED, empty, empty, (), (), list_records.RequestedBy.NATE,
-                validation.START, validation.START, empty, "", "", "", "", "", (), item_type=kind)
+    def test_a_reserved_number_keeps_its_name_until_its_file_comes(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-        records = [new_item(41, list_records.ItemType.TASK), new_item(42, list_records.ItemType.QUESTION)]
-        items = {record.title: Item(RUNNER.id, record.id) for record in records}
-        with (temporary_run(root) as run, patch.object(list_records, "load", side_effect=records),
-              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((OTHER,)))):
-            work = validation.work_read(items, run.roles)
-        rows = cast(list[dict[str, object]], work[OTHER.name])
-        self.assertEqual([(row["item"], row["place"], row["in_queue"]) for row in rows],
-                         [("L41", None, True), ("L42", None, False)])
+        def tool(role: ScriptedRole, command: str, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+            if command == "save":
+                _ = counter.write_text("44", encoding="utf-8")
+                save_item(42, "Plan", OTHER.id)
+                save_item(43, "An item of the copied List", RUNNER.id)
+            else:
+                save_item(41, "Member", OTHER.id)
+            return subprocess.CompletedProcess([role.row.name, str(program), command, *arguments], 0, stdout="ok")
+
+        with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", tool),
+              patch.object(validation, "work_read", return_value={})):
+            folder = list_records.item_store(RUNNER.id).folder()
+            folder.mkdir(parents=True)
+            counter = folder / ".next-number"
+            _ = counter.write_text("41", encoding="utf-8")
+            saved = run.run(Operation("save", (), Tool(OTHER.name, ("save",)), ("member", "plan")), validation.START)
+            started = run.run(Operation("start", ("member",), Tool(OTHER.name, ("start", "member"))),
+                              validation.START + timedelta(hours=1))
+            extra = run.run(Operation("extra", ("plan",), Tool(OTHER.name, ("save",)), ("other",)),
+                            validation.START + timedelta(hours=2))
+        self.assertEqual((saved.failures, started.failures), ((), ()))
+        self.assertEqual({name: item.identity for name, item in run.items.items()}, {"member": "L41", "plan": "L42"})
+        self.assertIn("plan", cast(validation.Records, saved.records))
+        self.assertNotIn("member", cast(validation.Records, saved.records))
+        self.assertEqual(cast(validation.Records, started.records)["member"]["title"], "Member")
+        self.assertIn("The operation made 0 items. Its row names 1.", str(extra.failures))
+
+    def test_exactly_one_of_two_starts_does_the_work(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        started = "L41 is started run-take-second"
+        for first, second, failure in (("not taken: " + started, "L41 Working", ""),
+                                       ("", "L41 Working", ""),
+                                       ("L41 Working", "L41 Working", "2 starts did the work."),
+                                       ("not taken: Working", "unchanged: Working", "0 starts did the work.")):
+            def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+                words = first if arguments[-1].endswith("-first") else second
+                if not words:
+                    raise RuntimeError(started)
+                return subprocess.CompletedProcess([role.row.name, str(program), *arguments], 0, stdout=words)
+
+            folder = Path(tempfile.mkdtemp(dir=root))
+            with (self.subTest(first=first, second=second), temporary_run(folder) as run,
+                  patch.object(ScriptedRole, "tool", tool), patch.object(validation, "work_read", return_value={})):
+                run.names.items[41] = "task"
+                action = Together(Tool(OTHER.name, ("take", "--run", "{run}")))
+                result = run.run(Operation("take", (), action), validation.START)
+                if failure:
+                    self.assertIn(failure, str(result.failures))
+                else:
+                    self.assertEqual(result.failures, ())
+                    self.assertTrue(result.refusal.endswith("task is started run-take"), result.refusal)
+                    self.assertEqual(run.runs, {"take": "run-take-second"})
+
+    def test_a_fault_ends_with_its_operation(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        record = root / "records/record.md"
+        outcome = root / "work/send-outcome"
+
+        def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+            del role, program
+            if arguments[0] == "send":
+                raise RuntimeError(outcome.read_text(encoding="utf-8"))
+            before = record.read_text(encoding="utf-8") if record.is_file() else "no file"
+            try:
+                write_text_atomic(record, "changed")
+            except OSError as error:
+                raise RuntimeError(f"cannot write, read {before}") from error
+            raise AssertionError("The write must fail.")
+
+        send, save = Tool(OTHER.name, ("send",)), Tool(OTHER.name, ("save",))
+        with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", tool),
+              patch.object(validation, "work_read", return_value={})):
+            for name, action, refusal in (("send", FailedSend(send), "failed 3"),
+                                          ("absent record", BrokenWrite(save, str(record)), "cannot write, read no file"),
+                                          ("saved record", BrokenWrite(save, str(record)),
+                                           "cannot write, read original")):
+                with self.subTest(name=name):
+                    if name == "saved record":
+                        _ = record.write_text("original", encoding="utf-8")
+                    result = run.run(Operation(name, (), action), validation.START)
+                    self.assertEqual((result.failures, result.refusal), ((), refusal))
+                    self.assertFalse(outcome.exists())
+                    self.assertEqual(record.read_text(encoding="utf-8") if record.exists() else "",
+                                     "original" if name == "saved record" else "")
+            write_text_atomic(record, "after the fault")
+
+    def test_a_failed_notice_goes_out_before_the_operation_ends(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pending = list_records.PageFeedback("start", "Start the item.", action="follower-start")
+        sent = replace(pending, state="sent")
+        done = subprocess.CompletedProcess[str]([], 0, stdout="ok")
+        for name, saved, expected in (("server repeats", [pending, pending, sent], {"notices": "sent"}),
+                                      ("no notice", [sent], {}),
+                                      ("only a start of the server repeats", [replace(pending, action="owner-assignment")], {})):
+            with (self.subTest(name=name), temporary_run(Path(tempfile.mkdtemp(dir=root))) as run,
+                  patch.object(ScriptedRole, "tool", return_value=done),
+                  patch.object(the_list, "feedback_requests", side_effect=[{"start": notice} for notice in saved]),
+                  patch.object(validation, "work_read", return_value={})):
+                list_records.item_store(RUNNER.id).folder().mkdir(parents=True)
+                save_item(41, "Task", OTHER.id)
+                run.items["task"] = Item(RUNNER.id, "L41")
+                run.names.items[41] = "task"
+                result = run.run(Operation("fire", ("task",), FailedSend(Tool(OTHER.name, ("fire",)))), validation.START)
+                self.assertEqual(result.failures, ())
+                self.assertEqual(cast(dict[str, object], result.pages).get("action", {}), expected)
+
+    def test_a_late_step_names_an_old_working_count(self) -> None:
+        fixture = test_the_list.TheListTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_the_list.MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        item = fixture.add("Working", changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
+        run = validation.Validation({RUNNER.name: ScriptedRole(RUNNER)}, Mock(spec=validation.Pages))
+        run.items["task"] = Item(keeper, item.id)
+        for count, saved in ((item.working_count - 1, False), (item.working_count, True)):
+            with self.subTest(count=count):
+                late = OldStep("task", list_records.WorkStep.WRITING, "{at:-1h}", count)
+                _ = run.act(Operation(f"late.{count}", ("task",), late), validation.START, 0)
+                steps = [entry.what.event_id for entry in list_records.load(keeper, item.id).log
+                         if isinstance(entry.what, list_records.StepStarted)]
+                self.assertEqual(f"run-late.{count}" in steps, saved)
+
+    def test_restore_gives_back_the_first_replaced_content(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        saved, new = root / "saved.json", root / "folder/new.md"
+        _ = saved.write_text("{}", encoding="utf-8")
+        with temporary_run(root) as run, patch.object(validation, "work_read", return_value={}):
+            for path in (saved, new):
+                actions = (WriteFile(str(path), "one"), WriteFile(str(path), "{{two}}"))
+                failures = [run.run(Operation("write", (), action), validation.START).failures for action in actions]
+                self.assertEqual((failures, path.read_text(encoding="utf-8")), ([(), ()], "{two}"))
+                self.assertEqual(run.run(Operation("restore", (), RestoreFile(str(path))), validation.START).failures, ())
+            self.assertEqual((saved.read_text(encoding="utf-8"), new.exists()), ("{}", False))
+            again = run.run(Operation("restore", (), RestoreFile(str(saved))), validation.START)
+            picture, plan = root / "picture.png", root / "plan.md"
+
+            def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+                del role, program
+                return subprocess.CompletedProcess(arguments, 0, stdout=f"unchanged {plan.read_text(encoding='utf-8')}")
+
+            with patch.object(ScriptedRole, "tool", tool):
+                result = run.run(Operation("save", (), Tool(OTHER.name, ("save",)), files=(
+                    WriteFile(str(picture), b"{{\x00}}"), WriteFile(str(plan), "{run}"))), validation.START)
+        self.assertIn("No operation replaced", str(again.failures))
+        self.assertEqual((picture.read_bytes(), result.refusal), (b"{{\x00}}", "unchanged run-save"))
+
+    def test_each_item_of_the_operation_and_each_changed_page_gets_a_read(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def tool(role: ScriptedRole, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+            save_item(42, "Changed", OTHER.id)
+            return subprocess.CompletedProcess([role.row.name, str(program), *arguments], 0, stdout="ok")
+
+        with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", tool),
+              patch.object(validation, "work_read", return_value={}), patch.dict(
+                  os.environ, {"CONF_DIR": str(root), conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "1"})):
+            list_records.item_store(RUNNER.id).folder().mkdir(parents=True)
+            for number, name in ((41, "named"), (42, "changed"), (43, "other")):
+                run.items[name] = Item(RUNNER.id, f"L{number}")
+                run.names.items[number] = name
+                save_item(number, name, OTHER.id)
+            pages = [run.run(Operation(name, ("named",), action), validation.START).pages for name, action in (
+                ("update", Tool(OTHER.name, ("update",))),
+                ("rename", WriteFile(str(root / "workflow.conf"), "states.working.shown=In progress\n")),
+                ("restore", RestoreFile(str(root / "workflow.conf"))))]
+        self.assertEqual([list(cast(dict[str, object], page)) for page in pages],
+                         [["named", "changed"], ["named", "workflow"], ["named", "workflow"]])
+
+    def test_page_read_gives_the_step_that_the_page_shows(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        browser = shared_firefox()
+        document = root / "item.html"
+        _ = document.write_text('<!doctype html><section id="item"><div class="list-row"><div data-label="State">'
+                                + '<span class="list-state">Working</span><span data-item-step>Testing</span>'
+                                + '</div></div></section>', encoding="utf-8")
+        address = document.as_uri()
+        with browser.page(address, 1024, 768):
+            browser.wait_for_load(address)
+            page = Page(browser, Mock(spec=inside.PageServer))
+            pages = validation.Pages(page.server)
+            pages.tab_page = page
+            with patch.object(pages, "open_item", return_value="#item"):
+                self.assertEqual(pages.read(Item(RUNNER.id, "L41")),
+                                 {"state": "working", "marks": [], "step": "testing", "buttons": []})
+                folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                _ = (folder / "workflow.conf").write_text("states.working.shown=In progress\n", encoding="utf-8")
+                with patch.dict(os.environ, {"CONF_DIR": str(folder)}):
+                    pages.read_words()
+                _ = page.script("document.querySelector('.list-state').textContent = 'In progress';")
+                self.assertEqual((pages.read(Item(RUNNER.id, "L41"))["state"], pages.words["states"]["Closed"]),
+                                 ("working", "closed"))
+                for change in ("hidden = true", "remove()"):
+                    with self.subTest(change=change):
+                        _ = page.script(f"document.querySelector('[data-item-step]').{change};")
+                        self.assertEqual(pages.read(Item(RUNNER.id, "L41"))["step"], "no step")
 
     def test_page_delivery_notices_and_failed_press_results(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -381,7 +664,7 @@ class RunTests(unittest.TestCase):
         unconfirmed = "Saved. The sender has not confirmed delivery."
         document = root / "item.html"
         _ = document.write_text('<!doctype html><section id="item"><form data-feedback-form>'
-                                + '<span data-send-status></span></form></section>', encoding="utf-8")
+                                + '<span data-send-status></span></form><p data-image-status></p></section>', encoding="utf-8")
         address = document.as_uri()
         with browser.page(address, 1024, 768), temporary_run(root) as run:
             # Firefox opens the page after the call returns. The elements exist when its load ends.
@@ -397,6 +680,13 @@ class RunTests(unittest.TestCase):
                 with self.subTest(words=words):
                     notice(words)
                     self.assertEqual(page.script(validation.ACTION_RESULT, "#item"), expected)
+
+            notice("Saved.")
+            for words, expected in (("", "applied"), ("The owner is unavailable.", "error: The owner is unavailable.")):
+                with self.subTest(picture_words=words):
+                    _ = page.script("document.querySelector('[data-image-status]').textContent = arguments[0];", words)
+                    self.assertEqual(page.script(validation.ACTION_RESULT, "#item"), expected)
+            _ = page.script("document.querySelector('[data-image-status]').textContent = '';")
 
             pages = validation.Pages(server)
             run.pages = pages
@@ -428,7 +718,8 @@ class RunTests(unittest.TestCase):
         reason = f"the_list.py update ended with 1: stderr: {cause}"
         outcomes = iter((reason, "store unavailable", "", reason + " and the save failed", reason))
 
-        def refuse(*arguments: str) -> subprocess.CompletedProcess[str]:
+        def refuse(*arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+            del program
             message = next(outcomes)
             if not message:
                 return subprocess.CompletedProcess(arguments, 0, stdout="ok")
@@ -451,7 +742,7 @@ class RunTests(unittest.TestCase):
             )
             results = [run.run(entry, validation.START + timedelta(hours=index))
                        for index, entry in enumerate(operations)]
-            write_report(root, "revision", results)
+            write_report(root, "revision", results, expected=len(operations))
         report = cast(dict[str, object], json.loads((root / "report.json").read_text(encoding="utf-8")))
         self.assertEqual(report["not_built_count"], 1)
         self.assertEqual(report["not_built"], [{"operation": "design.4", "part": "row", "step": "18"}])
@@ -463,46 +754,124 @@ class RunTests(unittest.TestCase):
                          ["different error", "unexpected success", "longer error", "changed record"])
         self.assertIn("store unavailable", failures[0]["detail"])
 
+    def unused_copy(self) -> SealedCopy:
+        copy = SealedCopy(Path(self.enterContext(tempfile.TemporaryDirectory())) / "copy")
+        for folder in (copy.root, copy.work, copy.folder / "tmp"):
+            folder.mkdir(parents=True)
+        _ = (copy.folder / "outside-home").write_text("", encoding="utf-8")
+        return copy
+
     def test_early_exit_discards_the_previous_report_only(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        folder = root / "results"
-        write_report(folder, "old", [OperationResult("add", {}, [], {}, {})])
+        copy = self.unused_copy()
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / "results"
+        write_report(folder, "old", [OperationResult("add", {}, [], {}, {})], expected=1)
         _ = (folder / "notes").write_text("keep", encoding="utf-8")
         with (patch.object(subprocess, "check_output", return_value="revision"),
               patch.object(SealedCopy, "validation_command", return_value=[sys.executable, "-c", "raise SystemExit(9)"])):
-            status = validation.validate(SealedCopy(root), folder)
+            status = validation.validate(copy, folder)
         self.assertEqual((status, [path.name for path in folder.iterdir()]), (9, ["notes"]))
+
+    def test_the_parts_run_at_one_time_and_give_one_report_in_a_fixed_order(self) -> None:
+        copy = self.unused_copy()
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        meeting = folder / "meeting"
+        meeting.mkdir()
+        parts = tuple(Part(name, (), tuple(Operation(f"{name}.{index}", (), NotBuilt("")) for index in (1, 2)))
+                      for name in ("slow", "fast"))
+        # Each part saves its report and waits for the other part.
+        # The slow part also waits until the copy of the fast part is gone.
+        script = """
+import signal, sys, time
+from pathlib import Path
+work, meeting, name, status = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+_ = signal.alarm(50)
+if (work / f"prepared-{name}/report.json").exists():
+    (work / f"prepared-{name}").rename(work / "report")
+(meeting / name).write_text(str(work))
+while len(list(meeting.iterdir())) < 2 or name == "slow" and Path((meeting / "fast").read_text() or "/").exists():
+    time.sleep(0.02)
+if status == 99:
+    time.sleep(50)
+raise SystemExit(status)
+"""
+        real_sleep = time.sleep
+
+        def stop(seconds: float) -> None:
+            real_sleep(seconds)
+            if len(list(meeting.iterdir())) == 2:
+                raise SystemExit(15)
+
+        for name, count, status, expected_status, detail in (
+            ("complete", 2, 0, 0, ""),
+            ("failed operation", 2, 1, 1, "wrong"),
+            ("early end", 1, 3, 3, "The part ended with exit code 3 after 1 of 2 operations."),
+            ("missing operation", 1, 0, 1, "The part ended with exit code 0 after 1 of 2 operations."),
+            ("no operation", 0, 4, 4, "The part ended with exit code 4 after 0 of 2 operations."),
+            ("stop", 1, 99, 15, "The part ended with exit code -9 after 1 of 2 operations."),
+        ):
+            counts = {"slow": 2, "fast": count}
+            for path in meeting.iterdir():
+                path.unlink()
+            for part in parts:
+                prepared = copy.work / f"prepared-{part.name}"
+                shutil.rmtree(prepared, ignore_errors=True)
+                failures = ("wrong",) if (part.name, name) == ("fast", "failed operation") else ()
+                results = [OperationResult(entry.name, {}, [], {}, {}, failures)
+                           for entry in part.operations[:counts[part.name]]]
+                if results:
+                    write_report(prepared, "revision", results, expected=2)
+
+            def command(own: SealedCopy, arguments: Sequence[str], start: datetime) -> list[str]:
+                self.assertEqual(start, validation.START)
+                part_name = arguments[arguments.index("--part") + 1]
+                return [sys.executable, "-c", script, str(own.work), str(meeting), part_name,
+                        str(status) if part_name == "fast" else "0"]
+
+            with (self.subTest(name=name), patch.object(subprocess, "check_output", return_value="revision"),
+                  patch.object(validation, "PARTS", parts), patch.object(SealedCopy, "validation_command", command),
+                  patch.object(time, "sleep", stop if name == "stop" else real_sleep),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                try:
+                    result = validation.validate(copy, folder)
+                except SystemExit as error:
+                    result = error.code
+                report = read_report(folder)
+                self.assertEqual(result, expected_status)
+                self.assertEqual([row["name"] for row in report["operations"]],
+                                 ["slow.1", "slow.2", "fast.1", "fast.2"][:2 + count])
+                rows = cast(JoinedReport, report)["parts"]
+                self.assertEqual([(row["name"], row["count"], row["expected_count"]) for row in rows],
+                                 [("slow", 2, 2), ("fast", count, 2)])
+                self.assertEqual((report["count"], report["expected_count"]), (2 + count, 4))
+                if name != "stop":
+                    self.assertEqual({row["detail"] for row in report["failures"]}, {detail} - {""})
+                    self.assertEqual("RED fast" in errors.getvalue(), name != "complete")
+                else:
+                    self.assertIn(detail, [row["detail"] for row in report["failures"]])
+                self.assertEqual(list(copy.folder.parent.iterdir()), [copy.folder])
 
     def test_saved_add_survives_tool_and_work_read_errors_and_the_next_operation_runs(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         keeper = RUNNER.id
         store = list_records.item_store(keeper)
 
-        def save(number: int, title: str) -> None:
-            identity = f"L{number}"
-            fields = {"id": identity, "number": str(number), "title": title, "owner": OTHER.id if number == 42 else keeper,
-                      "state": "New", "next_step_length": "0", "latest_status_length": "0",
-                      "evidence_length": "0", "done_when_length": "0"}
-            body = list_records.NEXT_STEP_SECTION + "".join(
-                record_store.section(heading) for heading in ("Latest status", "Evidence", "Done when", "Log"))
-            store.write(identity, fields, body)
-
-        def tool(role: ScriptedRole, command: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+        def tool(role: ScriptedRole, command: str, *arguments: str, program: Path) -> subprocess.CompletedProcess[str]:
+            del program
             if command == "add":
-                save(42, "Repair")
+                save_item(42, "Repair", OTHER.id)
                 raise RuntimeError("send failed")
-            save(41, "Changed outside the test")
+            save_item(41, "Changed outside the test", keeper)
             return subprocess.CompletedProcess([role.row.name, command, *arguments], 0, stdout="ok")
 
         with (temporary_run(root) as run, patch.object(ScriptedRole, "tool", tool),
               patch.object(validation, "work_read", side_effect=[OSError("work unavailable"), {}])):
             store.folder().mkdir(parents=True)
-            save(41, "Original")
+            save_item(41, "Original", keeper)
             add = Operation("add repair", ("repair",), Tool(OTHER.name, ("add", "--title", "Repair")))
             queue = Operation("queue repair", ("repair",), Tool(OTHER.name, ("queue", "repair")))
             first = run.run(add, validation.START)
             second = run.run(queue, validation.START + timedelta(hours=1))
-            write_report(root, "revision", [first, second])
+            write_report(root, "revision", [first, second], expected=2)
         report = cast(dict[str, object], json.loads((root / "report.json").read_text(encoding="utf-8")))
         operations = cast(list[dict[str, object]], report["operations"])
         self.assertEqual([row["name"] for row in operations], ["add repair", "queue repair"])
@@ -525,6 +894,7 @@ class ClockTests(unittest.TestCase):
         script = """
 import time
 from datetime import timedelta
+from scripts.lib import conf
 from scripts.list_copy.box import CLOCK_OFFSET, set_clock
 from scripts.production import the_list
 
@@ -532,6 +902,10 @@ first = the_list.now()
 timer = time.monotonic()
 set_clock(CLOCK_OFFSET, first + timedelta(days=1))
 print(first.timestamp(), time.time(), the_list.now().timestamp(), time.monotonic() - timer)
+closed = conf.read("workflow").text("states.closed.shown")
+_ = conf.path("workflow").write_text("states.working.shown=In progress\\n", encoding="utf-8")
+words = conf.read("workflow")
+assert (words.text("states.working.shown"), words.text("states.closed.shown")) == ("In progress", closed)
 """
         command = copy.validation_command([str(REAL_CODE / "scripts/lib/py"), "-c", script], start)
         result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
