@@ -358,6 +358,15 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
         unchanged = tuple(LineResult(n, line.title, False, Unchanged("The new model is off.")) for n, line in lines.items())
         return PlanApprovalResult(revision, unchanged, tuple(problems), False)
 
+    for number, line in lines.items():
+        # A Plan ends after its items, so an item that waits for its own Plan never starts.
+        after = tuple(entry for entry in line.after if entry != plan.number
+                      and (isinstance(entry, int) or titles.get(entry.title) != [plan.number]))
+        if after != line.after:
+            problems.append(ProducerLine(line.title, f"After names item {plan.number}, which is this Plan. "
+                                                     + "The item does not wait for it."))
+            lines[number] = replace(line, after=after)
+
     target = plan_press.path(keeper, identity)
     target.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(target.with_suffix(".lock")):

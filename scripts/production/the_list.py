@@ -10869,7 +10869,8 @@ def _save_plan_part(keeper: staff.StaffId, store: record_store.NumberedRecords, 
         item, released = _without_after(keeper, item, plan)
         moment = now()
         if released:
-            item = followers.finish(before, item, moment, _start_task)
+            # The button of the Plan starts a Task, not this link.
+            item = followers.finish(before, item, moment, lambda task, _: task)
         note = f'Removed "After item {plan}" because this item is now part of that Plan.'
         fields = followers.changed_fields(before, item)
         fields.update(_mark_log_fields(before, item))

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import override
@@ -157,8 +159,8 @@ class OwnerMoveTests(unittest.TestCase):
                              "needs_me_sentence": "Say go."},
                             source="morty")
         self.assertEqual(owner_move.restore(backup),
-                         "2 rows read, 2 owners put back, 1 states put back, 2 queues put back, 1 states kept\n"
-                         + f"{first.id}: New at the backup, Working now: state kept\n")
+                         ("2 rows read, 2 owners put back, 1 states put back, 2 queues put back, 1 states kept\n"
+                          + f"{first.id}: New at the backup, Working now: state kept\n", False))
         restored = {item.id: list_records.load(MORTY.id, item.id) for item in (first, working)}
         self.assertEqual({identity: (item.owner, item.state, item.work_group, item.marks)
                           for identity, item in restored.items()}, {
@@ -193,12 +195,34 @@ class OwnerMoveTests(unittest.TestCase):
         _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
         self.assertEqual(queue_order.read(OWNER.id), (earlier.id, other.id))
         self.assertEqual(owner_move.restore(backup),
-                         "2 rows read, 1 owners put back, 1 states put back, 2 queues put back, 0 states kept\n"
-                         + f"{task.id}: not put back. Give the Task or Scheduled item an owner.\n")
+                         ("2 rows read, 1 owners put back, 1 states put back, 2 queues put back, 0 states kept\n"
+                          + f"{task.id}: not put back. Give the Task or Scheduled item an owner.\n", True))
         restored = [list_records.load(MORTY.id, item.id) for item in (task, other)]
         self.assertEqual([(item.owner, item.state) for item in restored],
                          [(OWNER.id, list_records.ItemState.WORKING), (RUNNER.id, list_records.ItemState.NEW)])
         self.assertEqual(queue_order.read(OWNER.id), (earlier.id,))
+
+    def test_the_restore_command_reports_a_row_that_does_not_load(self) -> None:
+        damaged, other = self.add("Damaged"), self.add("Other")
+        self.corrected((damaged, "show/example", "Queued"), (other, "show/example", "Queued"))
+        backup = self.folder / "backup.json"
+        _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
+        self.assertEqual(queue_order.read(OWNER.id), (damaged.id, other.id))
+        record = list_records.item_store(MORTY.id).path(damaged.id)
+        text = record.read_text(encoding="utf-8")
+        _ = record.write_text("{", encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(owner_move.main(["--restore", str(backup)]), 1)
+        summary, refused = output.getvalue().splitlines()
+        self.assertEqual(summary, "2 rows read, 1 owners put back, 1 states put back, 2 queues put back, 0 states kept")
+        self.assertTrue(refused.startswith(f"{damaged.id}: not put back. "))
+        restored = list_records.load(MORTY.id, other.id)
+        self.assertEqual((restored.owner, restored.state), (RUNNER.id, list_records.ItemState.NEW))
+        self.assertEqual(queue_order.read(OWNER.id), ())
+        _ = record.write_text(text, encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(owner_move.main(["--restore", str(backup)]), 0)
+        self.assertEqual(list_records.load(MORTY.id, damaged.id).owner, RUNNER.id)
 
 
 if __name__ == "__main__":
