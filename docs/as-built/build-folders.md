@@ -954,6 +954,7 @@ The bubblewrap proofs write these records (`removal_bwrap_test_support`). The li
 `sweep.py first-run <kind>` prints the rows of one kind from the removal list of the newest full sweep that judged the session folders: path, size and reason, the total, and `first_run_sha256`.
 For `finished-worktree`, it also prints the build folder with its size and the branch below each checkout, or the reason that the worktree stays.
 The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
+The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
