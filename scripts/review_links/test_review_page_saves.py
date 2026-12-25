@@ -889,7 +889,7 @@ window.fetch=async(url,options)=>{
  if(url===reviewSaveFailurePath) return found.promise;
  posts.push(new URLSearchParams(options.body));
  if(posts.length===1) return Response.json({action_feedback:true,send_failure:'The owner is offline.'});
- return Response.json(RETRY_REPLY);
+ return Response.json(RETRY_REPLY,RETRY_REPLY.hold_state ? {headers:{'X-Send-Hold-Outcome':'confirmed'}} : {});
 };
 </script>"""
         probe = r"""<script>
@@ -924,25 +924,28 @@ window.fetch=async(url,options)=>{
   if(posts[1].get('feedback')!=='Send these words.') failures.push('Retry changed the original words.');
   if(words.value!=='Keep these new words.') failures.push('Retry cleared the newer words.');
   if(!form.getClientRects().length || !recordIsOpen(row)) failures.push('Retry hid the box with the newer words.');
-  if(form.querySelector('[data-review-feedback-retry]')) failures.push('Retry stayed after the server completed it.');
-  if(RETRY_REPLY.applied){
+  const proved=!RETRY_REPLY.hold_state || Boolean(RETRY_REPLY.reply);
+  if(proved===Boolean(form.querySelector('[data-review-feedback-retry]'))) failures.push('Retry must stay only without proof of the save.');
+  if(!proved){
    const reason=()=>form.querySelector('[data-send-status]').textContent;
-   await until(()=>reason()===reviewCompletedPress,'The card did not say that the server completed the press.');
+   const checks=()=>reviewDrafts.pendingSaveReports?.size;
+   await until(checks,'The page did not check the save.');
    if(TYPED){
     words.value='Keep these last words.';
     words.dispatchEvent(new Event('input',{bubbles:true}));
    }
    found.resolve(Response.json({outcome:'saved',words_saved:true}));
-   await until(()=>reason()===(TYPED ? '' : reviewWordsUnsent),'The reason stayed after the check found the save.');
+   await until(()=>!checks() && reason()===(TYPED ? '' : reviewWordsUnsent),'The card shows a wrong reason after the check.');
    if(words.value!==(TYPED ? 'Keep these last words.' : 'Keep these new words.')) failures.push('The check cleared the newer words.');
   }
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
-        completed = "{state:'saved',kept:true,applied:true,detail_unavailable:true}"
+        proved = "{hold_state:'confirmed',reply:{answer:'',delivery_pending:false,words_saved:true}}"
+        unproved = "{hold_state:'confirmed'}"
         for reply, typed in (("{action_feedback:true,answer:'declined',state:'Done',detail_closed:true,later:0}", "false"),
-                             (completed, "true"), (completed, "false")):
+                             (proved, "false"), (unproved, "true"), (unproved, "false")):
             with self.subTest(reply=reply, typed=typed):
                 markup = (old_review_markup(self.root).replace('<head>', '<head>'+setup, 1)
                           .replace('</body>', probe+'</body>').replace('RETRY_REPLY', f'({reply})').replace('TYPED', typed))

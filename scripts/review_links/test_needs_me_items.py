@@ -19,7 +19,7 @@ from scripts.lib import conf
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_destination, list_exchange, list_records, list_settings, staff, the_list
-from scripts.review_links import change_page, go_ledger, list_page, needs_me_items, staff_names
+from scripts.review_links import change_page, go_ledger, list_page, needs_me_items, page_frame, staff_names
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.list_page_test_support import DWIGHT, ListPageFixture, MORTY, NOW, OTHER, OWNER
@@ -1849,6 +1849,19 @@ window.reloadRetries=async row=>{
  const last=await refuse(document.querySelector('[data-list-linked-overlay]'),'Second refusal.');
  check(last==='Not sent: Second refusal.','The dialog does not show only the second refusal. It shows: '+last);
 """, add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the notice in the item.")
+    def test_item_shows_only_the_reason_of_an_unproved_go(self) -> None:
+        _ = self.add("Review totals", number=1)
+        _ = self.request(1)
+        self.browser_action_sequence(r"""
+ const detail=recordDetails(row);
+ detail.querySelector('[data-ask] [data-go-form] button').click();
+ // Another page confirmed this press, and no fact proves the save.
+ finishPost({hold_state:'confirmed',headers:{'X-Send-Hold-Outcome':'confirmed'}});await flush();
+ const shown=[...detail.querySelectorAll('.go-failure,[data-answer-notice]')].map(line=>line.textContent).join(' | ');
+ check(shown===UNCONFIRMED_SAVE,'The item does not show only the reason. It shows: '+shown);
+""".replace("UNCONFIRMED_SAVE", json.dumps(page_frame.UNCONFIRMED_SAVE)), add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the order and the visible controls.")
     def test_waiting_search_order_and_focus(self) -> None:

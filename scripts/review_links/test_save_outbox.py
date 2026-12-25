@@ -64,6 +64,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.lock = threading.Lock()
         self.applications: dict[str, list[bytes]] = {}
         self.completed: set[str] = set()
+        self.confirmed_reply = '{"hold_state":"confirmed","reply":{"saved":true}}'
         self.replies: dict[str, bytes] = {}
         self.pending = False
         self.reads = 0
@@ -130,7 +131,7 @@ class SaveOutboxTests(unittest.TestCase):
                     if case.reads <= case.pending_reads:
                         self.reply('{"pending":true}', 202, "pending")
                     elif request in case.completed:
-                        self.reply("{}", 404, outcome="confirmed")
+                        self.reply(case.confirmed_reply, 404, outcome="confirmed")
                     elif request not in case.replies:
                         self.reply(json.dumps({"keep_seconds": case.keep_seconds}), 404, outcome="missing")
                     elif case.pending and case.reads == 1:
@@ -191,7 +192,7 @@ class SaveOutboxTests(unittest.TestCase):
                     else:
                         case.second.set()
                     if request in case.completed:
-                        self.reply("{}", outcome="confirmed")
+                        self.reply(case.confirmed_reply, outcome="confirmed")
                     elif len(case.posts) <= case.faults:
                         self.reply('{"reason":"Internal error"}', 500)
                     elif case.faults:
@@ -598,8 +599,9 @@ return [entry.keepSeconds,saveOutbox.active.size,Boolean(saveOutbox.lastPress())
     def test_a_confirmed_press_stops_waiting_before_its_picture_arrives(self) -> None:
         self.refuse_pictures = True
         hold = self.seed_entry({"name": "late.png"}, file="image", confirmed=None, delay=None)
-        # Another page confirmed this press. The server gives no final reply for it.
+        # Another page confirmed this press. The server gives no facts of its reply.
         self.completed.add(hold)
+        self.confirmed_reply = '{"hold_state":"confirmed"}'
         self.pages["/console"] += """<script>
 addEventListener('console-save-changed',()=>{window.waitingPresses=saveOutbox.waiting().filter(entry=>!entry.confirmed).length;});
 </script>"""
@@ -790,15 +792,34 @@ async function resume(id,pressedAt){
 (async()=>{
  const old=await resume('a'.repeat(24),1);
  const recent=await resume('b'.repeat(24),original);
- document.body.dataset.result=JSON.stringify([old.detail_unavailable,recent.saved,original]);
+ document.body.dataset.result=JSON.stringify([old.reason,recent.saved,original]);
 })();
 </script>"""
         with self.browser.page(self.origin + "/resume", 1000, 760):
             self.until("document.body?.dataset.result && !localStorage.length")
             self.assertEqual(self.applications, {"b" * 24: [b"words=Keep"]})
             self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.result);", []),
-                             [True, True, self.confirmations[0][1]])
+                             [save_outbox.UNCONFIRMED_SAVE, True, self.confirmations[0][1]])
             self.assertGreaterEqual(self.confirmations[0][2], 120000)
+
+    def test_a_confirmed_press_is_saved_only_with_the_facts_of_its_reply(self) -> None:
+        self.pages["/resume"] = "<body><script>" + page_frame.HELD_SEND_SCRIPT + """
+(async()=>{
+ const id='c'.repeat(24),key='console-save:'+id;
+ localStorage.setItem(key,JSON.stringify({key,id,hold:id,path:'/answer?item=7',body:'words=Keep',headers:[],
+  stored:true,timeout:3000,pressedAt:Date.now()}));
+ const response=await heldFetch.resume(id);
+ document.body.dataset.result=JSON.stringify([response.status,await response.json()]);
+})();
+</script>"""
+        self.completed.add("c" * 24)
+        for confirmed, expected in ((self.confirmed_reply, [200, {"saved": True}]),
+                                    ('{"hold_state":"confirmed"}', [503, {"reason": save_outbox.UNCONFIRMED_SAVE}])):
+            self.confirmed_reply = confirmed
+            with self.subTest(confirmed=confirmed), self.browser.page(self.origin + "/resume", 1000, 760):
+                self.until("document.body?.dataset.result && !localStorage.length")
+                self.assertEqual(self.browser.script("return JSON.parse(document.body.dataset.result);", []), expected)
+                self.assertEqual(self.posts, [])
 
     def test_storage_read_error_preserves_the_request(self) -> None:
         self.block_first = True

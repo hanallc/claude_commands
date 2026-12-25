@@ -421,8 +421,59 @@ class HoldsTests(unittest.TestCase):
                 self.assertEqual(len(replays.sent), sent)
                 self.assertEqual(holds.damaged_files(), {})
                 if expected is HoldState.CONFIRMED:
+                    # These lines have no facts, as in an old log. The page must not say that the words are saved.
+                    self.assertIsNone(holds.confirmed_facts(key))
                     # The page can still send the picture of the press.
                     self.assertEqual(holds.pictures(key)["count"], 1)
+
+    def test_only_the_facts_of_a_reply_prove_a_confirmed_press(self) -> None:
+        saved = b'{"answer": "Private words.", "state": "saved", "words_saved": true}'
+        facts: dict[str, object] = {"state": "saved", "words_saved": True}
+        note = b'{"state": "saved", "kept": true, "applied": false, "action": "Go", "reason": "Private item.", "words_saved": true}'
+        kept: dict[str, object] = {"state": "saved", "words_saved": True, "applied": False, "kept": True, "action": "Go",
+                                   "reason": "Private item."}
+        pending: dict[str, object] = {"state": "sent", "words_receipt": True, "words_delivery": "pending", "delivery": "key",
+                                      "delivery_pending": True}
+        # Each case has the facts after a confirmation, and the facts after damage to the file.
+        cases: tuple[tuple[str, HeldResponse, dict[str, object] | None, dict[str, object] | None], ...] = (
+            ("saved", HeldResponse(200, "application/json", saved), facts, facts),
+            ("no words", HeldResponse(200, "application/json", b"{}"), {}, {}),
+            ("pending delivery", HeldResponse(200, "application/json", json.dumps(pending).encode()), pending, pending),
+            ("pending save", HeldResponse(200, "application/json", b'{"state": "pending"}'), None, None),
+            ("kept", HeldResponse(200, "application/json", note, kept=True), kept, None),
+            ("failed send", HeldResponse(200, "application/json", b'{"state": "saved", "send_failure": "Offline."}'), None, None),
+            ("lost words", HeldResponse(200, "application/json", b'{"words_receipt": true, "words_delivery": "lost"}'), None, None),
+            ("no receipt", HeldResponse(200, "application/json", b'{"state": "sent", "words_receipt": false}'), None, None),
+            ("not saved", HeldResponse(200, "application/json", b'{"outcome": "missing"}'), None, None),
+            ("not applied", HeldResponse(200, "application/json", b'{"applied": false}'), None, None),
+            ("not JSON", HeldResponse(200, "text/html", b"<p>Saved.</p>"), None, None))
+        for number, (name, response, confirmed, damaged) in enumerate(cases):
+            with self.subTest(name=name), contextlib.redirect_stderr(io.StringIO()):
+                folder, key = self.folder / str(number) / send_hold.HOLD_FOLDER, send_hold.new_hold_id()
+                replays: list[bytes] = []
+
+                def replay(_path: str, _headers: Mapping[str, str], body: bytes, response: HeldResponse = response,
+                           replays: list[bytes] = replays) -> HeldResponse:
+                    replays.append(body)
+                    return response
+
+                holds = Holds(folder, replay, check=lambda path, headers, body, key: send_hold.NotDone())
+                _ = holds.hold("/review", {}, b"id=one", 0, request_id=key)
+                self.assertEqual(holds.result(key, wait=TEST_HANG_GUARD_SECS), HeldResponse(200, response.content_type, response.body))
+                holds.confirm(key)
+                self.assertIs(holds.result(key, wait=0), HoldState.CONFIRMED)
+                self.assertEqual(holds.confirmed_facts(key), confirmed)
+                # A second damage reads the line that the first one wrote.
+                for _ in range(2):
+                    _ = (folder / f"{key}.json").write_text("not json")
+                    _ = holds.hold("/review", {}, b"id=one", 0, request_id=key)
+                    self.assertIs(holds.result(key, wait=TEST_HANG_GUARD_SECS), HoldState.CONFIRMED)
+                    self.assertEqual(holds.confirmed_facts(key), damaged)
+                self.assertEqual(replays, [b"id=one"])
+                self.assertNotIn("Private", (folder.parent / save_log.FILE).read_text())
+
+    def test_an_accepted_reply_proves_no_save(self) -> None:
+        self.assertIsNone(send_hold.reply_facts(HeldResponse(202, "application/json", b'{"state": "saved"}')))
 
     def test_an_applied_press_does_not_ask_for_a_new_press(self) -> None:
         results: tuple[save_log.State, ...] = ("applied", "kept by rule 3")

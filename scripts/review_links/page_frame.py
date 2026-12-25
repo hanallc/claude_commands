@@ -1773,8 +1773,7 @@ return ()=>document.querySelector('[data-send-undo-stack]') || createSendUndoSta
 })();'''
 
 UNREADABLE_SAVE = "The server response is unreadable."
-UNCONFIRMED_SAVE = "The server did not confirm the save."
-COMPLETED_PRESS = "The server completed this press, but its receipt is not available. Read the item before you send again."
+UNCONFIRMED_SAVE = save_outbox.UNCONFIRMED_SAVE
 
 # A page reads its sent words with this script after a reload. The page must also hold HELD_SEND_SCRIPT.
 SENT_WORDS_SCRIPT = r'''// Only the outbox owns submitted words. A second reload keeps their original IDs.

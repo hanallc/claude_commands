@@ -2289,36 +2289,62 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
-    def test_a_completed_answer_without_a_receipt_does_not_look_like_a_failed_save(self) -> None:
+    def test_an_answer_that_another_page_confirmed_leaves_as_after_a_save(self) -> None:
         identity = self.register()["id"]
         page = images.render(self.status).decode()
         probe = r"""<script>
 (async () => {
  const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
  const realFetch = window.fetch.bind(window);
- const form = () => document.getElementById('feedback-IDENTITY').form;
- const reason = () => form().querySelector('[data-image-status]').textContent;
+ const field = () => document.getElementById('feedback-IDENTITY');
  let posts = 0;
  window.fetch = async (url, options) => {
    if (String(url).endsWith('/confirm')) return Response.json({});
    if (url !== location.pathname) return realFetch(url, options);
-   if (options?.method !== 'POST') return new Response(FRESH);
+   // The saved page of this test still has the card, so no refresh must end.
+   if (options?.method !== 'POST') return new Promise(() => {});
    posts++;
-   return Response.json({state:'saved', kept:true, applied:true, detail_unavailable:true});
+   return Response.json({hold_state:'confirmed', reply:{answer:'', delivery_pending:false, detail_unavailable:true, state:'done'}},
+                        {headers:{'X-Send-Hold-Outcome':'confirmed'}});
  };
- form().elements.feedback.value = 'Keep the title.';
- form().elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
- form().querySelector('button[value=feedback]').click();
- for (let step = 0; step < 80 && !reason(); step++) await new Promise(resolve => setTimeout(resolve, 25));
- check(reason() === REASON, 'The card says that the server completed the press.');
- check(form().closest('article').getClientRects().length && form().elements.feedback.value === 'Keep the title.',
-       'The card returns with its words.');
- check(!document.getElementById('image-action-failure').textContent, 'The page shows no second reason.');
+ field().value = 'Keep the title.';
+ field().dispatchEvent(new Event('input', {bubbles: true}));
+ field().form.querySelector('button[value=feedback]').click();
+ for (let step = 0; step < 80 && field(); step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(!field(), 'The answered card leaves with its words.');
+ check(!document.getElementById('image-action-failure').textContent, 'The page shows no failure.');
  check(posts === 1, 'The page sends the answer once.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
-</script>""".replace("IDENTITY", identity).replace("REASON", json.dumps(page_frame.COMPLETED_PRESS)).replace(
-            "FRESH", json.dumps(page).replace("</", "<\\/"))
+</script>""".replace("IDENTITY", identity)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
+    def test_an_unproved_answer_returns_with_its_words(self) -> None:
+        identity = self.register()["id"]
+        page = images.render(self.status).decode()
+        probe = r"""<script>
+(async () => {
+ const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
+ const realFetch = window.fetch.bind(window);
+ const field = document.getElementById('feedback-IDENTITY');
+ const status = field.form.querySelector('[data-image-status]');
+ window.fetch = async (url, options) => {
+   if (String(url).endsWith('/confirm')) return Response.json({});
+   if (url !== location.pathname) return realFetch(url, options);
+   if (options?.method !== 'POST') return new Promise(() => {});
+   return Response.json({hold_state:'confirmed'}, {headers:{'X-Send-Hold-Outcome':'confirmed'}});
+ };
+ field.value = 'Keep the title.';
+ field.dispatchEvent(new Event('input', {bubbles: true}));
+ field.form.querySelector('button[value=feedback]').click();
+ for (let step = 0; step < 80 && !status.textContent; step++) await new Promise(resolve => setTimeout(resolve, 25));
+ check(status.textContent === REASON, 'The card shows the reason. ' + status.textContent);
+ check(Boolean(field.closest('article')?.getClientRects().length), 'The card returns.');
+ check(field.value === 'Keep the title.', 'The card keeps its words.');
+ await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
+})().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
+</script>""".replace("IDENTITY", identity).replace("REASON", json.dumps(page_frame.UNCONFIRMED_SAVE))
         self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
@@ -4186,7 +4212,7 @@ class ImagesServerTests(ImagesFixture):
     def check_saved_hold(self, path: str) -> None:
         """Accept the saved result, or its confirmation. The page can confirm the result before this read."""
         status, _, reply = self.http("GET", path)
-        self.assertTrue(status == 200 or (status == 404 and json.loads(reply) == {"hold_state": "confirmed"}), (status, reply))
+        self.assertTrue(status == 200 or (status == 404 and json.loads(reply)["hold_state"] == "confirmed"), (status, reply))
 
     def legacy_answer_post(self, body: str) -> tuple[int, str, bytes]:
         """Create a delivery state from before the server stored the request and replied after the save."""

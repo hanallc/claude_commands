@@ -742,6 +742,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 client.request(method, url, payload, {**headers, "Origin": f"http://127.0.0.1:{self.port}"})
                 with client.getresponse() as response:
                     self.assertEqual((response.status, response.getheader("X-Send-Hold-Outcome")), (expected, "confirmed"))
+                    self.assertEqual(json.loads(response.read()), {"hold_state": "confirmed", "reply": {
+                        "answer": "", "delivery_pending": False, "detail_unavailable": True}})
         self.assertEqual(settings_page.theme(self.root), settings_page.Theme.LIGHT)
         refused = send_hold.new_hold_id()
         request = {**headers, send_hold.REQUEST_HEADER: refused}
@@ -753,6 +755,26 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         rows = [cast(dict[str, object], json.loads(line)) for line in log.splitlines()]
         self.assertEqual([(row["request_id"], row["pressed_ms"], row["delay_seconds"]) for row in rows
                           if row["state"] == "confirmed"], [(key, 1780000000000, 1.54)])
+
+    def test_a_confirmed_review_reply_reads_the_record_of_its_save(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        folder = self.server.store_folder / send_hold.HOLD_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = {"answer": "", "delivery_pending": False, "state": "Done", "words_saved": True}
+        failure = serve.ReviewDeliveryFailure("The owner is offline.", "a" * 32)
+        cases: tuple[tuple[str, serve.SavedReviewAttempt | serve.ReviewSaveAttemptState, dict[str, object] | None], ...] = (
+            ("saved", serve.SavedReviewAttempt(True), {**saved}),
+            ("failed send", serve.SavedReviewAttempt(True, delivery_outcome=failure), {**saved, "send_failure": failure.message}),
+            ("no save", serve.ReviewSaveAttemptState.MISSING, None))
+        for name, outcome, reply in cases:
+            with self.subTest(name=name):
+                key = send_hold.new_hold_id()
+                confirmed: send_hold.ConfirmedFile = {"state": "confirmed", "digest": "", "confirmed_at": time.time(),
+                                                      "reply": {"review_save_record": True, "state": "Done"}}
+                _ = (folder / f"{key}.json").write_text(json.dumps(confirmed))
+                self.server.review_attempts.finish(key, outcome)
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2],
+                                 (404, {"hold_state": "confirmed", **({} if reply is None else {"reply": reply})}))
 
     def test_response_repeats_only_the_missing_message(self) -> None:
         _ = self.enterContext(patch.object(review_link, "review_root", return_value=self.server.review_attempts.folder.parent))
