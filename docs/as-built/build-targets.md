@@ -935,7 +935,9 @@ A content key ignores touch-only changes.
 A lint key includes the compiler, mend, nightly rustfmt, clippy, and Taplo versions.
 Plain lint has one key. `LINT_RECORD_SCOPE` adds the package to the record name, or `--all` for the workspace.
 A workspace pass answers the workspace and each package. A package pass answers only that package, because package lint formats only that package and the members that differ from HEAD.
-A failure answers only the same call. A new record removes each record of the other kind with the same key.
+A failure of mend, Taplo or Clippy answers each plain lint, because these tools read the full workspace. Its record name has no scope.
+A rustfmt failure, or a failure with no known step, answers only the same call.
+A new record removes each record of the other kind with the same key, and its log.
 Verify checks a named package before it returns a cached lint result.
 Per-call version files avoid repeated probes.
 Unknown or empty tool versions prevent reuse and publication.

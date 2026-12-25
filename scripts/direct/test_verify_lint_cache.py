@@ -157,18 +157,37 @@ if arguments[:2] == ["+nightly", "fmt"] and ("--all" in arguments or "other" in 
         self.assert_recorded(self.verify("lint"), False)
         self.assertEqual(source.read_text(encoding="utf-8"), FORMATTED)
 
-    def test_a_failure_answers_only_the_same_call(self) -> None:
+    def assert_failure(self, arguments: tuple[str, ...], status: int, recorded: bool) -> None:
+        with self.subTest(arguments=arguments, recorded=recorded):
+            result = self.invoke_verify(*arguments, cwd=self.root)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+            self.assertEqual("(recorded)" in result.stdout, recorded, result.stdout + result.stderr)
+
+    def test_a_workspace_tool_failure_answers_each_lint(self) -> None:
         cache, _ = self.two_package_cache()
         self.environment["TEST_CLIPPY_STATUS"] = "43"
-        for arguments in (("lint", "sample"), ("lint",), ("lint", "other")):
-            for recorded in (False, True):
-                with self.subTest(arguments=arguments, recorded=recorded):
-                    result = self.invoke_verify(*arguments, cwd=self.root)
-                    self.assertEqual(result.returncode, 43, result.stdout + result.stderr)
-                    self.assert_recorded(result, recorded)
+        self.assert_failure(("lint", "sample"), 43, False)
+        for arguments in (("lint", "sample"), ("lint", "other"), ("lint",)):
+            self.assert_failure(arguments, 43, True)
         self.environment["TEST_CLIPPY_STATUS"] = "0"
         self.assert_recorded(self.verify("lint", "sample", "--no-cache"), False)
         self.assertEqual(list(cache.glob("*.fail")), [])
+
+    def test_a_rustfmt_failure_answers_only_the_same_call(self) -> None:
+        cache, _ = self.two_package_cache()
+        cargo = self.root / "bin/cargo"
+        fixture = cargo.read_text(encoding="utf-8")
+        _ = cargo.write_text(fixture + '''
+if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
+    raise SystemExit(1)
+''', encoding="utf-8")
+        for arguments in (("lint", "sample"), ("lint", "other"), ("lint",)):
+            for recorded in (False, True):
+                self.assert_failure(arguments, 1, recorded)
+        _ = cargo.write_text(fixture, encoding="utf-8")
+        self.assert_recorded(self.verify("lint", "sample", "--no-cache"), False)
+        self.assertEqual(list(cache.glob("*.fail")), [])
+        self.assertEqual([log.stem for log in cache.glob("*.log")], [record.stem for record in cache.glob("*.pass")])
 
 
 if __name__ == "__main__":

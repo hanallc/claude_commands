@@ -140,14 +140,13 @@ class VerifyShellHelperTests(unittest.TestCase):
                     shell_functions(DIRECT / "verify.sh", "hash_stream", "token_waiters_key"),
                     "CMD=lint; ARGS=(alpha --check); token_waiters_key",
                     "CMD=lint; ARGS=(beta --check); token_waiters_key",
-                    "CMD=lint; ARGS=(''); token_waiters_key",
                     "CMD=test; ARGS=(alpha --filter 'case_one'); token_waiters_key",
                 ))
                 result = subprocess.run(["bash", "-c", script, "hash-test", str(folder)],
                                         env=verify_test_environment(), cwd=folder, text=True, capture_output=True,
                                         timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                scopes = (("lint", "alpha", "--check"), ("lint", "beta", "--check"), ("lint", ""),
+                scopes = (("lint", "--check"), ("lint", "--check"),
                           ("test", "alpha", "--filter", "case_one"))
                 expected = [hashlib.sha256("\0".join((str(folder.resolve()), *words)).encode()).hexdigest()[:16]
                             for words in scopes]

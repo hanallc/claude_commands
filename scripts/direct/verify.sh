@@ -230,7 +230,9 @@
 # Test keys cover package inputs. Lint keys include tool and policy versions.
 # Keys include arguments, rustc -vV, lint.conf, verify.sh and invoke.sh.
 # Plain lint has one key. Its record name adds the package, or --all for the workspace.
-# A workspace pass answers each package. Each other lint record answers only the same call.
+# A workspace pass answers each package. A failure of mend, Taplo or Clippy has no
+# package in its record name, so it answers each plain lint.
+# Each other lint record answers only the same call.
 # Keys also include the RUST*, CARGO_* and NEXTEST_* environment variables.
 # Test keys also include the result environment selected in direct.conf.
 # Fixed terminal values replace caller values locally and on remote targets.
@@ -3376,6 +3378,8 @@ VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
 LINT_FIX_INCOMPLETE=0
+# Mend, Taplo or Clippy failed. Each one reads the full workspace in each lint.
+LINT_WORKSPACE_FAILED=0
 # The machine where a held clippy failed; only a pass there clears the failure.
 LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
@@ -5900,9 +5904,9 @@ cache_lookup() {
     [[ -n "${LOOKUP_KEY}" && "${NO_CACHE}" -eq 0 ]] || return 1
     record="${CACHE_DIR}/${LOOKUP_KEY}${LINT_RECORD_SCOPE:-}"
     records=("${record}.pass" "${record}.fail")
-    # A workspace lint formats every package. A package lint does not format each other package.
-    if [[ -n "${LINT_RECORD_SCOPE:-}" && "$LINT_RECORD_SCOPE" != .--all ]]; then
-        records+=("${CACHE_DIR}/${LOOKUP_KEY}.--all.pass")
+    if [[ -n "${LINT_RECORD_SCOPE:-}" ]]; then
+        # Only rustfmt has a scope. A failure of mend, Taplo or Clippy answers each plain lint.
+        records+=("${CACHE_DIR}/${LOOKUP_KEY}.--all.pass" "${CACHE_DIR}/${LOOKUP_KEY}.fail")
     fi
     if [[ "$CMD" == lint && "${1:-}" == --after-wait ]]; then recheck_mend=1; fi
     for record in "${records[@]}"; do
@@ -5949,7 +5953,7 @@ cache_lookup() {
         return 0
     fi
     echo "verify.sh: ${word} (recorded) — ${first_line}"
-    if [[ "$CMD" == lint && -n "$VERIFY_PACKAGE" && "$record" == *.--all.pass ]]; then
+    if [[ "$first_line" != *"\`verify.sh $CMD${VERIFY_PACKAGE:+ $VERIFY_PACKAGE}${COMMAND_ARGS[*]:+ ${COMMAND_ARGS[*]}}\`"* ]]; then
         echo "verify.sh: lint covers the workspace and every changed member, so that result answers this package too."
     fi
     if [[ "${outcome}" == reused ]]; then
@@ -5988,7 +5992,7 @@ user_clock() {
 }
 
 cache_record() {
-    local kind=$1 repeat=$2 host=${3:-} key record verb=passed other=fail key_options=()
+    local kind=$1 repeat=$2 host=${3:-} key record stale verb=passed other=fail key_options=()
     (( ${CLAIM_GIVE_BACK_FAILED:-0} == 0 )) || return 1
     [[ "$CMD" != lint || ( ! -s "${NATEDEV_FOLLOWUP_FILE:-}" && "${LINT_USED_DUAL_JUDGMENT:-0}" == 0 ) ]] || return 1
     # A lost token gives no verdict about the tree.
@@ -6020,6 +6024,8 @@ cache_record() {
         verb="passed on ${host}"
     fi
     record="${CACHE_DIR}/${key}${LINT_RECORD_SCOPE:-}"
+    if [[ "$kind" == fail && "${LINT_WORKSPACE_FAILED:-0}" == 1 ]]; then record="${CACHE_DIR}/${key}"; fi
+    for stale in "${CACHE_DIR}/${key}"*".${other}"; do rm -f "$stale" "${stale%.*}.log"; done
     mv -f "${RUN_LOG}" "${record}.log"
     {
         printf '`verify.sh %s` %s %s, run by %s\nsaved_s=%d\nstatus=%d\n' \
@@ -6030,7 +6036,6 @@ cache_record() {
         fi
     } > "${record}.${kind}.tmp"
     mv -f "${record}.${kind}.tmp" "${record}.${kind}"
-    rm -f "${CACHE_DIR}/${key}"*".${other}"
 }
 
 # Records a pass on the remote target $3, whose output is in the file $1, as this
@@ -6269,11 +6274,12 @@ token_wait_interrupted() {
 # same worktree, ends this one while it still waits for its first token: the
 # newer call checks a newer tree, so this verdict is no longer wanted (one
 # worker queued 27 such calls on 2026-10-21, and peers waited 20 h behind
-# them). The key includes the package, since a lint of one package does not
-# format each other package. A waiting call keeps a file named
-# <slot>.<key>.<start>.<pid> in the board's
-# token_waiters folder. A newer call creates a .superseded file next to each
-# older wait record. The older call reads it during the wait.
+# them). A lint key leaves out its package. A waiting call keeps a file named
+# <slot>.<key>.<start>.<pid> in the board's token_waiters folder. The file of a
+# plain lint holds its package. A newer lint of one package does not format each
+# other package, so it ends only an older lint of the same package. A newer call
+# creates a .superseded file next to each older wait record that it ends. The
+# older call reads it during the wait.
 # A call that holds the token runs to the end.
 #
 # The same files make one queue: a call tries for the token only while no
@@ -6296,6 +6302,9 @@ TOKEN_WAIT_NOTE_MIN=5
 token_waiters_key() {
     local key_args=(${ARGS[@]+"${ARGS[@]}"})
     if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then key_args+=("$VERIFY_PACKAGE"); fi
+    if [[ "$CMD" == lint && ${#key_args[@]} -gt 0 && "${key_args[0]}" != --* ]]; then
+        key_args=("${key_args[@]:1}")
+    fi
     local hash
     hash="$( { printf '%s' "$(pwd -P)"; printf '\0%s' "$CMD" ${key_args[@]+"${key_args[@]}"}; } | hash_stream)"
     printf '%s\n' "${hash:0:16}"
@@ -6303,6 +6312,8 @@ token_waiters_key() {
 supersede_older_waiters() {
     local file name pid stamp own=${TOKEN_WAITER_FILE%.*}
     own=${own##*.}
+    local scope=${LINT_RECORD_SCOPE:-}
+    if [[ "$scope" == .--all ]]; then scope=""; fi
     for file in "$TOKEN_WAITERS_DIR/$TOKEN_WAITER_PREFIX".*.*; do
         [[ -f "$file" ]] || continue
         name=${file##*/}
@@ -6312,7 +6323,8 @@ supersede_older_waiters() {
         [[ "$pid" =~ ^[0-9]+$ && "$stamp" =~ ^[0-9]+$ && "$pid" != "${TOKEN_OWNER_PID:-$$}" ]] || continue
         if ! kill -0 "$pid" 2>/dev/null; then
             rm -f -- "$file" "$file.superseded"
-        elif (( 10#$stamp < 10#$own )) && token_waiter_runs_verify "$pid"; then
+        elif (( 10#$stamp < 10#$own )) && token_waiter_runs_verify "$pid" &&
+                [[ -z "$scope" || "$(cat -- "$file" 2>/dev/null)" == "$scope" ]]; then
             (set -C; : > "$file.superseded") 2>/dev/null || true
             # The older call can remove its wait record during this write.
             [[ -f "$file" ]] || rm -f -- "$file.superseded"
@@ -6582,7 +6594,7 @@ acquire_token() {
         if [[ -n "$TOKEN_WAITER_FILE" ]]; then
             TOKEN_WAIT_ENTRY=$TOKEN_WAITER_FILE
             (( TOKEN_FIRST_WAIT_DONE == 0 )) || TOKEN_WAIT_ENTRY="$TOKEN_WAITER_FILE.again"
-            : > "$TOKEN_WAIT_ENTRY"
+            printf '%s' "${LINT_RECORD_SCOPE:-}" > "$TOKEN_WAIT_ENTRY"
         fi
         if [[ "${verify_resume_token:-0}" == 1 ]]; then
             if token_wait_check; then
@@ -7459,7 +7471,7 @@ run_lint_judgment() {
     }
 
     finish_lint_judgment() {
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         [[ -n "$PKG" ]] || echo 'style-lint: clippy passed'
     }
     if ! lint_config_enabled clippy; then
@@ -7505,7 +7517,7 @@ finish_formatted_coverage_clippy() {
     local status=$1
     if (( LINT_FORMATTED_MEND_STATUS != 0 )); then status=$LINT_FORMATTED_MEND_STATUS; fi
     finish_coverage_watch
-    (( status == 0 )) || exit "$status"
+    (( status == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$status"; }
     VERIFY_COVERAGE_SOURCE_KEY="" VERIFY_COVERAGE_OWNS_WATCH=0
     record_formatted_mac_fix
 }
@@ -7578,7 +7590,7 @@ run_lint_held_sequence() {
     }
 
     finish_held_lint_taplo() {
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         lint_copy_return || exit 1
         local status=0
         VERIFY_STEP_CONTINUATION=finish_held_lint_toml_check workspace_taplo --check || status=$?
@@ -7586,7 +7598,7 @@ run_lint_held_sequence() {
     }
 
     finish_held_lint_toml_check() {
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         if lint_config_enabled mend; then
             local status=0
             LAST_TARGET_OUTCOME=""
@@ -7760,6 +7772,7 @@ run_lint_sequence() {
                 echo "verify.sh: cargo mend --fix failed; see the output above" >&2
             fi
             rm -f "$MEND_LOG"
+            LINT_WORKSPACE_FAILED=1
             exit 1
         fi
         rm -f "$MEND_LOG"
@@ -7776,6 +7789,7 @@ run_lint_sequence() {
         fi
         if [[ "$LINT_HELD_CLIPPY_FAILED" == 1 ]]; then
             rm -f "$MEND_LOG" "$HOLD_WAIT_DIR/lint-held"
+            LINT_WORKSPACE_FAILED=1
             exit "$1"
         fi
         HOLD_LINT=0
@@ -7835,11 +7849,12 @@ run_lint_sequence() {
             echo "verify.sh: taplo panicked; this is a tooling failure." >&2
             exit 2
         fi
-        (( $1 == 0 )) || exit "$1"
+        (( $1 == 0 )) || { LINT_WORKSPACE_FAILED=1; exit "$1"; }
         run_lint_judgment
     }
 
     finish_initial_held_lint() {
+        if [[ "${LINT_HELD_CLIPPY_FAILED:-0}" == 1 ]]; then LINT_WORKSPACE_FAILED=1; fi
         exit "$1"
     }
 
