@@ -1680,6 +1680,7 @@ When Git reports no repository, the lookup skips history for that Git query.
 Each process keeps in memory the folders that it found in the Git history of a document (`record_store.py`).
 It also saves them in `<showrunner state>/counts/folder-history/`, so that a new process does not read the full history again (List 1128).
 - One file holds the folders, the ref tips and the stamps of the other Git inputs, for example the configuration, for one document, set of refs and Git environment.
+- The Git environment is the real path of the `git` program, `HOME`, `XDG_CONFIG_HOME` and all `GIT_` variables except `GIT_EDITOR`, `GIT_PAGER` and `GIT_SEQUENCE_EDITOR`. Thus sessions with another `PATH` or `GIT_EDITOR` use the same file.
 - A new process uses the file only when these stamps are the same and no added or dropped commit changes the document. Otherwise it reads the Git history.
 - A merge commit does not count as a change, because the log shows no diff for it.
 - A new or removed worktree is a change of the refs. A change below `refs/replace` always makes it read the Git history.

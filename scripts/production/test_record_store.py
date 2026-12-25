@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -335,6 +337,24 @@ class NumberedRecordsTests(unittest.TestCase):
         tree = self.git(root, "rev-parse", f"{other}^{{tree}}")
         _ = self.git(root, "replace", first, self.git(root, "commit-tree", tree, "-m", "Replace the first commit."))
         self.assertEqual(folders(), {new})
+
+    def test_only_another_git_program_makes_a_new_history(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        _ = self.commit_folder(doc, folder)
+        self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        programs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = f"{programs}{os.pathsep}{os.environ['PATH']}"
+        with patch.dict(os.environ, {"PATH": path, "GIT_EDITOR": "another-editor"}):
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 0)
+            self.assertEqual(len(self.saved_histories()), 1)
+            git = shutil.which("git")
+            assert git is not None
+            other = programs / "git"
+            _ = other.write_text(f'#!/bin/sh\nexec {shlex.quote(git)} "$@"\n')
+            other.chmod(0o755)
+            self.assertEqual(self.logs_read(doc, {folder}, new_process=True), 1)
+        self.assertEqual(len(self.saved_histories()), 2)
 
     def test_an_unusable_saved_history_asks_git(self) -> None:
         doc = self.git_history_fixture()

@@ -496,6 +496,11 @@ def _track_tree(path: Path, track: Callable[[Path], FileStamp]) -> None:
             _track_tree(child, track)
 
 
+def _git_program() -> str:
+    """Return the real path of the Git program that PATH selects, or no text."""
+    return os.path.realpath(program) if (program := shutil.which("git")) else ""
+
+
 def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
                     history_scope: _HistoryRefs) -> dict[Path, FileStamp]:
     stamps: dict[Path, FileStamp] = {}
@@ -559,8 +564,8 @@ def _history_inputs(root: Path, doc: Path, sources: list[Path] | None,
         configs.append(doc.parent / system_config)
     else:
         configs.append(Path("/etc/gitconfig"))
-        if executable := shutil.which("git"):
-            configs.append(Path(executable).resolve().parent.parent / "etc/gitconfig")
+        if program := _git_program():
+            configs.append(Path(program).parent.parent / "etc/gitconfig")
     seen: set[Path] = set()
     while configs:
         config = Path(os.path.abspath(configs.pop()))
@@ -714,10 +719,18 @@ def _history_limit() -> int | None:
         return None
 
 
+# A log does not read these variables. They can differ between sessions.
+_GIT_TOOL_VARIABLES = ("GIT_EDITOR", "GIT_PAGER", "GIT_SEQUENCE_EDITOR")
+
+
 def _git_environment() -> tuple[tuple[str, str], ...]:
-    """Return the variables that can change the result of a Git history command."""
-    return tuple(sorted((key, value) for key, value in os.environ.items()
-                        if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
+    """Return the Git program and the variables that can change the result of a Git history command.
+
+    PATH counts only through the program that it selects, so sessions with another PATH share a history.
+    """
+    variables = sorted((key, value) for key, value in os.environ.items()
+                       if (key.startswith("GIT_") or key in ("HOME", "XDG_CONFIG_HOME")) and key not in _GIT_TOOL_VARIABLES)
+    return ("git", _git_program()), *variables
 
 
 # Change this version when the form of the file changes, or when the same log gives other folders.
