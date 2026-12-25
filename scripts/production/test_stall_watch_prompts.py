@@ -771,6 +771,141 @@ class StallWatchTests(StallWatchFixture):
         _ = fixture_member("worker", name="worker-one", parent=parent.id, runtime_id=unit_session("worker-one"))
         self.check_permission_refusal("worker-one")
 
+    def stage_unrefused_question(self, name: str, *, at: float = START, tool: str = "toolu_question") -> float:
+        """Show a question that the watcher cannot read, and return the time of its first failed refusal."""
+        self.states["unit-one"] = "run-finished"
+        _ = self.stage_priority_prompt(name, command="git push", at=at, tool=tool)
+        self.panes[name]["pane"] = CLAUDE_PROMPT_160.replace(CLAUDE_FOOTER, "git push --force shows here")
+        return at + self.priority_delay()
+
+    def question_producer(self, name: str, *, holder: bool = False) -> staff.StaffRow:
+        _ = self.unit(name)
+        row = fixture_member("producer", name=name, runtime_id=unit_session(name))
+        if holder:
+            _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, row.id)
+        return row
+
+    def failure_text(self, name: str) -> str:
+        return (f"{name} on {stall_watch.machine_name()} waits at a permission prompt since 12:00 PDT. "
+                + "stall-watch could not refuse the prompt. Reason: the last line of the prompt is unknown.")
+
+    def test_a_failed_producer_refusal_tells_the_duty_holder_one_time(self) -> None:
+        holder = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        failed = self.stage_unrefused_question("producer-one")
+        for at in (failed, failed + 59):
+            self.assertEqual(self.tick(at).returncode, 0)
+            self.assertEqual(self.prompt_notices(), [])
+        # Each tick starts from the saved state, as a restarted watcher does.
+        for at in (failed + 60, failed + 120, failed + 3600):
+            self.assertEqual(self.tick(at).returncode, 0)
+        notice, = self.prompt_notices()
+        self.assertEqual((notice["to"], notice["text"]), (f"staff:{holder.id}", self.failure_text("producer-one")))
+        self.assertNotIn("git push", notice["text"])
+        self.assertEqual([item for item in self.sent() if item["to"] == "user"], [])
+        self.assertEqual(self.owner_messages(), [])
+
+    def test_a_failed_refusal_of_the_duty_holder_tells_the_default_owner(self) -> None:
+        owner = showrunner_relationship("showrunner")
+        _ = (self.root / "console.conf").write_text(f"owner.default={owner.id}\n")
+        _ = self.question_producer("holder-producer", holder=True)
+        failed = self.stage_unrefused_question("holder-producer")
+        for at in (failed, failed + 60):
+            self.assertEqual(self.tick(at).returncode, 0)
+        notice, = self.prompt_notices()
+        self.assertEqual((notice["to"], notice["text"]), (f"staff:{owner.id}", self.failure_text("holder-producer")))
+
+    def test_a_failed_producer_refusal_without_a_recipient_logs_a_line(self) -> None:
+        holder = self.question_producer("holder-producer", holder=True)
+        failed = self.stage_unrefused_question("holder-producer")
+        self.assertEqual(self.tick(failed).returncode, 0)
+        for index, owner in enumerate(("no-such-member", holder.id)):
+            with self.subTest(owner=owner):
+                _ = (self.root / "console.conf").write_text(f"owner.default={owner}\n")
+                result = self.tick(failed + 60 + index)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.count("stall-watch: holder-producer: no recipient for the failed refusal: "), 1)
+                self.assertEqual(self.prompt_notices(), [])
+
+    def test_a_failed_refusal_of_a_test_agent_sends_no_notice(self) -> None:
+        _ = self.question_producer("holder-producer", holder=True)
+        _ = self.unit("test-agent")
+        _ = fixture_member("test_producer", name="test-agent", runtime_id=unit_session("test-agent"))
+        failed = self.stage_unrefused_question("test-agent")
+        for at in (failed, failed + 60):
+            result = self.tick(at)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("stall-watch: test-agent: permission refusal: the last line of the prompt is unknown", result.stderr)
+        self.assertEqual(self.prompt_notices(), [])
+
+    def test_a_failed_worker_refusal_tells_its_staff_parent(self) -> None:
+        for name, parent in (("unit-worker", unit_membership("showrunner", "unit-one")),
+                             ("showrunner-worker", showrunner_relationship("showrunner"))):
+            with self.subTest(name=name):
+                before = len(self.prompt_notices())
+                _ = self.unit(name)
+                _ = fixture_member("worker", name=name, parent=parent.id, runtime_id=unit_session(name))
+                failed = self.stage_unrefused_question(name)
+                for at in (failed, failed + 60, failed + 120):
+                    self.assertEqual(self.tick(at).returncode, 0)
+                notice, = self.prompt_notices()[before:]
+                self.assertEqual((notice["to"], notice["text"]), (f"staff:{parent.id}", self.failure_text(name)))
+                self.panes[name].update(pane=PANE, agent_status="idle")
+
+    def test_a_failed_refusal_notice_is_sent_again_and_a_new_question_gets_its_own(self) -> None:
+        holder = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        failed = self.stage_unrefused_question("producer-one")
+        _ = self.fail_file.write_text(json.dumps([f"staff:{holder.id}"]))
+        for at in (failed, failed + 60):
+            self.assertEqual(self.tick(at).returncode, 0)
+        _ = self.fail_file.write_text("[]")
+        for at in (failed + 120, failed + 180):
+            self.assertEqual(self.tick(at).returncode, 0)
+        first, retry = self.prompt_notices()
+        self.assertEqual(first, retry)
+        second = self.stage_unrefused_question("producer-one", at=failed + 200, tool="toolu_second")
+        for at in (second, second + 59):
+            self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual(len(self.prompt_notices()), 2)
+        for at in (second + 60, second + 120):
+            self.assertEqual(self.tick(at).returncode, 0)
+        *_, new = self.prompt_notices()
+        self.assertEqual(len(self.prompt_notices()), 3)
+        self.assertNotEqual(new["key"], first["key"])
+
+    def test_a_question_that_ends_before_the_failure_wait_sends_no_notice(self) -> None:
+        _ = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                tool = f"toolu_{refused}"
+                failed = self.stage_unrefused_question("producer-one", at=START + (0 if refused else 1000), tool=tool)
+                self.assertEqual(self.tick(failed).returncode, 0)
+                if refused:
+                    self.panes["producer-one"]["pane"] = CLAUDE_PROMPT_160
+                    self.assertEqual(self.tick(failed + 60).returncode, 0)
+                self.assertEqual(len(self.priority_escapes()), 1)
+                self.panes["producer-one"].update(pane=PANE, agent_status="idle")
+                rejected_tool(self.projects / "project" / f"{unit_session('producer-one')}.jsonl", tool)
+                for at in (failed + 61, failed + 180):
+                    self.assertEqual(self.tick(at).returncode, 0)
+                self.assertEqual(self.prompt_notices(), [])
+
+    def test_a_question_that_stays_after_escape_tells_the_duty_holder(self) -> None:
+        _ = self.question_producer("holder-producer", holder=True)
+        _ = self.question_producer("producer-one")
+        failed = self.stage_unrefused_question("producer-one")
+        self.assertEqual(self.tick(failed).returncode, 0)
+        # The Escape starts a new wait, so the earlier failure causes no notice.
+        self.panes["producer-one"]["pane"] = CLAUDE_PROMPT_160
+        for at in (failed + 59, failed + 60, failed + 119):
+            self.assertEqual(self.tick(at).returncode, 0)
+        self.assertEqual((len(self.priority_escapes()), self.prompt_notices()), (1, []))
+        self.assertEqual(self.tick(failed + 120).returncode, 0)
+        notice, = self.prompt_notices()
+        self.assertTrue(notice["text"].endswith("Reason: Escape already sent."))
+
     def decisions(self, stderr: str) -> list[str]:
         return [line.removeprefix(stall_watch.FIRE_LOG_MARK) for line in stderr.splitlines()
                 if line.startswith(stall_watch.FIRE_LOG_MARK)]
