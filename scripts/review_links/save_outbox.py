@@ -13,7 +13,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   addEventListener('pageshow',saveOutbox.resume);
   return;
  }
- const active=new Map(),running=new WeakMap(),slots=new Map(),undoInThisWindow=new Set();
+ const active=new Map(),running=new WeakMap(),slots=new Map(),undoInThisWindow=new WeakSet();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
@@ -453,34 +453,38 @@ SCRIPT = r'''window.saveOutbox || (() => {
   }
   if(entry.delay!==undefined){void confirm(entry);return saved(entry);}
   if(!entry.hold){
-   if(onHeld) undoInThisWindow.add(entry.key);
-   try{
-    const first=await post(entry,options);
-    if(!entry.hold) return finish(entry,first);
-    if(onHeld){
-     try{
-      if(await onHeld(await first.json())){
-       returnPictures(entry);
-       remove(entry);
-       return Response.json({outcome:'undone'},{headers:{'X-Send-Hold-Outcome':'undone'}});
-      }
-     }catch(error){
-      running.set(entry,result(entry));
-      throw error;
+   if(onHeld) undoInThisWindow.add(entry);
+   const first=await post(entry,options);
+   if(!entry.hold) return finish(entry,first);
+   if(onHeld){
+    try{
+     if(await onHeld(await first.json())){
+      returnPictures(entry);
+      remove(entry);
+      return Response.json({outcome:'undone'},{headers:{'X-Send-Hold-Outcome':'undone'}});
      }
+    }catch(error){
+     running.set(entry,result(entry));
+     throw error;
     }
-   }finally{undoInThisWindow.delete(entry.key);}
+   }
   }
   return result(entry,onPending);
  }
+ function hasUndoHere(entry){return undoInThisWindow.has(active.get(entry.key));}
  // Another tab or an earlier page can still repeat an older save of this group.
+ // A save that this window sends is already on its way. Send it again only after a failure.
+ // Another tab can show the Undo of a held save, so that save still needs its release.
  function olderSaves(entry){
   return entry.group ? waiting().filter(older=>older.group===entry.group && older.pressedAt<entry.pressedAt &&
-   !older.confirmed).sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order) : [];
+   !older.confirmed && (!active.has(older.key) || older.failedAt!==undefined || older.hold && !hasUndoHere(older)))
+   .sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order) : [];
  }
  // Return true when the server accepted each older save. Throw when the server gives no answer.
  async function sendOlder(saves){
-  for(let {id,key,path,headers,body,timeout,hold} of saves){
+  for(const older of saves){
+   const {id,path,headers,body,timeout}=older;
+   let {hold}=older;
    const signal=AbortSignal.timeout(timeout);
    if(!hold){
     const response=await window.fetch(path,{method:'POST',headers,body,signal});
@@ -488,7 +492,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(response.headers.get('X-Send-Hold')==='held') ({hold}=await response.json());
    }
    // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
-   if(hold && !undoInThisWindow.has(key) && (await window.fetch(base+hold+'/send',
+   if(hold && !hasUndoHere(older) && (await window.fetch(base+hold+'/send',
     {method:'POST',headers:{[requestHeader]:id},signal})).status>=500) return false;
   }
   return true;

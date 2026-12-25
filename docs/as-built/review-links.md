@@ -6285,11 +6285,18 @@ The outbox stores each request in localStorage under `console-save:<id>` before 
 All callers with the same ID share the entry and the promise of its reply.
 The outbox sends requests in each slot in order, including after a reload.
 With `replace:true`, a new request replaces an unsent request in the same slot.
-The saves of the item form of one List item share a group. **Top**, tags, links and text edits are not in the group.
-Before a newer save leaves, the outbox sends each older save of its group that has no final reply.
-This order also holds for older saves of another tab or of the page before a reload.
-A newer save ends the Undo time of such an older save. A later press on that Undo shows `Too late to undo.` and the save text.
+The saves of the item form of one List item share a group. **Top** and **Clear top** are in the group.
+A **Top** press while the form sends another save is not in the group. Tags, links and text edits are not in the group.
+A newer save looks for older saves of its group that have no final reply.
+These can be saves of another tab, saves of the page before a reload, or failed saves of the same window.
+Before the newer save leaves, the outbox sends each older save that has no hold.
+For an older save that has a hold, the outbox posts only `/send-hold/<id>/send`.
+This post ends the Undo time of the older save. A later press on that Undo shows `Too late to undo.` and the save text.
 A save whose Undo belongs to the same window keeps its Undo time.
+A save that the same window sends and that did not fail is already on its way. The newer save does not wait for it or send it again.
+This is also true for a save of another tab or of an earlier page that this window already sends again.
+If that older save fails after the newer save left, the server can apply it after the newer save.
+If the server cannot read the hold file of a save, it answers 503. This is a failure.
 If the server answers an older save with a failure, the newer save tries it again after 1, 2 and 5 seconds.
 If the older save then fails again, the newer save leaves.
 If the server gives no answer to an older save, the newer save waits. It tries the older save again with the usual delays.
