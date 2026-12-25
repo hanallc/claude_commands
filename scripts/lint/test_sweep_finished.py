@@ -594,19 +594,49 @@ class FinishedFolderTests(unittest.TestCase):
         if ahead:
             git("commit", "-q", "--allow-empty", "-m", "not on main")
 
-    def test_expired_output_of_a_worktree_with_commits_outside_main_stays(self) -> None:
-        # The 17:15 HKT sweep of Dec 14 listed tonnage/p5 and praxis/p11 while their worktrees had unmerged commits.
+    def test_expired_output_of_a_worktree_with_unmerged_work_is_listed_and_the_worktree_stays(self) -> None:
+        # List 6356: unmerged commits and changed files keep the worktree. They do not keep its unused build output.
         source, path = self.old_output()
         self.git_worktree(source, ahead=True)
-        printed = self.sweep()
-        self.assertNotIn(f"{path} (sweep, expired build folder)", printed)
-        self.assertIn(f"kept {str(path)!r}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}", printed)
-        self.assertTrue(path.is_dir())
+        changed = source / "changed.rs"
+        _ = changed.write_text("not committed\n")
+        commit = self.head_commit(source)
+        for platform, printed in self.sweep_each_platform():
+            with self.subTest(platform=platform):
+                self.assertNotIn(f"{path} (sweep, expired build folder)", printed)
+                if platform == "linux":
+                    self.assertEqual(self.assessed, [(path, finished_output.IDLE_WORKTREE_OUTPUT_REASON)])
+                else:
+                    self.assertEqual(self.assessed, [])
+                    self.assertIn(
+                        f"kept {str(path)!r}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}", printed)
+                self.assertTrue(path.is_dir())
+                self.assertEqual(self.head_commit(source), commit)
+                self.assertEqual(changed.read_text(), "not committed\n")
 
-    def test_expired_output_of_a_worktree_on_main_is_listed(self) -> None:
+    def test_expired_output_of_a_worktree_on_main_is_listed_with_its_own_reason(self) -> None:
         source, path = self.old_output()
         self.git_worktree(source, ahead=False)
-        self.assertIn(f"{path} (sweep, expired build folder)", self.sweep())
+        for platform, printed in self.sweep_each_platform():
+            with self.subTest(platform=platform):
+                if platform == "linux":
+                    self.assertEqual(self.assessed, [(path, finished_output.IDLE_WORKTREE_OUTPUT_REASON)])
+                    self.assertNotIn(f"{path} (sweep, expired build folder)", printed)
+                else:
+                    self.assertIn(f"{path} (sweep, expired build folder)", printed)
+
+    def head_commit(self, source: Path) -> str:
+        return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, timeout=30).stdout.strip()
+
+    def sweep_each_platform(self) -> Iterator[tuple[str, str]]:
+        """Give the printed text of one sweep for each platform. The Mac keeps the older Git checks."""
+        for platform in ("linux", "darwin") if sys.platform == "linux" else ("darwin",):
+            self.assessed = []
+            system = mock.Mock(wraps=sys, platform=platform)
+            with mock.patch.object(tmp_sweep, "sys", system), mock.patch.object(finished_output, "sys", system):
+                printed = self.sweep()
+            yield platform, printed
 
     def test_expired_output_without_a_process_or_staff_home_is_listed(self) -> None:
         _source, path = self.old_output()
@@ -3463,12 +3493,13 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class ExpiredFolderProofTests(unittest.TestCase):
-    """The expired-folder rule keeps a folder in use and the output of a worktree with work not on main."""
+    """An unused output of an open worktree goes, also with work not on main. A folder in use stays."""
 
     def run_sweep(self, mode: str) -> tuple[dict[str, Path], str]:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-expired-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
+        sandbox.write_proof(sweep.IDLE_WORKTREE_OUTPUT_RULE.record)
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
@@ -3482,26 +3513,30 @@ class ExpiredFolderProofTests(unittest.TestCase):
         result = sandbox.python("-c", EXPIRED_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD)
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
-        self.assertIn(f"kept {str(PRIVATE / 'ahead')!r}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}",
-                      printed)
-        # The shared process scan keeps the busy output with no line. The copy check names the process.
+        self.assertRegex(printed, rf"(?m)^kept '{PRIVATE / 'busy'}': pid \d+ ")
         self.assertIn(f"kept {str(PRIVATE / '7')!r}: {checkout_safety.WorktreeKeepReason.IN_USE.value} (pid ", printed)
-        for name in ("ahead", "busy", "7"):
-            self.assertNotIn(f"{PRIVATE / name} (sweep, expired build folder)", printed)
+        for name in ("busy", "7"):
+            self.assertNotIn(f"would remove {PRIVATE / name}: ", printed)
             self.assertEqual((folders[name] / "debug" / "output").read_text(), CANARY, printed)
-        self.assertIn(f"{PRIVATE / 'free'} (sweep, expired build folder)", printed)
+        for name in ("ahead", "free"):
+            self.assertRegex(printed, rf"would remove {PRIVATE / name}: .*\(unused output of an open worktree\)")
+            self.assertTrue((parent / "fixture/home/removal-proof/worktrees/proof/unit" / name / ".git").is_file(), printed)
+        self.assertNotIn("(sweep, expired build folder)", printed)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         return folders, printed
 
-    def test_report_mode_keeps_folders_in_use_and_worktree_work(self) -> None:
-        _, printed = self.run_sweep("report")
+    def test_report_mode_removes_nothing(self) -> None:
+        folders, printed = self.run_sweep("report")
         self.assertNotIn("removed ", printed)
+        self.assertTrue(all(path.is_dir() for path in folders.values()), printed)
 
-    def test_remove_mode_keeps_folders_in_use_and_worktree_work(self) -> None:
+    def test_remove_mode_removes_only_unused_worktree_outputs(self) -> None:
         folders, printed = self.run_sweep("remove")
-        for name in ("ahead", "busy", "7"):
+        for name in ("busy", "7"):
             self.assertNotIn(f"removed numbered copy {str(PRIVATE / name)!r}", printed)
             self.assertTrue(folders[name].is_dir(), printed)
+        for name in ("ahead", "free"):
+            self.assertFalse(folders[name].exists(), printed)
 
 
 

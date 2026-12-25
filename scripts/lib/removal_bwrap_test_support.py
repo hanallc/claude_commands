@@ -101,6 +101,8 @@ class RemovalSandbox:
 
     fixture: Path
     mount: BuildMount = BuildMount.REGULAR
+    binds: tuple[tuple[Path, Path], ...] = ()
+    """More mounts on Linux: a host folder and its path in the sandbox."""
 
     @property
     def checkout(self) -> Path:
@@ -300,6 +302,8 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
         command.extend(("--bind", str(self.fixture), str(run)))
         if self.mount is BuildMount.BIND_UNIT:
             command.extend(("--bind", str(self.bind_source), str(self.build / "proof/unit")))
+        for source, target in self.binds:
+            command.extend(("--bind", str(source), str(target)))
         command.extend(("--ro-bind", str(self.checkout), str(LINUX_CHECKOUT), "--chdir", str(self.home)))
         for key, value in env.items():
             command.extend(("--setenv", key, value))

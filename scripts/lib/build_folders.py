@@ -7722,8 +7722,22 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
             return metadata_failure(StageKept.error("cannot remove the stage metadata", error).reason)
 
 
+def _can_hold_stages(folder: Path, root: Path) -> bool:
+    """Tell whether the sweep completes removals in this folder: the build root, a repository or a unit folder."""
+    if not folder.is_relative_to(root):
+        return False
+    names = folder.relative_to(root).parts
+    if len(names) > 2 or any(_HIDDEN_REMOVAL.fullmatch(name) for name in names):
+        return False
+    return (len(names) < 2 or not names[1].startswith(".") and names[1] not in ("ci", "main")
+            and not any(_TEMPORARY_BUILD_NAME.fullmatch(name) for name in names))
+
+
 def _stage_paths(root: Path) -> Iterator[Path]:
-    """Inspect the build root and one level of real folders. Never enter a removal stage."""
+    """Inspect the build root, the repository folders and the unit folders. Never enter a removal stage."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+
     def scan(parent: Path, directory: int) -> Iterator[Path]:
         stages: set[str] = set()
         for name in os.listdir(directory):
@@ -7733,28 +7747,26 @@ def _stage_paths(root: Path) -> Iterator[Path]:
                 stages.add(stem)
         for name in sorted(stages):
             yield parent / name
-
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
-    with ExitStack() as opened:
-        directory = os.open(root, flags)
-        _ = opened.callback(os.close, directory)
-        yield from scan(root, directory)
         with os.scandir(directory) as entries:
             children = sorted(entry.name for entry in entries
-                              if not _HIDDEN_REMOVAL.fullmatch(entry.name) and not excluded(entry.name)
-                              and entry.is_dir(follow_symlinks=False))
+                              if _can_hold_stages(parent / entry.name, root)
+                              and not (parent == root and excluded(entry.name)) and entry.is_dir(follow_symlinks=False))
         for name in children:
             try:
                 child = os.open(name, flags, dir_fd=directory)
                 try:
-                    yield from scan(root / name, child)
+                    yield from scan(parent / name, child)
                 finally:
                     os.close(child)
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as error:
-                print(f"cannot list stages in {root / name}: {error}", file=sys.stderr)
+                print(f"cannot list stages in {parent / name}: {error}", file=sys.stderr)
+
+    with ExitStack() as opened:
+        directory = os.open(root, flags)
+        _ = opened.callback(os.close, directory)
+        yield from scan(root, directory)
 
 
 def unfinished_removals(root: Path) -> Iterator[tuple[Path, ReadyStage | StageKept]]:
@@ -7772,8 +7784,7 @@ def finish_removal(stage: ReadyStage) -> StageRemoved | StageMetadataKept | Stag
     """Check the listed identity and all removal conditions again under the stage lock."""
     root = build_root()
     path = stage.path
-    if (not _HIDDEN_REMOVAL.fullmatch(path.name) or path.parent != root and
-            (path.parent.parent != root or _HIDDEN_REMOVAL.fullmatch(path.parent.name))):
+    if not _HIDDEN_REMOVAL.fullmatch(path.name) or not _can_hold_stages(path.parent, root):
         return StageKept("the stage is outside the sweep area")
     try:
         result = _recover_staged_folder(path, wait=False, action=stage)

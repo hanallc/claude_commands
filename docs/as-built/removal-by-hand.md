@@ -45,6 +45,7 @@ Do all five checks for each path. If one check fails, keep the folder and tell t
 5. **Sweep checks.** For a path under the build root, run `~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py hand-check <path>`.
    The command runs the sweep's checks and removes nothing. Exit 0 lets the path go. Exit 1 prints why the path stays.
    - An output stays while its worktree exists, because the next phase of the unit builds there.
+     Only the sweep removes the unused output of an open worktree. That rule has its own approval ([Build folders](build-folders.md)).
    - A path stays while a waiting build step builds in it, in a child or in a parent (item 2795).
      The check reads the waiting steps from the queue's published view, `admission/<view>.json` in the build queue store.
      It matches each step's folder against the output names that Cargo recorded for that folder.

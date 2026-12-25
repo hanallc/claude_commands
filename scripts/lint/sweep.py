@@ -102,6 +102,7 @@ from scripts.lib.finished_output import (
     read_mac_process_table, read_target_deletes as read_target_deletes, record_sweep_removal,
     release as release, remove_checked_entry as remove_checked_entry, removed_entry_account,
     RUSTC_INFO as RUSTC_INFO, target_deletes_path as target_deletes_path, target_lock_paths, try_lock as try_lock,
+    unused_cutoff,
 )
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_start import ProcessStart, Started, proc_table_start, process_start
@@ -2024,11 +2025,6 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
         finished_output.assess_whole_folder(guard, path, plan, IDLE_REASON, check_use=form_folder_use)
-
-
-def unused_cutoff(now: float) -> float:
-    """Give the sweep cutoff: a folder unused since this time is old (build_folders.conf folders.unused_days)."""
-    return now - conf.read_or_repository("build_folders").whole("folders.unused_days") * 86400
 
 
 @dataclass
@@ -7136,6 +7132,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                 del plan.rows[path]
     finished = replace(finished,
                        worktree_outputs=tuple(path for path in finished.worktree_outputs if not copy_record.in_build_clone(path)),
+                       idle_worktree_outputs=tuple(path for path in finished.idle_worktree_outputs
+                                                   if not copy_record.in_build_clone(path)),
                        numbered_copies=tuple(item for item in finished.numbered_copies if not copy_record.in_build_clone(item.path)))
     worktree_rows = (finished_worktree_rows(plan) if isinstance(scope, finished_output.AllSweepFolders)
                      else finished_worktree_rows(plan, scope=scope))
@@ -7176,7 +7174,7 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                                mode=0o600)
         if removing:
             with steps.step("outputs"):
-                if finished.worktree_outputs:
+                if finished.worktree_outputs or finished.idle_worktree_outputs:
                     digest = hashlib.sha256(listing.read_bytes()).hexdigest()
                     status = removal_guard.remove_list(
                         listing, digest,
