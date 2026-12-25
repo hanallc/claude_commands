@@ -1,7 +1,7 @@
 """Test memory feed render."""
 from __future__ import annotations
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import ctypes
 from dataclasses import dataclass
 import functools
@@ -31,6 +31,8 @@ def setUpModule() -> None:
 
 
 FIXTURE_MACHINE = "fixture"
+# The text of memory_page_proof.mjs when Chrome closes its debugger.
+LOST_DEBUGGER = "Chrome debugger connection closed"
 
 
 @functools.cache
@@ -61,12 +63,20 @@ class HeldChrome:
     address: str
     process: subprocess.Popen[str]
     messages: list[str]
+    drain: threading.Thread
 
-    def report(self) -> str:
-        """Say how Chrome is now. A proof that lost its debugger then names the cause."""
+    def report(self, proof: str) -> str:
+        """Add the state and the messages of Chrome to the output of a failed proof.
+
+        A Chrome that closes its debugger is about to end, so wait for its exit status and its last messages.
+        """
+        if LOST_DEBUGGER in proof:
+            with suppress(subprocess.TimeoutExpired):
+                _ = self.process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                self.drain.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         status = self.process.poll()
         state = "still runs" if status is None else f"ended with status {status}"
-        return f"The shared Chrome {state}. Its messages:\n{''.join(self.messages)}"
+        return f"{proof}\nThe shared Chrome {state}. Its messages:\n{''.join(self.messages)}"
 
 
 @contextmanager
@@ -88,7 +98,7 @@ def chrome_debugger() -> Generator[HeldChrome]:
                             "--no-first-run", "--disable-extensions", "--disable-background-networking",
                             "--remote-debugging-port=0", f"--user-data-dir={Path(profile) / 'profile'}", "about:blank"],
                            env=environment, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                            preexec_fn=end_with_this_thread() if sys.platform == "linux" else None) as chrome):
         errors: IO[str] | None = chrome.stderr
         assert errors is not None
@@ -107,7 +117,7 @@ def chrome_debugger() -> Generator[HeldChrome]:
                 raise AssertionError("Chrome closed before its debugger started.\n" + "".join(output))
             start_limit.cancel()
             drain.start()
-            yield HeldChrome(match[1], chrome, output)
+            yield HeldChrome(match[1], chrome, output, drain)
         finally:
             start_limit.cancel()
             chrome.terminate()
@@ -174,8 +184,9 @@ class BuildsPageProofFixture(unittest.TestCase):
                 timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         except subprocess.TimeoutExpired as stopped:
             # The proof names its open DevTools requests on the guard's stop; the failure keeps that text.
-            self.fail(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}\n{self.chrome.report()}")
-        self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}\n{self.chrome.report()}")
+            self.fail(self.chrome.report(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}"))
+        if result.returncode != 0:
+            self.fail(self.chrome.report(f"exit status {result.returncode}\n{result.stdout}{result.stderr}"))
         verdict = cast(dict[str, object], json.loads(result.stdout.splitlines()[-1]))
         self.assertIs(verdict.get("pass"), True)
         return directory, verdict
@@ -223,14 +234,18 @@ class HeldChromeTests(unittest.TestCase):
             _ = chrome.write_text("""#!/bin/sh
 echo 'DevTools listening on ws://127.0.0.1:1/browser' >&2
 echo 'fixture crash' >&2
-kill -TRAP $$
+printf 'invalid \\377 byte\\n' >&2
+sleep 1
+echo 'last message' >&2
+kill -KILL $$
 """, encoding="utf-8")
             chrome.chmod(0o755)
             with mock.patch.dict(os.environ, {"CHROME": str(chrome)}), chrome_debugger() as held:
                 self.assertEqual(held.address, "ws://127.0.0.1:1/browser")
-                _ = held.process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-            self.assertIn(f"The shared Chrome ended with status -{signal.SIGTRAP.value}.", held.report())
-            self.assertIn("fixture crash\n", held.report())
+                report = held.report(LOST_DEBUGGER)
+            self.assertIn(f"The shared Chrome ended with status -{signal.SIGKILL.value}.", report)
+            self.assertIn("fixture crash\n", report)
+            self.assertIn("last message\n", report)
 
 
 class BuildsPageProofTests(BuildsPageProofFixture):
