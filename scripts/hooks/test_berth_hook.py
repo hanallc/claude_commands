@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -48,7 +49,7 @@ RUN = "01a13f9c-0000-7000-8000-0000000000aa"
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 FAKE_BERTH = r'''#!__PYTHON__
 import json, os, sys, time
-if os.environ.get("FAKE_BERTH_WAITS") == sys.argv[1]:
+if os.environ.get("FAKE_BERTH_WAITS") in (sys.argv[1], " ".join(sys.argv[1:])):
     time.sleep(600)
 call = {"argv": sys.argv[1:], "cwd": os.getcwd(), "session": os.environ.get("CARGO_BERTH_SESSION_ID")}
 if os.environ.get("CARGO_BERTH_NO_REMOTE_READ") != "1":
@@ -63,6 +64,9 @@ if sys.argv[1] == "hook":
         with open(os.environ["FAKE_BERTH_ANSWER"] + ".hook") as source:
             sys.stdout.write(source.read())
     sys.exit(int(os.environ.get("FAKE_BERTH_HOOK_EXIT", "0")))
+if os.environ.get("FAKE_BERTH_BLOCKED") in sys.argv:
+    print(json.dumps({"status": "blocked_by_overlap", "message": "held by reservation product-1"}))
+    sys.exit()
 board = os.environ["FAKE_BERTH_ANSWER"] + ".board"
 with open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]) as source:
     answer = json.load(source)
@@ -76,6 +80,15 @@ AWAITING: dict[str, object] = {"kind": "enrolled_awaiting_first_touch", "phase":
 EARLIER = "01a15ec6-0000-7000-8000-000000000001"
 ACTIVE_EARLIER: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": EARLIER, "coordination_run_id": RUN, "phase": "15", "phase_start_head": "f" * 40}}
+
+CAN_SKIP = "The next shell command can skip a file"
+
+
+def full_disk() -> contextlib.AbstractContextManager[object]:
+    """Each write of the record fails."""
+    from scripts.lib import atomic_file
+
+    return mock.patch.object(atomic_file, "write_text_atomic", side_effect=OSError(errno.ENOSPC, "No space left on device"))
 
 
 def wait_for_the_limit(*_arguments: object) -> None:
@@ -822,6 +835,22 @@ class BerthHookTests(unittest.TestCase):
                 self.forget_checked_files()
                 _ = self.state(AWAITING)
 
+    def test_the_time_limit_counts_the_start_of_the_process(self) -> None:
+        # Codex counts from the start of the process. A start of 24 seconds leaves 1 second for the steps.
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        payload = json.dumps({"tool_name": "Bash", "session_id": "codex-thread-1", "cwd": str(self.repo)})
+        main = cast(Callable[[], int], runpy.run_path(str(SHELL_HOOK))["main"])
+        for step in ("hook", "board"):
+            with self.subTest(step=step):
+                self.environment["FAKE_BERTH_WAITS"] = step
+                began = time.monotonic()
+                with (mock.patch.dict(os.environ, self.environment, clear=True), mock.patch("sys.stdin", io.StringIO(payload)),
+                      mock.patch.object(hook_limit, "process_age", return_value=24),
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(main(), 0)
+                self.assertIn("did not finish in 25 seconds", output.getvalue())
+                self.assertLess(time.monotonic() - began, 20)
+
     def test_a_claim_that_the_time_limit_left_unrecorded_is_recorded_by_the_next_check(self) -> None:
         # List 6006: the limit can end the hook after cargo-berth took the claim and before the run state is written.
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
@@ -1028,6 +1057,18 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual(self.shell_hook().stdout, "")
                 self.assertEqual([call["argv"] for call in self.berth_calls()][before:], [hook, *calls])
 
+    def test_a_report_with_no_held_file_lets_the_next_holder_give_a_notice(self) -> None:
+        new = self.checked_file()
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
+        self.quiet_answer(new)
+        self.assertEqual(self.shell_hook().stdout, "")
+        line = "cargo-berth added src/free.rs to reservation own-1"
+        self.hook_answer(line, stop=False, foreign_held_files=[])
+        self.assert_overlap_notice(line)
+        self.other_unit_holds(Path("/tmp/worker"))
+        self.quiet_answer(new)
+        self.assert_overlap_notice(f"{new}: held by /tmp/worker")
+
     def test_a_refusal_keeps_the_overlap_report_of_cargo_berth(self) -> None:
         # List 6006: the command also changed a file that no files list has.
         self.open_second_phase()
@@ -1036,10 +1077,16 @@ class BerthHookTests(unittest.TestCase):
         new = self.checked_file()
         unlisted = self.repo / "src" / "unlisted.rs"
         _ = unlisted.write_text("fn b() {}\n")
+        refusal = "src/unlisted.rs is in no single open phase's files list"
+        with self.subTest("full disk"), full_disk():
+            output = self.shell_hook_here()
+            self.assertEqual((output.get("continue"), output.get("decision")), (False, "block"))
+            for text in (incursion(new), refusal, "could not clear its record", "No space left on device", CAN_SKIP):
+                self.assertIn(text, str(output["stopReason"]))
         output = cast(dict[str, object], json.loads(self.shell_hook().stdout))
         self.assertEqual((output["continue"], output["decision"]), (False, "block"))
         self.assertIn(incursion(new), str(output["stopReason"]))
-        self.assertIn("src/unlisted.rs is in no single open phase's files list", str(output["stopReason"]))
+        self.assertIn(refusal, str(output["stopReason"]))
         unlisted.unlink()
         self.assert_next_command_names(new)
 
@@ -1113,6 +1160,57 @@ class BerthHookTests(unittest.TestCase):
         for text in (cause, "did not finish in 1 seconds. The next shell command can skip a file"):
             self.assertIn(text, str(answer["stopReason"]))
 
+    def test_the_clear_after_the_time_limit_or_a_fault_has_its_own_limit(self) -> None:
+        from scripts.lib import atomic_file
+
+        def wait_with_a_limit(*_arguments: object) -> None:
+            # Without a limit, this write ends at once, and the answer has no CAN_SKIP.
+            if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+                wait_for_the_limit()
+
+        _ = self.checked_file()
+        (self.root / "answer.json.hook").unlink()
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        fault = RuntimeError("the recorder state is old")
+        for waits, seconds, told in (("hook", berth_bound.ANSWER_SECONDS + 0.1, "did not finish in 0.1 seconds"),
+                                     ("", berth_bound.BERTH_HOOK_SECONDS, str(fault))):
+            with (self.subTest(told=told),
+                  mock.patch.dict(self.environment, {"FAKE_BERTH_WAITS": waits}),
+                  mock.patch.object(berth_edit_check, "check_edit", side_effect=fault),
+                  mock.patch.object(berth_bound, "CLEAR_SECONDS", 0.1),
+                  mock.patch.object(atomic_file, "write_text_atomic", wait_with_a_limit)):
+                answer = str(self.shell_hook_here(seconds)["systemMessage"])
+                self.assertIn(told, answer)
+                self.assertIn(CAN_SKIP, answer)
+
+    def test_a_failed_write_of_the_record_reaches_the_worker(self) -> None:
+        new = self.checked_file()
+
+        def assert_told(field: str, *texts: str) -> None:
+            with full_disk():
+                answer = str(self.shell_hook_here().get(field))
+            for text in (*texts, "No space left on device"):
+                self.assertIn(text, answer)
+            for text in (CAN_SKIP, "Tell your unit director"):
+                self.assertEqual(answer.count(text), 1, answer)
+
+        with self.subTest("the clear at a stop"):
+            cause = "DRIFT ATTRIBUTION REQUIRED: src/lib.rs needs one of two reservations."
+            self.hook_answer(cause, stop=True, stop_causes=["attribution_required"])
+            assert_told("stopReason", cause)
+        with self.subTest("the clear and the record at an overlap stop"):
+            _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+            self.hook_answer(incursion(new), stop=True)
+            assert_told("systemMessage", incursion(new), "could not clear its record", "its record was not written")
+        with self.subTest("the record after an overlap"):
+            self.quiet_answer(new)
+            assert_told("systemMessage", f"{new}: held by /tmp/worker")
+        with self.subTest("the end of the protection by another unit"):
+            _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
+            self.assertEqual(self.shell_hook().stdout, "")
+            self.quiet_answer()
+            assert_told("systemMessage", "The check of the changed files failed")
+
     def test_a_fault_in_the_check_reaches_the_worker(self) -> None:
         # List 6006: check_edit can raise OldRecorderState. The hook ended with a traceback and no answer.
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
@@ -1138,26 +1236,54 @@ class BerthHookTests(unittest.TestCase):
         self.other_unit_holds(Path("/tmp/worker"))
         self.assert_next_command_names(new)
 
-    def test_an_overlap_names_only_the_blocked_file(self) -> None:
-        # List 6006: one request has a file that two worktrees hold and a file that only this worktree holds.
+    def blocked_and_free_file(self) -> str:
+        """One request has a file that two worktrees hold, and src/lib.rs, which only this worktree holds."""
         new = "src/module/new.rs"
         own = json.dumps(self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")).replace("product-1", "own-1")
         board = board_envelope()
         self.board_entries(board).extend(self.board_entries(cast(dict[str, object], json.loads(own))))
         _ = (self.root / "answer.json.board").write_text(json.dumps(board))
-        self.answer(envelope("blocked_by_overlap", "held by reservation product-1"))
+        self.environment["FAKE_BERTH_BLOCKED"] = new
         old = "cargo-berth drift notice"
         self.hook_reply({"continue": True, "systemMessage": old,
                          "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": old}})
         (self.repo / "src" / "module").mkdir()
         _ = (self.repo / new).write_text("fn b() {}\n")
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        return new
+
+    def checks(self) -> list[list[str]]:
+        """The paths of each `cargo-berth check`."""
+        return [argv[1:-1] for call in self.berth_calls() if (argv := cast(list[str], call["argv"]))[0] == "check"]
+
+    def test_an_overlap_names_only_the_blocked_file_and_claims_the_free_one(self) -> None:
+        new = self.blocked_and_free_file()
+        for asked in ([["src/lib.rs", new], ["src/lib.rs"]], [[new]]):
+            with self.subTest(asked=asked):
+                before = len(self.checks())
+                self.assert_overlap_notice(f"this worktree changed. {new}: held by reservation product-1. Continue")
+                self.assertEqual(self.checks()[before:], asked)
+                self.assertEqual(self.state()["kind"], "active")
+
+    def test_a_free_file_that_gets_no_claim_beside_an_overlap_is_named(self) -> None:
+        new = self.blocked_and_free_file()
+        self.answer(envelope("reservation_limit_reached", "The limit is 192"))
         for attempt in (1, 2):
             with self.subTest(attempt=attempt):
-                before = len(self.berth_calls())
-                self.assert_overlap_notice(f"this worktree changed. {new}: held by reservation product-1. Continue")
-                # The check claimed no path, so the next command asks for both files again.
-                self.assertIn(["check", "src/lib.rs", new, "--json"], [call["argv"] for call in self.berth_calls()][before:])
+                before = len(self.checks())
+                self.assert_overlap_notice(f"{new}: held by reservation product-1. The check of src/lib.rs was not clear: "
+                                           + "reservation_limit_reached: The limit is 192. Continue")
+                # One more check only. The next command asks for both files again.
+                self.assertEqual(self.checks()[before:], [["src/lib.rs", new], ["src/lib.rs"]])
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_the_time_limit_covers_the_check_of_the_free_files(self) -> None:
+        new = self.blocked_and_free_file()
+        self.environment["FAKE_BERTH_WAITS"] = "check src/lib.rs --json"
+        self.assertIn("did not finish in 1 seconds", str(self.shell_hook_here(seconds=6)["systemMessage"]))
+        del self.environment["FAKE_BERTH_WAITS"]
+        self.assert_overlap_notice(f"{new}: held by reservation product-1. Continue")
+        self.assertEqual(self.checks()[-1], ["src/lib.rs"])
 
     def test_a_stop_only_for_an_overlap_is_a_notice(self) -> None:
         # List 6006: with an active reservation of this worktree, cargo-berth itself says stop.

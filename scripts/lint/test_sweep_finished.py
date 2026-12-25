@@ -33,7 +33,7 @@ from scripts.alerts import switch
 from scripts.build_hold import cargo_folder
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
-from scripts.lib import judged_outputs, removal_approval, target_leftovers
+from scripts.lib import judged_outputs, removal_approval, session_folder, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, proved_build_output
@@ -1117,18 +1117,23 @@ class FinishedWorktreeTests(unittest.TestCase):
         unit = self.base / "unit"
         unit.mkdir()
         _ = (unit / state.name).write_text(state.read_text())
+        missing = self.base / "missing"
         for case, fields, expected in (
             ("incomplete", {"rows": rows, "completeness": "incomplete"}, unreadable),
             ("retained producer", {"rows": [*rows, producer]}, busy),
             ("unknown session root", {"rows": [*rows, {**producer, "run": str(unit)}]}, unreadable),
+            ("missing session root", {"rows": [*rows, {**producer, "run": str(missing / "one/unit")}]}, unreadable),
         ):
-            with self.subTest(case=case):
+            root = {session_folder.ROOT_ENV: str(missing)} if case == "missing session root" else {}
+            with self.subTest(case=case), mock.patch.dict(os.environ, root):
                 _ = record.write_text(json.dumps({"schema": 2, **fields}))
                 printed = self.sweep("report")
                 self.assertIn(expected, printed)
                 self.assertNotIn(listed, printed)
                 if case == "incomplete":
                     self.assertEqual(printed.count("the staff record is incomplete"), 1)
+                if case.endswith("session root"):
+                    self.assertIn("Cannot identify the session root for the unit folder", printed)
 
     def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
         record = sweep.FINISHED_WORKTREE_RULE.path()

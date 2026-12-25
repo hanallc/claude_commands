@@ -2383,7 +2383,7 @@ class ReadyListTests(ProducerFixture):
         self.promote()
         self.assertEqual(self.ready()[0], 0)
         entry = change_review.pending(self.listing)[-1]["#"]
-        self.assertTrue(change_review.withdraw_row(self.listing, entry, "Wrong item", datetime.now(UTC), self.doc, off_item=True))
+        self.assertTrue(change_review.withdraw_row(self.listing, entry, r"No \| <br>", datetime.now(UTC), self.doc, off_item=True))
         before = self.listing.read_text(encoding="utf-8")
         with mock.patch.object(change_review, "merge_commits", wraps=change_review.merge_commits) as read:
             self.assertEqual(self.ready()[0], 0)
@@ -4825,6 +4825,70 @@ class ActionTest(unittest.TestCase):
                                     f"{change_review.row_id(row)} already holds that change from merge b"):
             _ = publish("c" * 32)
         self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        _ = change_review.withdraw_row(self.path, change_review.row_id(row), "Wrong panel", datetime.now(UTC), PRODUCTION)
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "the add request is already saved"):
+            _ = publish("a" * 32)
+        self.stopped_publication(change_review.row_id(row), "a" * 32)
+        self.assertEqual(list(map(change_review.row_id, publish("a" * 32))), [change_review.row_id(row)])
+
+    def stopped_publication(self, key: str, request: str) -> None:
+        """Save the journal of a publication that wrote its row and stopped before its end."""
+        journal = change_routing.review_root() / ".change-publication" / "stopped.json"
+        _ = journal.write_text(json.dumps({"bindings": [{"row": key, "entry": 1, "request": request,
+                                                         "merged": "b" * 40, "image": ""}], "reported_warnings": []}))
+
+    def test_a_withdrawn_entry_does_not_answer_a_record_of_another_item(self) -> None:
+        wrong = self.moved_work()
+        right = the_list.add(KEEPER_ID, "Check the menu", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        def publish(*items: list_records.ListItem) -> list[str]:
+            changes = [change_review.PublicationChange(Visible("Show the panel", delivery_store.ENTRY_CHECK, "Panel",
+                from_record=True, work_item=change_review.WorkListItem(item.id)), change_review.UnresolvedSource(),
+                staff.StaffId(DEMO_ID), "a" * 40, "", entry=number) for number, item in enumerate(items, 1)]
+            return list(map(change_review.row_id, change_review.append_rows(self.path, changes, change_review.today(),
+                "b" * 40, PRODUCTION, record=staff.snapshot(), bind_items=True, merge_changes=changes)))
+
+        key, = publish(wrong)
+        _ = change_review.withdraw_row(self.path, key, "Wrong item", datetime.now(UTC), PRODUCTION)
+        item_changes.transfer(self.path, key, right.id)
+        self.assertEqual(publish(wrong), [])
+        item_changes.transfer(self.path, key, wrong.id)
+        self.stopped_publication(key, "a" * 40)
+        self.assertEqual(publish(right, wrong), [key.replace(wrong.id, right.id)])
+        self.assertEqual(publish(right, wrong), [])
+        self.assertEqual(item_changes.cells(list_records.load(KEEPER_ID, wrong.id), key)["Verdict"], change_review.WITHDRAWN)
+
+    def test_a_scan_adds_a_change_again_after_a_take_back_and_not_after_a_person_withdrew_it(self) -> None:
+        work = self.moved_work()
+        line = Visible("Show the panel", delivery_store.ENTRY_CHECK, "Panel", from_record=True,
+                       work_item=change_review.WorkListItem(work.id))
+        change = change_review.PublicationChange(line, change_review.UnresolvedSource(), staff.StaffId(DEMO_ID),
+                                                 "a" * 40, "", pair_source="a" * 40, entry=1)
+
+        def publish(entry: change_review.PublicationChange = change) -> tuple[list[str], set[str]]:
+            live: dict[str, Visible] = {}
+            settled: list[change_review.PublicationChange] = []
+            rows = change_review.append_rows(self.path, [entry], change_review.today(), "b" * 40, PRODUCTION, live=live,
+                record=staff.snapshot(), bind_items=True, merge_changes=[entry], settled=settled)
+            self.assertEqual(settled, [entry])
+            return [change_review.row_id(row) for row in rows], set(live)
+
+        (key,), _ = publish()
+        # The edited words no longer match the words of the commit.
+        _ = change_review.edit_row(self.path, key, replace(line, change="Show the new panel"), change_review.today(), PRODUCTION)
+        _ = change_review.withdraw_row(self.path, key, "Wrong panel", datetime.now(UTC), PRODUCTION)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(publish(), ([], set()))
+        self.assertEqual(publish(replace(change, entry_fill=True)), ([], set()))
+        self.stopped_publication(key, "a" * 40)
+        self.assertEqual(publish(), ([], set()))
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        change_review.reopen_row(self.path, key, "Right panel", datetime.now(UTC), PRODUCTION)
+        self.assertEqual(change_review.remove_changes("b" * 40, PRODUCTION), [key])
+        self.assertEqual(publish(), ([key + "-2"], {key + "-2"}))
+        self.assertEqual(publish(), ([], {key + "-2"}))
+        change_review.reopen_row(self.path, key, "Right panel", datetime.now(UTC), PRODUCTION)
+        _ = change_review.withdraw_row(self.path, key, "Wrong panel", datetime.now(UTC), PRODUCTION)
+        self.assertEqual(publish(), ([], {key + "-2"}))
 
     def test_withdrawn_publication_retry(self) -> None:
         work = self.moved_work()

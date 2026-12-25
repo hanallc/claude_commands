@@ -1729,6 +1729,28 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertTrue(copy.path.is_dir())
         self.assertEqual((marker.read_bytes(), marker.stat().st_mtime_ns, lease.read_bytes(), lease.stat().st_mtime_ns), before)
 
+    def test_kept_copy_refuses_a_closed_inherited_number_that_its_lock_reuses(self) -> None:
+        copy = self.keep_test_copy()
+        with folders.copy_keep_file(copy.path).open() as marker:
+            stale = fcntl.fcntl(marker, fcntl.F_DUPFD, 200)
+        os.close(stale)
+        open_lock = build_folder_lock.open_lock
+        reused: list[int] = []
+
+        def reuse_number(path: Path, directory: int, *, create: bool, exclusive: bool = False) -> int:
+            descriptor = open_lock(path, directory, create=create, exclusive=exclusive)
+            if path != copy.path:
+                return descriptor
+            reused.append(os.dup2(descriptor, stale))
+            os.close(descriptor)
+            return stale
+
+        with (mock.patch.dict(os.environ, {folders.NUMBERED_COPY_LOCK_ENV: str(stale)}),
+              mock.patch.object(build_folder_lock, "open_lock", side_effect=reuse_number),
+              folders.numbered_copy_use_lease(copy.path) as use):
+            self.assertEqual(use, folders.NumberedCopyUseRefused(f"{copy.path}: no available numbered copy source"))
+        self.assertEqual(reused, [stale])
+
     def test_kept_copy_recheck_reports_a_process_in_the_checkout(self) -> None:
         from scripts.hana_instances import hana_instances
         from scripts.lint import tmp_sweep
