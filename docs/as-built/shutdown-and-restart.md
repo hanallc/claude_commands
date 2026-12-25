@@ -615,6 +615,7 @@ The message shows the group, the account to leave, the next account, the qualifi
 A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
 An alert error does not stop the move.
 The group, the target, the pending sessions and their causes identify the message for repeat suppression.
+The batch ID is not in the key, because each automatic retry makes a new batch.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
 No automatic start uses an account with 0% of its weekly usage left and no paid credits.
 The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
@@ -622,6 +623,8 @@ An unreadable usage reading does not stop a start. A resume, move or restore com
 A start that fails after an account move sends alert 82 to the `move-faults` duty holder and no phone push.
 The stay check that a move starts names its batch. Without that name, an unfinished move request of the session is the proof.
 The target of the request must be the account of the failure. With no such record, the failure has no known move.
+The next account and the resume command name the target of the move. The session can come up on another account.
+A failure that was already delivered causes no staff read and no request read.
 A resume failure without a known move uses a keyed `accounts.restart_failed` push.
 If the account has 0% left, that push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
 A session of a test kind or with a test name sends no phone push, for a failed start or for a pending move.

@@ -17,10 +17,17 @@ For example, the title is “claude3 (units) has 2% left with no move”.
 Both next-move reminders use the full account labels and show positive quota below 1% as `<1%`.
 The action is “Move it on the Accounts page.”
 The reminder has no body.
-Each queued entry with readable role history counts as coverage.
+Each queued entry that is not used counts as coverage. The move history shows the used entries.
 The reminder names only the groups with no queued move.
 Entries that cover every group on the account suppress the reminder, also when a queued move cannot run.
-When such a move is due, the `move-faults` duty holder gets one urgent message, alert 82.
+For such a move, the `move-faults` duty holder gets one urgent message, alert 82, also before the move is due.
+Alert 82 goes out once for each entry while its cause stays the same. A failed send retries at the next check.
+If the cause changes and comes back after `move.alert_repeat_minutes`, alert 82 goes out again.
+If the move history cannot be read, a queued entry can be a used one.
+The phone then names only the groups with no entry. With no such group, it gets no push.
+The duty holder gets one alert 82 for the groups with an entry. It names the account, its percentage and these groups.
+If no group has an entry, there is no alert 82.
+After the history can be read again, the phone gets a push that is still due.
 Accounts with only ungrouped sessions send no reminder.
 A failed delivery retries at the next check.
 A successful delivery ends retries for the episode.
@@ -43,7 +50,11 @@ The weekly balance used for the forecast must come from the current weekly windo
 The quota check sends `quota.claude_expiry` at or below `claude_expiry.alert_percent` if the forecast is before the weekly reset.
 The threshold defaults to 10% in `config/showrunners.conf`.
 The quota check sends at most one expiry push per account per weekly period.
-Scheduled moves suppress the push when they cover every group on that account.
+Scheduled moves suppress the push when they cover every group on that account, also when a move cannot run.
+The push names only the groups with no queued move. A queued move to only the account itself does not count.
+A queued move that cannot run sends alert 82 to the `move-faults` duty holder.
+A low account and the forecast together send one alert 82 for one entry and one cause.
+With an unreadable move history, a group with a queued entry goes to alert 82, and the push does not name it.
 Consumed moves give no coverage.
 The push title is `<account> (<roles>) runs out <time>`.
 The forecast uses the user's time zone.

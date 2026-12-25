@@ -39,6 +39,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts, move_faults, moves, role_map, worker_names
+from scripts.alerts import switch
 from scripts.backup import state_backup, state_backup_peer, test_state_backup
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.whoami import account, agent_accounts, note_file, quota_state, usage_store
@@ -9145,6 +9146,39 @@ class StopResumeTests(unittest.TestCase):
         fault = cast(move_faults.MoveFault, send.call_args.args[0])
         self.assertEqual((fault.group, fault.accounts_to_leave, fault.next_account, fault.sessions, fault.cause),
                          ("units", ("claude1",), "claude3", ("alpha",), "it stopped 0.6 s after its start"))
+
+    def test_a_session_that_came_up_on_another_account_names_the_target_of_its_move(self) -> None:
+        identity, batch, now = self.entry["session_id"], "b" * 32, datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember(identity, "alpha"), moves.MoveQueued(), source_account="claude3")
+        moves.write_move_progress(moves.TrackedMove(
+            moves.MoveProgress(batch, "units", "claude4", "fixture", moves.MoveInitiator.HAND, now, (member,)),
+            moves.own_claim_owner(), now))
+        with patch.object(move_faults, "send", return_value=True) as send:
+            _ = self.run_stay_child(move_batch=batch)
+        fault = cast(move_faults.MoveFault, send.call_args.args[0])
+        self.assertEqual((fault.accounts_to_leave, fault.next_account), (("claude3",), "claude4"))
+        self.assertIn("agents resume alpha --to claude4", fault.action)
+
+    def test_a_delivered_restart_failure_reads_no_staff_row_and_no_move_request(self) -> None:
+        identity = self.entry["session_id"]
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+        with patch.object(stop_resume, "_send_move_push", return_value=True) as push:
+            self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+            with (patch.object(staff, "snapshot") as rows, patch.object(moves, "read_latest_request") as request):
+                self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": "second"}))
+        push.assert_called_once()
+        rows.assert_not_called()
+        request.assert_not_called()
+
+    def test_a_restart_failure_without_a_move_counts_as_sent_when_its_alert_is_off(self) -> None:
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+        with (patch.object(switch, "allowed", return_value=False),
+              patch.object(stop_resume, "_send_move_push") as push, patch.object(move_faults, "send") as send):
+            self.assertTrue(stop_resume.send_restart_failure(self.entry["session_id"], notice))
+        push.assert_not_called()
+        send.assert_not_called()
 
     def test_detached_stay_check_alerts_on_early_exit_without_restarting(self) -> None:
         with patch.object(stop_resume, "_send_move_push") as push:

@@ -10,6 +10,7 @@ from scripts.alerts import switch
 from scripts.lib import conf
 from scripts.message import send_budget, send_result
 from scripts.production import duty_alert, staff, unrouted_alert
+from scripts.whoami import quota_alert
 
 # The Move fault row on the Alerts page (scripts/alerts/registry.py).
 MOVE_FAULT_ALERT = 82
@@ -45,23 +46,38 @@ def _report(problem: str, error: Exception) -> None:
     print(f"accounts: {problem}: {' '.join(str(error).splitlines())}", file=sys.stderr)
 
 
+def _recipient() -> duty_alert.Recipient | None:
+    """The holder of the duty. With a test role set, a holder that is not test staff gets no message."""
+    recipient = duty_alert.recipient(staff.Duty.MOVE_FAULTS)
+    test_role = quota_alert.quota_test_role()
+    if test_role and not quota_alert.may_receive(staff.snapshot().by_id(recipient.staff_id), test_role):
+        return None
+    return recipient
+
+
 def receiver() -> str:
-    """The address that gets the alert. It is empty when the alert is off or has no route."""
+    """The address that gets the alert. It is empty when the alert is off or nobody may get it."""
     if not switch.allowed(MOVE_FAULT_ALERT):
         return ""
     try:
-        return duty_alert.recipient(staff.Duty.MOVE_FAULTS).address
+        recipient = _recipient()
+        return recipient.address if recipient is not None else ""
     except (OSError, RuntimeError, ValueError) as error:
         _report("could not find the receiver of move faults", error)
         return ""
 
 
 def send(fault: MoveFault, key: str) -> bool:
-    """Send one urgent message. Return False when the caller must try again. A switched-off alert counts as sent."""
+    """Send one urgent message. Return False when the caller must try again.
+
+    An alert that is switched off, or that nobody may get, counts as sent.
+    """
     if not switch.allowed(MOVE_FAULT_ALERT):
         return True
     try:
-        recipient = duty_alert.recipient(staff.Duty.MOVE_FAULTS)
+        recipient = _recipient()
+        if recipient is None:
+            return True
         repeat = conf.read("accounts").whole("move.alert_repeat_minutes")
         outcome, error = unrouted_alert.message_outcome(
             recipient.address, "accounts", recipient.message(fault.text),

@@ -104,7 +104,15 @@ The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.
 Its action is “Move it on the Accounts page.” The push has no body.
 The low quota push `quota.claude_next_move` uses the same title form and action, such as `claude3 (units) has 2% left with no move`.
-It names only the groups with no queued move. A queued move that cannot run sends alert 82 when it is due.
+Both pushes name only the groups with no queued move. A queued move that cannot run sends alert 82 and not a push.
+The refusal watch sends alert 82 when the move is due.
+The quota check sends it when the account is low or will run out, and the move is not due.
+It also sends it for a due move that falls back to the present account, because the watch only removes that entry.
+Both use the same key, and each reads the record of the other. One entry and one cause give one message.
+The quota check saves the cause under `waiting_move_faults` after a confirmed send.
+If the move history cannot be read, the quota check sends alert 82 once for the groups with a queue entry, for each such account.
+The pushes name only the groups with no entry. A readable history ends that fault.
+A silent phone does not hold alert 82.
 
 `config/showrunners.conf` sets `claude_expiry.alert_percent=10`.
 The threshold and its host overrides require whole numbers from 1 to 100.
@@ -620,10 +628,13 @@ If the target has no usable sign-in, the check blocks the move before any stop.
 The refusal names the destination label and gives the sign-in command.
 The watcher checks sign-in when it finds a destination for a due queue entry.
 It checks again with the current time before it writes the new selection and removes the entry.
-If no destination is ready, the watcher keeps the entry queued and sends alert 82 when the reason changes.
+If no destination is ready, the watcher keeps the entry queued and sends alert 82 when the reason changes. A newer reading time or quota reset time of a destination is the same reason.
 Alert 82 is one urgent message to the holder of the `move-faults` duty. With no holder, the console owner gets it.
 It names the group, the account to leave, the next account, the sessions on the account and the cause.
+It names the sessions only if the pass has read them.
 A refused group with no destination sends the same alert.
+The account to leave, the group selection and the refused windows identify that fault. A changed use number does not send it again.
+With a test role set, only test staff can get alert 82.
 The `quota-notices` holder and the showrunners get the account notice. The receiver of alert 82 gets no second message for the event.
 A failed send tries again at the next check.
 Staff rows define the group.
@@ -1057,7 +1068,7 @@ Account notes count sessions from the local roster only. Historical rows stay in
 A failed roster read reports one anomaly and sets the derived count to zero.
 Recovery keeps its grace period, dispatch limit, and result until a fresh observation confirms the session state.
 The watchdog sends one alert for a failed restart, through `stop_resume.send_restart_failure`.
-After an account move, the alert goes to the `move-faults` duty holder. Without a known move, it is a phone push.
+After an account move, the alert goes to the `move-faults` duty holder and names the target of the move. Without a known move, it is a phone push.
 The watchdog sends no showrunner notice and no message to a live session.
 
 Retained record-driven restart paths share a durable alert ledger.

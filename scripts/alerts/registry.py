@@ -434,7 +434,7 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while the fault stays"),),
               Setting("accounts", "fault_bug.clean_reads_to_close", Unit.COUNT, before="After ", after=" account reads with no fault"),
               "scripts/accounts/account_faults.py"),
-        Alert(82, "Move fault", "A queued move does not start, a session does not move, or a session stays down after a move",
+        Alert(82, "Move fault", "A queued move cannot run, a session does not move, or a session stays down after a move",
               NONE, CodeDuty(Duty.MOVE_FAULTS),
               (Setting("accounts", "move.alert_repeat_minutes", Unit.MINUTES, before="Once per cause, at most every "),),
               "The move completes", "scripts/accounts/move_faults.py"),

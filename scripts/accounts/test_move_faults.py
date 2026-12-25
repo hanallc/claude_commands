@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from contextlib import AbstractContextManager, redirect_stderr
+from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
@@ -17,6 +18,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_budget, send_result
 from scripts.production import staff, unrouted_alert
 from scripts.production.staff_test_support import duty_holder_fixture
+from scripts.whoami import quota_alert
 
 FAULT = move_faults.MoveFault("the move did not start.", "no quota", "Move by hand.", "units", ("claude1",),
                               "claude2", ("alpha", "beta"))
@@ -74,6 +76,18 @@ class MoveFaultTests(unittest.TestCase):
             self.assertEqual(move_faults.receiver(), "")
             self.assertTrue(move_faults.send(FAULT, "fixture-key"))
         self.message.assert_not_called()
+
+
+    def test_with_a_test_role_only_test_staff_get_the_message(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.MOVE_FAULTS)
+        with patch.object(quota_alert, "quota_test_role", return_value="i1716-trial"):
+            for kind, address in (("producer", ""), ("test_producer", f"staff:{holder.id}")):
+                row = replace(holder, kind=cast(staff.Kind, kind))
+                with self.subTest(kind=kind), patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))):
+                    self.message.reset_mock()
+                    self.assertEqual(move_faults.receiver(), address)
+                    self.assertTrue(move_faults.send(FAULT, "fixture-key"))
+                    self.assertEqual(self.message.call_count, int(bool(address)))
 
 
 if __name__ == "__main__":

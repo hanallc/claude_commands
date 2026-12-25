@@ -5161,10 +5161,14 @@ def _test_restart_text(name: str, account: str, quota: accounts.ExhaustedAccount
 
 @dataclass(frozen=True)
 class RestartAfterMove:
-    """The known facts of the move before a failed restart. An empty field is not known."""
+    """The known facts of the move before a failed restart. An empty field is not known.
+
+    The target of the move can differ from the account that the session came up on.
+    """
 
     group: str
     source: str
+    target: str
 
 
 class RestartWithoutMove:
@@ -5177,7 +5181,7 @@ def _move_before_restart(identity: str, notice: RestartFailureNotice) -> Restart
     The stay check that a move starts names its batch. An unfinished move keeps its request, and the request
     must name the account of the failure.
     """
-    batch_id, group, source = notice.get("move_batch", ""), "", ""
+    batch_id, group, source, target = notice.get("move_batch", ""), "", "", ""
     try:
         if not batch_id:
             request = moves.read_latest_request(identity)
@@ -5186,7 +5190,7 @@ def _move_before_restart(identity: str, notice: RestartFailureNotice) -> Restart
             named = moves.claude_move_group(request.target.removeprefix("group:"))
             if (accounts.current_move_account(named) if named else request.target) != notice["account"]:
                 return RestartWithoutMove()
-            batch_id, group, source = request.request_id, named or "", request.source_account
+            batch_id, group, source, target = request.request_id, named or "", request.source_account, notice["account"]
     except (OSError, RuntimeError, ValueError) as error:
         print(f"{identity}: could not read the move request: {error}", file=sys.stderr)
         return RestartWithoutMove()
@@ -5194,7 +5198,7 @@ def _move_before_restart(identity: str, notice: RestartFailureNotice) -> Restart
         progress = moves.read_tracked_move(batch_id).progress
     except (OSError, RuntimeError, ValueError) as error:
         print(f"{identity}: could not read the move record: {error}", file=sys.stderr)
-        return RestartAfterMove(group, source)
+        return RestartAfterMove(group, source, target)
     references = {identity}
     try:
         row = staff.snapshot().by_member_reference(identity)
@@ -5204,7 +5208,8 @@ def _move_before_restart(identity: str, notice: RestartFailureNotice) -> Restart
         print(f"{identity}: could not read the staff row for the move fault: {error}", file=sys.stderr)
     member = next((member for member in progress.members if member.member.reference in references), None)
     return RestartAfterMove(group or moves.claude_move_group(progress.group) or "",
-                            source or (member.source_account or "" if member is not None else ""))
+                            source or (member.source_account or "" if member is not None else ""),
+                            target or (progress.target if isinstance(progress.target, str) else ""))
 
 
 def _send_restart_move_fault(notice: RestartFailureNotice, move: RestartAfterMove, name: str, key: str) -> bool:
@@ -5213,11 +5218,11 @@ def _send_restart_move_fault(notice: RestartFailureNotice, move: RestartAfterMov
     account = notice["account"]
     exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
     quota = f"{account} has 0% of its usage left until {exhausted.until}" if isinstance(exhausted, accounts.ExhaustedAccount) else ""
-    command = shlex.join(["agents", "resume", notice["reference"], "--to", account])
+    command = shlex.join(["agents", "resume", notice["reference"], *(("--to", move.target) if move.target else ())])
     return move_faults.send(move_faults.MoveFault(
         f"{name} did not start after its move.", "; ".join(filter(None, (notice.get("cause", ""), quota))),
         f"Start it again: {command}", group=move.group, accounts_to_leave=(move.source,) if move.source else (),
-        next_account=account, sessions=(name,)), key)
+        next_account=move.target, sessions=(name,)), key)
 
 
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
@@ -5229,14 +5234,15 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
     from scripts.notify.push_texts import render
 
     account, session = notice["account"], notice["session"]
-    test = _is_test_session(identity, session)
-    move = RestartWithoutMove() if test else _move_before_restart(identity, notice)
-    if isinstance(move, RestartWithoutMove) and not switch.allowed(RESTART_FAILED_ALERT):
-        return True
 
     def send(key: str) -> bool:
+        # These reads run only when a message is due.
+        test = _is_test_session(identity, session)
+        move = RestartWithoutMove() if test else _move_before_restart(identity, notice)
         if isinstance(move, RestartAfterMove):
             return _send_restart_move_fault(notice, move, session or identity, key)
+        if not switch.allowed(RESTART_FAILED_ALERT):
+            return True
         exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
         if test:
             return _send_test_notice(_test_restart_text(session or identity, account, exhausted), key)
@@ -6339,7 +6345,8 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
         f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.", group=group,
         accounts_to_leave=tuple(sorted({label for session in pending if (label := batch.source_accounts.get(session))})),
         next_account=batch.target, sessions=tuple(name for _session, name in ordered))
-    # A later failure in the same move needs its own repeat window.
+    # A later failure in the same move needs its own repeat window. The batch ID stays out of the key:
+    # each automatic retry in refusal_watch._complete_groups makes a new batch.
     members = sha256("\0".join((*sorted(pending), *sorted(causes))).encode()).hexdigest()
     if move_faults.send(fault, f"account-move:{group}:{batch.target}:{members}"):
         batch.alerted.update(pending)
