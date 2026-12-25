@@ -111,7 +111,6 @@ An older clone directly in `/build` has the owner in its name (`clone-<owner>.<w
 `copies.py run` puts its source folder beside the `test-runs` folder of the main output.
 It waits up to `locks.probe_wait_seconds` while another program holds the main output name. A checkout change waits with the same limit.
 Each `r*` test run folder lives in `test-runs` in the checkout's build output, for example `/build/claude/main/test-runs` for `~/.claude` on natedev; a checkout without a model output uses `$TMPDIR/test-runs` (see `merge-gate-and-test-speed.md`).
-A style test with a repository or ledger fixture also makes one `r*` folder in `/dev/shm/test-runs` when the machine has `/dev/shm` (`scripts/style/fixture_storage_test_support.py`).
 
 The unit word names the unit. Use a unit word for only one active unit. A new unit can reuse a retired unit's word. The folder rules reserve `main` and `ci`.
 
