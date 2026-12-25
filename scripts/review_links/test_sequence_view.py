@@ -324,9 +324,9 @@ void (async()=>{
  const result=[],check=(ok,message)=>{if(!ok) result.push(message);};
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const box=element=>element.getBoundingClientRect();
+ const channels=color=>color.match(/[0-9.]+/g).slice(0,3).map(value=>Number(value)/(color.startsWith('color(') ? 1 : 255));
  const luminance=color=>{
-  const channels=color.match(/[0-9.]+/g).slice(0,3).map(value=>Number(value)/255);
-  const [red,green,blue]=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  const [red,green,blue]=channels(color).map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
   return 0.2126*red+0.7152*green+0.0722*blue;
  };
  const contrast=(first,second)=>{
@@ -361,13 +361,48 @@ void (async()=>{
   const tops=()=>parallel.map(button=>box(button).top);
   const aligned=()=>tops()[0]===tops()[1];
   const card=getComputedStyle(section.closest('[data-detail]>td')).backgroundColor;
+  const touch=matchMedia('(hover:none)').matches;
+  check(touch===(innerWidth===390),'The narrow view is a touch screen and the wide view has a pointer.');
+  const drawn=button=>getComputedStyle(button,touch ? '::before' : null);
   const ratios=buttons.map(button=>{
-   const style=getComputedStyle(button);
+   const style=drawn(button);
    return [contrast(style.borderTopColor,card),contrast(style.borderTopColor,style.backgroundColor)];
   });
   check(steps.map(step=>step.querySelector('ol').children.length).join()==='1,2','The steps have one and two items.');
   check(box(steps[0]).left<box(steps[1]).left && aligned(),'The label buttons share the same top in the row.');
   check(ratios.flat().every(ratio=>ratio>=3),'Each border has at least 3:1 contrast against both backgrounds.');
+  const here=section.querySelector('.sequence-here'),item=here.closest('.sequence-item');
+  const unlink=item.querySelector('[data-unlink-item]');
+  for(const button of [...buttons,unlink]){
+   const style=drawn(button),border=2*parseFloat(style.borderTopWidth);
+   const size=parseFloat(style.width)+(style.boxSizing==='border-box' ? 0 : border);
+   check(border===2 && size===22 && box(button).width===(touch ? 44 : 22) &&
+    (!touch || getComputedStyle(button).borderTopWidth==='0px'),'The drawn box is 22 pixels wide: '+[size,box(button).width]);
+  }
+  check(box(here.parentElement).height<20,'Unlink does not make the top row taller: '+box(here.parentElement).height);
+  const edge=box(item.querySelector('.sequence-details')).right,rest=box(here).right;
+  unlink.focus({preventScroll:true});
+  check(getComputedStyle(unlink).opacity==='1' && box(here).right===rest,'Unlink shows and the label does not move.');
+  check(touch ? getComputedStyle(here).opacity==='1' && rest<=box(unlink).left+11 && Math.abs(box(unlink).right-11-edge)<1 :
+   getComputedStyle(here).opacity==='0' && Math.abs(rest-edge)<1 && Math.abs(box(unlink).right-edge)<1,
+   'The label and Unlink end at the edge of the content: '+[rest,box(unlink).left,box(unlink).right,edge]);
+  unlink.blur();
+  check(getComputedStyle(here).opacity==='1','The label shows at rest.');
+  const sample=document.createElement('span');
+  sample.style.color='var(--hover)';section.append(sample);
+  const surface=getComputedStyle(section.querySelector('.sequence-frame')).backgroundColor;
+  const cardColors=[getComputedStyle(item).backgroundColor,getComputedStyle(sample).color];
+  const texts=[[here,cardColors],...[...section.querySelectorAll('.sequence-top>a')].map(link=>[link,cardColors]),
+   [section.querySelector('.sequence-toggle'),[surface]]].flatMap(([element,colors])=>
+   colors.map(color=>contrast(getComputedStyle(element).color,color)));
+  sample.remove();
+  check(texts.every(ratio=>ratio>=4.5),'The blue text has at least 4.5:1 contrast: '+texts);
+  const line=getComputedStyle(steps[0],'::before'),head=getComputedStyle(steps[0],'::after');
+  const paper=channels(surface),shade=channels(line.backgroundColor).map((value,i)=>
+   value*line.opacity+paper[i]*(1-line.opacity));
+  const arrow=contrast('color(srgb '+shade.join(' ')+')',surface);
+  check(arrow>=3.2 && head.borderLeftColor===line.backgroundColor && head.opacity===line.opacity,
+   'The arrow has one color with more than 3:1 contrast: '+arrow);
   for(const button of buttons){
    const label=button.getAttribute('aria-label');
    button.focus({preventScroll:true});
@@ -389,6 +424,13 @@ void (async()=>{
   const match=section.querySelector('[data-link-add-number="4"]');
   check(box(match).top>=box(input).bottom && box(match).bottom<=box(frame).bottom,
    'The frame shows the matching item below the input.');
+  const background=getComputedStyle(section.querySelector('.sequence-fade')).backgroundImage;
+  if(innerWidth===390){
+   const fade=Number(background.match(/to left,.*? ([0-9.]+)px\)/)?.[1]);
+   const left=box(frame).left+fade,right=box(frame).left+frame.clientWidth-fade;
+   check([input,match,steps[1].querySelector('.sequence-label'),steps[1].querySelector('.sequence-item')].every(element=>
+    box(element).left>=left && box(element).right<=right),'The fades stay clear of the step: '+[fade,box(input).left-box(frame).left]);
+  }else check(background.includes('min(90px, 20%)'),'The wide view keeps its fades.');
   window.sequenceFocus=[];
   frame.addEventListener('focusin', event=>{
    const button=event.target;
@@ -404,8 +446,19 @@ void (async()=>{
         with self.studio_review_server() as origin:
             browser = self.firefox()
             destination = origin + studio_page.PAGE_PATH
+
+            def pointer(script: str) -> None:
+                _ = browser.command("Marionette:SetContext", {"value": "chrome"})
+                try:
+                    _ = browser.script(script, [])
+                finally:
+                    _ = browser.command("Marionette:SetContext", {"value": "content"})
+
+            self.addCleanup(pointer, 'Services.prefs.clearUserPref("ui.primaryPointerCapabilities")')
             for dark in (False, True):
                 for width in (1440, 390):
+                    # Firefox uses bits for coarse (1), fine (2) and hover (4).
+                    pointer(f'Services.prefs.setIntPref("ui.primaryPointerCapabilities",{1 if width == 390 else 6})')
                     with self.subTest(dark=dark, width=width), browser.page(destination, width, 900, dark=dark):
                         browser.wait_for_load(destination)
                         self.assertEqual(browser.command("WebDriver:ExecuteAsyncScript", {"script": probe, "args": []}),
@@ -613,6 +666,12 @@ window.sequenceFocus=[];
  await paint();
  check(faded('bottom')!=='transparent' && faded('right')!=='transparent','Fades show more cards below and to the right.');
  check(shown()===0 && stack().getAttribute('aria-expanded')==='false','Completed steps start folded.');
+ const step=group().querySelector('.sequence-step:not([hidden])'),heading=step.querySelector('.sequence-parallel');
+ const label=stack().querySelector('.sequence-label'),place=element=>element.getBoundingClientRect();
+ check(matchMedia('(hover:none)').matches && place(label).top===place(heading).top && place(label).height===place(heading).height &&
+  getComputedStyle(label).lineHeight===getComputedStyle(heading).lineHeight,'The headings of the pile and of the steps are level.');
+ // The two back sheets of the pile rise 14 pixels above it.
+ check(place(stack().querySelector('.sequence-pile')).top-14===place(step.querySelector('ol')).top,'The pile starts level with the cards.');
  const words=group().innerText.toLowerCase().replace(/\s+/g,' ');
  for(const text of ['steps 1 to 2','3 items','delivered and closed','show the 2 completed steps ›','step 3 · now'])
   check(words.includes(text),text);

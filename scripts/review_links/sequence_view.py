@@ -179,7 +179,7 @@ padding:4px 0;list-style:none;border:1px solid var(--line);border-radius:8px;bac
 box-shadow:0 8px 24px rgb(0 0 0 / .35);font-size:13px}
 .link-add-matches li{padding:7px 12px;cursor:pointer;overflow-wrap:anywhere}
 .link-add-matches li:hover,.link-add-matches li[aria-selected="true"]{background:var(--hover)}
-.link-add-matches b{margin-right:6px;color:var(--accent)}
+.link-add-matches b{margin-right:6px;color:var(--accent-text)}
 .link-order{min-height:26px;margin:0;padding:0 6px;border:1px solid var(--line);border-radius:5px;
 background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
 @media(pointer:coarse){.link-order{min-height:44px}}
@@ -189,23 +189,26 @@ background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:point
 stroke-linejoin:round}
 .sequence-start .link-order{width:auto;max-width:105px;padding:3px 4px;font-size:12px}
 
-.item-sequence{margin-block:16px;min-width:0;container-type:inline-size;line-height:1.4}
+.item-sequence{margin-block:16px;min-width:0;container-type:inline-size;line-height:1.4;
+ --accent-text:color-mix(in srgb,var(--accent) 85%,var(--ink))}
 .item-sequence h3,.list-panel-column .item-sequence h3{margin:0;font-size:17px;font-weight:700}
 .item-sequence h3>span{color:var(--ink-2);font-weight:500}
 .sequence-note{margin:4px 0 16px;color:var(--ink-2);font-size:13px}
 .sequence-frame{position:relative;isolation:isolate;--frame:var(--card);background:var(--frame);
  border:1px solid var(--line);border-radius:12px}
-.sequence-scroll{display:flex;align-items:flex-start;box-sizing:border-box;max-height:640px;overflow:auto;scroll-padding:10px;
+.sequence-scroll{display:flex;align-items:flex-start;box-sizing:border-box;max-height:640px;overflow:auto;scroll-padding:18px;
  padding:18px;scrollbar-width:thin;scrollbar-color:var(--ink-3) var(--line);border-radius:inherit}
 .sequence-frame *{box-sizing:border-box}
 .sequence-frame [hidden]{display:none}
-.sequence-fade{position:absolute;inset:0;z-index:2;pointer-events:none;border-radius:10px;
- background:linear-gradient(to left,var(--right,transparent),transparent min(90px,20%)),
- linear-gradient(to right,var(--left,transparent),transparent min(90px,20%)),
+.sequence-fade{position:absolute;inset:0;z-index:2;pointer-events:none;border-radius:10px;--fade-width:min(90px,20%);
+ background:linear-gradient(to left,var(--right,transparent),transparent var(--fade-width)),
+ linear-gradient(to right,var(--left,transparent),transparent var(--fade-width)),
  linear-gradient(to top,var(--bottom,transparent),transparent min(70px,20%)),
  linear-gradient(to bottom,var(--top,transparent),transparent min(70px,20%))}
+/* In a narrow frame the fade is as wide as the padding, so it stays clear of a step in view. */
+@container(max-width:480px){.sequence-fade{--fade-width:18px}}
 .sequence-stack{display:flex;flex-direction:column;align-items:flex-start;flex:none;width:150px;margin:0 22px 0 0;
- padding:0;border:0;background:none;text-align:left;cursor:pointer;color:var(--accent);font:inherit}
+ padding:0;border:0;background:none;text-align:left;cursor:pointer;color:var(--accent-text);font:inherit}
 .sequence-pile{position:relative;isolation:isolate;margin:24px 0 10px 14px;width:132px;height:86px;
  display:flex;flex-direction:column;justify-content:center;padding:10px 12px;border-radius:9px;
  color:light-dark(#1d7a3c,#6fd08c);background:light-dark(#e5f6ea,#17251e);
@@ -223,7 +226,7 @@ stroke-linejoin:round}
 .sequence-parallel{margin-bottom:10px}
 .sequence-label:has(.sequence-now:not(:empty)){color:light-dark(#835600,#f0b648)}
 .sequence-step:has(~.sequence-step:not([hidden]))::before,.sequence-step:has(~.sequence-step:not([hidden]))::after{
- content:"";position:absolute;right:16px;top:78px;width:11px;height:2px;background:var(--ink-3);opacity:.65}
+ content:"";position:absolute;right:16px;top:78px;width:11px;height:2px;background:var(--ink-3);opacity:.75}
 .sequence-step:has(~.sequence-step:not([hidden]))::after{right:4px;top:73px;width:0;height:0;background:none;
  border:6px solid transparent;border-left-color:var(--ink-3)}
 .sequence-step>ol{display:flex;flex-direction:column;gap:10px}
@@ -242,9 +245,9 @@ stroke-linejoin:round}
 .sequence-top .list-type{display:inline-flex;margin:0;flex:none}
 .sequence-top .list-type svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;
  stroke-linecap:round;stroke-linejoin:round}
-.sequence-top>a{font-size:12px;font-weight:600;color:var(--accent);flex:none}
+.sequence-top>.list-number-reference{font-size:12px;font-weight:600;color:var(--accent-text);flex:none}
 .sequence-owner{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.sequence-here{margin-left:auto;white-space:nowrap;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--accent)}
+.sequence-here{margin-left:auto;white-space:nowrap;font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--accent-text)}
 .sequence-title{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;
  -webkit-box-orient:vertical;overflow:hidden}
 .sequence-details,.sequence-state{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
@@ -268,11 +271,20 @@ stroke-linejoin:round}
  width:max-content;max-width:var(--tip-width,280px);box-sizing:border-box;padding:4px 8px;pointer-events:none;
  border:1px solid var(--ink-3);border-radius:6px;background:var(--bg);color:var(--ink);font:500 12px/1.4 system-ui,sans-serif;
  text-transform:none;letter-spacing:normal;white-space:normal}
+/* With a pointer, Unlink takes the place of the label. */
+@media(hover:hover){
+ .sequence-here+[data-unlink-item]{margin-left:-30px}
+ .sequence-item:is(:hover,:focus-within) .sequence-here:has(+[data-unlink-item]){opacity:0}
+}
 @media(hover:none){
  .sequence-step{width:314px;padding-right:52px}
- .sequence-add,.sequence-top [data-unlink-item]{opacity:1;width:44px;height:44px;min-height:44px}
- .sequence-parallel{height:44px;line-height:44px}
- .sequence-add[data-sequence-add="related"]{top:0;right:52px}
+ .sequence-add,.sequence-top [data-unlink-item]{opacity:1;width:44px;height:44px;min-height:44px;
+  border-width:0;background:none;isolation:isolate}
+ :is(.sequence-add,.sequence-top [data-unlink-item])::before{content:"";position:absolute;inset:11px;z-index:-1;
+  border:1px solid;border-color:inherit;border-radius:6px;background:var(--card)}
+ .sequence-top [data-unlink-item]{margin-block:-14px;margin-right:-11px}
+ .sequence-parallel,.sequence-stack>.sequence-label{height:44px;line-height:44px}
+ .sequence-add[data-sequence-add="related"]{top:0;right:41px}
  .sequence-add[data-sequence-add="after"]{right:4px;top:108px}
  .sequence-top{gap:4px}
 }
