@@ -1671,7 +1671,7 @@ A command that names an answered wait saves nothing.
 The command reaches the machine of the item over SSH with the session of its caller.
 The Mac uses its staff copy first. When the caller cannot answer with that copy, the Mac reads the staff record of natedev one time.
 A refusal prints the reason, the words of the answer and the command that works, with the machine of the request.
-When the result of a forward is not known, the output also has the words and the command.
+When the result of a forward is not known, the output also has the words and the command. This applies to each item.
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.
@@ -4376,6 +4376,7 @@ The shared card save checks the token and revision before it writes the native r
 Studio shows the saved replies in the exchange.
 Studio and Review use the same Waiting reason label and style.
 New item saves the reason `<producer> answers this`.
+While a Bug, an Investigation or a Proposal can get orders for a first answer, its card names the present agent of the orders in this reason. After the order goes to the next agent, the reason names that agent. Each report of an item has its own agent.
 A card of a Question, a Bug, an Investigation or a Proposal hides this reason while it shows the line `<name> will answer.`
 Each other reason stays. The List row and the Needs me row show no Waiting reason.
 Staff commands still read and write the native records.

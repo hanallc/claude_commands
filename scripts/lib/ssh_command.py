@@ -101,12 +101,15 @@ def read(script: str, arguments: list[str], *, ssh_program: str) -> subprocess.C
     return done
 
 
-def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
-    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
+def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False, returned: str = "") -> int:
+    """Run a command on natedev and return its output and exit code. A record command carries its caller.
+
+    The returned words follow the reason when natedev gives no answer.
+    """
     done = run_owner(_owner_command(script, arguments, record=record), ssh_program=ssh_program)
     unknown = "The result is not known. Read the record before you repeat the command." if record else ""
     if (failure := no_answer(done, unknown)) is not None:
-        print(f"{label}: {OWNER_MACHINE}: {failure}", file=sys.stderr)
+        print(f"{label}: {OWNER_MACHINE}: {failure}" + (f" {returned}" if returned else ""), file=sys.stderr)
         if isinstance(done, str):
             return 1
         print(done.stdout, end="")

@@ -5448,7 +5448,7 @@ def _new_item_answer_commands(key: str, question: str, machine: str) -> tuple[st
     from scripts.review_links import review_submissions
 
     # The refusal must show its words, also when the item cannot be read.
-    with suppress(OSError, ValueError, update_registration.RegistrationFailure):
+    with suppress(OSError, ValueError, update_registration.RegistrationFailure, staff.StaffRefused):
         listed = cast(Callable[[str], tuple[str, ...] | None],
                       import_module("scripts.production.the_list").sent_answer_commands)(key)
         if listed is not None:
@@ -5578,13 +5578,17 @@ def _forward_reply(machine: str, key: str, question: str, words: str) -> int:
 
 def main(arguments: list[str]) -> int:
     """Run on natedev. A New item that the Mac sent keeps its reply there, and the console link needs no record."""
+    returned = ""
     if arguments[:1] == ["answer-question"]:
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        _ = parser.add_argument("--item", default="")
+        for option in ("--item", "--question", "--text"):
+            _ = parser.add_argument(option, default="")
         options, _ = parser.parse_known_args(arguments[1:])
-        if cast(str, options.item).startswith(new_item_dialog.KEY_PREFIX):
+        if (key := cast(str, options.item)).startswith(new_item_dialog.KEY_PREFIX):
             return _local_main(arguments)
-    return staff.record_command(__file__, arguments, _local_main) if arguments else _local_main(arguments)
+        returned = new_item_answer.returned_words(
+            cast(str, options.text), (reply_command(key, cast(str, options.question)),) if key else None)
+    return staff.record_command(__file__, arguments, _local_main, returned=returned) if arguments else _local_main(arguments)
 
 
 @admitted
@@ -5638,13 +5642,14 @@ def _local_main(arguments: list[str]) -> int:
                     author = item.owner
             changed = _save_and_file_change_reply(status, page, page.rows[0], cast(str, args.question), words, author)
         except (OSError, ValueError, change_review.ChangeReviewError, Refusal, subprocess.SubprocessError,
-                update_registration.RegistrationFailure) as error:
+                update_registration.RegistrationFailure, staff.StaffRefused) as error:
             print(f"change page: {error}", file=sys.stderr)
             if scoped:
                 print(new_item_answer.refused_answer(
                     cast(str, args.text), _new_item_answer_commands(key, token, cast(str, args.machine))), file=sys.stderr)
-            elif isinstance(error, update_registration.RegistrationFailure):
-                print(new_item_answer.refused_answer(cast(str, args.text)), file=sys.stderr)
+            elif isinstance(error, (update_registration.RegistrationFailure, staff.StaffRefused)):
+                print(new_item_answer.refused_answer(cast(str, args.text), (reply_command(key, token),) if key else None),
+                      file=sys.stderr)
             return 1
         print(f"Answered {shown}" if changed else f"{shown} already has this answer")
         return 0
@@ -5667,7 +5672,8 @@ def _local_main(arguments: list[str]) -> int:
         if any(target.path.resolve() != targets[0].path.resolve() for target in targets):
             raise ValueError("selected rows must belong to one review list")
         print(publish(doc, targets[0].path, [target.row for target in targets]))
-    except (OSError, ValueError, change_review.ChangeReviewError, subprocess.SubprocessError, Refusal) as error:
+    except (OSError, ValueError, change_review.ChangeReviewError, subprocess.SubprocessError, Refusal,
+            staff.StaffRefused) as error:
         print(f"change page: {error}", file=sys.stderr)
         return 1
     return 0

@@ -5590,6 +5590,58 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(list_records.load(BOB.id, legacy.id), opened)
         self.assertEqual(self.notices, [])
 
+    def test_an_answer_with_no_staff_row_gives_the_words_and_the_command_back(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        self.write_legacy_question(item, question_record.Question("Q1", START.isoformat(), "Which check passed?"))
+        before = list_records.load(MORTY.id, item.id)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": str(uuid4())}):
+            for identity, options, keeper in ((item.id, (), MORTY.id), (item.id, ("--keeper", MORTY.id), MORTY.id),
+                                              ("L999", (), None), ("L999", ("--keeper", MORTY.id), MORTY.id)):
+                with self.subTest(identity=identity, options=options):
+                    self.assertEqual(self.command("answer", identity, "--question", "Q1", "--text", "The page check.", *options),
+                                     (1, "", "the_list: the current session has no staff row\n" + new_item_answer.refused_answer(
+                                         "The page check.", (the_list.question_answer_command(keeper, identity, "Q1"),)) + "\n"))
+        self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+    def test_an_answer_with_no_reply_from_natedev_gives_the_words_and_the_command_back(self) -> None:
+        words = "The page check."
+        key = "question/owner/file.md"
+        lost = subprocess.CompletedProcess(["ssh"], 255, "", "client_loop: send disconnect: Broken pipe\n")
+        cases = (
+            (the_list.main, ["answer", "L4", "--question", "Q1", "--text", words], "the_list",
+             the_list.question_answer_command(None, "L4", "Q1")),
+            (the_list.main, ["answer", "L4", "--keeper", MORTY.id, "--question=Q1", f"--text={words}"], "the_list",
+             the_list.question_answer_command(MORTY.id, "L4", "Q1")),
+            (change_page.main, ["answer-question", "--item", key, "--question", "Q1", "--text", words], "change_page",
+             change_page.reply_command(key, "Q1")),
+            (the_list.main, ["answer", "--new-item", "L9", "L4", "--question", "Q1", "--text", words], "the_list",
+             the_list.question_answer_command(None, "L4", "Q1")),
+            (the_list.main, ["answer", "L4", "--quest", "Q1", "--tex", words], "the_list",
+             the_list.question_answer_command(None, "L4", "Q1")),
+            (the_list.main, ["answer", "--question", "Q1", "--text", words], "the_list", None),
+            (the_list.main, ["answer", "L4", "--text", words], "the_list", None),
+            (the_list.main, ["answer", "--help"], "the_list", ""),
+            (the_list.main, ["answer", "L4", "--question", "Q1", "--text"], "the_list", ""),
+            (the_list.main, ["show", "L4"], "the_list", ""),
+        )
+        for command, arguments, label, answer in cases:
+            with (self.subTest(arguments=arguments), patch.object(staff, "is_owner", return_value=False),
+                  patch.object(ssh_command, "run_owner", return_value=lost), redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(command(arguments), 255)
+                self.assertEqual(errors.getvalue(), f"{label}: natedev: client_loop: send disconnect: Broken pipe. "
+                                 + "The result is not known. Read the record before you repeat the command."
+                                 + ("" if answer == "" else " " + new_item_answer.returned_words(words, (answer,) if answer else None)) + "\n")
+
+    def test_a_wrong_answer_command_keeps_its_error(self) -> None:
+        for arguments, error in ((("L4", "--question", "Q1", "--text"), "argument --text: expected one argument"),
+                                 (("L4", "--text", "The page check."), "the following arguments are required: --question"),
+                                 (("--question", "Q1", "--text", "The page check."), "the following arguments are required: id")):
+            with (self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors,
+                  self.assertRaises(SystemExit) as stopped):
+                _ = the_list.main(["answer", *arguments])
+            self.assertEqual((stopped.exception.code, errors.getvalue().count("error: "), errors.getvalue().rstrip().endswith(error)),
+                             (2, 1, True))
+
     def test_two_producers_add_to_mortys_sequence(self) -> None:
         first = self.add()
         for number, producer in enumerate((OTHER, BOB), start=2):

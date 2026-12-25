@@ -1945,13 +1945,16 @@ def is_owner() -> bool:
     return remote.is_staff_host()
 
 
-def record_command(script: str, argv: list[str], local: Callable[[list[str]], int]) -> int:
-    """Run a record command on the staff owner before the local handler takes any locks."""
+def record_command(script: str, argv: list[str], local: Callable[[list[str]], int], *, returned: str = "") -> int:
+    """Run a record command on the staff owner before the local handler takes any locks.
+
+    When natedev gives no answer, the command prints the returned words of the caller too.
+    """
     if is_owner():
         return local(argv)
     from scripts.lib import ssh_command
     path = Path(script)
-    return ssh_command.forward(f"{path.parent.name}/{path.name}", argv, record=True,
+    return ssh_command.forward(f"{path.parent.name}/{path.name}", argv, record=True, returned=returned,
                                label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 

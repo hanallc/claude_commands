@@ -7645,6 +7645,7 @@ class NativeQuestion:
     accepts_answer: bool = True
     wait: int = 1
     replaced_by: tuple[question_record.Question, ...] = ()
+    record_key: str = ""
 
     @property
     def noun(self) -> str:
@@ -7726,7 +7727,7 @@ def _read_sent_report(item: ListItem, key: str) -> NativeQuestion:
                                         _sent_time(item, sent), report.words)
     return NativeQuestion(question, _first_agent(item, sent.asked), sent.asked, sent.owner, key, sent.answer, report.kind,
                           sent.awaiting_reply, sent.wait,
-                          list_exchange.work_questions(item.questions, item.conversation, sent.record_key))
+                          list_exchange.work_questions(item.questions, item.conversation, sent.record_key), sent.record_key)
 
 
 def _report_waits(native: NativeQuestion) -> tuple[str, ...]:
@@ -7769,9 +7770,9 @@ def waiting_new_item_ids(item: ListItem) -> tuple[str, ...]:
             *map(_report_id, _routed_reports(item)))
 
 
-def question_answer_command(keeper: staff.StaffId, identity: str, question_id: str) -> str:
+def question_answer_command(keeper: staff.StaffId | None, identity: str, question_id: str) -> str:
     return (f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer {identity} "
-            + f"--keeper {keeper} --question {question_id} --text '<your answer>'")
+            + (f"--keeper {keeper} " if keeper else "") + f"--question {question_id} --text '<your answer>'")
 
 
 def question_route(asked: staff.StaffId, members: staff.StaffSnapshot, keeper: staff.StaffId,
@@ -7853,9 +7854,13 @@ def _question_receipt(receipts: Path, subject: str, question_id: str, reminder: 
 def _stored_moment(text: str) -> datetime | None:
     """Read a stored time. A time with no offset is UTC; a bad time gives None."""
     try:
-        moment = datetime.fromisoformat(text.strip())
+        return _with_zone(datetime.fromisoformat(text.strip()))
     except ValueError:
         return None
+
+
+def _with_zone(moment: datetime) -> datetime:
+    """Read a time with no zone as UTC."""
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
@@ -7945,18 +7950,50 @@ def _save_holders(path: Path, holders: QuestionHolders) -> None:
         write_text_atomic(path, f"{state}\n{order_reason}", new_file_mode=0o600)
 
 
-def _native_question_late(path: Path) -> bool:
+def _native_question_late(path: Path, answered: datetime | None) -> bool:
+    """Tell if the wait of the present agent ended. A mark from before an answer of nate does not count."""
     try:
-        return path.read_text(encoding="utf-8", errors="replace").split()[1:2] == [_LATE_QUESTION]
+        state = path.read_text(encoding="utf-8", errors="replace").split()
     except OSError:
         return False
+    since = _stored_moment(state[0]) if state else None
+    return state[1:2] == [_LATE_QUESTION] and (answered is None or since is None or since >= answered)
+
+
+def _questions_to_nate(item: ListItem) -> Iterator[datetime | None]:
+    """Give the end time of each question of an agent to nate on this item. An open question has no end time.
+
+    A choice is a question. Found work is other work, and a Go or an approval is a request.
+    """
+    for question in item.agent_questions:
+        if not isinstance(question.subject, list_records.FoundWork):
+            yield None if isinstance(question.status, list_records.AgentQuestionOpen) else question.status.time
+    for ask in item.asks:
+        if ask.kind is AskKind.CHOICE:
+            yield None if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
+    for exchange in item.filed_exchanges:
+        if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE:
+            if exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN:
+                yield None
+            elif isinstance(exchange.answer, list_exchange.ExchangeAnswer) and isinstance(exchange.answer.time, datetime):
+                yield exchange.answer.time
+
+
+def _nate_must_answer(item: ListItem) -> bool:
+    """Tell if an agent waits for nate, so what nate sent from New item gives no order and is not Late."""
+    return None in _questions_to_nate(item)
+
+
+def _nate_answered(item: ListItem) -> datetime | None:
+    """Return the time when the turn went back to the agent. The wait for an answer starts again at this time."""
+    return max((_with_zone(moment) for moment in _questions_to_nate(item) if moment is not None), default=None)
 
 
 def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
     """Tell if a question of nate waits too long.
 
     A List question is Late after its producer order (List 2495). A New item question is Late when it went on
-    because of no answer, or when the wait of its present agent ended.
+    because of no answer, or when the wait of its present agent ended. It is not Late while an agent waits for nate.
     """
     if item.state is ItemState.CLOSED:
         return False
@@ -7964,7 +8001,8 @@ def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
     from_new_item = item.waiting_question_ids or waiting_new_item_ids(item)
     return (any(_question_receipt(receipts, item.id, identity, QuestionReminder.PRODUCER).exists()
                 for identity in open_question_ids(item))
-            or any(_native_question_late(_holders_path(receipts, item.id, identity)) for identity in from_new_item))
+            or not _nate_must_answer(item) and any(
+                _native_question_late(_holders_path(receipts, item.id, identity), _nate_answered(item)) for identity in from_new_item))
 
 
 def _open_new_item_question(item: ListItem) -> NativeQuestion | None:
@@ -7986,14 +8024,26 @@ def _open_new_item_question(item: ListItem) -> NativeQuestion | None:
 
 
 def new_item_question_agent(item: ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> staff.StaffId | None:
-    """Return the agent that must answer the open question from New item now.
+    """Return the agent that must answer the open question from New item now, or None when no such question is open."""
+    native = _open_new_item_question(item)
+    return _present_agent(item, native, keeper, members) if native is not None else None
 
-    This is the present agent of the orders. If that agent lost the question, it is the agent that gets the next order.
-    The time rule does not count here, because the question goes on only with an order.
-    Return None when no such question is open.
+
+def new_item_report_agents(item: ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> dict[str, staff.StaffId]:
+    """Return the agent that must answer each report that waits for a first answer, by the key of its native record.
+
+    A report that can get no order has no entry.
     """
-    if (native := _open_new_item_question(item)) is None:
-        return None
+    return {native.record_key: agent for native in _waiting_reports(keeper, item, save=False)
+            if (agent := _present_agent(item, native, keeper, members)) is not None}
+
+
+def _present_agent(item: ListItem, native: NativeQuestion, keeper: staff.StaffId, members: staff.StaffSnapshot
+                   ) -> staff.StaffId | None:
+    """Return the present agent of the orders. If that agent lost the question, return the agent that gets the next order.
+
+    The time rule does not count here, because the question goes on only with an order. This read writes nothing.
+    """
     route = _native_route(native, members, keeper)
     if not route:
         return None
@@ -8169,7 +8219,10 @@ def _holders_from_receipts(item: ListItem, native: NativeQuestion, route: tuple[
 
 def _question_holders(item: ListItem, native: NativeQuestion, route: tuple[staff.StaffRow, ...], receipts: Path,
                       moment: datetime, *, save: bool) -> QuestionHolders | None:
-    """Read the agents that had one question from New item. Use the old receipts when their record has a fault."""
+    """Read the agents that had one question from New item. Use the old receipts when their record has a fault.
+
+    After nate answers an agent, the wait of the present agent starts again. An order that was not delivered does not count.
+    """
     path = _holders_path(receipts, item.id, native.order_id)
     try:
         saved = _read_holders(path)
@@ -8180,9 +8233,13 @@ def _question_holders(item: ListItem, native: NativeQuestion, route: tuple[staff
         # The route starts again. A second copy of an order is better than a question that stops.
         print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
         saved = None
-    if saved is None and (saved := _holders_from_receipts(item, native, route, receipts)) is not None and save:
-        _save_holders(path, saved)
-    return saved
+    current = saved or _holders_from_receipts(item, native, route, receipts)
+    if current is not None and (answered := _nate_answered(item)) is not None and current.since < answered:
+        agents = current.agents[:-1] if current.order_reason else current.agents
+        current = QuestionHolders(agents, answered) if agents else None
+    if current is not None and current != saved and save:
+        _save_holders(path, current)
+    return current
 
 
 def _holds_question(native: NativeQuestion, holders: QuestionHolders, route: tuple[staff.StaffRow, ...]) -> bool:
@@ -8205,29 +8262,33 @@ def _next_agent(native: NativeQuestion, holders: QuestionHolders, route: tuple[s
 
 
 def _next_holders(native: NativeQuestion, saved: QuestionHolders | None, route: tuple[staff.StaffRow, ...],
-                  members: staff.StaffSnapshot, moment: datetime, available: Callable[[staff.StaffRow], bool]
-                  ) -> QuestionHolders:
+                  members: staff.StaffSnapshot, moment: datetime, available: Callable[[staff.StaffRow], bool],
+                  answered: datetime | None) -> QuestionHolders:
     """Return the state of one question from New item now. An order is due while this state has an order reason.
 
     The first agent gets one order after the owner wait. The question goes on to the next agent of its route
     after the producer wait with no answer, or at once when its present agent is gone. It never goes back.
     The wait starts at the first try of an order, and again at its delivery. So a failed send never stops the question.
+    An answer of nate starts the wait again. A new owner that then has no order gets it after that wait.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
     # A question with no readable time is old, so its first order is due now.
-    holders = saved or QuestionHolders(
-        (native.owner,), _stored_moment(native.question.asked_at) or datetime.min.replace(tzinfo=UTC))
+    asked = _stored_moment(native.question.asked_at) or datetime.min.replace(tzinfo=UTC)
+    holders = saved or QuestionHolders((native.owner,), max(asked, answered or asked))
     waited = moment >= holders.since + timedelta(minutes=owner_minutes if saved is None else producer_minutes)
-    unanswered = saved is not None and waited
-    holders = replace(holders, late=holders.late or unanswered)
     present = holders.agents[-1]
     holds = _holds_question(native, holders, route)
+    # An agent can lose the question to a new owner and stay on the route.
+    taken = not holds and any(row.id == present for row in route)
+    after_answer = taken and holders.since == answered
+    if after_answer and not waited:
+        return holders
+    unanswered = saved is not None and waited and not after_answer
+    holders = replace(holders, late=holders.late or unanswered)
     gone = not holds or not available(next(row for row in route if row.id == present))
     if (gone or unanswered) and (target := _next_agent(native, holders, route, available)) is not None:
         member = members.by_id(present)
         name = member.name if member is not None else "the agent before you"
-        # An agent can lose the question to a new owner and stay on the route.
-        taken = not holds and any(row.id == present for row in route)
         reason = ("the item has a new owner" if taken else f"{name} is no longer its agent" if not holds
                   else f"{name} is not available" if gone
                   else f"it still has no answer from {name}")
@@ -8247,7 +8308,8 @@ def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.
     path = _holders_path(receipts, item.id, question_id)
     saved = _question_holders(item, native, route, receipts, moment, save=True)
     holders = _next_holders(native, saved, route, members, moment,
-                            partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"))
+                            partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"),
+                            _nate_answered(item))
     if saved is None and not holders.order_reason:
         return
     if holders != saved:
@@ -8274,10 +8336,11 @@ def _end_late(keeper: staff.StaffId, item: ListItem, native: NativeQuestion) -> 
             _save_holders(path, replace(holders, late=False))
 
 
-def _waiting_reports(keeper: staff.StaffId, item: ListItem) -> Iterator[NativeQuestion]:
+def _waiting_reports(keeper: staff.StaffId, item: ListItem, *, save: bool) -> Iterator[NativeQuestion]:
     """Read the reports that wait for a first answer. A report with an unreadable record never stops the others.
 
     When nate asks a question on the card of a report, the List question has the next orders.
+    A save removes the Late mark of each report that waits no more. A page saves nothing.
     """
     for key in _routed_reports(item):
         try:
@@ -8286,14 +8349,15 @@ def _waiting_reports(keeper: staff.StaffId, item: ListItem) -> Iterator[NativeQu
             print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
             continue
         if not native.accepts_answer or native.reply is not None or native.wait > 1 or native.replaced_by:
-            _end_late(keeper, item, native)
+            if save:
+                _end_late(keeper, item, native)
         elif (sent := _stored_moment(native.question.asked_at)) is not None and sent >= _REPORT_ROUTE_START:
             yield native
 
 
 def _open_native_questions(store: record_store.NumberedRecords, headers: QuestionHeaders
                            ) -> Iterator[tuple[ListItem, NativeQuestion]]:
-    """Read what waits from New item. A Closed or Parked item gives none."""
+    """Read what waits from New item. A Closed or Parked item gives none, and an item where an agent waits for nate gives none."""
     for identity, fields in headers.items():
         reported = (fields.get("state") == ItemState.NEW and new_item_dialog.KEY_PREFIX in
                     fields.get("report", "") + fields.get("later_reports", ""))
@@ -8302,8 +8366,8 @@ def _open_native_questions(store: record_store.NumberedRecords, headers: Questio
         operation_deadline.check()
         try:
             item = list_records.load(store.owner, identity)
-            waiting = ((*waiting_native_questions(item), *_waiting_reports(store.owner, item))
-                       if item.parked_until is NoTimestamp.UNSET else ())
+            waiting = ((*waiting_native_questions(item), *_waiting_reports(store.owner, item, save=True))
+                       if item.parked_until is NoTimestamp.UNSET and not _nate_must_answer(item) else ())
         except (ListError, ValueError, OSError) as error:
             print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
             continue
@@ -15462,6 +15526,15 @@ def _cli_answer(args: argparse.Namespace, record: staff.StaffSnapshot, caller: s
     return 1
 
 
+def _answer_commands_without_caller(args: argparse.Namespace) -> tuple[str, ...]:
+    """Return the commands that can save the words. When the item cannot be read, return the command that was refused."""
+    identity, question, keeper = cast(str, args.id), cast(str, args.question), cast(staff.StaffId | None, args.keeper)
+    with suppress(ValueError, staff.StaffRefused, OSError):
+        place = keeper or list_producer_row(staff.snapshot()).id
+        return _answer_commands(place, list_records.load(place, identity), question)
+    return (question_answer_command(keeper, identity, question),)
+
+
 def _save_cli_answer(args: argparse.Namespace, record: staff.StaffSnapshot, caller: staff.StaffRow) -> int:
     identity, question = cast(str, args.id), cast(str, args.question)
     answer_keeper, keeper = _cli_answer_keepers(args, record, caller)
@@ -15915,6 +15988,14 @@ def _parser_for_keeper(prog: str, chosen: staff.StaffId | None) -> argparse.Argu
     return _model_parser(prog, model)
 
 
+def _add_answer_options(answer: argparse.ArgumentParser, *, required: bool) -> None:
+    _ = answer.add_argument("id", nargs=None if required else "?", default="", help="the List item ID, such as L1")
+    _ = answer.add_argument("--question", required=required, default="", help="the question ID, such as Q1")
+    _ = answer.add_argument("--text", required=required, default="", help="the answer to show on The List")
+    _ = answer.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
+    _ = answer.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + _CALLER_FIRST_HELP)
+
+
 @cache
 def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentParser:
     """Keep separate command choices for each model."""
@@ -15926,11 +16007,7 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = confirm.add_argument("--id", required=True)
     _ = confirm.add_argument("--run", default="", help="the run ID in the start message")
     answer = commands.add_parser("answer", help="save an answer to a List question")
-    _ = answer.add_argument("id", help="the List item ID, such as L1")
-    _ = answer.add_argument("--question", required=True, help="the question ID, such as Q1")
-    _ = answer.add_argument("--text", required=True, help="the answer to show on The List")
-    _ = answer.add_argument(new_item_answer.NEW_ITEM_OPTION, default="", help=new_item_answer.NEW_ITEM_HELP)
-    _ = answer.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + _CALLER_FIRST_HELP)
+    _add_answer_options(answer, required=True)
     ask = commands.add_parser("ask", help="ask nate for a choice, a Go or an approval")
     _ = ask.add_argument("id", help="the List item ID, such as L1")
     _ = ask.add_argument("--kind", required=True, choices=[kind.value for kind in AskKind],
@@ -16364,7 +16441,28 @@ def main(argv: list[str] | None = None) -> int:
         argv = sys.argv[1:]
     if argv[:1] == ["fire-scheduled"]:
         return _local_main(argv)
-    return staff.record_command(__file__, argv, _local_main)
+    return staff.record_command(__file__, argv, _local_main, returned=_returned_answer(argv))
+
+
+def _returned_answer(argv: list[str]) -> str:
+    """Return the words of an answer and its command, for a run on the Mac that gets no reply from natedev.
+
+    The command itself reports a wrong option, so this gives no error.
+    """
+    if argv[:1] != ["answer"]:
+        return ""
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    _ = parser.add_argument("-h", "--help", action="store_true")
+    _add_answer_options(parser, required=False)
+    try:
+        args, _ = parser.parse_known_args(argv[1:])
+    except argparse.ArgumentError:
+        return ""
+    words, identity, question = cast(str, args.text), cast(str, args.id), cast(str, args.question)
+    if cast(bool, args.help) or not words:
+        return ""
+    return new_item_answer.returned_words(words, (question_answer_command(
+        cast(staff.StaffId | None, args.keeper), identity, question),) if identity and question else None)
 
 
 def _local_main(argv: list[str]) -> int:
@@ -16708,6 +16806,9 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
         return 0
     except (ValueError, staff.StaffRefused, OSError, UnicodeError) as error:
         print(f"the_list: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
+        if name == "answer":
+            # _cli_answer gives the words back itself. This answer was refused before that.
+            print(new_item_answer.refused_answer(cast(str, args.text), _answer_commands_without_caller(args)), file=sys.stderr)
         return 1
 
 
