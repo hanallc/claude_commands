@@ -88,14 +88,12 @@ def named_findings(result: str) -> int | NoReadableCount:
 
 
 @dataclass(frozen=True)
-class CompletedReview:
-    """One completed review activity of a phase."""
+class Review:
+    """One review activity of a phase."""
 
     instance_id: str
     activity: str
-    result: str
     started_at: float
-    finished_at: float
 
     @property
     def reference(self) -> str:
@@ -103,23 +101,73 @@ class CompletedReview:
         return f"subagent review {self.instance_id[:8]}"
 
 
+@dataclass(frozen=True)
+class CompletedReview(Review):
+    """A review that gave a result."""
+
+    result: str
+    finished_at: float
+
+
+@dataclass(frozen=True)
+class ReviewWithoutResult(Review):
+    """A review that is not closed, was interrupted, or ended with an error. Its findings are not known."""
+
+
 _REFERENCE = re.compile(r"subagent review [0-9a-f]{8}\b")
 
 
+def _activity(event: Mapping[str, object]) -> str:
+    return " ".join(pass_record.string(event.get("activity_text")).split())
+
+
 def completed_reviews(events: Iterable[Mapping[str, object]], phase_instance: str, label: str) -> list[CompletedReview]:
-    """Read the completed activities with this label. An interrupted or canceled review gave no result."""
+    """Read the completed activities with this label."""
     return [
         CompletedReview(
             pass_record.string(event.get("activity_instance_id")),
-            " ".join(pass_record.string(event.get("activity_text")).split()),
-            " ".join(pass_record.string(event.get("activity_result")).split()),
+            _activity(event),
             pass_record.number(event.get("activity_started_at")),
+            " ".join(pass_record.string(event.get("activity_result")).split()),
             pass_record.number(event.get("timestamp_epoch")),
         )
         for event in events
         if event.get("event_type") == "activity_finished" and event.get("status") == "completed"
         and event.get("phase_instance_id") == phase_instance and event.get("activity_label") == label
     ]
+
+
+def reviews_without_result(events: Collection[Mapping[str, object]], phase_instance: str, label: str,
+                           findings: Iterable[Mapping[str, object]]) -> list[ReviewWithoutResult]:
+    """Read the activities with this label whose result is not known. A canceled review has no result to know.
+
+    A finding that names the review settles it.
+    A completed review with the same activity text that started in the same second or later also settles it.
+    """
+    # The finish event of an activity replaces its start event.
+    latest = {
+        pass_record.string(event.get("activity_instance_id")): event
+        for event_type in ("activity_started", "activity_finished")
+        for event in events
+        if event.get("event_type") == event_type
+        and event.get("phase_instance_id") == phase_instance and event.get("activity_label") == label
+    }
+    reviews = [
+        ReviewWithoutResult(instance_id, _activity(event), pass_record.number(event.get("activity_started_at")))
+        for instance_id, event in latest.items() if event.get("status") not in ("completed", "canceled")
+    ]
+    completed = completed_reviews(events, phase_instance, label)
+    named = {reference for finding in findings for reference in _references(finding)}
+    return [
+        review for review in reviews
+        if review.reference not in named
+        and not any(other.activity == review.activity and int(other.started_at) >= int(review.started_at) for other in completed)
+    ]
+
+
+def _references(finding: Mapping[str, object]) -> list[str]:
+    """Return the review references in the detail of a finding."""
+    return cast(list[str], _REFERENCE.findall(pass_record.string(finding.get("detail"))))
 
 
 def _sources(reviews: Collection[CompletedReview], opened_at: float) -> list[CompletedReview]:
@@ -142,8 +190,8 @@ def outside_ledger(reviews: Collection[CompletedReview], findings: Iterable[Mapp
     """
     recorded: set[str] = set()
     for finding in findings:
-        if references := _REFERENCE.findall(pass_record.string(finding.get("detail"))):
-            recorded.update(cast(list[str], references))
+        if references := _references(finding):
+            recorded.update(references)
         elif finding.get("caught_by") in ("worker", "both"):
             recorded.update(review.reference for review in _sources(reviews, pass_record.number(finding.get("opened_at"))))
     return [review for review in reviews if review.reference not in recorded]

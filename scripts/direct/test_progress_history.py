@@ -7233,10 +7233,10 @@ with patch.object(fcntl, "flock", admission):
                     "review-trial", "--session-dir", str(session_dir), "--started", moment(offset), at=base + 2_100,
                 ))
 
-    def record_subagent_review(self, session: Path, start: int, end: int, result: str,
+    def record_subagent_review(self, session: Path, start: float, end: int, result: str,
                                activity: str = "reviewing the diff", status: str = "completed",
                                label: str = "Subagent review") -> None:
-        def moment(at: int) -> str:
+        def moment(at: float) -> str:
             return datetime.fromtimestamp(at, UTC).isoformat()
 
         _ = self.run_command("start-activity", "--session-dir", str(session), "--label", label,
@@ -7311,20 +7311,64 @@ with patch.object(fcntl, "flock", admission):
         self.assertIn("code 3 findings,", self.run_command(*trial, at=base + 320))
         self.assertEqual(self.last_recorder_stderr, "")
 
-    def test_review_trial_reads_no_result_from_a_review_that_did_not_complete(self) -> None:
+    def test_review_trial_needs_the_result_of_each_subagent_review(self) -> None:
         self.write_full_config()
         base = 78_000
-        session = self.start_run("subagent-stopped", base)
-        self.start_phase(session, base + 10)
-        self.record_subagent_review(session, base + 100, base + 160, "2 minor")
-        for start, status in ((200, "interrupted"), (300, "canceled")):
-            self.record_subagent_review(session, base + start, base + start + 60, "", status=status)
-        trial = ("review-trial", "--session-dir", str(session))
-        self.assertIn("code 2 findings, review-worker minutes 3,", self.run_command(*trial, at=base + 400))
-        self.assertEqual(self.last_recorder_stderr, "")
-        # A stopped review is not the source of a finding.
-        self.open_subagent_finding(session, base + 410)
-        self.assertIn("code 1 findings,", self.run_command(*trial, at=base + 420))
+        for status, code in (("interrupted", "unknown"), ("error", "unknown"), ("open", "unknown"), ("canceled", "2")):
+            with self.subTest(status=status):
+                session = self.start_run(f"subagent-{status}", base)
+                self.start_phase(session, base + 10)
+                self.record_subagent_review(session, base + 100, base + 160, "2 minor")
+                if status == "open":
+                    _ = self.run_command("start-activity", "--session-dir", str(session), "--label", "Subagent review",
+                                         "--activity", "contract lens", at=base + 200)
+                else:
+                    self.record_subagent_review(session, base + 200, base + 800, "", "contract lens", status)
+                trial = ("review-trial", "--session-dir", str(session))
+                self.assertIn(f"code {code} findings, review-worker minutes 1,", self.run_command(*trial, at=base + 900))
+                if status == "canceled":
+                    self.assertEqual(self.last_recorder_stderr, "")
+                else:
+                    warning, known = self.last_recorder_stderr.splitlines()
+                    self.assertEqual(known, "The readable part has 2 code findings.")
+                    for words in ('"contract lens"', "Jan 01, 1970, 21:43 UTC", "findings.py open --phase 3", "record the review again"):
+                        self.assertIn(words, warning)
+                # A review without a result is not the source of a finding, so the finding belongs to the completed review.
+                self.open_subagent_finding(session, base + 910)
+                _ = self.run_command(*trial, at=base + 920)
+                self.assertEqual(self.last_recorder_stderr.splitlines()[1:],
+                                 [] if status == "canceled" else ["The readable part has 1 code finding."])
+
+    def test_review_trial_settles_a_subagent_review_without_a_result(self) -> None:
+        self.write_full_config()
+        base = 80_000
+        for way in ("recorded again", "run again", "finding entered"):
+            with self.subTest(way=way):
+                session = self.start_run(f"subagent-{way.replace(' ', '-')}", base)
+                self.start_phase(session, base + 10)
+                # An earlier review with the same text and a later review with a different text settle nothing.
+                self.record_subagent_review(session, base + 100, base + 160, "clean", "adversary lens")
+                self.record_subagent_review(session, base + 200.5, base + 800, "", "adversary lens", "interrupted")
+                self.record_subagent_review(session, base + 810, base + 870, "clean", "contract lens")
+                trial = ("review-trial", "--session-dir", str(session))
+                self.assertIn("code unknown findings, review-worker minutes 2,", self.run_command(*trial, at=base + 900))
+                warning = self.last_recorder_stderr
+                detail = warning.split('--detail "')[1].split('"')[0]
+                printed_start = datetime.fromisoformat(warning.split("--started-at ")[1].split()[0]).timestamp()
+                self.assertEqual(printed_start, base + 200.5)
+                window = datetime.fromtimestamp(base + 201, UTC).isoformat()
+                self.assertIn("code 0 findings, review-worker minutes 1,",
+                              self.run_command(*trial, "--started", window, at=base + 900))
+                self.assertEqual(self.last_recorder_stderr, "")
+                if way == "finding entered":
+                    self.open_subagent_finding(session, base + 910, "--detail", detail)
+                else:
+                    # A start time in whole seconds also settles the review.
+                    start = int(printed_start) if way == "recorded again" else base + 910
+                    self.record_subagent_review(session, start, start + 60, "1 minor", "adversary lens")
+                minutes = 2 if way == "finding entered" else 3
+                self.assertIn(f"code 1 findings, review-worker minutes {minutes},", self.run_command(*trial, at=base + 1_000))
+                self.assertEqual(self.last_recorder_stderr, "")
 
     def test_review_trial_adds_the_findings_named_by_ux_reviews(self) -> None:
         self.write_full_config()
@@ -7363,7 +7407,7 @@ with patch.object(fcntl, "flock", admission):
 
     def test_a_finding_comes_from_the_last_ended_review_and_its_overlaps(self) -> None:
         def outside(spans: dict[str, tuple[int, int]], *found: tuple[int, str]) -> str:
-            reviews = [subagent_reviews.CompletedReview(name.lower() * 8, name, "", start, end)
+            reviews = [subagent_reviews.CompletedReview(name.lower() * 8, name, start, "", end)
                        for name, (start, end) in spans.items()]
             findings = [{"caught_by": "worker", "opened_at": at, "detail": detail} for at, detail in found]
             return "".join(review.activity for review in subagent_reviews.outside_ledger(reviews, findings))

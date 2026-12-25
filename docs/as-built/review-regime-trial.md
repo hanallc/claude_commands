@@ -26,7 +26,8 @@ An entry counts even when its `finding_opened` event is missing.
 Review records and closure replies of Codex reviewers do not change the counts.
 
 Completed `Subagent review` and `UX review` activities in the window can also supply findings.
-An interrupted or canceled review gives no result. It adds only its minutes.
+A canceled review has no result. It adds no count, no warning and, for a `Subagent review`, no minutes.
+A `UX review` that did not complete adds only its minutes.
 `scripts/direct/subagent_reviews.py` finds the subagent reviews that have no code finding in the ledger:
 
 - A finding whose `--detail` contains `subagent review <id>` belongs only to the reviews that it names.
@@ -54,7 +55,16 @@ If one clause has a different form, or the text gives no count, the review has n
 If a review without a ledger finding has no readable count, the line gives `unknown` for that count.
 One warning on stderr for each such review gives its activity text, start time and result text.
 The warning also gives the `findings.py open` options that enter each finding of that review.
-For each count that such a review makes `unknown`, one more line gives the number of findings that the command can read.
+
+A `Subagent review` activity that is not closed, was interrupted, or ended with an error has no known result.
+It adds no minutes, and the line gives `unknown` for the code count.
+One warning on stderr for each such review gives its activity text and start time, and the two ways to settle it:
+
+- Enter each of its findings with the `findings.py open` options in the warning. One finding that names the review settles it.
+- Record the review again as completed, with the same activity text, the `--started-at` value in the warning and its real end.
+  Each completed review with the same activity text that started in the same second or later settles it.
+
+For each `unknown` count that a review without a readable count or a known result causes, one more line gives the number of findings that the command can read.
 
 If the ledger has no entry in the window, the command checks completed reviews of the same instance that started in the window.
 If any have numbered points, one warning on stderr gives the number of those reviews and the total number of points.
@@ -65,8 +75,8 @@ The command still prints the trial line on stdout and exits with status 0.
 | Field | Source |
 | --- | --- |
 | UX findings | Ledger entries whose lens names `ux`. Without such an entry, the findings named by one `UX review` activity. `unknown` when two or more name findings, or when one has no readable count. |
-| Code findings | Ledger entries with no lens or any lens other than `ux`, plus the findings named by subagent reviews that are not in the ledger. `unknown` when such a review has no readable count. |
-| Review-worker minutes | Finished review passes, `UX review` activities and `Subagent review` activities. |
+| Code findings | Ledger entries with no lens or any lens other than `ux`, plus the findings named by subagent reviews that are not in the ledger. `unknown` when such a review has no readable count, or when the result of a subagent review is not known. |
+| Review-worker minutes | Finished review passes, finished `UX review` activities and completed `Subagent review` activities. |
 | UX check minutes | Finished `UX review` activities. |
 | UX repair minutes | Finished fix passes joined to ledger rounds that cover a counted UX finding. |
 
