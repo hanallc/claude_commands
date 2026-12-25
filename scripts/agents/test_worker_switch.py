@@ -17,7 +17,7 @@ from io import StringIO
 from pathlib import Path
 from threading import Barrier, Event
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 from uuid import uuid4
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts
@@ -677,10 +677,10 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                         before, task = case.current(source), case.task(source)
                         preview = accounts.move_workers("codex2", dry_run=True)
                         assert isinstance(preview, accounts.GroupMoveDryRun)
-                        self.assertIn("would stay stopped with its open switch", "\n".join(preview.lines))
+                        self.assertIn("would not start; its switch between Claude and Codex stays open", "\n".join(preview.lines))
                         result = case.fixture.move("codex2")
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertIn(f"{source.id}: kept stopped: The worker ", result.stdout)
+                        self.assertIn(f"{source.id}: not started: The worker ", result.stdout)
                         self.assertIn(f"Run `agents resume {source.id}`", result.stdout)
                         self.assertEqual((case.fixture.world.requests, case.prompts), ([], []))
                         self.assertEqual((case.current(source), case.task(source)), (before, task))
@@ -707,7 +707,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                     before, launches = case.current(source), len(case.fixture.world.requests)
                     result = case.fixture.move("codex2")
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(f"{source.id}: kept stopped: ", result.stdout)
+                    self.assertIn(f"{source.id}: not started: ", result.stdout)
                     self.assertEqual(len(case.fixture.world.requests), launches)
                     current = case.current(source)
                     self.assertEqual((current.paused, current.exited, current.current_session),
@@ -830,8 +830,13 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             # The row names the target before the move. That does not prove a start there.
             _ = staff.set_home(source.id, staff.SessionHome(self.fixture.account_home("codex2")))
             _ = staff.set_hold(source.id, staff.Paused("now", "user", "Fixture pause."))
+            with moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview):
+                busy = self.fixture.move("codex2")
             paused = self.fixture.move("codex2")
-        self.assertEqual((running.returncode, paused.returncode), (1, 0), paused.stderr)
+        self.assertEqual((running.returncode, paused.returncode, busy.returncode), (1, 0, 0), paused.stderr + busy.stderr)
+        self.assertIn(f"Run `agents resume {source.id}`. The account of its open switch is not changed: "
+                      + "the profile move request is in progress", busy.stdout)
+        self.assertEqual(busy.stdout.count("agents resume"), 1, busy.stdout)
         self.assertIn("To finish it, run `agents set-model worker", running.stderr)
         self.assertIn("The account move could not finish it: the profile move request is in progress", running.stderr)
         self.assertIn(f"Run `agents resume {source.id}`. This finishes its open switch on claude", paused.stdout)
@@ -1084,7 +1089,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def check_kept_worker(self, before: staff.StaffRow, task: Mapping[str, object], output: str) -> None:
         """Prove that a move started nothing, kept the row and the task, and shows no failure."""
         state = "is paused" if isinstance(before.paused, staff.Paused) else "exited"
-        self.assertIn(f"{before.id}: kept stopped: The worker {state} and stays stopped. Run `agents resume {before.id}`", output)
+        self.assertIn(f"{before.id}: not started: The worker {state} and stays stopped. Run `agents resume {before.id}`", output)
         self.assertEqual((self.fixture.world.requests, self.prompts), ([], []))
         self.assertEqual((self.current(before), self.task(before)), (before, task))
         self.assertEqual(moves.read_member_move_claims(before.id).admitted, moves.NoAdmittedMemberMove.NONE)
@@ -1267,6 +1272,142 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 case.check_kept_worker(before, task, output.getvalue())
                 self.assertEqual(tuple(moves.pending_move_requests()), ())
                 case.check_resume_on_the_new_account(source, account)
+
+    def test_a_detached_move_saves_the_account_of_a_worker_that_was_held_before_its_lock(self) -> None:
+        for hold in HOLDS:
+            for live in (True, False):
+                with self.held_worker("claude", hold) as (case, source, account):
+                    if not live:
+                        case.fixture.world.end_agent(case.pane(source))
+                    _ = staff.set_hold(source.id, hold)
+                    before, task = case.current(source), case.task(source)
+                    log = case.fixture.root / "batch.log"
+                    code = stop_resume.main(["batch", "--target", account, "--log", str(log), "--user-command",
+                                             "--staff-member", source.id, "--", source.id])
+                    self.assertEqual(code, 0, log.read_text())
+                    self.assertNotIn(case.pane(source), case.fixture.world.foreground)
+                    result = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
+                    self.assertEqual((result["result"], result["session_id"]), ("WorkerKeptStopped", source.id))
+                    case.check_kept_worker(before, task, f"{source.id}: not started: {result['reason']}")
+                    state = moves.read_move_progress()[0].members[0].state
+                    assert isinstance(state, moves.MemberAlreadyOnTarget)
+                    self.assertEqual(state.target, account)
+                    case.check_resume_on_the_new_account(source, account)
+
+    def test_a_detached_move_of_a_held_worker_fails_when_its_account_is_not_saved(self) -> None:
+        for hold in HOLDS:
+            with self.held_worker("claude", hold) as (case, source, account):
+                case.stop_and_hold(source, hold)
+                log = case.fixture.root / "batch.log"
+                refused = accounts.SessionMoveRefused(source.id, "Fixture refusal.")
+                with patch.object(pane_moves, "move_worker", return_value=refused):
+                    code = stop_resume.main(["batch", "--target", account, "--log", str(log), "--user-command",
+                                             "--staff-member", source.id, "--", source.id])
+                self.assertEqual(code, 1, log.read_text())
+                self.assertIn("Fixture refusal.", log.read_text())
+                self.assertFalse(any(isinstance(row.state, moves.MemberAlreadyOnTarget)
+                                     for move in moves.read_move_progress() for row in move.members))
+
+    def test_a_hand_move_with_an_old_staff_copy_ends_and_asks_for_a_new_move(self) -> None:
+        batch = stop_resume.move_sessions
+        for hold in HOLDS:
+            with self.held_worker("claude", hold) as (case, source, account):
+                case.fixture.world.end_agent(case.pane(source))
+                old = staff.local_snapshot()
+                _ = staff.set_hold(source.id, hold)
+                record = staff.authority_snapshot()
+                with (patch.object(staff, "local_snapshot", return_value=old),
+                      patch.object(staff, "initial_snapshot", return_value=record),
+                      patch.object(stop_resume, "move_sessions", side_effect=batch) as attempts):
+                    result = accounts.move(source.id, account)
+                attempts.assert_called_once()
+                assert isinstance(result, accounts.MoveStartFailed), result
+                self.assertIn("the worker changed during the move; run the move again", result.stdout + result.stderr)
+                self.assertEqual((case.fixture.world.requests, case.prompts), ([], []))
+
+    def test_a_hand_move_of_a_held_document_worker_keeps_the_session_move(self) -> None:
+        for hold in HOLDS:
+            with self.held_worker("claude", hold) as (case, source, account):
+                case.stop_and_hold(source, hold)
+                started = stop_results.ClaudeUp(str(source.current_session), case.pane(source), account)
+                with (patch.object(staff.StaffRow, "is_document_worker", new_callable=PropertyMock, return_value=True),
+                      patch.object(stop_resume, "_resume_move", return_value=started) as start):
+                    result = accounts.move(source.id, account)
+                start.assert_called_once()
+                self.assertIsInstance(result, accounts.MoveStarted, result)
+
+    def check_unreadable_hold(self, unreadable: tuple[int, ...]) -> tuple[WorkerSwitchCommandTests, staff.StaffRow, accounts.SessionMoveRefused]:
+        """Move a live worker that is not held. These reads of its hold fail. The third read follows the stop."""
+        read = cast(Callable[[object], object], vars(pane_moves)["_with_current_hold"])
+        source, reads = self.worker("claude"), list[int]()
+
+        def fail(move: object) -> object:
+            reads.append(len(reads) + 1)
+            if reads[-1] in unreadable:
+                raise staff.StaffRefused("Fixture read.")
+            return read(move)
+
+        with self.connected(source):
+            self.fixture.world.locations[self.pane(source)]["agent_status"] = "working"
+            with patch.object(pane_moves, "_with_current_hold", side_effect=fail):
+                result = self.fixture.move("claude2")
+        outcome, = (item for item in result.outcomes if item.session_id == source.id)
+        assert isinstance(outcome, accounts.SessionMoveRefused), outcome
+        self.assertEqual((len(reads), len(self.fixture.world.stops)), (4, 1))
+        self.assertIn("the pause and the exit of the worker are unreadable: Fixture read.", outcome.reason)
+        return self, source, outcome
+
+    def test_a_move_that_cannot_read_the_hold_after_the_stop_starts_the_old_session(self) -> None:
+        _, source, outcome = self.check_unreadable_hold((3,))
+        self.assertEqual((outcome.runs_on, outcome.stopped), ("claude1", False))
+        self.assertEqual(len(self.fixture.world.requests), 1)
+        self.assertIn(self.pane(source), self.fixture.world.foreground)
+        self.assertEqual(self.current(source).home, staff.SessionHome(self.fixture.account_home("claude1")))
+        self.assertEqual(moves.read_member_move_claims(source.id).admitted, moves.NoAdmittedMemberMove.NONE)
+
+    def test_a_move_that_cannot_read_the_hold_on_the_way_back_keeps_the_first_reason(self) -> None:
+        _, _, outcome = self.check_unreadable_hold((3, 4))
+        self.assertTrue(outcome.stopped)
+        self.assertIn("source not started; ", outcome.reason)
+        self.assertEqual(self.fixture.world.requests, [])
+
+    def test_a_move_loses_no_finished_reply_of_a_held_worker(self) -> None:
+        for family, hold in HELD_WORKERS:
+            with self.held_worker(family, hold) as (case, source, account):
+                assert isinstance(source.parent, staff.ReportsTo)
+                _ = write_config_fixture(case.fixture.root / "conf/send.conf")
+                _ = write_config_fixture(case.fixture.root / "conf/machines.conf")
+                case.write(source, "assistant", f"The work is complete.\nDONE dispatch-{source.name}")
+                _ = staff.set_hold(source.id, hold)
+                before, task = case.current(source), case.task(source)
+                result = case.fixture.move(account)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(case.pane(source), case.fixture.world.foreground)
+                case.check_kept_worker(before, task, result.stdout)
+                with (redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors,
+                      patch.object(pass_notices, "deliver") as deliver):
+                    self.assertIs(worker.restore(source.parent.id), ExitCode.OK, errors.getvalue())
+                self.assertEqual({call.args[1] for call in deliver.call_args_list}, {f"dispatch-{source.name}"})
+                self.assertEqual((case.task(source)["status"], case.fixture.world.requests, case.prompts), ("completed", [], []))
+                self.assertEqual(case.current(source), before)
+
+    def test_a_move_loses_no_run_result_of_a_held_worker(self) -> None:
+        for family, hold in HELD_WORKERS:
+            with self.held_worker(family, hold) as (case, source, account):
+                _ = write_config_fixture(case.fixture.root / "conf/send.conf")
+                instance = f"dispatch-{source.name}"
+                with (patch.object(send, "STATE", case.fixture.root / "message"),
+                      patch.object(review_hold, "request_kept_delivery") as delivery):
+                    case.queue_result(source, instance)
+                    _ = staff.set_hold(source.id, hold)
+                    before, task = case.current(source), case.task(source)
+                    result = case.fixture.move(account)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    case.check_kept_worker(before, task, result.stdout)
+                    self.assertTrue(detached_runs.waiting_worker_result(before, case.fixture.run_dir, task))
+                    delivery.assert_not_called()
+                    case.check_resume_on_the_new_account(source, account)
+                    delivery.assert_called_with(source.id)
 
     def test_a_role_restart_starts_no_held_worker(self) -> None:
         for family, hold in HELD_WORKERS:

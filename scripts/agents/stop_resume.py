@@ -81,7 +81,7 @@ from scripts.agents.stop_results import (
     StopUnproved as StopUnproved, IdleRestartBusy,
     ClaudeUp as ClaudeUp, ClaudeStartState, ResumePending as ResumePending, MoveHandedOff as MoveHandedOff, ResumeFailed as ResumeFailed,
     SessionNotFound as SessionNotFound, MoveResult as MoveResult, claude_up_line as claude_up_line,
-    ProgramChangeStart, WorkerKeptStopped, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
+    ProgramChangeStart, WorkerKeptStopped, WorkerNeedsPaneMove, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
 )
 from scripts.message import sessions
 
@@ -4288,6 +4288,9 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
             result = _resume_profile_switch(row, record, move, to="", began=monotonic())
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         reason = " ".join(str(error).splitlines())
+        if held:
+            # The move names the command that finishes the change.
+            raise ValueError(reason) from error
     else:
         if isinstance(result, ClaudeUp):
             return result
@@ -6372,6 +6375,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
                           confirmed_stopped: bool, resume_command: str, late_resume: moves.LateResume | None) -> None:
     writer = batch.progress
     if (not isinstance(writer, MoveBatchProgress)
+            or isinstance(result, WorkerNeedsPaneMove)
             or isinstance(result, MoveHandedOff) and not isinstance(result, moves.MoveInProgress)):
         return
     progress = writer.record.progress
@@ -6685,6 +6689,9 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                 results = [batch.results.get(session, StopFailed(session, str(error))) for session in eligible]
             batch.results.update(zip(eligible, results))
+            for session, result in batch.results.items():
+                if isinstance(result, WorkerNeedsPaneMove):
+                    batch.results[session] = _run_pane_move(result, batch.destinations.get(session, target), why)
             for session in selected:
                 _write_move_progress(batch, session, batch.results[session])
             _publish_batch_progress(batch, ended=True)
@@ -6696,6 +6703,17 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
         _move_batch.reset(token)
         if entries or batch.native_sessions:
             _try_pending_alert(batch, entries)
+
+
+def _run_pane_move(needed: WorkerNeedsPaneMove, target: str, why: str) -> MoveResult:
+    """Finish the move of a worker that paused or exited before the batch locked its row."""
+    outcome = accounts.move_held_worker(staff.StaffId(needed.session_id), target, why=why)
+    if isinstance(outcome, accounts.SessionIdlePaneClosed) or isinstance(outcome, accounts.SessionMoveRefused) and not outcome.returncode:
+        # The worker resumed and has no work, so this move starts nothing.
+        return WorkerKeptStopped(needed.session_id, accounts.move_result_line(outcome).partition(": ")[2])
+    if isinstance(outcome, accounts.SessionMoveRefused):
+        return StopFailed(needed.session_id, outcome.reason)
+    return outcome
 
 
 def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSnapshot, *, check_presence: bool
@@ -7215,10 +7233,10 @@ def _prepare_locked_row(row: LockedMoveRow, batch: MoveBatch, target: str, recor
                         check_presence: bool, why: str) -> MoveStopTarget | MoveResult:
     batch.destinations[row.session] = target
     member = row.member.staff_row(record)
-    if member is not None and base_kind(member.kind) == "worker" and staff.is_paused_or_exited(member):
-        # This move does not stop or start the worker. The caller continues with the pane move, which saves the account.
+    if member is not None and staff.is_held_worker(member):
+        # The pane move takes the row lock itself, so it runs after this pass.
         _remove_latest_move(row.identity, batch.request_id)
-        return WorkerKeptStopped(member.id, staff.kept_worker_reason(member))
+        return WorkerNeedsPaneMove(member.id)
     plan = _prepare_move(row, target, record, check_presence=check_presence)
     if isinstance(plan, MoveStopTarget):
         if isinstance(plan.source, LiveMoveSource):
@@ -8182,8 +8200,7 @@ def _pending_move_line(result: moves.MoveWaitingForRow | moves.MoveInProgress) -
     return status + _move_retry_advice(result.command)
 
 
-def _print_retry_result(result: MoveResult, account: str) -> int:
-    """Report a retry to this account. A paused or exited worker continues with the pane move."""
+def _print_retry_result(result: MoveResult) -> int:
     if isinstance(result, SessionNotFound):
         print("Removed the pending move for a session that no longer exists.")
         return 0
@@ -8196,13 +8213,8 @@ def _print_retry_result(result: MoveResult, account: str) -> int:
     if isinstance(result, (ClaudeUp, MoveHandedOff)):
         return 0
     if isinstance(result, WorkerKeptStopped):
-        moved = accounts.move(result.session_id, account, why=_MOVE_RETRY_REASON)
-        if isinstance(moved, (accounts.MoveStarted, accounts.MoveStartFailed)):
-            print(moved.stdout, end="")
-            print(moved.stderr, end="", file=sys.stderr)
-            return moved.returncode
-        print(f"Move failed: {moved.reason}", file=sys.stderr)
-        return 1
+        print(accounts.move_result_line(result))
+        return 0
     print(f"Move failed: {result.reason}", file=sys.stderr)
     return 1
 
@@ -8367,7 +8379,7 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
                 announced = True
             result, = move_sessions([identity], state.account, why=_MOVE_RETRY_REASON, request=request, intent=state.intent,
                                     user_command=True, operation=state.operation)
-            code |= _print_retry_result(result, state.account)
+            code |= _print_retry_result(result)
 
     def retained(row: StaffRow) -> None:
         nonlocal code, found
@@ -8384,7 +8396,7 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
                                 intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=True)
         if isinstance(result, ClaudeUp) and result.account == request.request.target:
             moves.discard_pending_member_move(row.id, request.request.request_id)
-        code |= _print_retry_result(result, request.request.target)
+        code |= _print_retry_result(result)
 
     try:
         if native_session:

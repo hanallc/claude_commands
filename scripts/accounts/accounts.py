@@ -4850,7 +4850,7 @@ class IdleWorkerPaneClose:
 
 
 @dataclass(frozen=True)
-class HeldWorkerKeep:
+class KeepWorkerStopped:
     """A paused or exited worker keeps its task and its session. Its next resume uses the target account."""
 
     source: str
@@ -4895,7 +4895,7 @@ class PaneMoves(Protocol):
 
     def preview_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
                        why: str, run: Path, *, restart: bool = False
-                       ) -> WorkerResumePreview | IdleWorkerPaneClose | HeldWorkerKeep | SessionMoveRefused | stop_results.ClaudeUp: ...
+                       ) -> WorkerResumePreview | IdleWorkerPaneClose | KeepWorkerStopped | SessionMoveRefused | stop_results.ClaudeUp: ...
 
 
 class AccountWorkerActivity(Protocol):
@@ -5073,7 +5073,7 @@ def move_result_line(result: SessionMoveOutcome) -> str:
     if isinstance(result, SessionIdlePaneClosed):
         return f"{result.session_id}: idle pane closed; the next assign resumes its conversation"
     if isinstance(result, stop_results.WorkerKeptStopped):
-        return f"{result.session_id}: kept stopped: {result.reason}"
+        return f"{result.session_id}: not started: {result.reason}"
     if isinstance(result, SessionMoveRefused):
         return f"{result.session_id}: not moved: {result.reason}"
     if isinstance(result, stop_results.ResumePending):
@@ -5096,6 +5096,7 @@ class MoveStarted:
     stdout: str
     stderr: str
     returncode: int
+    outcomes: tuple[SessionMoveOutcome, ...] = field(default=(), kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -5105,6 +5106,7 @@ class MoveStartFailed:
     stdout: str
     stderr: str
     returncode: int
+    outcomes: tuple[SessionMoveOutcome, ...] = field(default=(), kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -5257,7 +5259,7 @@ def _worker_move_preview(pane_moves: PaneMoves, row: staff.StaffRow, record: sta
         return f"would stop and resume the same conversation on {target}"
     if moves.has_open_family_switch(row.id):
         if staff.is_paused_or_exited(row):
-            return f"would stay stopped with its open switch between Claude and Codex; `agents resume {row.id}` starts it"
+            return f"would not start; its switch between Claude and Codex stays open; `agents resume {row.id}` starts it"
         return f"would end its open switch between Claude and Codex, then move to {target}"
     try:
         run = pane_moves.run_for_worker(row, record)
@@ -5268,7 +5270,7 @@ def _worker_move_preview(pane_moves: PaneMoves, row: staff.StaffRow, record: sta
         return ""
     if isinstance(decision, IdleWorkerPaneClose):
         return f"would close its idle pane; the next assign resumes it on {target}"
-    if isinstance(decision, HeldWorkerKeep):
+    if isinstance(decision, KeepWorkerStopped):
         stays = "would stop its session and keep it stopped" if decision.live else "would stay stopped"
         return f"{stays}; `agents resume {row.id}` starts it on {target}"
     if isinstance(decision, SessionMoveRefused):
@@ -5295,7 +5297,7 @@ def workers_to_restart(record: staff.StaffSnapshot, target: str, restart: frozen
             decision = pane_moves.preview_worker(row, record, target, "", run, restart=row.id in restart)
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure):
             return False
-        return not isinstance(decision, (IdleWorkerPaneClose, HeldWorkerKeep, SessionMoveRefused, stop_results.ClaudeUp))
+        return not isinstance(decision, (IdleWorkerPaneClose, KeepWorkerStopped, SessionMoveRefused, stop_results.ClaudeUp))
 
     selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
     return tuple(row for row in selection.selected if resumes(row))
@@ -6681,9 +6683,6 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                 return MoveDryRun(session, (line + ("; " + context.replace("\n", " ") if context else ""),))
             results = move_sessions((session,), target, why=why or "finish account move", live=live, account_config=account_config,
                                     user_command=True)
-            if any(isinstance(result, stop_results.WorkerKeptStopped) for result in results):
-                # The worker paused or exited after the first check, so the pane move finishes this move.
-                return move(session, target, why=why, account_config=account_config)
             stdout, stderr, code = _move_output(results, ())
             outcome = MoveStartFailed if code else MoveStarted
             return outcome(session, target, stdout, stderr, code)
@@ -6699,8 +6698,6 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
         # Only the user's move command calls move.
         results = move_sessions((owner.session_id,), target, why=reason, live=live, account_config=account_config,
                                 user_command=True, check_target=not on_target)
-        if any(isinstance(result, stop_results.WorkerKeptStopped) for result in results):
-            return move(owner.session_id, target, why=why, account_config=account_config)
         stdout, stderr, code = _move_output(results, notices)
         outcome = MoveStartFailed if code else MoveStarted
         return outcome(owner.session_id, target, stdout, stderr, code)
@@ -6721,8 +6718,7 @@ def pane_move_worker(session: str, target: str) -> staff.StaffRow | None:
     member = record.by_member_reference(session)
     rows = [member] if member is not None else [row for row in record.rows if row.name == session]
     workers = [row for row in rows if base_kind(row.kind) == "worker"
-               and (_label_is(target, "codex") or moves.has_open_family_switch(row.id)
-                    or staff.is_paused_or_exited(row) and not row.is_document_worker)]
+               and (_label_is(target, "codex") or moves.has_open_family_switch(row.id) or staff.is_held_worker(row))]
     if workers and len(rows) > 1:
         raise AccountsError(f"{session} names multiple members: " + ", ".join(row.id for row in rows))
     return workers[0] if workers else None
@@ -6803,7 +6799,25 @@ def _move_pane_worker(row: staff.StaffRow, target: str, *, dry_run: bool, why: s
             raise
         progress.finish(row, target, result)
     stdout, stderr, code = _move_output((result,), checked)
-    return (MoveStartFailed if code else MoveStarted)(row.id, target, stdout, stderr, code)
+    return (MoveStartFailed if code else MoveStarted)(row.id, target, stdout, stderr, code, outcomes=(result,))
+
+
+def move_held_worker(member: staff.StaffId, target: str, *, why: str) -> SessionMoveOutcome:
+    """Move a worker that paused or exited after a session move started. The session move did not change the worker."""
+    from scripts.production import staff
+
+    try:
+        row = pane_move_worker(member, target)
+        if row is None:
+            return SessionMoveRefused(member, "the worker changed during the move; run the move again")
+        moved = _move_pane_worker(row, target, dry_run=False, why=why, account_config=read_account_settings(CURRENT_ACCOUNT_SETTINGS))
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
+        return SessionMoveRefused(member, " ".join(str(error).splitlines()))
+    if isinstance(moved, MoveRefused):
+        return SessionMoveRefused(member, moved.reason)
+    assert not isinstance(moved, MoveDryRun)
+    outcome, = moved.outcomes
+    return outcome
 
 
 def _codex_move_target(label: str) -> SelectableCodexAccount:

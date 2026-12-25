@@ -6631,6 +6631,11 @@ def is_paused_or_exited(row: StaffRow) -> bool:
     return isinstance(row.paused, Paused) or isinstance(row.exited, Exited)
 
 
+def is_held_worker(row: StaffRow) -> bool:
+    """Tell if an account move must not start this worker. A document worker uses its own move."""
+    return base_kind(row.kind) == "worker" and is_paused_or_exited(row) and not row.is_document_worker
+
+
 def command_reference(row: StaffRow) -> str:
     """Give the word that names a member in a command. Workers of different directors can have the same name."""
     return row.id if base_kind(row.kind) == "worker" else row.name

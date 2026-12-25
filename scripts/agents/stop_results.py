@@ -109,6 +109,13 @@ class WorkerKeptStopped:
 
 
 @dataclass(frozen=True)
+class WorkerNeedsPaneMove:
+    """The session move left a paused or exited worker as it is. The batch continues with the pane move of the worker."""
+    session_id: str
+    reason: str = "the pane move of the worker did not run"
+
+
+@dataclass(frozen=True)
 class ProgramChangeStart:
     """The program and the account that a resume of an open program change starts."""
     family: Literal["claude", "codex"]
@@ -116,7 +123,7 @@ class ProgramChangeStart:
 
 
 ResumeResult = ClaudeUp | ResumeFailed | SessionNotFound
-MoveResult = ResumeResult | MoveHandedOff | StopFailed | ResumePending | WorkerKeptStopped
+MoveResult = ResumeResult | MoveHandedOff | StopFailed | ResumePending | WorkerKeptStopped | WorkerNeedsPaneMove
 
 
 def claude_up_line(result: ClaudeUp) -> str:

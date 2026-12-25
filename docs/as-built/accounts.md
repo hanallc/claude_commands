@@ -609,13 +609,12 @@ An account move ends an open switch between Claude and Codex before it moves the
 - A switch that reserved a pane cannot continue until its account has quota.
 
 A group move also selects a worker whose old session ended, because its row names no program until the switch ends.
-The move refuses when another process runs the switch, the switch journal is damaged, only the journal is missing, or a step fails.
+For a worker that is not paused or exited, the move refuses when another process runs the switch, the switch journal is damaged, only the journal is missing, or a step fails.
 Without a saved request, it also refuses when the switch needs its work file and that file is missing or damaged. A work file without `run` is damaged.
 It also refuses the switch of a test worker when no saved request has the operation ID of its claim, because a group move of test workers releases the worker lock between two steps.
 A group move of test workers with two or more directors gives such IDs. A repeat of its `set-model` request finishes the switch.
 The refusal names the reason. It also names the command that finishes the switch, except in the cases below. Without a saved request, that command is `agents move <staff ID> <account>`. Its account is the pin of the worker, or the role account for the program of the model row.
-For a paused or exited worker, the command is `agents resume <staff ID>`, with or without a saved request. It also ends the pause or the exit.
-The move of such a worker does not fail for one of these reasons. The line of the worker gives the reason, as described below.
+The move of a paused or exited worker does not fail for one of these reasons. [Move of a paused or exited worker](#move-of-a-paused-or-exited-worker) describes it.
 A `move` or `resume` command in a refusal names a worker by its staff ID (`staff.command_reference`). Workers of different directors can have the same name.
 Without a saved request, the refusal names no command in these cases, and gives the reason that the switch cannot be read:
 
@@ -623,31 +622,6 @@ Without a saved request, the refusal names no command in these cases, and gives 
 - The journal is damaged, or only the journal is missing.
 - The launch settings of the worker cannot be read.
 - The switch needs its work file, and that file is damaged or missing.
-
-An account move does not start a paused or exited worker. This applies to a group move, `agents move`, a Retry, an automatic move and a `set-model` save that moves the account.
-The pause or the exit, the open task and the saved session stay as they are.
-The move reads the pause and the exit from the staff owner each time it gets the worker lock, and again after it stops a session (`pane_moves._with_current_hold`).
-
-- It saves the target as the account of the worker, as for a worker that it starts. Then it closes its claim and sends no prompt.
-- If the session still runs on another account, the move stops the session and does not start it again. The conversation stays saved.
-- If the session already runs on the target, the move changes nothing.
-- It closes the claim of an earlier move that did not finish.
-- If the new session of a move does not start and the worker paused or exited in that time, the old session does not start. The move fails with the reason of the start.
-
-The move prints `<staff ID>: kept stopped: ` and the `agents resume` command, and its exit code is 0 (`stop_results.WorkerKeptStopped`).
-The worker is not in the progress record. A Retry shows it as already on the target.
-The dry run says that the worker would stay stopped. A `set-model` save reports the worker as `scheduled`.
-`agents resume <staff ID>` ends the pause or the exit and starts the saved session on the saved account with the same task.
-For Claude, this account is the pin of the worker. For Codex, it is the workers role. All accounts of a program share the conversations.
-
-An open switch of such a worker stays open and starts nothing:
-
-- A new session that did not start yet gets the target of the move, when both use the same program. The next resume starts it there.
-- In each other case, the resume finishes the switch on the account of the switch. The printed line names that account.
-- A finished switch is closed. Then the move continues as above.
-- If another process runs the switch or the switch cannot be read, the switch does not change. The printed line gives the reason.
-
-A group move does not name a closed worker that has no task.
 
 `agents move <worker> <account>` uses the same worker move for a Codex target, an open switch, or a paused or exited worker (`accounts._move_pane_worker`).
 It waits for the run lock. Then it reads the staff row and checks the program again.
@@ -664,8 +638,8 @@ It shows **Did not start** only with proof that no session runs. Without that pr
 A Codex worker that did not move shows as moved later only with two facts: its staff row names the target, and its newest pane record is a Codex process that started after the refusal (`moves._codex_starts`).
 The move record keeps this result, because the pane record goes away when the pane closes.
 Retry of a worker starts `accounts.py console-move-worker`, which runs the move of one worker. Its record names the first move in `retry_of`.
-For a Claude worker with a Claude target and no open switch, Retry and `agents move` use the session move.
-The session move checks the pause and the exit after it locks the row. For a paused or exited worker, it stops nothing and continues with the worker move.
+For a Claude worker that is not paused or exited, with a Claude target and no open switch, Retry and `agents move` use the session move.
+The session move, also a detached one, checks the pause and the exit after it locks the row. If the worker paused or exited before that, the session move continues with the worker move.
 The group record stays confirmed and saves each member that did not move, with its reason, in `unmoved`. `accounts.py --detail` prints them as `not moved: <name> (<reason>)`.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.
@@ -1094,6 +1068,35 @@ After exit, the unit checks the device, inode, modification time in nanoseconds 
 It reads changed files again. It reuses a transcript receipt only for the same path and pass.
 It checks legacy launchers, compressed transcripts and recorded events after exit.
 Only work after exit counts toward `worker_recovery`. The batch discards the reader when it ends.
+
+### Move of a paused or exited worker
+
+An account move does not start a paused or exited worker, except a document worker, which uses its own move. This applies to a group move, `agents move`, a Retry, an automatic move and a `set-model` save that moves the account.
+The pause or the exit, the open task and the saved session stay as they are.
+The move reads the pause and the exit from the staff owner each time it gets the worker lock, and again after it stops a session (`pane_moves._with_current_hold`).
+
+- It saves the target as the account of the worker, as for a worker that it starts. Then it closes its claim and sends no prompt.
+- If the session still runs on another account, the move stops the session and does not start it again. The conversation stays saved.
+- If the session already runs on the target, the move changes nothing.
+- It closes the claim of an earlier move that did not finish.
+- If the new session of a move does not start and the worker paused or exited in that time, the old session does not start. The move fails with the reason of the start.
+- If the move cannot read the pause and the exit after it stopped a session, the old session starts again. If the second read also fails, the worker stays stopped, and the move fails with the first reason.
+
+The move prints `<staff ID>: not started: ` and the `agents resume` command, and its exit code is 0 (`stop_results.WorkerKeptStopped`).
+A session move, also a detached one, stops nothing for such a worker. It releases the row, and then runs the worker move (`accounts.move_held_worker`). The result of the worker move is its result.
+The progress record shows the worker as already on the target only after the move saved its account.
+The dry run says that the worker would stay stopped. For an open switch, it says that the worker would not start and that its switch stays open. A `set-model` save reports the worker as `scheduled`.
+`agents resume <staff ID>` ends the pause or the exit and starts the saved session on the saved account with the same task.
+For Claude, this account is the pin of the worker. For Codex, it is the workers role. All accounts of a program share the conversations.
+
+An open switch of such a worker stays open and starts nothing:
+
+- A new session that did not start yet gets the target of the move, when both use the same program. The next resume starts it there.
+- In each other case, the resume finishes the switch on the account of the switch. The printed line names that account.
+- A finished switch is closed. Then the move continues as above.
+- If another process runs the switch or the switch cannot be read, the switch does not change. The printed line gives the reason.
+
+A group move does not name a closed worker that has no task.
 
 ### Move test world
 

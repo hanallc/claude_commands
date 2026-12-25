@@ -105,6 +105,10 @@ def _with_current_hold(move: WorkerMove) -> WorkerMove:
     return move if current is None else replace(move, row=replace(move.row, paused=current.paused, exited=current.exited))
 
 
+def _unreadable_hold(error: Exception) -> str:
+    return f"anomaly: the pause and the exit of the worker are unreadable: {' '.join(str(error).splitlines())}"
+
+
 def _own_policy(move: WorkerMove, role: staff.WorkerRole) -> worker_panes.LaunchPolicy:
     """Keep the worker's launch settings across the move. A restart takes the settings of its role."""
     family = "codex" if move.family == "codex" else "claude" if move.family == "claude" else "assigned"
@@ -290,7 +294,10 @@ def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMo
         if (moves.read_member_move_claims(move.row.id).admitted != claim
                 or not isinstance(_observe(move), (worker_panes.StoppedWorker, worker_panes.ClosedWorker))):
             return _rollback_result(needed, absent)
-        move = _with_current_hold(move)
+        try:
+            move = _with_current_hold(move)
+        except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            return _rollback_result(needed, f"source not started; {_unreadable_hold(error)}", stopped=True)
         if staff.is_paused_or_exited(move.row):
             kept = _keep_held_worker(move, claim)
             finished = _finish_worker_authority(move, kept)
@@ -324,8 +331,12 @@ def _resume_destination(move: WorkerMove, decision: WorkerResume, hold: worker_p
         if not _stop_live_session(move):
             moves.append_move(moves.FailedMove(**common, kind="failed", reason=STOP_NOT_PROVED))
             return accounts.SessionMoveRefused(move.row.id, STOP_NOT_PROVED)
-        # The worker can pause or exit while its session stops.
-        move = _with_current_hold(move)
+        try:
+            # The worker can pause or exit while its session stops.
+            move = _with_current_hold(move)
+        except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            failure = accounts.SessionMoveRefused(member, _unreadable_hold(error))
+            return WorkerMoveNeedsRollback(move, claim, source, role, decision.source_policy, failure, common)
         if staff.is_paused_or_exited(move.row):
             return _keep_held_worker(move, claim)
         try:
@@ -410,7 +421,7 @@ def _restarted(move: WorkerMove) -> bool:
 
 def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse =
                    worker_panes.WorkerLockAtUse.ACQUIRE
-                   ) -> (WorkerResume | accounts.IdleWorkerPaneClose | accounts.HeldWorkerKeep | accounts.SessionMoveRefused
+                   ) -> (WorkerResume | accounts.IdleWorkerPaneClose | accounts.KeepWorkerStopped | accounts.SessionMoveRefused
                          | stop_results.ClaudeUp):
     """Use the same evidence for a preview and a locked move."""
     locked = worker_panes.check_worker_lock(move.row, lock)
@@ -440,7 +451,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
         if idle and source == move.target:
             return accounts.SessionMoveRefused(move.row.id, f"already on {move.target}", 0)
     if held:
-        return accounts.HeldWorkerKeep(source, isinstance(state, worker_panes.OpenWorker))
+        return accounts.KeepWorkerStopped(source, isinstance(state, worker_panes.OpenWorker))
     close_check: worker_panes.CloseAllowed | worker_panes.Kept = worker_panes.CloseAllowed()
     # A live run needs an immediate resume to receive its result.
     if ((isinstance(state, worker_panes.OpenWorker) and not detached
@@ -483,7 +494,7 @@ def _move_locked(move: WorkerMove, hold: worker_panes.WorkerLockHold, claim_rene
             return accounts.SessionIdlePaneClosed(move.row.id)
         reason = closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason
         return accounts.SessionMoveRefused(move.row.id, reason)
-    if isinstance(decision, (WorkerResume, accounts.HeldWorkerKeep)):
+    if isinstance(decision, (WorkerResume, accounts.KeepWorkerStopped)):
         if isinstance(prepared, moves.NoAdmittedMemberMove):
             return WorkerMoveNeedsAdmission(move, decision.source)
         if moves.read_member_move_claims(move.row.id).admitted != prepared:
@@ -616,7 +627,7 @@ def _worker_move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
 
 def preview_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
                    why: str, run: Path, *, restart: bool = False
-                   ) -> (WorkerResume | accounts.IdleWorkerPaneClose | accounts.HeldWorkerKeep | accounts.SessionMoveRefused
+                   ) -> (WorkerResume | accounts.IdleWorkerPaneClose | accounts.KeepWorkerStopped | accounts.SessionMoveRefused
                          | stop_results.ClaudeUp):
     """Read a worker's move decision without stopping or resuming it."""
     move = _worker_move(row, record, target, why, run, restart=restart)
