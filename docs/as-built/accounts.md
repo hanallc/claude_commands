@@ -1095,7 +1095,8 @@ A retry with its own record keeps the row and saves the worker as already on the
 - The worker has no work, and the move found nothing to move.
 - The worker has no work, and the move found its stopped pane on the target.
 
-If the retry finds the session of the worker on the target, the worker is not saved as kept stopped.
+If the retry finds the session of a worker without an open switch on the target, the worker is not saved as kept stopped.
+A paused or exited worker with an open switch and a saved account is kept stopped, also if its session still runs.
 A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
 Such a move can follow a failed move of the same worker. `moves.settle_failed_rows` then saves the older failed row as moved and kept stopped, with the account of the later move. It does this only when the move saved that account.
 The row keeps its time. No other row changes, and the record stays until nate clears it.
