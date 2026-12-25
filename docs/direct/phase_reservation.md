@@ -209,6 +209,13 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The hook allows that edit without recording the sibling's reservation.
    A blocked check refuses the edit and keeps the state.
    The worker reports a refusal to the director for <BerthDecisions/>.
+   `cargo-berth` can refuse a change with `holder_unread`, because it could not read a worktree that has a reservation.
+   The refusal gives the message of `cargo-berth` and the open reservations of that worktree.
+   When the unread worktree did not reserve the file, the change is permitted and the answer has an alert.
+   The alert names the folder and the error. `cargo-berth` gives it one time in 24 hours for each folder and error.
+   The edit hooks and `claim` show this alert, also when a later step refuses the change or stops at a time limit.
+   An alert changes no result. The unit sends it to its showrunner.
+   An alert of an unknown kind is shown in one plain line. The alerts of the board show only on the board (`scripts/berth/alerts.py`).
 4. The Codex shell hook gives each Bash command to `cargo-berth hook post-tool-use`.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.

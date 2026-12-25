@@ -82,6 +82,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal, NamedTuple, TextIO, TypedDict, cast, overload
 from uuid import UUID, uuid4
 
+from scripts.berth import alerts
 from scripts.berth.holders import default_order_notice, default_orders
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
@@ -286,11 +287,21 @@ def repository_paths(root: Path, directory: Path, paths: list[str]) -> list[str]
     return scopes
 
 
+def _answer_message(envelope: dict[str, object]) -> str:
+    """Read the message. For a worktree that cargo-berth could not read, add the reservations of that worktree."""
+    message, blocking = _string(envelope.get("message")), envelope.get("blocked_by")
+    if envelope.get("status") != alerts.HOLDER_UNREAD or not isinstance(blocking, list) or not blocking:
+        return message
+    names = ", ".join(map(str, cast(list[object], blocking)))
+    return f"{message} Open reservations of that worktree: {names}.".lstrip()
+
+
 def parse_answer(stdout: str) -> CheckAnswer:
     try:
         envelope = _object(cast(object, json.loads(stdout)))
     except ValueError:
         return CheckAnswer("malformed", f"cargo-berth printed no JSON envelope: {stdout.strip()[:200]}", None)
+    alerts.keep(envelope)
     data = _object(_object(envelope.get("payload")).get("data"))
     acquired = _object(data.get("acquisition"))
     fields = (_string(acquired.get(name)) for name in Acquisition._fields)
@@ -298,7 +309,7 @@ def parse_answer(stdout: str) -> CheckAnswer:
     answered = data.get("answered")
     return CheckAnswer(
         _string(envelope.get("status")) or "malformed",
-        _string(envelope.get("message")),
+        _answer_message(envelope),
         acquisition if all(acquisition) else None,
         _string(_object(acquired.get("session_mapping_publication")).get("status")),
         tuple(str(holder) for holder in cast(list[object], answered)) if isinstance(answered, list) else (),
@@ -3954,7 +3965,8 @@ def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple
         envelope = _object(cast(object, json.loads(result.stdout)))
     except ValueError:
         return CheckAnswer("malformed", result.stderr.strip() or "cargo-berth claim printed no JSON envelope", None), {}
-    status, message = _string(envelope.get("status")), _string(envelope.get("message"))
+    alerts.keep(envelope)
+    status, message = _string(envelope.get("status")), _answer_message(envelope)
     payload = _object(envelope.get("payload"))
     data = _object(payload.get("data")) if payload.get("kind") == "claim" else {}
     if status == "blocked_by_overlap" and data.get("status") == "blocked":
@@ -4471,6 +4483,15 @@ def _recorded_checkpoint(directory: Path, *, include_finished: bool) -> str:
 
 
 def main(argv: list[str]) -> int:
+    """Run the command, then print each alert of cargo-berth, also after a refusal or a fault."""
+    try:
+        return _run_command(argv)
+    finally:
+        for text in alerts.take():
+            print(alerts.LINE_START + text, file=sys.stderr)
+
+
+def _run_command(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
     record = commands.add_parser("record-active", help="write Active for a first touch the hook did not see")
