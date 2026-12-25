@@ -4021,7 +4021,7 @@ def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:
     else:
         details = review_submissions.current_reply_details(key)
     if not new_item_dialog.matches_reply_reference(details, scoped_reply_exchange(scoped)):
-        raise reply_tokens.UnavailableReplyWait("The reply proof changed.")
+        raise reply_tokens.UnavailableReplyWait("This message is for an earlier reply, so it was not sent.")
     return scoped_reply_message(key, prefix + separator)
 
 

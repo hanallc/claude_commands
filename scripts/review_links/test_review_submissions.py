@@ -1837,12 +1837,13 @@ class ReviewSubmissionTests(unittest.TestCase):
                 assert isinstance(delivery, change_page.MessageDelivery)
                 self.assertIn(change_page.reply_command(saved.key), change_page.outbound_review_message(delivery).text)
                 _ = self.replace_review_wait(saved, "Check again", status)
-                with self.assertRaisesRegex(reply_tokens.UnavailableReplyWait, "The reply proof changed."):
+                with self.assertRaisesRegex(reply_tokens.UnavailableReplyWait,
+                                            "This message is for an earlier reply, so it was not sent."):
                     _ = change_page.outbound_review_message(delivery)
 
+    @legacy_question_store()
     def test_a_first_message_waits_until_the_old_proof_moves_from_the_note(self) -> None:
-        kinds = submissions.SubmissionKind
-        for kind in (kinds.PROPOSAL, kinds.INVESTIGATION, kinds.BUG):
+        for kind in submissions.SubmissionKind:
             with self.subTest(kind=kind):
                 saved = submissions.submit(request(kind))
                 _ = save_old_proof(saved)
@@ -1854,7 +1855,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 reply_proofs.path_for(saved.details.proof_identity(saved.id)).unlink()
                 _ = put_old_proof_in_note(saved)
                 restarted = change_page.DeliveryStatus(self.root / "review")
-                with self.assertRaisesRegex(reply_tokens.UnavailableReplyWait, "The item has no proof for delivery."):
+                with self.assertRaisesRegex(reply_tokens.UnavailableReplyWait, "The item is not ready for delivery."):
                     _ = review_actions.prepare_submission_delivery(saved, saved.words, restarted)
 
                 self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (1, 2))
@@ -2238,7 +2239,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         roll_back = Event()
         retry_state: Queue[str] = Queue()
         sync_folder = atomic_file.sync_folder
-        proof_lock = file_lock.exclusive
+        record_lock = file_lock.exclusive
 
         def fail_first_sync(path: Path) -> None:
             if path == self.issues and self.proposals() and not published.is_set():
@@ -2250,8 +2251,8 @@ class ReviewSubmissionTests(unittest.TestCase):
 
         def lock_retry(path: Path, *, wait: bool = True) -> AbstractContextManager[file_lock.LockResult]:
             if published.is_set() and not roll_back.is_set():
-                retry_state.put("proof lock")
-            return proof_lock(path, wait=wait)
+                retry_state.put("record lock")
+            return record_lock(path, wait=wait)
 
         def retry() -> submissions.SavedSubmission:
             saved = submissions.submit(payload)
@@ -2260,7 +2261,7 @@ class ReviewSubmissionTests(unittest.TestCase):
 
         with (patch.object(atomic_file, "sync_folder", side_effect=fail_first_sync),
               patch.object(record_store, "sync_folder", side_effect=fail_first_sync),
-              patch.object(reply_proofs, "exclusive", side_effect=lock_retry),
+              patch.object(record_store, "exclusive", side_effect=lock_retry),
               ThreadPoolExecutor(max_workers=2) as executor):
             first = executor.submit(submissions.submit, payload)
             try:
@@ -2269,8 +2270,8 @@ class ReviewSubmissionTests(unittest.TestCase):
                 try:
                     state = retry_state.get(timeout=TEST_HANG_GUARD_SECS)
                 except Empty:
-                    self.fail("the retry did not request the proof lock")
-                self.assertEqual(state, "proof lock")
+                    self.fail("the retry did not request the record lock")
+                self.assertEqual(state, "record lock")
                 self.assertFalse((folder / "receipt.json").exists())
             finally:
                 roll_back.set()

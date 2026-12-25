@@ -3556,7 +3556,7 @@ def linked_card_reason(review: review_items.ReviewItem, members: staff.StaffSnap
         reasons = new_item_reasons(entry, list_question_delivery.QuestionAttention(), members)
         if review.key not in reasons.by_record and (asked := open_question_recipients(entry, newest_first=True)):
             reasons = replace(reasons, by_record={review.key: review_submissions.answer_reason(owner_name(members, asked[0]))})
-    except (ValueError, OSError) as error:
+    except the_list.RECORD_FAULTS as error:
         print(f"list_page: {review.key}: waiting reason: {error}", file=sys.stderr)
         return review.waiting_why
     return shown_reason(review.waiting_why, origin, review.key, reasons)

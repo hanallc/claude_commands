@@ -1454,7 +1454,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         if isinstance(intent, change_page.DeliveryIntent) and status.owns_live_claim(placeholder, row, intent.attempt):
             raise SubmissionDeliveryPending("This item is still sending.")
         if review_submissions.reply_proof_waits_for_move(saved):
-            raise reply_tokens.UnavailableReplyWait("The item has no proof for delivery.")
+            raise reply_tokens.UnavailableReplyWait("The item is not ready for delivery.")
         command: change_page.ScopedReplyCommand = {'key': saved.key, 'exchange': saved.details.reply_exchange}
         saved_command = stored.saved.get('scoped_reply') if isinstance(stored, change_page.ReviewMessagePage) else None
         if (isinstance(stored, change_page.ReviewMessagePage) and stored.saved.get('submission_request') == row
@@ -1493,7 +1493,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                 'message': message, 'submission_request': row, 'scoped_reply': command,
             }
             page = change_page.ReviewMessagePage(path, path.parent, (row,), '', record)
-            # A new proof changes the message. Give it a new delivery key.
+            # A new wait changes the message. Give it a new delivery key.
             intent = change_page.NoDelivery()
         if not isinstance(intent, change_page.DeliveryIntent):
             atomic_file.sync_folder(saved.path.parent)

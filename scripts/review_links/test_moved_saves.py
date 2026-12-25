@@ -3101,6 +3101,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertEqual(self.linked_reasons(saved), kept)
                 with patch.object(review_submissions, "record_place", return_value=None):
                     self.assertEqual(self.linked_reasons(saved), kept)
+                for fault in (staff.StaffRefused("no staff"), update_registration.RegistrationFailure("questions", "no record")):
+                    with (patch.object(review_submissions, "record_place", side_effect=fault),
+                          redirect_stderr(io.StringIO()) as errors):
+                        self.assertEqual(self.linked_reasons(saved), kept)
+                    self.assertIn(f": waiting reason: {fault}", errors.getvalue())
                 store = list_records.item_store(keeper)
                 with store.locked():
                     the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING))
@@ -3406,6 +3411,32 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(self.answer_as(last, identity, self.first_wait(saved), "The label was wrong."), "")
                 self.assertEqual(receivers(300), [])
                 self.assertFalse(self.question_is_late(identity, keeper))
+
+    def test_a_question_to_nate_from_before_the_report_stops_no_order_and_no_late(self) -> None:
+        cases = [(form, "choice") for form in SENT_FORMS] + [(SENT_FORMS[1], "question"), (SENT_FORMS[1], "exchange")]
+        for form, kind in cases:
+            with self.subTest(form=form, kind=kind):
+                saved, identity, keeper, (assignee, producer, last) = self.assigned_item(form)
+                start = self.asked_time(saved, identity, keeper)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                asked = start - timedelta(days=7)
+                self.ask_nate(identity, keeper, assignee, asked, None, kind)
+                self.assertEqual((receivers(10), receivers(20)), ([assignee.id], [producer.id]))
+                self.assertTrue(self.question_is_late(identity, keeper))
+                # Its answer also starts no new wait.
+                self.ask_nate(identity, keeper, assignee, asked, start + timedelta(minutes=25), kind)
+                self.assertTrue(self.question_is_late(identity, keeper))
+                self.assertEqual((receivers(29), receivers(30)), ([], [last.id]))
+
+    def test_two_holders_of_the_last_resort_duty_stop_no_route(self) -> None:
+        saved, identity, keeper, (assignee, producer, _) = self.assigned_item(SENT_FORMS[1])
+        with (patch.object(staff, "duty_holder", side_effect=staff.StaffRefused("two holders")),
+              redirect_stderr(io.StringIO()) as errors):
+            route = the_list.question_route(assignee.id, staff.snapshot(), keeper, producer.id)
+            self.assertEqual([agent.id for agent in route], list(dict.fromkeys((assignee.id, producer.id, keeper))))
+            self.assertEqual(self.linked_reasons(saved), self.card_reasons(SENT_FORMS[1], assignee))
+            self.assertEqual(self.question_job(saved, identity, keeper, set(), [])(10), [assignee.id])
+        self.assertIn("question reminder: two holders", errors.getvalue())
 
     def test_after_an_answer_of_nate_an_item_that_an_agent_took_gives_no_order(self) -> None:
         for form in (form for form in SENT_FORMS if form is not QUESTION_FORM):

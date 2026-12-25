@@ -7658,6 +7658,8 @@ class QuestionReminder(StrEnum):
     PRODUCER = "producer"
 
 
+# A read of a record, of the staff or of a question registration can fail with each of these.
+RECORD_FAULTS = (ValueError, OSError, staff.StaffRefused, update_registration.RegistrationFailure)
 # The agents already had each report from before this time, so it gets no order and no Late mark (List 6378).
 _REPORT_ROUTE_START = datetime(2026, 12, 25, 17, tzinfo=timezone(timedelta(hours=7)))
 _ROUTED_REPORTS = frozenset({ReportKind.BUG, ReportKind.INVESTIGATION, ReportKind.PROPOSAL})
@@ -7844,10 +7846,15 @@ def question_route(asked: staff.StaffId, members: staff.StaffSnapshot, keeper: s
     The present owner of the List item is first, then the agent that nate asked. They are usually the same agent.
     Then come the producer and the holder of the last resort duty.
     The producer is the owner of the native record when that is a different agent, else the producer of the asked agent.
-    The List producer takes the last place while no one holds the duty.
+    The List producer takes the last place while no one, or more than one agent, holds the duty.
     """
     from scripts.production import producer_map
-    holder = staff.duty_holder(members, staff.Duty.MISSING_AGENT_QUESTIONS)
+    try:
+        holder = staff.duty_holder(members, staff.Duty.MISSING_AGENT_QUESTIONS)
+    except staff.StaffRefused as error:
+        # Two holders are a fault of the staff record. The question must still have a route.
+        print(f"the_list: question reminder: {error}", file=sys.stderr)
+        holder = None
     last = holder.id if isinstance(holder, staff.StaffRow) and _at_work(holder.id, members) else keeper
     producer = (record_owner,) if record_owner is not None and record_owner != asked else ()
     if not producer and isinstance(mapped := producer_map.producer_for(asked, members), producer_map.MappedProducer):
@@ -8013,43 +8020,50 @@ def _save_holders(path: Path, holders: QuestionHolders) -> None:
         write_text_atomic(path, f"{state}\n{order_reason}", new_file_mode=0o600)
 
 
-def _native_question_late(path: Path, answered: datetime | None) -> bool:
-    """Tell if the wait of the present agent ended. A mark from before an answer of nate does not count."""
+def _native_question_late(path: Path, item: ListItem) -> bool:
+    """Tell if the wait of the present agent ended. The mark does not count after a later question of an agent to nate."""
     try:
         state = path.read_text(encoding="utf-8", errors="replace").split()
     except OSError:
         return False
     since = _stored_moment(state[0]) if state else None
-    return state[1:2] == [_LATE_QUESTION] and (answered is None or since is None or since >= answered)
+    return state[1:2] == [_LATE_QUESTION] and (since is None or not any(True for _ in _questions_to_nate(item, since)))
 
 
-def _questions_to_nate(item: ListItem) -> Iterator[datetime | None]:
-    """Give the end time of each question of an agent to nate on this item. An open question has no end time.
+def _sent_moment(native: NativeQuestion) -> datetime:
+    """Return the time when nate sent this question or report. One with no readable time is old."""
+    return _stored_moment(native.question.asked_at) or datetime.min.replace(tzinfo=UTC)
+
+
+def _questions_to_nate(item: ListItem, since: datetime) -> Iterator[datetime | None]:
+    """Give the end time of each question that an agent asked nate on this item since a time. An open question has no end time.
 
     A choice is a question. Found work is other work, and a Go or an approval is a request.
     """
     for question in item.agent_questions:
-        if not isinstance(question.subject, list_records.FoundWork):
+        if not isinstance(question.subject, list_records.FoundWork) and _with_zone(question.opened) >= since:
             yield None if isinstance(question.status, list_records.AgentQuestionOpen) else question.status.time
     for ask in item.asks:
-        if ask.kind is AskKind.CHOICE:
+        if ask.kind is AskKind.CHOICE and _with_zone(ask.opened) >= since:
             yield None if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
     for exchange in item.filed_exchanges:
-        if exchange.direction is list_exchange.Direction.QUESTION_TO_NATE:
+        if (exchange.direction is list_exchange.Direction.QUESTION_TO_NATE and isinstance(exchange.asked_at, datetime)
+                and _with_zone(exchange.asked_at) >= since):
             if exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN:
                 yield None
             elif isinstance(exchange.answer, list_exchange.ExchangeAnswer) and isinstance(exchange.answer.time, datetime):
                 yield exchange.answer.time
 
 
-def _nate_must_answer(item: ListItem) -> bool:
-    """Tell if an agent waits for nate, so what nate sent from New item gives no order and is not Late."""
-    return None in _questions_to_nate(item)
+def _nate_must_answer(item: ListItem, native: NativeQuestion) -> bool:
+    """Tell if an agent waits for nate, so this question or report gives no order. An older question to nate is other work."""
+    return None in _questions_to_nate(item, _sent_moment(native))
 
 
-def _nate_answered(item: ListItem) -> datetime | None:
+def _nate_answered(item: ListItem, native: NativeQuestion) -> datetime | None:
     """Return the time when the turn went back to the agent. The wait for an answer starts again at this time."""
-    return max((_with_zone(moment) for moment in _questions_to_nate(item) if moment is not None), default=None)
+    return max((_with_zone(moment) for moment in _questions_to_nate(item, _sent_moment(native)) if moment is not None),
+               default=None)
 
 
 def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
@@ -8064,8 +8078,7 @@ def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
     from_new_item = item.waiting_question_ids or waiting_new_item_ids(item)
     return (any(_question_receipt(receipts, item.id, identity, QuestionReminder.PRODUCER).exists()
                 for identity in open_question_ids(item))
-            or not _nate_must_answer(item) and any(
-                _native_question_late(_holders_path(receipts, item.id, identity), _nate_answered(item)) for identity in from_new_item))
+            or any(_native_question_late(_holders_path(receipts, item.id, identity), item) for identity in from_new_item))
 
 
 def _open_new_item_question(item: ListItem) -> NativeQuestion | None:
@@ -8096,7 +8109,7 @@ def new_item_question_agent(item: ListItem, keeper: staff.StaffId, members: staf
         return None
     try:
         return _present_agent(item, native, keeper, members)
-    except (ValueError, OSError) as error:
+    except RECORD_FAULTS as error:
         print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
         route = [row.id for row in _native_route(native, members, keeper)]
         return native.owner if native.owner in route else next(iter(route), None)
@@ -8111,7 +8124,7 @@ def new_item_report_agents(item: ListItem, keeper: staff.StaffId, members: staff
     for native in _waiting_reports(keeper, item, save=False):
         try:
             agent = _present_agent(item, native, keeper, members)
-        except (ValueError, OSError) as error:
+        except RECORD_FAULTS as error:
             print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
             continue
         if agent is not None:
@@ -8315,7 +8328,7 @@ def _question_holders(item: ListItem, native: NativeQuestion, route: tuple[staff
         print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
         saved = None
     current = saved or _holders_from_receipts(item, native, route, receipts)
-    if current is not None and (answered := _nate_answered(item)) is not None and current.since < answered:
+    if current is not None and (answered := _nate_answered(item, native)) is not None and current.since < answered:
         agents = current.agents[:-1] if current.order_reason else current.agents
         current = QuestionHolders(agents, answered) if agents else None
     if current is not None and current != saved and save:
@@ -8353,8 +8366,7 @@ def _next_holders(native: NativeQuestion, saved: QuestionHolders | None, route: 
     An answer of nate starts the wait again. A new owner that then has no order gets it after that wait.
     """
     owner_minutes, producer_minutes = question_wait_minutes()
-    # A question with no readable time is old, so its first order is due now.
-    asked = _stored_moment(native.question.asked_at) or datetime.min.replace(tzinfo=UTC)
+    asked = _sent_moment(native)
     holders = saved or QuestionHolders((native.owner,), max(asked, answered or asked))
     waited = moment >= holders.since + timedelta(minutes=owner_minutes if saved is None else producer_minutes)
     present = holders.agents[-1]
@@ -8390,7 +8402,7 @@ def _send_native_question(item: ListItem, native: NativeQuestion, keeper: staff.
     saved = _question_holders(item, native, route, receipts, moment, save=True)
     holders = _next_holders(native, saved, route, members, moment,
                             partial(_available_for_question, receipts=receipts, subject=f"{item.id}-{question_id}"),
-                            _nate_answered(item))
+                            _nate_answered(item, native))
     if saved is None and not holders.order_reason:
         return
     if holders != saved:
@@ -8426,7 +8438,7 @@ def _waiting_reports(keeper: staff.StaffId, item: ListItem, *, save: bool) -> It
     for key in _routed_reports(item):
         try:
             native = _read_sent_report(item, key)
-        except (ListError, ValueError, OSError) as error:
+        except RECORD_FAULTS as error:
             print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
             continue
         if not native.accepts_answer or native.reply is not None or native.wait > 1 or native.replaced_by:
@@ -8438,7 +8450,10 @@ def _waiting_reports(keeper: staff.StaffId, item: ListItem, *, save: bool) -> It
 
 def _open_native_questions(store: record_store.NumberedRecords, headers: QuestionHeaders
                            ) -> Iterator[tuple[ListItem, NativeQuestion]]:
-    """Read what waits from New item. A Closed or Parked item gives none, and an item where an agent waits for nate gives none."""
+    """Read what waits from New item. A Closed or Parked item gives none.
+
+    A question or a report gives none while an agent waits for nate with a later question.
+    """
     for identity, fields in headers.items():
         reported = (fields.get("state") == ItemState.NEW and new_item_dialog.KEY_PREFIX in
                     fields.get("report", "") + fields.get("later_reports", ""))
@@ -8448,11 +8463,11 @@ def _open_native_questions(store: record_store.NumberedRecords, headers: Questio
         try:
             item = list_records.load(store.owner, identity)
             waiting = ((*waiting_native_questions(item), *_waiting_reports(store.owner, item, save=True))
-                       if item.parked_until is NoTimestamp.UNSET and not _nate_must_answer(item) else ())
-        except (ListError, ValueError, OSError) as error:
+                       if item.parked_until is NoTimestamp.UNSET else ())
+        except RECORD_FAULTS as error:
             print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
             continue
-        yield from ((item, native) for native in waiting)
+        yield from ((item, native) for native in waiting if not _nate_must_answer(item, native))
 
 
 def _send_native_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot, moment: datetime,
@@ -8460,7 +8475,7 @@ def _send_native_questions(store: record_store.NumberedRecords, members: staff.S
     for item, native in _open_native_questions(store, headers):
         try:
             _send_native_question(item, native, store.owner, _question_receipts(store.folder()), members, moment)
-        except (ListError, staff.StaffRefused, ValueError, OSError, subprocess.SubprocessError) as error:
+        except (*RECORD_FAULTS, subprocess.SubprocessError) as error:
             print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
 
 
