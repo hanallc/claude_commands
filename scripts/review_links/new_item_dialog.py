@@ -18,7 +18,7 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
 from typing import ClassVar, Literal, cast
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from scripts.review_links.console_paths import console_place_url
 from scripts.lib import conf
@@ -613,16 +613,16 @@ class ReviewSubmission:
     reply_wait_revision: reply_proofs.ReplyWaitRevision = field(default=reply_proofs.INITIAL_REPLY_WAIT, kw_only=True)
 
     @property
-    def reply_token(self) -> str:
-        return reply_tokens.derive(self.reply_proof) if isinstance(self.reply_proof, reply_tokens.ReplyTokenProof) else ""
-
-    @property
     def reply_token_sha256(self) -> str:
-        return self.reply_proof.sha256 if not isinstance(self.reply_proof, reply_tokens.MissingReplyProof) else ""
+        """Return the code hash of an old wait. A new wait has none."""
+        return self.reply_proof.sha256 if isinstance(self.reply_proof, reply_tokens.LegacyReplyProof) else ""
 
     @property
-    def reply_token_nonce(self) -> str:
-        return self.reply_proof.nonce if isinstance(self.reply_proof, reply_tokens.ReplyTokenProof) else ""
+    def reply_exchange(self) -> reply_tokens.ReplyExchangeId:
+        """Identify the current wait. An old wait keeps the ID of its saved code hash."""
+        if isinstance(self.reply_proof, reply_tokens.LegacyReplyProof):
+            return reply_tokens.exchange_id(self.reply_proof.sha256)
+        return reply_proofs.wait_exchange_id(self.request_id, self.reply_wait_revision)
 
     def with_reply_proof(self, proof: reply_tokens.ReplyProof) -> ReviewSubmission:
         return replace(self, reply_proof=proof)
@@ -630,11 +630,9 @@ class ReviewSubmission:
     def proof_identity(self, number: str) -> reply_proofs.SubmissionIdentity:
         return reply_proofs.SubmissionIdentity(number, self.request_id, self.reply_wait_revision)
 
-    def next_reply_wait(self, number: str, proof: reply_tokens.ReplyTokenProof) -> ReviewSubmission:
-        """Save the next proof before the caller writes the next wait."""
-        next_wait = replace(self, reply_proof=proof, reply_wait_revision=reply_proofs.ReplyWaitRevision(str(uuid4())))
-        reply_proofs.stage_wait(next_wait.proof_identity(number), proof)
-        return next_wait
+    def next_reply_wait(self, chosen: reply_proofs.NextReplyWait) -> ReviewSubmission:
+        revision = reply_proofs.new_reply_wait() if isinstance(chosen, reply_proofs.WriterChoosesReplyWait) else chosen
+        return replace(self, reply_proof=reply_tokens.MISSING_REPLY_PROOF, reply_wait_revision=revision)
 
     @property
     def bug_page_data(self) -> PageDataEvidence | None:
@@ -1176,21 +1174,12 @@ def decode_submission(value: str) -> SubmissionOrigin:
     return read_submission(cast(object, json.loads(value))) if value else NoReviewSubmission()
 
 
-def matches_reply_token(details: ReviewSubmission, token: str) -> bool:
-    proof = details.reply_proof
-    return (not isinstance(proof, reply_tokens.MissingReplyProof)
-            and reply_tokens.matches(proof.sha256, reply_tokens.RawReplyToken(token)))
-
-
 def matches_reply_reference(details: ReviewSubmission, reference: str) -> bool:
+    """Tell whether a saved delivery is for the current wait. An old delivery can hold a code or its hash."""
     proof = details.reply_proof
-    return (not isinstance(proof, reply_tokens.MissingReplyProof)
-            and reply_tokens.matches_reference(proof.sha256, reply_tokens.read_reference(reference)))
-
-
-def require_reply_token(details: SubmissionOrigin, token: str) -> None:
-    if not isinstance(details, ReviewSubmission) or not matches_reply_token(details, token):
-        raise SubmissionError("The reply token does not match this item.")
+    if isinstance(proof, reply_tokens.LegacyReplyProof):
+        return reply_tokens.matches_reference(proof.sha256, reply_tokens.read_reference(reference))
+    return reference == details.reply_exchange
 
 
 def read_request_id(value: object) -> str:

@@ -44,7 +44,8 @@ from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib import build_folders
 from scripts.copies.copies_test_support import activate_fixture_receive, copies_environment, fake_remote_removal
 from scripts.copies.remote_test_support import local_mirror_removal_transport
-from scripts.review_links import change_browser, change_page, new_item_dialog, reply_proofs, reply_tokens, review_actions, review_items, review_later, review_submissions
+from scripts.review_links import change_browser, change_page, new_item_dialog, reply_proofs, review_actions, review_items, review_later, review_submissions
+from scripts.review_links.old_reply_test_support import old_code, old_proof, put_old_proof_in_note, save_old_proof
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 SCRIPT = Path(__file__).with_name("tidy_wrapped.py")
@@ -105,7 +106,6 @@ class TidyWrappedTests(unittest.TestCase):
             **copies_environment(self.root), "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_STATE_HOME": str(self.root / "key-state"),
         }))
-        _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
 
     def write(self, path: Path, content: str) -> Path:
@@ -171,8 +171,7 @@ class TidyWrappedTests(unittest.TestCase):
     def store_hash_only_proof(self, saved: review_submissions.SavedSubmission
                               ) -> tuple[reply_proofs.SubmissionIdentity, reply_proofs.NoteProof]:
         identity = reply_proofs.SubmissionIdentity(saved.id, saved.request_id)
-        proof = review_submissions.current_reply_proof(saved.key)
-        retained = reply_proofs.NoteProof(reply=reply_tokens.LegacyReplyProof(proof.sha256))
+        retained = reply_proofs.NoteProof(reply=old_proof(saved))
         with reply_proofs.publishing(identity, retained):
             pass
         return identity, retained
@@ -242,8 +241,8 @@ class TidyWrappedTests(unittest.TestCase):
                 self.assertEqual(retry.path.parent, investigation.folder(parent.id))
                 self.assertEqual(retry.path.read_bytes(), originals[original.key].replace(
                     f'owner: "{child.id}"\n'.encode(), f'owner: "{parent.id}"\n'.encode(), 1))
-                token = original.reply_token if request.kind == new_item_dialog.SubmissionKind.BUG else ""
-                self.assertEqual(retry.reply_token, token)
+                self.assertEqual(retry.details.reply_exchange, original.details.reply_exchange)
+                self.assertEqual(retry.awaiting_reply, request.kind == new_item_dialog.SubmissionKind.BUG)
                 report = investigation.read_review_record(retry.path)
                 self.assertEqual(report.source_owner, child.id)
                 item = review_items.investigation_item(report, staff.snapshot(), retry.path)
@@ -313,6 +312,8 @@ class TidyWrappedTests(unittest.TestCase):
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.BUG, child.id)
         original = review_submissions.submit(request)
+        if hash_only_proof or legacy_target:
+            _ = save_old_proof(original)
         target = investigation.folder(parent.id) / original.path.name
         receipt = review_submissions.image_folder(original).parent / "receipt.json"
         journal = receipt.with_name("move.json")
@@ -336,7 +337,7 @@ class TidyWrappedTests(unittest.TestCase):
         with mock.patch.object(change_page, "send_to_staff") as send:
             change_page.deliver(review_actions.prepare_submission_delivery(original, request.words, status), status)
             if change == "destination read":
-                # The answer follows the delivery that carried its reply token.
+                # The answer follows the delivery of its question.
                 self.assertTrue(review_submissions.answer(original.key, "Reply before wrap", original.owner))
             with (mock.patch.object(tidy_wrapped, "STATE_DIR", self.state),
                   mock.patch.object(Path, "unlink", autospec=True, side_effect=stop_at_source),
@@ -367,8 +368,8 @@ class TidyWrappedTests(unittest.TestCase):
             expected_target = target.read_bytes()
             if legacy_target:
                 identity = original.details.proof_identity(original.id)
-                token = reply_tokens.RawReplyToken(original.reply_token)
-                expected_proof = reply_proofs.NoteProof(reply=reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
+                token = old_code(original)
+                expected_proof = reply_proofs.NoteProof(reply=old_proof(original))
                 lines = expected_target.decode().splitlines(keepends=True)
                 for index, line in enumerate(lines):
                     if line.startswith("review_submission: "):
@@ -469,14 +470,15 @@ class TidyWrappedTests(unittest.TestCase):
 
         with legacy_question_store():
             sent = review_submissions.submit(request)
-        token = sent.reply_token
+        token = old_code(sent)
         identity, expected_proof = self.store_hash_only_proof(sent)
         original = sent.path.read_bytes()
         self.assertFalse(any(name.encode() in original for name in reply_proofs.SUBMISSION_FIELDS))
         expected = original.replace(f"production_id: {child.id}\n".encode(), f"production_id: {parent.id}\n".encode(), 1)
         _ = fixture_list_producer()
         numbered, native = [review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id, n)) for n in (2, 3)]
-        _ = self.store_hash_only_proof(numbered)
+        for saved in (numbered, native):
+            _ = self.store_hash_only_proof(saved)
         # Reproduce a List registration with no separate Q number.
         record = update_registration.read_review_question(native.path)
         old_link = update_registration.question_link(record)
@@ -485,7 +487,6 @@ class TidyWrappedTests(unittest.TestCase):
         with reply_proofs.publishing(native.details.proof_identity(native.path.stem), proof):
             the_list.save_question_registration(record)
             _ = old_link.rename(update_registration.question_link(record))
-        reply_tokens.path().unlink()
 
         def cards(number: int) -> tuple[str, ...]:
             page = for_you.read(members=staff.local_snapshot())
@@ -522,29 +523,21 @@ class TidyWrappedTests(unittest.TestCase):
         self.assertFalse(sent.path.exists())
         self.assertEqual(moved.path.read_bytes(), expected)
         self.assertTrue(reply_proofs.read(identity) == expected_proof)
-        self.assertFalse(reply_tokens.path().exists())
-        self.assertTrue(new_item_dialog.matches_reply_token(moved.details, token))
+        self.assertTrue(new_item_dialog.matches_reply_reference(moved.details, token))
         self.assertTrue(review_submissions.answer(sent.key, "Reply after wrap", sent.owner))
         self.assertFalse(review_submissions.answer(sent.key, "Reply after wrap", sent.owner))
         replied = update_registration.read_review_question(moved.path)
         self.assertEqual(replied.item.get("followups"), [{"followup": request.words, "reply": "Reply after wrap"}])
         self.assertNotIn("followup", replied.item)
-        self.assertFalse(reply_tokens.path().exists())
 
     @legacy_question_store()
     def test_wrap_moves_a_legacy_question_proof(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id)
         sent = review_submissions.submit(request)
-        token = sent.reply_token
         identity = sent.details.proof_identity(sent.id)
-        reply_proofs.path_for(identity).unlink()
-        clean = sent.path.read_bytes()
-        marker = b'"images": []'
-        legacy = (', ' + json.dumps({"reply_token": token})[1:-1]).encode()
-        self.assertTrue(marker in clean)
-        original = clean.replace(marker, marker + legacy, 1)
-        _ = sent.path.write_bytes(original)
+        old = put_old_proof_in_note(sent, raw=True)
+        original = sent.path.read_bytes()
 
         _ = self.write(doc, doc.read_text().replace("— running.**", "— wrapped.**"))
         result = self.run_tidy(doc)
@@ -556,10 +549,9 @@ class TidyWrappedTests(unittest.TestCase):
         self.assertTrue(copy.read_bytes() == original)
         report = reply_proofs.move_journal_path()
         self.assertEqual(json.loads(report.read_text()), {"path": str(sent.path), "fields": ["reply_token"]})
-        expected_proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken(token)))
-        self.assertTrue(reply_proofs.read(identity).reply == expected_proof)
+        self.assertTrue(reply_proofs.read(identity).reply == old.proof)
         moved = review_submissions.submit(request)
-        expected = clean.replace(f"production_id: {child.id}\n".encode(), f"production_id: {parent.id}\n".encode(), 1)
+        expected = old.clean.replace(f"production_id: {child.id}\n".encode(), f"production_id: {parent.id}\n".encode(), 1)
         self.assertTrue(moved.path.read_bytes() == expected)
         self.assertTrue(review_submissions.answer(sent.key, "Reply after wrap", sent.owner))
 
@@ -612,6 +604,7 @@ class TidyWrappedTests(unittest.TestCase):
         kind = new_item_dialog.SubmissionKind.QUESTION
         first = review_submissions.submit(self.user_request(kind, child.id))
         second = review_submissions.submit(self.user_request(kind, child.id, 2))
+        code = save_old_proof(second)
         self.assertTrue(review_submissions.answer(first.key, "First reply", first.owner))
         self.assertTrue(review_submissions.answer(second.key, "Second reply", second.owner))
         record = update_registration.read_review_question(second.path)
@@ -634,7 +627,7 @@ class TidyWrappedTests(unittest.TestCase):
         # The saved message has the full key. The sent message also names the new wait.
         self.assertIn(change_page.reply_command(second.key), delivery.message)
         self.assertIn(change_page.reply_command(second.key, "Q2-2"), change_page.outbound_review_message(delivery).text)
-        for earlier in (second.reply_token, ""):
+        for earlier in (code, ""):
             with self.assertRaisesRegex(list_records.ListError, "Q2 no longer waits for an answer. nate asked a follow-up."):
                 _ = the_list.answer_sent_item(second.key, "Old words", child, staff.snapshot(), earlier)
         self.assertTrue(review_submissions.answer(second.key, "More detail", second.owner))

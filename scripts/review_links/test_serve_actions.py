@@ -41,6 +41,7 @@ from scripts.build_queue import kill_action, memory_feed
 from scripts.for_you.action import ActionClearCheck, ActionListItem, ActionStore, NoActionListItem, UserAction
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
+from scripts.review_links.old_reply_test_support import save_old_proof
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome, write_workflow_fixture
 from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
@@ -5157,6 +5158,8 @@ const until=async(test,message)=>{
         owner = fixture_member('producer', name='proof-owner').id
         saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner))
         other = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, 'other', recipient=owner))
+        for sent in (saved, other):
+            _ = save_old_proof(sent)
         proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         other_proof = reply_proofs.path_for(other.details.proof_identity(other.id))
         self.assertTrue(other_proof.is_file())
@@ -5225,6 +5228,7 @@ const until=async(test,message)=>{
         for kind in (new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL):
             with self.subTest(kind=kind):
                 saved = review_submissions.submit(request(kind, recipient=owner))
+                _ = save_old_proof(saved)
                 proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
                 original = proof.read_bytes()
                 cache = list_page.LinkedReviewCache()
@@ -5491,6 +5495,7 @@ const until=async(test,message)=>{
             review_submissions.submit(replace(request, request_id="r2-" + uuid4().hex, words=words))
             for words in ("Read a report from a former page.", "Read a damaged report.", "Read a current report.")
         )
+        _ = save_old_proof(bad)
 
         def with_field(text: str, name: str, value: str) -> str:
             return re.sub(rf"^{name}: .*", lambda _: f"{name}: {value}", text, count=1, flags=re.MULTILINE)

@@ -310,10 +310,6 @@ class SavedSubmission(NativeSubmissionDestination):
     def awaiting_reply(self) -> bool:
         return _awaiting_reply(self.record)
 
-    @property
-    def reply_token(self) -> str:
-        return self.details.reply_token if self.awaiting_reply else ""
-
 
 def _awaiting_reply(record: NativeSubmittedRecord) -> bool:
     match record:
@@ -2080,8 +2076,7 @@ def _file_question_in_owner_store(recipient: staff.StaffRow, title: str, members
     record = update_registration.QuestionRecord(path, owner, owner, item, "open")
     with staff.supplied_snapshot(members), update_registration.outstanding_lock(
             update_registration.outstanding_path_for_owner(owner)):
-        return update_registration._file_question(  # pyright: ignore[reportPrivateUsage]
-            record, outgoing.before_write, reply_proof=outgoing.details.reply_proof)
+        return update_registration._file_question(record, outgoing.before_write)  # pyright: ignore[reportPrivateUsage]
 
 
 def answer_reason(name: str) -> str:
@@ -3004,10 +2999,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 raise OSError(f"Cannot file {request_id} on the List: {route.reason}")
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
-            proof = reply_tokens.mint()
             details = ReviewSubmission(request_id, payload_hash, evidence, images,
                                        page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
-                                       reply_proof=proof, notice=notice, assignment=request.assignment,
+                                       notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
             destinations: list[NativeSubmissionDestination] = []
             staging_started = False
@@ -3165,7 +3159,7 @@ def _located_reply(key: str) -> LocatedSubmission:
     address = _request_address(scoped.kind, scoped.recipient_id, scoped.request_id)
     located = locate_native_submission(address, _request_hint(address))
     if not isinstance(located, LocatedSubmission) or located.destination.id != scoped.item_id:
-        raise reply_tokens.UnavailableReplyToken("Cannot find the note for this reply token.")
+        raise reply_tokens.UnavailableReplyWait("Cannot find the note for this item.")
     return located
 
 
@@ -3262,35 +3256,9 @@ def list_reply(key: str) -> ListReply | None:
     return ListReply(*reply) if reply is not None else None
 
 
-def current_reply_proof(key: str) -> reply_tokens.ReplyTokenProof:
-    """Get the proof of the current native note."""
-    proof = _located_reply(key).details.reply_proof
-    if not isinstance(proof, reply_tokens.ReplyTokenProof):
-        raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
-    return proof
-
-
-def renew_legacy_reply(located: LocatedSubmission) -> SavedSubmission:
-    """Give a waiting legacy item a new proof while the caller holds its recipient locks."""
-    saved = located.saved()
-    if not saved.awaiting_reply or not isinstance(saved.details.reply_proof, reply_tokens.LegacyReplyProof):
-        return saved
-    target = located.destination
-    lock = (update_registration.wrap_question_locks(target.owner) if target.kind == SubmissionKind.QUESTION
-            else proposal_issue.issue_lock(target.path) if target.kind == SubmissionKind.PROPOSAL
-            else nullcontext())
-    with lock:
-        current = _read_native_submission(target.address, target.path, target.owner)
-        if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
-            raise reply_tokens.UnavailableReplyToken("Cannot find the note for this reply token.")
-        if _awaiting_reply(current.record) and isinstance(current.details.reply_proof, reply_tokens.LegacyReplyProof):
-            identity = current.details.proof_identity(target.id)
-            with reply_proofs.publishing(identity, reply_proofs.NoteProof(reply=reply_tokens.mint())):
-                pass
-            current = _read_native_submission(target.address, target.path, target.owner)
-            if not isinstance(current, LocatedSubmission) or current.destination.id != target.id:
-                raise reply_tokens.UnavailableReplyToken("Cannot read the renewed reply proof.")
-        return replace(saved, path=target.path, owner=target.owner, record=current.record, details=current.details)
+def current_reply_details(key: str) -> ReviewSubmission:
+    """Get the current wait of a New item from its native note."""
+    return _located_reply(key).details
 
 
 def attach_picture(scoped: ScopedSubmissionKey, number: int, source: Path) -> None:

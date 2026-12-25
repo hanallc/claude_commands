@@ -48,6 +48,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from scripts.review_links.test_page_question import question_outcome
+from scripts.review_links.old_reply_test_support import OLD_NONCE, old_code, old_proof, put_old_proof_in_note
 from unittest.mock import ANY, Mock, ThreadingMock, patch
 from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -2989,10 +2990,7 @@ return [new URL(location.href).searchParams.get('page'),
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
         saved = review_submissions.submit(request(review_submissions.SubmissionKind.INVESTIGATION,
                                                   recipient=source_owner.id))
-        proof = review_submissions.current_reply_proof(saved.key)
-        token = saved.reply_token
-        identity = saved.details.proof_identity(saved.id)
-        reply_proofs.path_for(identity).unlink()
+        proof, token = old_proof(saved), old_code(saved)
         clean = saved.path.read_bytes()
         marker = json.dumps('"images": []')[1:-1].encode()
 
@@ -3068,7 +3066,7 @@ return [new URL(location.href).searchParams.get('page'),
         producer = fixture_member("producer", name="restored-state")
         members = staff.StaffSnapshot((owner, producer))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
-        fixtures: list[tuple[review_submissions.SavedSubmission, str, bytes, reply_tokens.ReplyTokenProof]] = []
+        fixtures: list[tuple[review_submissions.SavedSubmission, str, bytes, reply_tokens.LegacyReplyProof]] = []
         for kind, recipient in ((new_item_dialog.SubmissionKind.QUESTION, owner.id),
                                 (new_item_dialog.SubmissionKind.QUESTION, producer.id),
                                 (new_item_dialog.SubmissionKind.INVESTIGATION, producer.id),
@@ -3079,7 +3077,8 @@ return [new URL(location.href).searchParams.get('page'),
                         saved = review_submissions.submit(request(kind, f"archive-{archive_inside}", recipient=recipient))
                     self.assertEqual(saved.path.parent, issues if recipient == owner.id else
                                      record_store.state_root() / recipient / (kind.value + "s"))
-                    proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
+                    old = put_old_proof_in_note(saved)
+                    proof, token, clean = old.proof, old.code, old.clean
                     archive = (saved.path.parent if archive_inside else saved.path.parent.parent) / "archive"
                     archive.mkdir(exist_ok=True)
                     path = saved.path.rename(archive / saved.path.name)
@@ -3132,7 +3131,8 @@ return [new URL(location.href).searchParams.get('page'),
         with staff.supplied_snapshot(members):
             with legacy_question_store():
                 saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner.id))
-        proof, _, clean = self.put_legacy_reply_proof_in_note(saved)
+        old = put_old_proof_in_note(saved)
+        proof, clean = old.proof, old.clean
         owner_line = f"production_id: {owner.id}\n".encode()
         self.assertTrue(owner_line in clean)
         legacy = saved.path.read_bytes().replace(owner_line, b"", 1)
@@ -3177,7 +3177,8 @@ return [new URL(location.href).searchParams.get('page'),
         with staff.supplied_snapshot(members):
             with legacy_question_store():
                 saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=child.id))
-        proof, _, clean = self.put_legacy_reply_proof_in_note(saved)
+        old = put_old_proof_in_note(saved)
+        proof, clean = old.proof, old.clean
         old_owner = f"production_id: {child.id}\n".encode()
         new_owner = f"production_id: {parent.id}\n".encode()
         expected = clean.replace(old_owner, new_owner, 1)
@@ -3242,7 +3243,7 @@ return [new URL(location.href).searchParams.get('page'),
             with self.subTest(stage=stage), staff.supplied_snapshot(members):
                 with legacy_question_store():
                     saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, stage, recipient=owner.id))
-                _ = self.put_legacy_reply_proof_in_note(saved)
+                _ = put_old_proof_in_note(saved)
                 self.check_vanished_proof_source(saved.path, stage)
                 self.assertFalse(saved.path.exists())
                 self.assertFalse(reply_proofs.path_for(saved.details.proof_identity(saved.id)).exists())
@@ -3255,7 +3256,7 @@ return [new URL(location.href).searchParams.get('page'),
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
         saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
-        _ = self.put_legacy_reply_proof_in_note(saved)
+        _ = put_old_proof_in_note(saved)
         proof_path = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         old = saved.path.read_bytes()
         header = review_submissions._proof_move_header  # pyright: ignore[reportPrivateUsage]
@@ -3294,7 +3295,7 @@ return [new URL(location.href).searchParams.get('page'),
                  for seed in ("first", "second")]
         clean: dict[Path, bytes] = {}
         for saved in notes:
-            _, _, content = self.put_legacy_reply_proof_in_note(saved)
+            content = put_old_proof_in_note(saved).clean
             clean[saved.path] = content
 
         journal = reply_proofs.move_journal_path()
@@ -3352,7 +3353,7 @@ return [new URL(location.href).searchParams.get('page'),
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
-        _, _, clean = self.put_legacy_reply_proof_in_note(saved)
+        clean = put_old_proof_in_note(saved).clean
         original = saved.path.read_bytes()
         journal = reply_proofs.move_journal_path()
         names = ("reply_token_sha256", "reply_token_nonce")
@@ -3394,14 +3395,13 @@ return [new URL(location.href).searchParams.get('page'),
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)})))
         saved = review_submissions.submit(request(review_submissions.SubmissionKind.INVESTIGATION, recipient=owner.id))
-        proof = review_submissions.current_reply_proof(saved.key)
+        proof = old_proof(saved)
         identity = saved.details.proof_identity(saved.id)
-        reply_proofs.path_for(identity).unlink()
         clean = saved.path.read_text(newline="")
         marker = json.dumps('"images": []')[1:-1]
 
         def legacy_note(digest: str) -> str:
-            fields = {"reply_token_sha256": digest, "reply_token_nonce": proof.nonce}
+            fields = {"reply_token_sha256": digest, "reply_token_nonce": OLD_NONCE}
             addition = json.dumps(", " + json.dumps(fields)[1:-1])[1:-1]
             return clean.replace(marker, marker + addition, 1)
 
@@ -3425,7 +3425,7 @@ return [new URL(location.href).searchParams.get('page'),
             server = self.enterContext(started_review_server(("127.0.0.1", 0), self.root, initialize_review=True))
         self.assertTrue(saved.path.read_text(newline="") == clean)
         self.assertTrue(reply_proofs.read(identity).reply == proof)
-        self.assertTrue(review_submissions.current_reply_proof(saved.key) == proof)
+        self.assertTrue(review_submissions.current_reply_details(saved.key).reply_proof == proof)
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()

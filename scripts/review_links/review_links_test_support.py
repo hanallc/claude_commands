@@ -66,8 +66,8 @@ from scripts.review_links.setting_controls_test_support import (
 )
 from scripts.production.issues import Issue
 from scripts.review_links import (
-    test_change_page, for_you_page, go_ledger, new_item_dialog, page_frame, record_table, reply_proofs,
-    reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
+    test_change_page, for_you_page, go_ledger, new_item_dialog, page_frame, record_table,
+    review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     pasted_image, settings_page, studio_page, staff_names,
@@ -405,7 +405,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.root.mkdir()
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults",
                                            return_value=(temporary / "vault",)))
-        _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=temporary / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=temporary / "moves.jsonl"))
         staff_file = temporary / "staff.json"
@@ -1463,7 +1462,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
             caller = dict(word.split("=", 1) for word in command[1:start - 2])
             output = StringIO()
             with (patch.dict(os.environ, sender_environment | caller), patch.object(remote, "local_machine", return_value=mac),
-                  patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
             # SSH to the Mac ends with 0 for each command.
@@ -1637,21 +1635,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
             r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
         self.assertIn("change_read", fields)
         return fields
-
-    def put_legacy_reply_proof_in_note(self, saved: review_submissions.SavedSubmission
-                                      ) -> tuple[reply_tokens.ReplyTokenProof, str, bytes]:
-        proof = review_submissions.current_reply_proof(saved.key)
-        token = saved.reply_token
-        reply_proofs.path_for(saved.details.proof_identity(saved.id)).unlink()
-        clean = saved.path.read_bytes()
-        marker = '"images": []'
-        legacy = ', ' + json.dumps({"reply_token_sha256": proof.sha256, "reply_token_nonce": proof.nonce})[1:-1]
-        if saved.kind in (new_item_dialog.SubmissionKind.INVESTIGATION, new_item_dialog.SubmissionKind.BUG):
-            marker = json.dumps(marker)[1:-1]
-            legacy = json.dumps(legacy)[1:-1]
-        self.assertTrue(marker.encode() in clean)
-        _ = saved.path.write_bytes(clean.replace(marker.encode(), (marker + legacy).encode(), 1))
-        return proof, token, clean
 
     def check_vanished_proof_source(self, source: Path, stage: str) -> None:
         scanned = record_store._review_scan_entries  # pyright: ignore[reportPrivateUsage]

@@ -572,14 +572,14 @@ class ProposalMoveTests(ListPageFixture):
                     self.assertIn("backlog_rank:", proposal.read_text())
                     self.assertNotIn("backlog_rank:", closed.read_text())
 
-    def moved_forms(self) -> list[tuple[Path, ListItem, str, reply_tokens.ReplyTokenProof, bytes]]:
+    def moved_forms(self) -> list[tuple[Path, ListItem, str, reply_tokens.LegacyReplyProof, bytes]]:
         """Move one open and one Closed proposal that each wait for a reply to an old form."""
         store = list_records.item_store(MORTY.id)
-        cases: list[tuple[Path, ListItem, str, reply_tokens.ReplyTokenProof, bytes]] = []
+        cases: list[tuple[Path, ListItem, str, reply_tokens.LegacyReplyProof, bytes]] = []
         for number, closed in (("P814", False), ("P808", True)):
             request = f"r1-{int(number[1:]):032x}-proposal-{OWNER.id}"
             details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), ())
-            proof = reply_tokens.mint()
+            proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken(f"r{int(number[1:]):042d}")))
             with reply_proofs.publishing(details.proof_identity(number), reply_proofs.NoteProof(reply=proof)):
                 form = json.dumps(new_item_dialog.stored_submission(details))
                 path, item = self.source(number, closed=closed, extra=(
@@ -848,7 +848,7 @@ class ProposalMoveTests(ListPageFixture):
                 self.assertEqual(details["waiting_why"], "Choose the names")
                 origin = proposal_issue.review_submission(proposal_issue.read_proposal(path))
                 assert isinstance(origin, new_item_dialog.ReviewSubmission)
-                self.assertTrue(new_item_dialog.matches_reply_token(origin, token))
+                self.assertTrue(new_item_dialog.matches_reply_reference(origin, token))
                 old_id = f"P{before.number}"
                 self.assertEqual(reply_proofs.read(origin.proof_identity(old_id)).reply, origin.reply_proof)
                 found = proposal_issue.find_review_proposal(self.folder, OWNER.id, new_item_dialog.ByItemId(old_id))

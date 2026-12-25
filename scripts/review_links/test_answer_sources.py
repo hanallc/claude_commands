@@ -45,7 +45,7 @@ from scripts.review_links import list_question_delivery, prove_list_conversation
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
-    page_frame, reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
+    page_frame, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.review_events import ReviewLog, decode, encode, rows
 
@@ -4513,8 +4513,7 @@ class AnswerSourceTests(unittest.TestCase):
         submission = origin(f"r1-{'0' * 32}-{kind}-{OWNER.id}")
         report = investigation.write_record(OWNER.id, "Choose a route", "Which route?", waiting_why="Check the route.",
                                     submission=submission)
-        proof = reply_tokens.mint()
-        _ = investigation.review_action(OWNER.id, report.id, "question", "How long?", new_reply_proof=proof)
+        _ = investigation.review_action(OWNER.id, report.id, "question", "How long?", next_wait=reply_proofs.new_reply_wait())
         path = investigation.folder(OWNER.id) / (report.id + ".md")
         key = new_item_dialog.read_submission_key(new_item_dialog.submission_key(
             kind, OWNER.id, report.id, submission.request_id))

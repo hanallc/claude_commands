@@ -48,6 +48,7 @@ from scripts.agents import remote
 from scripts.build_queue import kill_action, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
+from scripts.review_links.old_reply_test_support import put_old_proof_in_note
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.start_order import StartOrder
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
@@ -148,7 +149,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))))
         with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}):
             saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
-            _ = self.put_legacy_reply_proof_in_note(saved)
+            _ = put_old_proof_in_note(saved)
             before = saved.path.read_bytes()
             _ = self.mac_server(self.root)
             self.assertTrue(saved.path.read_bytes() == before)

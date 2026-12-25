@@ -3603,8 +3603,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def _write_post[Result](self, action: Callable[[], Result]) -> Result:
         server = cast(ReviewLinksServer, self.server)
         try:
-            with reply_tokens.serving(server.store_folder):
-                return action()
+            return action()
         finally:
             self.answer_read = None
             server.clear_staff_snapshot()
@@ -4593,7 +4592,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except record_store.SubmissionError as error:
             self.json_response(400, {"error": str(error)})
             return
-        except (reply_tokens.UnavailableReplyToken, review_actions.SubmissionDeliveryPending) as error:
+        except (reply_tokens.UnavailableReplyWait, review_actions.SubmissionDeliveryPending) as error:
             print(f"review-links New item Send: {error}", file=sys.stderr)
             self.json_response(503, {"error": f"{error} Try Send again."})
             return
@@ -8859,28 +8858,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 except Exception as error:
                     print(f"review-links {name} recovery: {error}", file=sys.stderr)
 
-            with reply_tokens.serving(self.store_folder):
-                try:
-                    self.send_holds.wait_for_recovery()
-                    if defer_moves:
-                        recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
-                    recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
-                    recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
-                    recover("held receipt", partial(receipt_alert.check_messages, self.delivery_status))
-                    recover("producer message", self.restore_action_words)
+            try:
+                self.send_holds.wait_for_recovery()
+                if defer_moves:
+                    recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
+                recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
+                recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
+                recover("held receipt", partial(receipt_alert.check_messages, self.delivery_status))
+                recover("producer message", self.restore_action_words)
 
-                    recover("stored question", partial(review_submissions.recover_stored_question_messages,
-                                                       self.delivery_status.root, stopping=stopping))
-                    recover("first message", partial(review_actions.recover_submission_deliveries,
-                                                     self.delivery_status, review_page.PAGE_PATH, stopping=stopping))
-                finally:
-                    self.delivery_status.startup_recovery_pending.clear()
-                # Recover Go first because its message includes the producer's next-step notice.
-                recover("List Go", partial(recover_goes, self.store_folder, stopping=stopping))
-                recover("List feedback", partial(
-                    recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
-                    held=self.list_request_held))
-                recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
+                recover("stored question", partial(review_submissions.recover_stored_question_messages,
+                                                   self.delivery_status.root, stopping=stopping))
+                recover("first message", partial(review_actions.recover_submission_deliveries,
+                                                 self.delivery_status, review_page.PAGE_PATH, stopping=stopping))
+            finally:
+                self.delivery_status.startup_recovery_pending.clear()
+            # Recover Go first because its message includes the producer's next-step notice.
+            recover("List Go", partial(recover_goes, self.store_folder, stopping=stopping))
+            recover("List feedback", partial(
+                recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
+                held=self.list_request_held))
+            recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
         startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
         startup_recovery.start()
         self._startup_workers.append(startup_recovery)
@@ -8951,7 +8949,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         def send() -> None:
             try:
-                with list_admission.operation(), reply_tokens.serving(self.store_folder):
+                with list_admission.operation():
                     _ = deliver()
             except (OSError, ValueError, RuntimeError) as error:
                 print(f"review-links New item notices: {error}", file=sys.stderr)
@@ -9214,9 +9212,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         receipt_alert.check_saves(self.send_holds, stopped=False)
         receipt_alert.check_messages(self.delivery_status)
         self.retry_action_words()
-        with reply_tokens.serving(self.store_folder):
-            review_actions.retry_submission_deliveries(self.delivery_status, review_page.PAGE_PATH,
-                                                       stopping=self._stopping.is_set)
+        review_actions.retry_submission_deliveries(self.delivery_status, review_page.PAGE_PATH,
+                                                   stopping=self._stopping.is_set)
         with self._item_delivery_lock:
             notes, self._unapplied_retries = self._unapplied_retries, set()
         for note in notes:
@@ -9760,7 +9757,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
         list_page.clear_closed_alerts(self.store_folder)
         evidence = self.receipt_reader.prepare(self._stopping.is_set)
-        with reply_tokens.serving(self.store_folder), suppress(list_page.ListRecoveryStopped), unrouted_alert.list_timer_sends(evidence):
+        with suppress(list_page.ListRecoveryStopped), unrouted_alert.list_timer_sends(evidence):
             stopping = self._stopping.is_set
             list_page.recover_goes(self.store_folder, stopping=stopping, admit=admit)
             if not stopping():
@@ -9768,8 +9765,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                                           stopping=stopping, admit=admit)
 
     def resend_questions(self) -> None:
-        with reply_tokens.serving(self.store_folder):
-            change_page.resend_questions(self.delivery_status, stopping=self._stopping.is_set)
+        change_page.resend_questions(self.delivery_status, stopping=self._stopping.is_set)
 
     def recover_alerts(self, retry_faults: bool) -> None:
         self.delivery_status.recover_deferred_alerts(stopping=self._stopping.is_set)
@@ -9867,8 +9863,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if (self.delivery_status.has_deferred_studio_notices()
                     and (self.studio_review_recovery is None or not self.studio_review_recovery.is_alive())):
                 def recover_studio_notices() -> None:
-                    with reply_tokens.serving(self.store_folder):
-                        change_page.recover_deferred_studio_notices(self.delivery_status, stopping=self._stopping.is_set)
+                    change_page.recover_deferred_studio_notices(self.delivery_status, stopping=self._stopping.is_set)
 
                 self.studio_review_recovery = self.recovery_thread("Studio review notice recovery", recover_studio_notices)
             if (change_review.deferred_verdict_commits(self.delivery_status.root)

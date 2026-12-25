@@ -56,7 +56,8 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.feature_log import feature_log
 from scripts.review_links import change_browser, change_page, serve, image_store, page_frame, review_events, review_link
 from scripts.review_links import answer_sources, list_page, staff_names
-from scripts.review_links import new_item_dialog, question_path, question_record, reply_tokens, review_actions, review_items, review_page, review_submissions, send_hold
+from scripts.review_links import new_item_dialog, question_path, question_record, review_actions, review_items, review_page, review_submissions, send_hold
+from scripts.review_links.old_reply_test_support import save_old_proof
 from scripts.review_links.server_test_support import started_review_server
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
@@ -2156,7 +2157,6 @@ class ChangePageTests(unittest.TestCase):
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
         self.write_delivery_config()
         _ = self.enterContext(patch.object(unrouted_alert, "send_message"))
-        _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)}))
         self.repo = self.temporary / "repo"
         if legacy_links:
@@ -2729,6 +2729,7 @@ class ChangePageTests(unittest.TestCase):
         request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-{kind}-{recipient.id}', kind,
                                                 recipient.id, 'Check the build.', new_item_dialog.NoEvidence())
         native = review_submissions.submit(request)
+        code = save_old_proof(native)
         status = change_page.DeliveryStatus(self.root)
         first = review_actions.prepare_submission_delivery(native, request.words, status)
         assert isinstance(first, change_page.MessageDelivery)
@@ -2737,8 +2738,8 @@ class ChangePageTests(unittest.TestCase):
         command = change_page.reply_command(native.key)
         self.assertIn(command, first.message)
         sent_message = first.message.removesuffix(command) + change_page.scoped_reply_message(native.key).text
-        self.assertNotIn(native.reply_token, native.path.read_text(encoding="utf-8"))
-        self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
+        self.assertNotIn(code, native.path.read_text(encoding="utf-8"))
+        self.assertNotIn(code, status.path(first.page, first.row).read_text(encoding="utf-8"))
         with patch.object(change_page, 'send_once', return_value=[
             change_page.DeliveryFailure(recipient.id, 'The fixture sender is unavailable.')
         ]), patch.object(change_page, 'send_to_staff') as alert:
@@ -2756,8 +2757,8 @@ class ChangePageTests(unittest.TestCase):
             change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
             send.assert_called_once_with(recipient.id, change_page.SENDER, sent_message,
                 key=change_page.review_delivery_key(first.page.review_list, first.row, first.attempt))
-        self.assertNotIn(native.reply_token, status.path(first.page, first.row).read_text(encoding="utf-8"))
-        self.assertNotIn(native.reply_token, status.closeout_path(first.page, first.row).read_text(encoding="utf-8"))
+        self.assertNotIn(code, status.path(first.page, first.row).read_text(encoding="utf-8"))
+        self.assertNotIn(code, status.closeout_path(first.page, first.row).read_text(encoding="utf-8"))
         self.assertIsInstance(review_actions.prepare_submission_delivery(native, request.words, restarted),
                               change_page.NoMessageDelivery)
         self.assertTrue(review_submissions.answer(native.key, 'The check passed.', native.owner))

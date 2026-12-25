@@ -1739,9 +1739,7 @@ def _publish_question_proof(filed: QuestionRecord, identity: reply_proofs.NoteId
 
 
 def _file_question(record: QuestionRecord,
-                   before_write: Callable[[str, Path], None] = lambda _id, _path: None, *,
-                   reply_proof: reply_tokens.ReplyProof = reply_tokens.MISSING_REPLY_PROOF
-                   ) -> QuestionRecord:
+                   before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> QuestionRecord:
     if "review_submission" in record.item and "followup" in record.item:
         pending = record.item["followup"]
         _ = pending.setdefault("recipient", record.owner)
@@ -1766,10 +1764,7 @@ def _file_question(record: QuestionRecord,
                     _ = publication.enter_context(numbers.write(
                         filed.path, identity, record.owner, folder=folder, new_record=True,
                         before_write=lambda path=filed.path: before_write(identity, path)))
-                details = new_item_dialog.read_submission(filed.item.get("review_submission"))
-                with _publish_question_proof(filed, details.proof_identity(identity), reply_proofs.NoteProof(reply=reply_proof),
-                                             moved=numbers is None):
-                    _create_question(filed, members)
+                _create_question(filed, members)
         except record_store.ReusedReviewRecord:
             filed = find_review_question_in_folder(QuestionFolder(folder, record.owner),
                                                   new_item_dialog.ByRequestId(new_item_dialog.read_submission(
@@ -3151,7 +3146,7 @@ def _ask_recipient(production: QuestionScope, text: str, parts: QuestionParts,
     path = review_question_path(folder, outgoing.details.request_id)
     record = QuestionRecord(path, folder.owner, folder.owner, item, "open")
     with outstanding_lock(outstanding_path(production)):
-        return _file_question(record, outgoing.before_write, reply_proof=outgoing.details.reply_proof)
+        return _file_question(record, outgoing.before_write)
 
 
 def _ask_text(title: str, parts: QuestionParts) -> str:
@@ -3854,8 +3849,8 @@ def record_followup_reply(entry: OutstandingItem, words: str, who: str, *,
 
 def review_sent_question(record: QuestionRecord, scope: QuestionScope,
                          action: Literal["answer", "feedback", "question", "read", "mark-important"], words: str,
-                         new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof
-                         = reply_tokens.MINT_REPLY_PROOF, *, read_by: str = "nate") -> None:
+                         next_wait: reply_proofs.NextReplyWait = reply_proofs.WRITER_CHOOSES_REPLY_WAIT, *,
+                         read_by: str = "nate") -> None:
     """Apply the user's action to the exact sent question under its locks."""
     with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
         current = current_open_question(record, "mark-important" if action == "mark-important" else "answer")
@@ -3883,10 +3878,8 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
                  else review_events.ReviewLog(now, "nate", label + ": " + words))
         current.item["review_log"] = review_events.encode(review_events.append(events, event))
         if action == "question":
-            proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()
             fields = current.item.get("review_submission", {})
-            details = new_item_dialog.read_submission(fields)
-            wait = details.next_reply_wait(current.item.get("review_id", ""), proof)
+            wait = new_item_dialog.read_submission(fields).next_reply_wait(next_wait)
             current.item["review_submission"] = {**fields, "reply_wait_revision": wait.reply_wait_revision}
             current = replace(current, supersedes=current.pending_id)
         # TEMPORARY: removed in List 2973 phase 2

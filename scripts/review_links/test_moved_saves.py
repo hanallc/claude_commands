@@ -41,8 +41,9 @@ from scripts.production.list_settings import Family, Route
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, list_question_delivery, moved_saves
 from scripts.review_links import new_item_dialog, old_addresses, page_frame, prove_list_conversation, question_record
-from scripts.review_links import reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_link, review_page, review_save_bug
+from scripts.review_links import reply_proofs, review_actions, review_events, review_items, review_later, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_log, save_receipts, send_hold, serve
+from scripts.review_links.old_reply_test_support import put_old_proof_in_note, save_old_proof
 from scripts.lib.user_zone import user_zone
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, ReviewPageFixture
 from scripts.review_links.test_page_question import question_outcome
@@ -1011,7 +1012,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         request = case.submission_request(new_item_dialog.SubmissionKind.BUG, row.keeper)
         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
         key = review_items.submission_review_key(saved)
-        proof, _, _ = self.put_legacy_reply_proof_in_note(saved)
+        proof = put_old_proof_in_note(saved).proof
         original = saved.path.read_bytes()
         family = Family.INVESTIGATIONS
         held = send_hold.new_hold_id()
@@ -1953,7 +1954,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertIn(f"\nnate's {noun}: {saved.words}", text)
             self.assertRegex(text, f"the_list.py answer {identity} --keeper .* --question {question} --text '<your answer>'")
             self.assertEqual(text.count(ANSWER_GUIDE), noun != "question")
-            self.assertNotIn(saved.reply_token, text)
+            self.assertNotIn(saved.details.reply_exchange, text)
             sent.append((recipient.id, text))
         return record
 
@@ -3769,11 +3770,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
             assert asked is not None
             return asked.message.local_question
         if isinstance(saved.record, investigation.Investigation):
-            _ = investigation.review_action(saved.owner, saved.id, "question", words, new_reply_proof=reply_tokens.mint())
+            _ = investigation.review_action(saved.owner, saved.id, "question", words, next_wait=reply_proofs.new_reply_wait())
         else:
             self.assertTrue(proposal_issue.record_review(
                 saved.path, "question: " + words, review_events.ReviewMark.WAITING, date.today(), waiting_why=words,
-                new_reply_proof=reply_tokens.mint()))
+                next_wait=reply_proofs.new_reply_wait()))
         sent = review_submissions.sent_item(saved.key)
         return f"{new_item_dialog.read_submission_key(saved.key).item_id}-{sent.wait}"
 
@@ -3788,6 +3789,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
                 asked, other, *_ = self.route_agents(saved)
                 first = saved.id if question else new_item_dialog.read_submission_key(saved.key).item_id
+                code = save_old_proof(saved)
                 receivers = self.question_job(saved, identity, keeper, set(), [])
                 self.assertEqual(self.answer_as(asked, identity, first, "The label was wrong."), "")
                 second = self.follow_up(saved, identity, keeper, "Which label was wrong?")
@@ -3797,7 +3799,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 before = path.read_bytes()
                 command = f"the_list.py answer {identity} --keeper {keeper} --question {second} --text "
                 for refusal in (self.answer_as(other, identity, first, "The label\nmoved."),
-                                self.old_answer_command(other, saved.key, "The label\nmoved.", saved.reply_token),
+                                self.old_answer_command(other, saved.key, "The label\nmoved.", code),
                                 self.old_answer_command(other, saved.key, "The label\nmoved.", "")):
                     self.assertIn(f"{asked.name} already answered this question. The first answer stays." if question
                                   else f"{first} no longer waits for an answer. nate asked a follow-up.", refusal)
@@ -3823,7 +3825,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertIn(f"{other.name} already answered this {form.kind.value}.",
                               self.answer_as(asked, identity, second, "The low label."))
                 self.assertEqual(self.follow_up(saved, identity, keeper, "Is it correct now?"), first + "-3")
-                newest = reply_tokens.derive(review_submissions.current_reply_proof(saved.key))
+                newest = save_old_proof(replace(saved, details=review_submissions.current_reply_details(saved.key)))
                 self.assertEqual(self.old_answer_command(asked, saved.key, "Yes, the label is correct.", newest), "")
                 self.assertEqual(review_submissions.sent_item(saved.key).answer,
                                  review_submissions.SavedAnswer(asked.id, "Yes, the label is correct."))
@@ -3928,6 +3930,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
                 agent, *_ = self.route_agents(saved)
                 first = new_item_dialog.read_submission_key(saved.key).item_id
+                code = save_old_proof(saved)
                 receivers = self.question_job(saved, identity, keeper, set(), [])
                 self.assertEqual((receivers(10), receivers(20)[:1] != []), ([agent.id], True))
                 self.assertTrue(self.question_is_late(identity, keeper))
@@ -3953,7 +3956,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertIn(f" --question {asked.question_id} ", order)
                 self.assertIn(f" --question {asked.question_id} ", change_page.scoped_reply_message(saved.key).text)
                 for refusal in (self.answer_as(agent, identity, first, "The top label."),
-                                self.old_answer_command(agent, saved.key, "The top label.", saved.reply_token)):
+                                self.old_answer_command(agent, saved.key, "The top label.", code)):
                     self.assertIn(f"This request has a replacement. Answer question {asked.question_id}.", refusal)
                     self.assertIn("Your words were:\nThe top label.\n", refusal)
                     self.assertIn(f"the_list.py answer {identity} --keeper {keeper} --question {asked.question_id} ", refusal)
@@ -4133,7 +4136,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         the_list.save_moved_history(row.keeper, item.id, moved)
         review_actions.ensure_submission_list_item(history.address)
         linked, = [entry for entry in the_list.records(row.keeper) if entry.id not in (row.item.id, item.id)]
-        proof, _, _ = self.put_legacy_reply_proof_in_note(saved)
+        proof = put_old_proof_in_note(saved).proof
         original = saved.path.read_bytes()
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
         run = reply_proofs.ProofMoveRun(dry_run=False, configured_vaults=lambda: ())

@@ -43,6 +43,7 @@ from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_browser, change_page, image_store, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_page, review_submissions as submissions
+from scripts.review_links.old_reply_test_support import old_proof, put_old_proof_in_note, save_old_proof
 
 OWNER = staff.StaffId("builds-staff")
 PRODUCER = staff.StaffId("01a00000-0000-7000-8000-0000000000f6")
@@ -121,7 +122,6 @@ class ReviewSubmissionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = self.enterContext(patch.object(change_review, "lists_directory", side_effect=AssertionError("Use fixture change lists.")))
         _ = self.enterContext(patch.object(Path, "home", return_value=self.root))
-        _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.root / "panes"))
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
@@ -284,13 +284,11 @@ class ReviewSubmissionTests(unittest.TestCase):
                 self.assertEqual(submitted.key, f"submission/{kind}/{OWNER}/{identity}/{payload.request_id}")
                 self.assertEqual(submitted.kind, kind)
                 self.assertEqual(submissions.submit(payload), submitted)
-                token = submitted.reply_token
-                self.assertTrue(token)
+                self.assertTrue(submitted.awaiting_reply)
                 note = submitted.path.read_text(encoding="utf-8")
                 self.assertFalse(any(name in note for name in reply_proofs.SUBMISSION_FIELDS))
-                proof = submissions.current_reply_proof(submitted.key)
-                self.assertTrue(reply_tokens.matches(proof.sha256, reply_tokens.RawReplyToken(token)))
-                self.assertFalse(token in note)
+                self.assertIs(submissions.current_reply_details(submitted.key).reply_proof, reply_tokens.MISSING_REPLY_PROOF)
+                self.assertFalse(reply_proofs.path_for(submitted.details.proof_identity(submitted.id)).exists())
         question, = self.questions()
         self.assertEqual((question.item.get("review_id"), question.owner, question.item.get("question")),
                          ("Q1", OWNER, request().words))
@@ -314,14 +312,13 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIn(investigation.folder(OWNER) / "I2.md", sources)
 
     @legacy_question_store()
-    def test_question_filing_keeps_peer_note_and_saves_proof_after_a_path_collision(self) -> None:
+    def test_question_filing_keeps_peer_note_and_its_wait_after_a_path_collision(self) -> None:
         scope = read_production(OWNER, self.members)
         kind = submissions.SubmissionKind.QUESTION
 
         def file(title: str, before_write: Callable[[str, Path], None]) -> update_registration.QuestionRecord:
             payload = request(kind, title)
-            details = new_item_dialog.ReviewSubmission(payload.request_id, "a" * 64, payload.evidence, (),
-                                                        reply_proof=reply_tokens.mint())
+            details = new_item_dialog.ReviewSubmission(payload.request_id, "a" * 64, payload.evidence, ())
             parts = update_registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
             return update_registration.ask(
                 scope, title, parts, "", update_registration.Ranking(), identities=self.identities,
@@ -344,8 +341,9 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(saved.item.get("review_id"), "Q2")
         self.assertFalse("reply_token_sha256" in saved.path.read_text())
         origin = update_registration.review_submission(saved)
-        self.assertIsInstance(origin.reply_proof, reply_tokens.ReplyTokenProof)
-        self.assertTrue(new_item_dialog.matches_reply_token(origin, origin.reply_token))
+        self.assertIs(origin.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
+        self.assertTrue(new_item_dialog.matches_reply_reference(
+            origin, reply_proofs.wait_exchange_id(origin.request_id, reply_proofs.INITIAL_REPLY_WAIT)))
 
     @legacy_question_store()
     def test_producer_uses_its_default_and_configured_stores(self) -> None:
@@ -383,7 +381,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as executor:
             saved = list(executor.map(submissions.submit, [request()] * 4))
         self.assertEqual([item.id for item in saved], ["I1"] * 4)
-        self.assertEqual(len({item.reply_token for item in saved}), 1)
+        self.assertEqual(len({item.details.reply_exchange for item in saved}), 1)
         for different in (replace(request(), words="A different report"),
                           replace(request(), kind=submissions.SubmissionKind.PROPOSAL)):
             with self.assertRaisesRegex(submissions.SubmissionConflict, "different item data"):
@@ -721,86 +719,9 @@ class ReviewSubmissionTests(unittest.TestCase):
                 image, = saved.details.images
                 self.assertEqual((image_dir / image.id / image.file).read_bytes(), base64.b64decode(PNG))
 
-    def test_an_answer_needs_no_reply_key_and_replays_on_each_native_store(self) -> None:
+    def test_an_answer_needs_no_proof_and_replays_on_each_native_store(self) -> None:
         second = submissions.submit(request(seed="second"))
         untouched = investigation.load(OWNER, second.id)
-        key = reply_tokens.path()
-        original_key = key.read_bytes()
-        original_token = second.reply_token
-        second_proof = submissions.current_reply_proof(second.key)
-        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-        home = self.root / "fixture-home"
-        inside = self.root / "review" / "state"
-        alias = self.root / "state-alias"
-        alias.symlink_to(inside, target_is_directory=True)
-        for environment, overlapping_key in (
-            ({"XDG_STATE_HOME": str(alias), "REVIEW_LINKS_ROOT": str(inside.parent)},
-             inside / "review-links" / key.name),
-            ({"REVIEW_LINKS_ROOT": str(home / ".local")}, home / ".local/state/review-links" / key.name),
-        ):
-            with (self.subTest(environment=environment),
-                  patch.dict(os.environ, environment, clear=True),
-                  patch.object(Path, "home", return_value=home),
-                  patch.object(reply_tokens, "platform", "darwin"),
-                  patch.object(subprocess, "run", side_effect=AssertionError("The server called SSH."))):
-                with self.assertRaisesRegex(reply_tokens.UnavailableReplyToken, "outside the served Review Links root"):
-                    _ = reply_tokens.mint()
-                self.assertFalse(overlapping_key.parent.exists())
-                overlapping_key.parent.mkdir(parents=True)
-                _ = overlapping_key.write_bytes(original_key)
-                overlapping_key.chmod(0o600)
-                with self.assertRaisesRegex(reply_tokens.UnavailableReplyToken, "outside the served Review Links root"):
-                    _ = reply_tokens.derive(second_proof)
-        served = self.root / "review"
-        spelling = self.root / "review-alias"
-        spelling.symlink_to(served, target_is_directory=True)
-        state = spelling / "alias-state"
-        spelling_key = state / "review-links" / key.name
-        resolve = Path.resolve
-
-        def preserve_spelling(path: Path, strict: bool = False) -> Path:
-            # Simulate a file system that preserves the supplied case.
-            return path if path == spelling_key else resolve(path, strict=strict)
-
-        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}), reply_tokens.serving(served),
-              patch.object(Path, "resolve", autospec=True, side_effect=preserve_spelling)):
-            with self.assertRaisesRegex(reply_tokens.UnavailableReplyToken, "outside the served Review Links root"):
-                _ = reply_tokens.mint()
-            self.assertFalse(state.exists())
-        mac_key = key.parent / "mac" / key.name
-        with (patch.object(reply_tokens, "platform", "darwin"),
-              patch.object(reply_tokens, "path", return_value=mac_key),
-              patch.object(subprocess, "run", autospec=True) as ssh):
-            ssh.return_value = subprocess.CompletedProcess([], 0, b"short", b"")
-            with self.assertRaisesRegex(reply_tokens.UnavailableReplyToken, "must contain 32 bytes"):
-                _ = reply_tokens.mint()
-            self.assertFalse(mac_key.exists())
-            ssh.side_effect = subprocess.CalledProcessError(1, "ssh")
-            with self.assertRaisesRegex(reply_tokens.UnavailableReplyToken, "Cannot copy the reply key from natedev"):
-                _ = reply_tokens.derive(second_proof)
-            self.assertFalse(mac_key.exists())
-            ssh.side_effect = None
-            ssh.reset_mock()
-            ssh.return_value = subprocess.CompletedProcess([], 0, original_key, b"")
-            self.assertEqual(reply_tokens.derive(second_proof), original_token)
-            proof = reply_tokens.mint()
-            token = reply_tokens.derive(proof)
-            ssh.assert_called_once()
-            self.assertEqual(ssh.call_args.args[0][:4], ["ssh", "-o", "BatchMode=yes", "natedev"])
-            self.assertEqual(ssh.call_args.kwargs["stdin"], subprocess.DEVNULL)
-            self.assertEqual(mac_key.read_bytes(), original_key)
-            self.assertEqual(mac_key.stat().st_mode & 0o777, 0o600)
-
-            def copy_with_race(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-                _ = mac_key.write_bytes(original_key)
-                mac_key.chmod(0o600)
-                return subprocess.CompletedProcess([], 0, b"x" * len(original_key), b"")
-
-            mac_key.unlink()
-            ssh.side_effect = copy_with_race
-            self.assertEqual(reply_tokens.derive(second_proof), original_token)
-            self.assertEqual(mac_key.read_bytes(), original_key)
-        self.assertEqual(reply_tokens.derive(proof), token)
 
         def accept(_key: review.QuestionKey, draft: str, **_kwargs: object) -> review.QuestionAccepted:
             return review.QuestionAccepted(draft)
@@ -809,15 +730,11 @@ class ReviewSubmissionTests(unittest.TestCase):
             with (self.subTest(kind=kind), patch.object(review, "review_question", side_effect=accept) as reader):
                 first = submissions.submit(request(kind, kind))
                 reader.reset_mock()
-                proof = submissions.current_reply_proof(first.key)
-                token = reply_tokens.derive(proof)
-                self.assertEqual(token, first.reply_token)
-                self.assertEqual(key.read_bytes(), original_key)
-                with patch.object(reply_tokens, "path", return_value=key.with_suffix(".absent")):
-                    self.assertTrue(submissions.answer(first.key, "An answer", first.owner))
-                    self.assertFalse(submissions.answer(first.key, "An answer", first.owner))
-                    with self.assertRaisesRegex(submissions.SubmissionError, "no longer accepts"):
-                        _ = submissions.answer(first.key, "New answer", first.owner)
+                self.assertTrue(submissions.answer(first.key, "An answer", first.owner))
+                self.assertFalse(submissions.answer(first.key, "An answer", first.owner))
+                with self.assertRaisesRegex(submissions.SubmissionError, "no longer accepts"):
+                    _ = submissions.answer(first.key, "New answer", first.owner)
+                self.assertFalse(tuple(reply_proofs.folder().glob("*.json")))
                 reader.assert_called_once()
                 match kind:
                     case submissions.SubmissionKind.QUESTION:
@@ -840,30 +757,12 @@ class ReviewSubmissionTests(unittest.TestCase):
                             _ = submissions.answer(first.key, "An answer", first.owner)
         self.assertEqual(investigation.load(OWNER, second.id), untouched)
 
-    def put_proof_in_old_note(self, saved: submissions.SavedSubmission, *, raw: bool = False) -> str:
-        proof = submissions.current_reply_proof(saved.key)
-        token = reply_tokens.derive(proof)
-        identity = reply_proofs.SubmissionIdentity(saved.id, saved.request_id)
-        reply_proofs.path_for(identity).unlink()
-        original = saved.path.read_bytes()
-        old_fields = {"reply_token": token} if raw else {
-            "reply_token_sha256": proof.sha256, "reply_token_nonce": proof.nonce,
-        }
-        fields = ', ' + json.dumps(old_fields)[1:-1]
-        if saved.kind in (submissions.SubmissionKind.INVESTIGATION, submissions.SubmissionKind.BUG):
-            marker = json.dumps('"images": []')[1:-1]
-            fields = json.dumps(fields)[1:-1]
-        else:
-            marker = '"images": []'
-        self.assertTrue(marker.encode() in original)
-        _ = saved.path.write_bytes(original.replace(marker.encode(), (marker + fields).encode(), 1))
-        return token
-
     def test_proof_move_writes_without_scanning_and_restart_reads_only_headers(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.INVESTIGATION))
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         proof_path = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         staging = proof_path.with_name(f".{proof_path.name}.0.locked.tmp")
+        proof_path.parent.mkdir(mode=0o700)
         _ = staging.write_bytes(b"Interrupted write")
         iterdir = Path.iterdir
 
@@ -934,7 +833,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.SOURCE})
 
         report = submissions.submit(request(submissions.SubmissionKind.INVESTIGATION))
-        _ = self.put_proof_in_old_note(report)
+        _ = put_old_proof_in_note(report)
         note = report.path.read_bytes()
         owner_line = f"owner: {json.dumps(str(OWNER))}\n".encode()
         self.assertTrue(owner_line in note)
@@ -962,7 +861,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(state.path.parent, record_store.default_question_folder(PRODUCER))
         clean = {item.path: item.path.read_bytes() for item in notes}
         for item in notes:
-            _ = self.put_proof_in_old_note(item)
+            _ = put_old_proof_in_note(item)
         old = {item.path: item.path.read_bytes() for item in notes}
 
         with redirect_stdout(StringIO()) as output:
@@ -977,7 +876,6 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (0, 0))
         self.assertEqual({item.path: item.path.stat().st_mtime_ns for item in notes}, before)
 
-        reply_tokens.path().unlink()
         for item in notes:
             with self.subTest(kind=item.kind):
                 self.assertTrue(submissions.answer(item.key, "The old link works.", item.owner))
@@ -988,7 +886,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         self.assertEqual(saved.path.parent, self.issues)
         clean = saved.path.read_bytes()
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         legacy = saved.path.read_bytes()
         proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         registration = record_store.state_root() / "review-folders" / OWNER / "question.json"
@@ -1019,7 +917,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_move_saves_a_private_full_backup_before_rewriting_each_note(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         original = saved.path.read_bytes()
         root = record_store.state_root() / "review-reply-proof-backups"
         write_atomic = atomic_file.write_locked_atomic
@@ -1047,7 +945,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_move_stops_before_rewrite_when_the_proof_cannot_be_read_back(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.INVESTIGATION))
         clean = saved.path.read_bytes()
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         original = saved.path.read_bytes()
         proof_path = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         write_atomic = atomic_file.write_locked_atomic
@@ -1069,9 +967,9 @@ class ReviewSubmissionTests(unittest.TestCase):
         kinds = (submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.PROPOSAL,
                  submissions.SubmissionKind.INVESTIGATION)
         notes = [submissions.submit(request(kind)) for kind in kinds]
-        proofs = [submissions.current_reply_proof(note.key) for note in notes]
+        proofs = [old_proof(note) for note in notes]
         for note in notes:
-            _ = self.put_proof_in_old_note(note)
+            _ = put_old_proof_in_note(note)
         old = {note.path: note.path.read_bytes() for note in notes}
         self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (3, 6))
         root = record_store.state_root() / "review-reply-proof-backups"
@@ -1086,7 +984,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         for note, proof in zip(notes, proofs, strict=True):
             copy = backup / note.path.relative_to(note.path.anchor)
             self.assertTrue(copy.read_bytes() == old[note.path])
-            self.assertTrue(submissions.current_reply_proof(note.key) == proof)
+            self.assertTrue(submissions.current_reply_details(note.key).reply_proof == proof)
             self.assertTrue(submissions.answer(note.key, "The original reply works.", note.owner))
 
     @legacy_question_store()
@@ -1101,7 +999,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         record = update_registration.read_review_question(clean.path)
         update_registration.review_sent_question(record, read_production(OWNER, self.members), "read", "")
         for note in (clean, dirty, staged, untracked, ignored, outside):
-            _ = self.put_proof_in_old_note(note)
+            _ = put_old_proof_in_note(note)
         environment = {**os.environ, **fixture_git_environment(self.root)}
 
         def git(*arguments: str) -> None:
@@ -1141,7 +1039,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         question = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         proposal = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
         for note in (question, proposal):
-            _ = self.put_proof_in_old_note(note)
+            _ = put_old_proof_in_note(note)
             self.assertEqual(note.path.parent, self.issues)
         state = self.root / "preview-state"
         home = self.root / "preview-home"
@@ -1161,7 +1059,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     @legacy_question_store()
     def test_preview_and_move_refuse_a_backup_inside_the_vault_before_scanning(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         original = saved.path.read_bytes()
         state = self.issues / "misplaced-state"
         with (patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)}),
@@ -1180,7 +1078,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     @legacy_question_store()
     def test_preview_and_move_refuse_an_invalid_rewrite_journal(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         note = saved.path.read_bytes()
         proof = reply_proofs.path_for(saved.details.proof_identity(saved.id))
         journal = reply_proofs.move_journal_path()
@@ -1199,7 +1097,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     @legacy_question_store()
     def test_preview_and_move_refuse_an_invalid_number_sequence(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         note = saved.path.read_bytes()
         sequence = record_store.state_root() / "record-ids" / "proposal.water"
         _ = sequence.write_text("invalid\n", encoding="ascii")
@@ -1231,7 +1129,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         }
         transfer_lock = review_later.path().with_suffix(".lock")
         for note in (question, report, proposal):
-            _ = self.put_proof_in_old_note(note)
+            _ = put_old_proof_in_note(note)
         with (review_later.locked(), update_registration.wrap_question_locks(OWNER),
               investigation.recipient_locks(OWNER), proposal_issue.issue_lock(proposal.path)):
             pass
@@ -1255,7 +1153,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_note_move_run_controls_locks_and_writes(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         original = saved.path.read_bytes()
         state = record_store.state_root()
         with update_registration.wrap_question_locks(OWNER):
@@ -1294,7 +1192,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_move_preserves_single_quoted_question_registration(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
 
         def quote_registration(content: bytes) -> bytes:
             prefix = b"registration: "
@@ -1321,7 +1219,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             with self.subTest(wrapper=index):
                 saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL, f"wrapper-{index}"))
                 clean = saved.path.read_text(encoding="utf-8")
-                _ = self.put_proof_in_old_note(saved)
+                _ = put_old_proof_in_note(saved)
                 legacy = saved.path.read_text(encoding="utf-8")
                 prefix = "review_submission: "
                 clean_line, = (line for line in clean.split("\n") if line.startswith(prefix))
@@ -1344,7 +1242,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_move_discovers_block_values_and_escaped_names_with_cr_endings(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_text(encoding="utf-8")
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         legacy = saved.path.read_text(encoding="utf-8")
 
         def block_value(text: str) -> bytes:
@@ -1375,7 +1273,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 saved = submissions.submit(request(kind))
                 clean = saved.path.read_text(encoding="utf-8", newline="")
-                _ = self.put_proof_in_old_note(saved)
+                _ = put_old_proof_in_note(saved)
                 legacy = saved.path.read_text(encoding="utf-8", newline="")
 
                 def encoded_submission(text: str) -> bytes:
@@ -1404,7 +1302,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_preview_reports_every_refusal_and_preserves_duplicate_containers(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         legacy = saved.path.read_bytes()
         clean_line, = (line for line in clean.split(b"\n") if line.startswith(b"registration:"))
         legacy_line, = (line for line in legacy.split(b"\n") if line.startswith(b"registration:"))
@@ -1461,7 +1359,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     @legacy_question_store()
     def test_preview_continues_after_a_question_with_invalid_since(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         invalid, count = re.subn(rb'"since": "[^"]*"', b'"since": "invalid"', saved.path.read_bytes(), count=1)
         self.assertEqual(count, 1)
         _ = saved.path.write_bytes(invalid)
@@ -1486,7 +1384,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_move_refuses_duplicate_nested_submissions_and_proof_members(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_text(encoding="utf-8")
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         legacy = saved.path.read_text(encoding="utf-8")
         submission = json.dumps(new_item_dialog.stored_submission(saved.details), ensure_ascii=False)
         marker = '"review_submission": '
@@ -1510,7 +1408,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     @legacy_question_store()
     def test_move_preview_refuses_a_conflicting_saved_proof(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         original = saved.path.read_bytes()
         identity = saved.details.proof_identity(saved.id)
         other = reply_proofs.NoteProof(reply_tokens.LegacyReplyProof(reply_tokens.SavedReplyHash("a" * 64)))
@@ -1529,7 +1427,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_move_preview_refuses_a_conflict_between_proposals(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
         clean = saved.path.read_bytes()
-        _ = self.put_proof_in_old_note(saved)
+        _ = put_old_proof_in_note(saved)
         original = saved.path.read_bytes()
         other = saved.path.with_name("conflicting-proposal.md")
 
@@ -1566,7 +1464,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             with self.subTest(case=index):
                 saved = submissions.submit(request(submissions.SubmissionKind.QUESTION, f"fence-{index}"))
                 clean = saved.path.read_bytes().replace(b"\n---\n", b"\n" + fence, 1)
-                _ = self.put_proof_in_old_note(saved)
+                _ = put_old_proof_in_note(saved)
                 original = saved.path.read_bytes().replace(b"\n---\n", b"\n" + fence, 1)
                 _ = saved.path.write_bytes(original)
                 record = update_registration.read_question_record(saved.path)
@@ -1586,27 +1484,25 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertTrue(submissions.answer(closed.key, "The owner replied.", closed.owner))
         record = update_registration.read_review_question(closed.path)
         update_registration.review_sent_question(record, read_production(OWNER, self.members), "read", "")
-        _ = self.put_proof_in_old_note(opened, raw=True)
-        _ = self.put_proof_in_old_note(closed, raw=True)
+        _ = put_old_proof_in_note(opened, raw=True)
+        _ = put_old_proof_in_note(closed, raw=True)
         self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (2, 2))
-        reply_tokens.path().unlink()
         self.assertTrue(submissions.answer(opened.key, "The old link works.", opened.owner))
         with self.assertRaisesRegex(submissions.SubmissionError, "no longer accepts"):
             _ = submissions.answer(closed.key, "The owner replied.", closed.owner)
 
-    def test_moved_hash_only_wait_can_retry_delivery(self) -> None:
+    def test_a_moved_old_wait_keeps_its_code_after_a_new_delivery(self) -> None:
         payload = request(submissions.SubmissionKind.PROPOSAL)
         saved = submissions.submit(payload)
-        original = self.put_proof_in_old_note(saved, raw=True)
+        code = put_old_proof_in_note(saved, raw=True).code
         self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (1, 1))
         status = change_page.DeliveryStatus(self.root / "review")
         delivery = review_actions.prepare_submission_delivery(saved, saved.words, status)
         assert isinstance(delivery, change_page.MessageDelivery)
         self.assertEqual(delivery.message.splitlines()[0], 'New proposal “Check <result>” from Review.')
-        token = submissions.submit(payload).reply_token
-        self.assertTrue(token != original)
+        self.assertTrue(new_item_dialog.matches_reply_reference(submissions.submit(payload).details, code))
         self.assertTrue(change_page.reply_command(saved.key) in change_page.outbound_review_message(delivery).text)
-        self.assertTrue(submissions.answer(saved.key, "The new link works.", saved.owner))
+        self.assertTrue(submissions.answer(saved.key, "The old wait has its answer.", saved.owner))
 
     def run_as_owner(self, command: list[str]) -> int:
         """Run an answer command in the session of the item owner."""
@@ -1617,8 +1513,9 @@ class ReviewSubmissionTests(unittest.TestCase):
 
     def test_f001_an_old_command_with_a_reply_code_saves_the_answer(self) -> None:
         saved = submissions.submit(request())
-        self.assertRegex(saved.reply_token, r"^r[A-Za-z0-9_-]{42}$")
-        command = shlex.split(change_page.reply_command(saved.key, saved.reply_token))
+        code = save_old_proof(saved)
+        self.assertRegex(code, r"^r[A-Za-z0-9_-]{42}$")
+        command = shlex.split(change_page.reply_command(saved.key, code))
         command[-1] = "The command works."
         self.assertEqual(self.run_as_owner(command[2:]), 0)
         self.assertEqual(investigation.load(OWNER, saved.id).answer, "The command works.")
@@ -1870,7 +1767,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         assert isinstance(delivery, change_page.MessageDelivery)
         return shlex.split(change_page.outbound_review_message(delivery).text.splitlines()[-1])[2:]
 
-    def test_interrupted_followup_keeps_the_proof_for_the_saved_wait(self) -> None:
+    def test_interrupted_followup_keeps_the_saved_wait(self) -> None:
         class Interrupted(BaseException):
             pass
 
@@ -1884,26 +1781,33 @@ class ReviewSubmissionTests(unittest.TestCase):
         for kind, (module, writer) in writers.items():
             with self.subTest(kind=kind):
                 saved = submissions.submit(request(kind))
-                previous = submissions.current_reply_proof(saved.key)
-                with patch.object(module, writer, side_effect=Interrupted), self.assertRaises(Interrupted):
-                    _ = self.replace_review_wait(saved, "Check again", status)
-                self.assertTrue(submissions.current_reply_proof(saved.key) == previous)
+                for old in (False, True):
+                    if old:
+                        _ = save_old_proof(saved)
+                    previous = submissions.current_reply_details(saved.key)
+                    self.assertEqual(previous.reply_proof, old_proof(saved) if old else reply_tokens.MISSING_REPLY_PROOF)
+                    with patch.object(module, writer, side_effect=Interrupted), self.assertRaises(Interrupted):
+                        _ = self.replace_review_wait(saved, "Check again", status)
+                    self.assertEqual(submissions.current_reply_details(saved.key), previous)
                 self.assertTrue(submissions.answer(saved.key, "The original reply", saved.owner))
 
-    def test_f013_replacement_voids_the_first_token(self) -> None:
+    def test_f013_replacement_voids_the_first_code(self) -> None:
         """With no List item, the full key command has the same check of the wait."""
         status = change_page.DeliveryStatus(self.root / "review")
         for kind in submissions.SubmissionKind:
             with self.subTest(kind=kind):
                 saved = submissions.submit(request(kind))
-                original = saved.reply_token
-                previous_proof = submissions.current_reply_proof(saved.key)
+                original = save_old_proof(saved)
+                previous = submissions.current_reply_details(saved.key)
                 command = self.replace_review_wait(saved, "Check again", status)
                 named = command[command.index("--question") + 1]
                 self.assertEqual(named, new_item_dialog.read_submission_key(saved.key).item_id + "-2")
                 current = submissions.submit(request(kind))
-                self.assertNotEqual(current.reply_token, original)
-                self.assertTrue(submissions.current_reply_proof(current.key) != previous_proof)
+                self.assertNotEqual(current.details.reply_exchange, previous.reply_exchange)
+                self.assertFalse(new_item_dialog.matches_reply_reference(current.details, original))
+                self.assertIs(current.details.reply_proof, reply_tokens.MISSING_REPLY_PROOF)
+                self.assertFalse(reply_proofs.path_for(current.details.proof_identity(current.id)).exists())
+                newest = save_old_proof(current)
                 before = saved.path.read_bytes()
                 for stale in (["--question", original], []):
                     with redirect_stderr(StringIO()) as errors:
@@ -1913,8 +1817,28 @@ class ReviewSubmissionTests(unittest.TestCase):
                     self.assertIn("Your words were:\nStale reply\n", errors.getvalue())
                     self.assertIn(f"--item {saved.key} --question {named} ", errors.getvalue())
                 self.assertEqual(saved.path.read_bytes(), before)
-                self.assertEqual(self.run_as_owner(["answer-question", "--item", saved.key, "--question", current.reply_token,
+                self.assertEqual(self.run_as_owner(["answer-question", "--item", saved.key, "--question", newest,
                                                     "--text", "The new reply"]), 0)
+
+    def test_a_late_delivery_of_an_earlier_wait_is_refused(self) -> None:
+        self.check_late_delivery(old=False)
+
+    def test_a_late_delivery_of_an_earlier_old_wait_is_refused(self) -> None:
+        self.check_late_delivery(old=True)
+
+    def check_late_delivery(self, *, old: bool) -> None:
+        status = change_page.DeliveryStatus(self.root / "review")
+        for kind in submissions.SubmissionKind:
+            with self.subTest(kind=kind):
+                saved = submissions.submit(request(kind))
+                if old:
+                    _ = save_old_proof(saved)
+                delivery = review_actions.prepare_submission_delivery(saved, saved.words, status)
+                assert isinstance(delivery, change_page.MessageDelivery)
+                self.assertIn(change_page.reply_command(saved.key), change_page.outbound_review_message(delivery).text)
+                _ = self.replace_review_wait(saved, "Check again", status)
+                with self.assertRaisesRegex(reply_tokens.UnavailableReplyWait, "The reply proof changed."):
+                    _ = change_page.outbound_review_message(delivery)
 
     def test_f013_replacement_uses_its_own_reply_command(self) -> None:
         status = change_page.DeliveryStatus(self.root / "review")
@@ -2270,7 +2194,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                     with patch.object(investigation, "recipient_locks", side_effect=lock_after_lookup):
                         retry = submissions.submit(payload, members=members)
                 self.assertTrue(checked_lookup)
-                self.assertEqual(retry.reply_token, saved.reply_token)
+                self.assertEqual(retry.details.reply_exchange, saved.details.reply_exchange)
                 if transfer:
                     self.assertFalse(archived.exists())
                 else:
@@ -2884,6 +2808,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 payload = request(kind)
                 peer = submissions.submit(payload)
+                code = save_old_proof(peer)
                 self.assertTrue(submissions.answer(peer.key, "The peer answered.", peer.owner))
                 original = peer.path.read_bytes()
                 peer.path.unlink()
@@ -2902,8 +2827,8 @@ class ReviewSubmissionTests(unittest.TestCase):
                     saved = submissions.submit(payload)
                 collision, = delivered
                 self.assertEqual((saved.id, saved.path), (peer.id, collision))
-                self.assertEqual(saved.reply_token, "")
-                self.assertTrue(new_item_dialog.matches_reply_token(saved.details, peer.reply_token))
+                self.assertFalse(saved.awaiting_reply)
+                self.assertTrue(new_item_dialog.matches_reply_reference(saved.details, code))
                 self.assertEqual(collision.read_bytes(), original)
                 self.assertEqual(submissions.submit(payload), saved)
                 self.assertEqual(set(collision.parent.glob("*.md")) - before, {collision})
@@ -3296,7 +3221,7 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_f026_send_retry_and_reply_find_the_bug_in_the_parent_showrunners_archive(self) -> None:
         payload = request()
         saved = submissions.submit(payload)
-        token = saved.reply_token
+        token = save_old_proof(saved)
         wrapped = self.wrap_fixture()
         self.assertEqual(self.tidy_fixture(wrapped), (0, ''))
         moved = investigation.folder(PRODUCER) / saved.path.name
@@ -3316,8 +3241,8 @@ class ReviewSubmissionTests(unittest.TestCase):
             retry = submissions.submit(payload, members=wrapped)
             search.assert_called_once_with(PRODUCER, strict=True)
         self.assertEqual((retry.id, retry.owner, retry.path), (saved.id, PRODUCER, archived))
-        self.assertEqual((retry.key, retry.reply_token), (saved.key, ""))
-        self.assertTrue(new_item_dialog.matches_reply_token(retry.details, token))
+        self.assertEqual((retry.key, retry.awaiting_reply), (saved.key, False))
+        self.assertTrue(new_item_dialog.matches_reply_reference(retry.details, token))
         self.assertTrue(archived.exists())
         self.assertEqual(investigation.read_review_record(archived).answer, 'Answer in the archive')
 
@@ -3376,15 +3301,15 @@ class ReviewSubmissionTests(unittest.TestCase):
     def test_f035_missing_receipt_finds_the_bug_in_the_parent_showrunners_store(self) -> None:
         payload = request()
         saved = submissions.submit(payload)
-        token = saved.reply_token
+        token = save_old_proof(saved)
         wrapped = self.wrap_fixture()
         self.assertEqual(self.tidy_fixture(wrapped), (0, ''))
         receipt = submissions.image_folder(saved).parent / 'receipt.json'
         receipt.unlink()
         self.assertTrue(submissions.answer(saved.key, 'Reply without a receipt', saved.owner, members=wrapped))
         retry = submissions.submit(payload, members=wrapped)
-        self.assertEqual((retry.id, retry.key, retry.reply_token), (saved.id, saved.key, ""))
-        self.assertTrue(new_item_dialog.matches_reply_token(retry.details, token))
+        self.assertEqual((retry.id, retry.key, retry.awaiting_reply), (saved.id, saved.key, False))
+        self.assertTrue(new_item_dialog.matches_reply_reference(retry.details, token))
         self.assertEqual((retry.owner, retry.path), (PRODUCER, investigation.folder(PRODUCER) / saved.path.name))
         self.assertEqual(investigation.load(PRODUCER, saved.id).answer, 'Reply without a receipt')
         self.assertEqual(investigation.records(OWNER, include_read=True), [])

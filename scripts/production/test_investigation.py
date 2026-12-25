@@ -46,7 +46,6 @@ class InvestigationTests(unittest.TestCase):
         _ = (configuration / "producer_map.conf").write_text("")
         _ = write_config_fixture(configuration / "notify.conf")
         _ = write_config_fixture(configuration / "user_zone.conf")
-        _ = self.enterContext(patch.object(reply_tokens, "platform", "linux"))
         _ = self.enterContext(patch.object(review, "reviewer_environment", side_effect=OSError("Fixture reviewer.")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "STAFF_FILE": str(staff_file), "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
@@ -403,11 +402,11 @@ class InvestigationTests(unittest.TestCase):
         finally:
             case.doCleanups()
 
-    def test_answering_a_sent_investigation_uses_the_private_hash(self) -> None:
+    def test_an_answer_to_an_old_wait_keeps_its_code_out_of_the_note(self) -> None:
         kind = new_item_dialog.SubmissionKind.INVESTIGATION
         request = f"r1-{'0' * 32}-{kind}-{OWNER.id}"
-        proof = reply_tokens.mint()
-        token = reply_tokens.derive(proof)
+        token = reply_tokens.RawReplyToken("r" + "b" * 42)
+        proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(token))
         details = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
                                                    reply_proof=proof)
         report = investigation.write_record(OWNER.id, "Find the cause", "Which check failed?",
@@ -416,8 +415,8 @@ class InvestigationTests(unittest.TestCase):
         key = new_item_dialog.submission_key(kind, OWNER.id, report.id, request)
         note = path.read_text(encoding="utf-8")
         self.assertFalse(token in note)
-        self.assertFalse("reply_token_nonce" in note)
-        reply_tokens.path().unlink()
+        self.assertFalse(proof.sha256 in note)
+        self.assertFalse("reply_token" in note)
         answer = "The first check failed."
 
         def read_draft(*_args: object, **_kwargs: object) -> review.QuestionAccepted:
@@ -430,7 +429,6 @@ class InvestigationTests(unittest.TestCase):
             self.assertTrue(investigation.answer_submission(path, new_item_dialog.read_submission_key(key),
                                                             answer, OWNER.id, owner=OWNER.id))
         reader.assert_called_once()
-        self.assertFalse(reply_tokens.path().exists())
 
     def test_all_owners_number_records_under_one_lock(self) -> None:
         def file_one(number: int) -> str:

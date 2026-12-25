@@ -913,7 +913,7 @@ class ReviewPageTests(ReviewPageFixture):
                     self.assertNotIn(created.key, entries)
                 else:
                     self.assertEqual(entries[created.key].get('waitingWhy'), f'{recipient.name} answers this')
-                self.assertNotIn(created.saved.reply_token.encode(), retained_body(snapshot, created.key))
+                self.assertNotIn(created.saved.details.reply_exchange.encode(), retained_body(snapshot, created.key))
                 self.assertNotIn(created.saved.key.encode(), snapshot.index_response())
                 self.assertNotIn(created.key, initial.records)
         snapshot = review_page.build_snapshot(self.root)
@@ -2639,7 +2639,7 @@ function installCardTransport(view){
                 assert isinstance(outcome.item, review_items.ReviewItem)
                 self.assertEqual(outcome.item.urgency, expected)
 
-    def test_asking_a_sent_proposal_keeps_its_card_after_the_reply_token_changes(self) -> None:
+    def test_asking_a_sent_proposal_keeps_its_card_after_the_reply_wait_changes(self) -> None:
         owner = self.ready_submission_recipient()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         created = cache.create_submission(self.submission_request(new_item_dialog.SubmissionKind.PROPOSAL, owner.id))
@@ -2658,7 +2658,7 @@ function installCardTransport(view){
         origin = review_items.submission_origin(record)
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.request_id, created.saved.request_id)
-        self.assertNotEqual(origin.reply_token, created.saved.reply_token)
+        self.assertNotEqual(origin.reply_exchange, created.saved.details.reply_exchange)
         self.assertEqual(snapshot.submission_keys[origin.request_id], created.key)
         self.assertIn(words.encode(), retained_body(snapshot, created.key))
 

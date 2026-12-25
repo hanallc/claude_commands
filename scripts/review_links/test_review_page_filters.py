@@ -41,7 +41,7 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.review_links import (
     answer_sources, change_browser, change_page, console, for_you, record_table, review_items, review_page,
     question_path, question_record, review_link, for_you_page, list_page, staff_names, test_change_page,
-    efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug,
+    efficiency_reviews, new_item_dialog, review_actions, review_events, review_later, review_save_bug,
     review_submissions,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results
@@ -3437,13 +3437,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     if case == "response":
                         current = review_page.build_snapshot(self.root)
                         self.assertEqual(current.records[key].state, review_items.ReviewState.WAITING)
-                        with patch.object(reply_tokens, 'path', return_value=self.root / 'absent-reply-token.key'):
-                            for source in (current, None):
-                                with self.assertRaises(review_items.ReviewRecordChanged):
-                                    _ = review_page.submit(self.root, body, self.status, snapshot=source)
-                                replayed = self.status.slots(delivery.page, delivery.row).verdict
-                                assert isinstance(replayed, change_page.DeliveryIntent)
-                                self.assertEqual(replayed.attempt, delivery.attempt)
+                        for source in (current, None):
+                            with self.assertRaises(review_items.ReviewRecordChanged):
+                                _ = review_page.submit(self.root, body, self.status, snapshot=source)
+                            replayed = self.status.slots(delivery.page, delivery.row).verdict
+                            assert isinstance(replayed, change_page.DeliveryIntent)
+                            self.assertEqual(replayed.attempt, delivery.attempt)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 send_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
                 self.assertEqual(seen, [send_key] * 2)

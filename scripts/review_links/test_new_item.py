@@ -48,6 +48,7 @@ from scripts.review_links import (
 )
 
 from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.old_reply_test_support import old_proof, save_old_proof
 
 
 REPLY_TYPES = (new_item.ItemType.BUG, new_item.ItemType.QUESTION, new_item.ItemType.INVESTIGATION,
@@ -2086,6 +2087,7 @@ class NewItemServerTests(unittest.TestCase):
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
             saved = review_submissions.submit(request)
+        _ = save_old_proof(saved)
         status = change_page.DeliveryStatus(case.root / "review")
         row = saved.request_id
         key = review_items.submission_review_key(saved)
@@ -2094,7 +2096,7 @@ class NewItemServerTests(unittest.TestCase):
         record: change_page.StoredReviewMessage = {
             "source": str(saved.path), "row": row, "saved": True, "owner": saved.owner,
             "message": message, "submission_request": row,
-            "scoped_reply": {"key": saved.key, "token_sha256": saved.details.reply_token_sha256},
+            "scoped_reply": {"key": saved.key, "token_sha256": old_proof(saved).sha256},
         }
         page = change_page.ReviewMessagePage(saved.path, saved.path.parent, (row,), "", record)
         intent = change_page.DeliveryIntent(uuid4().hex, "verdict", recipients=(saved.owner,))
@@ -2250,7 +2252,7 @@ function storedRecipient(id) {
                     with investigation.file_for_list(purposes.get(item_type, investigation.InvestigationPurpose.LIST_INVESTIGATION)):
                         saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
                     review_actions.ensure_submission_list_item(saved.address)
-                    token = saved.details.reply_token
+                    token = save_old_proof(saved)
                     reply = review_submissions.list_reply(saved.key)
                     assert reply is not None
                     expected = reply.command

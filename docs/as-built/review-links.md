@@ -1641,27 +1641,19 @@ When Undo is enabled, the Response stays visible until the follow-up Undo toast 
 The Question waits for that reply, then returns as a Response with the same key.
 Both actions retain the current filters.
 
-#### Reply tokens for New item
+#### Reply waits for New item
 
-The native Question, Proposal, Investigation or Bug stores `review_submission.reply_token_nonce` and
-`review_submission.reply_token_sha256`.
-Each new item or wait gets a random nonce.
-Review derives a 43-character token from the nonce and the shared key with HMAC-SHA256.
-The note stores only the nonce and the SHA-256 hash for this token.
-The hash names one wait, so a late delivery record cannot change a newer wait.
-An answer command with an earlier token uses the hash only to find the wait that it names.
+A native Question, Proposal, Investigation or Bug has no answer password.
+`review_submission` stores the request ID and the revision of the current wait. A follow-up starts a new revision.
+Review makes an exchange ID from the request ID and the revision (`reply_proofs.wait_exchange_id`).
+The exchange ID names one wait, so a late delivery record cannot change a newer wait.
+New delivery records store the submission key and the exchange ID.
 
-Each server stores the 32-byte secret key in `$XDG_STATE_HOME/review-links/reply-token.key` with mode `0600`.
-The default path is `~/.local/state/review-links/reply-token.key`.
-The server creates the key folder with mode `0700`.
-The server compares the resolved paths and the file identities of existing folders.
-It rejects a key path inside the served root.
-natedev creates the key once when it needs to mint a token.
-On first use, the Mac copies the key from natedev over SSH and checks its size before saving it.
-If another process saves the key first, the Mac reads that file.
-Both servers keep the existing key if they cannot read it or if it has an invalid size.
-New delivery records store the submission key and hash.
-No message has the token, so a delivery does not need the key.
+An old wait has the SHA-256 hash of its reply code in `review-reply-proofs/` in the showrunner state folder.
+Its exchange ID comes from this hash, so an old delivery record and an old command still find the wait.
+An answer command with a reply code uses the hash only to find the wait that it names.
+An old `reply-token.key` file has no use. The server does not serve a file with that name.
+
 Send uses the transport result even if the server cannot save the delivery failure.
 The dialog shows the error and keeps the draft for another Send.
 A retry after the wait ends returns the existing item without sending another message.
@@ -1682,7 +1674,7 @@ When the result of a forward is not known, the output also has the words and the
 
 Run `scripts/lib/py scripts/review_links/new_item.py resend-reply I45` to send a waiting item's reply command again.
 Use the native item ID or the full submission key. The command sends to the current owner session.
-The command reads the reply proof from the native item and renews a legacy proof if necessary.
+The command makes no change to the item or its wait.
 The command refuses unknown items and items that no longer wait for a reply.
 
 Run `scripts/lib/py -m scripts.review_links.review_submissions move-reply-proofs --dry-run` to preview the move.
@@ -1789,7 +1781,7 @@ A restart reuses entries for notes that still need the rewrite.
 The proof store keeps a verifier for each legacy raw token.
 A failed move before the socket stops the server before it can serve requests.
 Run the move before serving notes that still hold proof fields.
-Each server that handles scoped replies needs the proof store for the records it serves.
+Each server that handles old reply waits or staff question requests needs the proof store for the records it serves.
 
 #### Other Review actions
 

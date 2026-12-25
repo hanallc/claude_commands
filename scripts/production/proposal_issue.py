@@ -39,7 +39,7 @@ from scripts.lib import atomic_file, urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production.issues import PROPOSAL_TAG, Issue, frontmatter, header_fields, issue_text_header
 from scripts.production import list_exchange, list_records, list_settings, new_records, record_store, staff, unit_names
-from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
+from scripts.review_links import new_item_dialog, reply_proofs, review_events
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewLog, ReviewMark, StoredReviewLog
 
 FENCE = "---"
@@ -246,7 +246,7 @@ _NO_SUBMISSION_REPLY = NoProposalSubmissionReply()
 @admitted
 def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, today: date, who: str = "nate", *,
                   check: Callable[[], object] | None = None, waiting_why: str = "", check_state: Callable[[], None] = lambda: None,
-                  new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof = reply_tokens.MINT_REPLY_PROOF,
+                  next_wait: reply_proofs.NextReplyWait = reply_proofs.WRITER_CHOOSES_REPLY_WAIT,
                   submission_reply: ProposalSubmissionReply | NoProposalSubmissionReply = _NO_SUBMISSION_REPLY) -> bool:
     """Append one Review page log line and change its mark. Returns False for an exact repeat."""
     reason = review_events.require_waiting_why(waiting_why) if change == ReviewMark.WAITING or waiting_why else ""
@@ -279,9 +279,7 @@ def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, 
         if new_wait:
             _require_moved(path, original)
             fields = cast(dict[str, object], json.loads(issue.value("review_submission")))
-            details = new_item_dialog.read_submission(fields)
-            proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()
-            wait = details.next_reply_wait(submission_identity(issue), proof)
+            wait = new_item_dialog.read_submission(fields).next_reply_wait(next_wait)
             fields["reply_wait_revision"] = wait.reply_wait_revision
             text, _ = set_fields(text, {"review_submission": json.dumps(fields)}, path)
         text, _ = remove_fields(text, (REVIEW_MARK_FIELD,), path)
@@ -794,9 +792,7 @@ class NewProposal:
             with _creation_result(self.result_file, path):
                 yield
         else:
-            proof = reply_proofs.NoteProof(reply=self.submission.reply_proof)
-            with reply_proofs.publishing(self.submission.proof_identity(path.stem), proof, published=path.is_file):
-                yield
+            yield
 
 
 def _publish_list_draft(path: Path, draft_file: Path, selected_text: str, today: date) -> str:
@@ -953,9 +949,7 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                 with numbers.write(path, identity, recipient, new_record=True,
                                    before_write=lambda: before_write(identity, path)):
                     try:
-                        proof_id = details.proof_identity(identity)
-                        with reply_proofs.publishing(proof_id, reply_proofs.NoteProof(reply=details.reply_proof)):
-                            record_store.create_record_text(path, text)
+                        record_store.create_record_text(path, text)
                     except record_store.ReusedReviewRecord:
                         found = Issue(path, record_store.read_header(path, strict=True))
                         saved_id = found.value(NUMBER_FIELD)

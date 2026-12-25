@@ -75,7 +75,6 @@ class ProposalIssueTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=home))
         self.enterContext(accepting_console_text())
         _ = self.enterContext(mock.patch("scripts.review_links.decision_items.file_proposal"))
-        _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
         self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York", "XDG_RUNTIME_DIR": str(self.runtime),
                                                      "XDG_STATE_HOME": str(home / "key-state"),
                                                      "NOTIFY_STATE_DIR": str(home / "notify"),
@@ -100,16 +99,14 @@ class ProposalIssueTests(unittest.TestCase):
         _ = original.write_text(VAULT_ISSUE)
         self.assertEqual(proposal_issue.number([original], date(2026, 11, 17)), ["number a proposal.md: P1"])
         recipient = next(row.id for row in staff.snapshot().rows if row.name == "hana")
-        token = "r" + "b" * 42
-        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), (),
-            reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(reply_tokens.RawReplyToken(token))))
+        details = new_item_dialog.ReviewSubmission("request-1", "a" * 64, new_item_dialog.NoEvidence(), ())
         issue = proposal_issue.file_review_proposal(folder, recipient, "Next proposal", "Read /tmp/layout.png.",
                                                     "hana answers this", details)
         self.assertEqual(issue.value("proposal_id"), "P2")
         note = issue.path.read_text(encoding="utf-8")
         self.assertTrue(note.endswith("\n\nRead /tmp/layout.png.\n"))
-        self.assertFalse(token in note)
-        self.assertFalse("reply_token_sha256" in note)
+        self.assertFalse(any(field in note for field in reply_proofs.SUBMISSION_FIELDS))
+        self.assertFalse(reply_proofs.path_for(details.proof_identity("P2")).exists())
         self.assertEqual(proposal_issue.number([issue.path], date(2026, 11, 17)), ["number next proposal.md: P2"])
         archive = self.root / proposal_issue.ARCHIVE
         archive.mkdir(parents=True)
@@ -178,7 +175,6 @@ class ProposalIssueTests(unittest.TestCase):
         self.assertEqual(approved.value(proposal_issue.REVIEW_MARK_FIELD), "")
         key = new_item_dialog.ScopedSubmissionKey(new_item_dialog.SubmissionKind.PROPOSAL, recipient,
                                                    issue.value("proposal_id"), details.request_id)
-        self.assertFalse(reply_tokens.path().exists())
         with self.assertRaisesRegex(record_store.SubmissionError, "no longer accepts"):
             _ = proposal_issue.reply_to_submission(issue.path, key, "Stale reply", recipient, owner=recipient)
 
@@ -201,7 +197,7 @@ class ProposalIssueTests(unittest.TestCase):
         origin = proposal_issue.review_submission(Issue(self.issue, frontmatter(self.issue)))
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
         self.assertEqual(origin.reply_proof, reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
-        self.assertTrue(new_item_dialog.matches_reply_token(origin, token))
+        self.assertTrue(new_item_dialog.matches_reply_reference(origin, token))
 
         unnumbered = self.root / "unnumbered.md"
         text, _ = proposal_issue.set_fields(VAULT_ISSUE, {"review_submission": legacy}, unnumbered)
@@ -227,7 +223,7 @@ class ProposalIssueTests(unittest.TestCase):
         self.assertFalse(token in note)
         origin = proposal_issue.review_submission(Issue(self.issue, frontmatter(self.issue)))
         assert isinstance(origin, new_item_dialog.ReviewSubmission)
-        self.assertTrue(new_item_dialog.matches_reply_token(origin, token))
+        self.assertTrue(new_item_dialog.matches_reply_reference(origin, token))
 
     def test_f060_number_scans_the_folder_of_a_selected_numbered_proposal(self) -> None:
         today = date(2026, 11, 17)

@@ -3840,16 +3840,12 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
 @dataclass(frozen=True)
 class OutboundReviewMessage:
     text: str = field(repr=False)
-    token: str = field(default="", repr=False)
     review_ask: str = ""
 
     def send(self, recipient: staff.StaffId, sender: str, key: str) -> DeliveryOutcome:
         if self.review_ask:
             return send_to_staff(recipient, sender, self.text, key=key, review_ask=self.review_ask)
         return send_to_staff(recipient, sender, self.text, key=key)
-
-    def redact(self, error: str) -> str:
-        return error.replace(self.token, "[reply token]") if self.token else error
 
 
 @dataclass(frozen=True)
@@ -4019,17 +4015,15 @@ def outbound_review_message(delivery: MessageDelivery) -> OutboundReviewMessage:
             and key.startswith(("submission/bug/", "submission/investigation/"))):
         try:
             with review_submissions.scoped_submission(new_item_dialog.read_submission_key(key)) as current:
-                proof = current.details.reply_proof
+                details = current.details
                 if isinstance(current.record, investigation.Investigation):
                     prefix = list_report_delivery_prefix(current.record, prefix)
         except review_submissions.SavedSubmissionMissing as error:
             raise ReportAwaitingList("The current report is unavailable.") from error
     else:
-        proof = review_submissions.current_reply_proof(key)
-    if not isinstance(proof, reply_tokens.ReplyTokenProof):
-        raise reply_tokens.UnavailableReplyToken("The item has no proof for delivery.")
-    if not reply_tokens.matches_reference(proof.sha256, reply_tokens.read_reference(scoped_reply_exchange(scoped))):
-        raise reply_tokens.UnavailableReplyToken("The reply proof changed.")
+        details = review_submissions.current_reply_details(key)
+    if not new_item_dialog.matches_reply_reference(details, scoped_reply_exchange(scoped)):
+        raise reply_tokens.UnavailableReplyWait("The reply proof changed.")
     return scoped_reply_message(key, prefix + separator)
 
 
@@ -4126,7 +4120,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             with unrouted_alert.limited_list_sends():
                 outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
-            return DeliveryFailure(recipient, outbound.redact(str(error)))
+            return DeliveryFailure(recipient, str(error))
         if (isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt
                 and _watch_message(status, delivery, (recipient,)) and outcome.kept):
             # The sender keeps the words for this person, and the watch alerts if no receipt arrives.
@@ -4163,7 +4157,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                 if intent in slots.intents() and review_open_question(page, slots, intent) == question:
                     status.finish_intent_locked(delivery, slots, intent)
             return DeliveryUnconfirmed()
-        if isinstance(error, reply_tokens.UnavailableReplyToken):
+        if isinstance(error, reply_tokens.UnavailableReplyWait):
             _question_error(row, error)
             status.keep_unsent_question(delivery)
             return DeliveryUnconfirmed()
@@ -4392,7 +4386,6 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
                     else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
         # A PENDING result lacks the handoff that KEPT and QUEUED prove.
         failures += [DeliveryFailure(recipient, "The sender has not confirmed delivery.") for recipient in sorted(pending)]
-        failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
     waiting = tuple(failure.recipient for failure in failures if isinstance(failure, UnconfirmedDelivery)
                     and failure.held and isinstance(failure.recipient, str))
     # The sender already alerts for an ended group. Keep the reply open for a receipt.
@@ -5031,7 +5024,7 @@ def waiting_submission_reply(key: str) -> Generator[WaitingReply]:
     from scripts.review_links import review_submissions
 
     with review_submissions.scoped_submission(new_item_dialog.read_submission_key(key)) as located:
-        saved = review_submissions.renew_legacy_reply(located)
+        saved = located.saved()
         if not saved.awaiting_reply:
             raise question_record.AnswerRefused("The item is not waiting for a reply.")
         if isinstance(saved.record, investigation.Investigation):
@@ -5077,7 +5070,7 @@ def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
             if isinstance(outcome, DeliveryUnconfirmed):
                 return ReplyCommandPending(shown)
         except SEND_ERRORS as error:
-            raise question_record.AnswerRefused(command.redact(str(error))) from None
+            raise question_record.AnswerRefused(str(error)) from None
     return shown
 
 
