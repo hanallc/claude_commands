@@ -15579,6 +15579,7 @@ function mountTitleControls(item){
  pencil.id=item.querySelector('.list-toggle').id.replace(/^list-toggle-/,'edit-title-');
  form.dataset.request=item.dataset.titleRequest;
  form.dataset.token=item.dataset.titleToken;
+ form.dataset.changeRead=item.dataset.changeRead ?? '';
  const title=cell.querySelector('strong');
  title.before(controls);
  controls.querySelector('[data-title-line]').prepend(title);
@@ -15664,7 +15665,7 @@ async function saveListTitle(key,signed,before,title,{undo=false}={}){
  const [keeper,id]=key.split('/');
  const body=new URLSearchParams({keeper,id,request:freshListRequest(signed.request),token:signed.token,
   action:'edit-title',words:JSON.stringify([before,title]),until:''});
- if(!undo) body.set('change_read',signed.change_read ?? '');
+ if(!undo) body.set('change_read',signed.change_read);
  titleSaves.add(key);
  startListSave();
  const answer=undo ? null : readEditedAnswer(key);
@@ -15705,7 +15706,7 @@ async function submitTitleEditor(form){
  showListTitle(key,title,normalizeWords(title));
  try{
   const beforeSort=JSON.parse(item.dataset.sortValues)[4];
-  const saved=await saveListTitle(key,editRequest(key,form.dataset),before,title);
+  const saved=await saveListTitle(key,{change_read:form.dataset.changeRead,...editRequest(key,form.dataset)},before,title);
   resetTitleEditor(form,document.activeElement===document.body || form.contains(document.activeElement));
   tableView.apply();
   if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',

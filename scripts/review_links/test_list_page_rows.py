@@ -575,6 +575,31 @@ class ListPageTests(ListPageFixture):
  await openRow(row(tagged));
  check(recordDetails(row(tagged)).querySelector('[data-feedback-form]').elements.words.value==='A draft for later.',
   'The draft stays saved.');
+""", r"""
+ document.querySelector('[data-filter-row="show"] [data-filter-value="all"]').click();
+ await openRow(row(linked));
+ const replies=()=>recordDetails(row(linked)).querySelector('[data-feedback-form]').elements.change_read;
+ const editor=()=>row(linked).querySelector('[data-title-editor]');
+ check(replies()?.value && editor().dataset.changeRead,'The detail and the title have the unread linked reply.');
+ const send=window.fetch;
+ let release;
+ const held=new Promise(resolve=>{release=resolve;});
+ // Hold the next list, so the title keeps the signed request from before Mark read.
+ window.fetch=async(path,options={})=>{
+  const url=new URL(path,location.href);
+  if(options.method!=='POST' && url.pathname===location.pathname && !url.search) await held;
+  return send(path,options);
+ };
+ try{
+  recordDetails(row(linked)).querySelector('[data-feedback-form] [value="read"]').click();
+  await ready(()=>!replies(),'the detail after Mark read',null);
+  check(editor().dataset.changeRead,'The title keeps the request from before Mark read.');
+  row(linked).querySelector('[data-edit-title]').click();
+  editor().elements.title.value='Check the wide window';
+  editor().requestSubmit();
+  await ready(()=>!editor().hasAttribute('data-send-pending'),'the end of the title save',null);
+  check(editor().hidden,'The title saves: '+editor().nextElementSibling.textContent);
+ }finally{release();window.fetch=send;}
 """), start=1):
                 change_review.record_review_log(page.review_list, f"C{number}", "Answer: The window stays open.",
                                                 page.production, OWNER.id, event_time=NOW + timedelta(minutes=number))
@@ -584,6 +609,7 @@ class ListPageTests(ListPageFixture):
  await ready(()=>row(linked).dataset.replyChip==='answered' && shown(linked),'the unread linked reply',null);
 """ + step)
             self.assertEqual(list_page.signed_tag_request(status.root, MORTY.id, linked.id)["change_read"], "")
+            self.assertEqual(list_records.load(MORTY.id, linked.id).title, "Check the wide window")
         for item in (tagged, asked):
             self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
