@@ -35,6 +35,7 @@ from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production.question_test_support import legacy_question_store
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
@@ -1566,9 +1567,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         members = staff.StaffSnapshot((MORTY, owner))
         with (patch.object(staff, "snapshot", return_value=members),
               patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})):
-            sent = review_submissions.submit(new_item_dialog.NewItemRequest(
-                f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
-                'Which layout should I use?', new_item_dialog.NoEvidence()))
+            with legacy_question_store():
+                sent = review_submissions.submit(new_item_dialog.NewItemRequest(
+                    f'r1-{uuid4().hex}-question-{owner.id}', new_item_dialog.SubmissionKind.QUESTION, owner.id,
+                    'Which layout should I use?', new_item_dialog.NoEvidence()))
             with patch.object(answer_sources, 'file_saved_submission'):
                 self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
             item = self.add("Check the linked Response")

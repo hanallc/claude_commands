@@ -230,10 +230,20 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The edit hooks, `record-active` and `claim` give this notice too.
    With this key, the first claim of a phase records that this work merges after each holder without a requested order.
    The edit hooks and `claim` give one notice of that order too.
+   Each notice about files that another unit holds has at most `berth_notice_max_chars` characters (`config/production.conf`). A longer one uses a short form.
+   The short form names each file that fits with the number of its holders, then the number of the other files.
+   A holder that the board does not show for the file is not in this number. A file with no other holder has no number.
+   A file also has no number when only a message of cargo-berth names its holders.
+   The short form keeps the fixed sentences and the start of a refusal for the free paths. A report of cargo-berth itself has no limit.
+   One exception: a very long worktree path, or an edit in many worktrees, can make the short form longer, because its command is never cut.
+   This command of the short form shows all holders of the files that the worktree reserves or changed:
+   `~/.claude/scripts/lib/py ~/.claude/scripts/berth/holders.py --repo <worktree root>`.
+   Add file names to see only their holders. The command only reads.
    A path that this worktree and another one hold goes to `cargo-berth check`, which is clear after an order.
    A path that this worktree released and then wrote again also goes there, and the check claims it.
    This applies to a plain, a kept (`--keep-work`) and an abandoned release.
-   For the last two, the board can state the time of the last claim and not of the release.
+   Known limit: when a claim is released after a command that only read the file, the next shell write to that file gets no claim.
+   For a kept or an abandoned release, the board can state the time of the last claim and not of the release.
    A write between that claim and the release then also goes to the check.
    The hook records the content of a released path. A `touch` or a `chmod` that Git does not record makes no claim.
    The first check of a Codex session has no recorded content, so there the change time decides.
