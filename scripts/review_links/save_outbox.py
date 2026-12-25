@@ -13,7 +13,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   addEventListener('pageshow',saveOutbox.resume);
   return;
  }
- const active=new Map(),running=new WeakMap(),slots=new Map(),undoShown=new Set();
+ const active=new Map(),running=new WeakMap(),slots=new Map(),undoInThisWindow=new Set();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
@@ -200,13 +200,19 @@ SCRIPT = r'''window.saveOutbox || (() => {
   // The browser completes a keepalive request after its frame closes, but its answer never arrives here.
   const closedFrame=options.keepalive && left && new Promise((_,reject)=>left.addEventListener('abort',()=>reject(left.reason),{once:true}));
   if(closedFrame) closedFrame.catch(()=>{});
+  let olderFailures=0;
   for(let attempt=0;;attempt++){
    if(stage==='picture' && triesEnded(entry)) return;
    const older=stage==='post' ? olderSaves(entry) : [];
-   if(older.length && !await sendOlder(older) && attempt<olderTries){
-    failed(entry);
-    await retryAfter(delays[attempt]);
-    continue;
+   if(older.length){
+    const accepted=await sendOlder(older).catch(()=>null);
+    if(accepted===false) olderFailures++;
+    // With no answer, the older save can still arrive after a newer one. Wait for an answer.
+    if(accepted===null || !accepted && olderFailures<=olderTries){
+     failed(entry);
+     await retryAfter(delays[Math.min(attempt,delays.length-1)]);
+     continue;
+    }
    }
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
@@ -447,42 +453,45 @@ SCRIPT = r'''window.saveOutbox || (() => {
   }
   if(entry.delay!==undefined){void confirm(entry);return saved(entry);}
   if(!entry.hold){
-   const first=await post(entry,options);
-   if(!entry.hold) return finish(entry,first);
-   if(onHeld){
-    undoShown.add(entry.key);
-    try{
-     if(await onHeld(await first.json())){
-      returnPictures(entry);
-      remove(entry);
-      return Response.json({outcome:'undone'},{headers:{'X-Send-Hold-Outcome':'undone'}});
+   if(onHeld) undoInThisWindow.add(entry.key);
+   try{
+    const first=await post(entry,options);
+    if(!entry.hold) return finish(entry,first);
+    if(onHeld){
+     try{
+      if(await onHeld(await first.json())){
+       returnPictures(entry);
+       remove(entry);
+       return Response.json({outcome:'undone'},{headers:{'X-Send-Hold-Outcome':'undone'}});
+      }
+     }catch(error){
+      running.set(entry,result(entry));
+      throw error;
      }
-    }catch(error){
-     running.set(entry,result(entry));
-     throw error;
-    }finally{undoShown.delete(entry.key);}
-   }
+    }
+   }finally{undoInThisWindow.delete(entry.key);}
   }
   return result(entry,onPending);
  }
  // Another tab or an earlier page can still repeat an older save of this group.
  function olderSaves(entry){
   return entry.group ? waiting().filter(older=>older.group===entry.group && older.pressedAt<entry.pressedAt &&
-   !older.confirmed && !undoShown.has(older.key)).sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order) : [];
+   !older.confirmed).sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order) : [];
  }
- // Return true when the server accepted each older save.
+ // Return true when the server accepted each older save. Throw when the server gives no answer.
  async function sendOlder(saves){
-  try{
-   for(const {id,path,headers,body,timeout} of saves){
-    const signal=AbortSignal.timeout(timeout);
-    let response=await window.fetch(path,{method:'POST',headers,body,signal});
-    // The server applies saves in due order, so end the Undo time of the older save.
-    if(response.headers.get('X-Send-Hold')==='held') response=await window.fetch(base+(await response.json()).hold+'/send',
-     {method:'POST',headers:{[requestHeader]:id},signal});
+  for(let {id,key,path,headers,body,timeout,hold} of saves){
+   const signal=AbortSignal.timeout(timeout);
+   if(!hold){
+    const response=await window.fetch(path,{method:'POST',headers,body,signal});
     if(response.status>=500) return false;
+    if(response.headers.get('X-Send-Hold')==='held') ({hold}=await response.json());
    }
-   return true;
-  }catch{return false;} // The connection was lost or the answer was slow.
+   // The server applies saves in due order, so end the Undo time. An Undo in this window stays.
+   if(hold && !undoInThisWindow.has(key) && (await window.fetch(base+hold+'/send',
+    {method:'POST',headers:{[requestHeader]:id},signal})).status>=500) return false;
+  }
+  return true;
  }
  function send(entry,options,onHeld,onPending,view){
   entry=active.get(entry.key) ?? entry;

@@ -19,7 +19,7 @@ from scripts.review_links import change_page, send_hold, serve
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
 from scripts.review_links.list_page_test_support import load_tests as load_tests
 
-type Fault = Literal["503", "no answer", "refused", "damaged", "outage", "none"]
+type Fault = Literal["503", "no answer", "refused", "damaged", "outage", "silent", "none"]
 FIRST_TAB = "first tab"
 PRESS = """(async()=>{
  for(;;await new Promise(done=>setTimeout(done,20))){
@@ -54,7 +54,7 @@ class SaveOrderTests(ListPageFixture):
         _ = self.studio_evaluate(PRESS.replace("BUTTON", button))
 
     def configure(self, undo: int, fault: Fault = "none") -> None:
-        timeout = 3 if fault == "no answer" else 15
+        timeout = 3 if fault in ("no answer", "silent") else 15
         _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo}\npage_request_timeout_seconds={timeout}\n")
 
     def save_twice(self, first: str, second: str, fault: Fault, *, undo: int = 0) -> tuple[list[str], list_records.ListItem]:
@@ -71,11 +71,20 @@ class SaveOrderTests(ListPageFixture):
         class Handler(serve.ReviewLinksHandler):
             def fail(self, action: str) -> bool:
                 """Lose each save of the outage, each damaged save, or each older save of the first tab until the newer save arrives."""
+                if fault == "silent" and not outage_ended.is_set():
+                    if action == second:
+                        # The outage ends while the browser waits only for the newer save.
+                        outage_ended.set()
+                        return False
+                    lost.release()
+                    _ = outage_ended.wait(TEST_HANG_GUARD_SECS)
+                    self.close_connection = True
+                    return True
                 if fault == "outage" and not outage_ended.is_set():
                     if second_pressed.is_set():
                         outage_ended.set()
                         received.clear()
-                elif fault in ("none", "outage") or action != first:
+                elif fault in ("none", "outage", "silent") or action != first:
                     return False
                 elif fault != "damaged" and (self.headers["User-Agent"] != FIRST_TAB or second_saved.is_set()):
                     if fault == "refused":
@@ -131,8 +140,14 @@ class SaveOrderTests(ListPageFixture):
             _ = self.studio_evaluate("""window.failed=[];addEventListener('console-save-failed',({detail})=>{
  failed.push(new URLSearchParams(JSON.parse(localStorage.getItem('console-save:'+detail.id)).body).get('action'));
 });""")
+            if fault == "silent":
+                # Do the next try at once.
+                _ = self.studio_evaluate("addEventListener('console-save-failed',()=>setTimeout(()=>dispatchEvent(new Event('online'))));")
             second_pressed.set()
             self.press(second)
+            if fault == "silent":
+                self.wait_for(f"failed.filter(action=>action==='{second}').length>3 || !document.sendActive()")
+                outage_ended.set()
             self.wait_for("!document.sendActive()")
             self.assertTrue(second_saved.wait(TEST_HANG_GUARD_SECS))
             if fault == "damaged":
@@ -180,16 +195,43 @@ class SaveOrderTests(ListPageFixture):
     def test_newer_save_ends_a_shown_undo(self) -> None:
         self.assertEqual(self.check_parked("none", undo=60), ["unpark", "send", "park", "undo"])
 
+    def test_unpark_then_park_after_a_long_silent_outage(self) -> None:
+        self.assertEqual(self.check_parked("silent"), ["unpark", "park"])
+
     def test_damaged_save_does_not_block_a_newer_save(self) -> None:
         received, item = self.save_twice("park", "work-on-now", "damaged")
         self.assertEqual(received, ["work-on-now"])
         self.assertIs(item.state, list_records.ItemState.WORKING)
 
-    def test_newer_save_keeps_an_undo_of_the_same_tab(self) -> None:
+    def check_undo_of_the_same_tab(self, *, slow_answer: bool) -> None:
         item = self.add_item()
         self.configure(60)
+        told, parked = threading.Event(), threading.Event()
+        released: list[str] = []
+
+        @final
+        class Handler(serve.ReviewLinksHandler):
+            @override
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path.endswith("/send"):
+                    released.append(self.path)
+                slow = slow_answer and not told.is_set() and parse_qs(body.decode()).get("action") == ["tell"]
+                connection, output = self.rfile, self.wfile
+                self.rfile, answer = io.BytesIO(body), io.BytesIO()
+                if slow:
+                    self.wfile = answer
+                try:
+                    super().do_POST()
+                finally:
+                    self.rfile, self.wfile = connection, output
+                if slow:
+                    told.set()
+                    _ = parked.wait(TEST_HANG_GUARD_SECS)
+                    _ = output.write(answer.getvalue())
+
         undo = "document.querySelector('[data-send-undo]:not([hidden]) button')"
-        with self.studio_review_server() as origin:
+        with patch.object(serve, "ReviewLinksHandler", Handler), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=all")
             # Send the words from the item dialog. The form in the row then stays free.
             _ = self.studio_evaluate("""(async()=>{
@@ -203,16 +245,28 @@ class SaveOrderTests(ListPageFixture):
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
  form.querySelector('[value="tell"]').click();
 })()""")
-            self.wait_for(undo)
+            if slow_answer:
+                self.assertTrue(told.wait(TEST_HANG_GUARD_SECS))
+            else:
+                self.wait_for(undo)
             _ = self.studio_evaluate("document.querySelector('.list-review-close').click()")
             self.configure(1)
             self.press("park")
             self.wait_for("Object.keys(localStorage).filter(key=>key.startsWith('console-save:')).length===1")
             self.assertIsNot(list_records.load(MORTY.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
+            parked.set()
+            self.wait_for(undo)
             _ = self.studio_evaluate(undo + ".click()")
             self.wait_for("!document.sendActive()")
+        self.assertEqual(released, [])
         requests = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
         self.assertEqual([request.action for request in requests], ["park"])
+
+    def test_newer_save_keeps_an_undo_of_the_same_tab(self) -> None:
+        self.check_undo_of_the_same_tab(slow_answer=False)
+
+    def test_newer_save_keeps_an_undo_before_its_first_answer(self) -> None:
+        self.check_undo_of_the_same_tab(slow_answer=True)
 
     def test_refused_save_does_not_block_a_newer_save(self) -> None:
         received, item = self.save_twice("park", "work-on-now", "refused")
