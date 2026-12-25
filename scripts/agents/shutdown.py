@@ -5934,6 +5934,7 @@ def _rename_command(options: CommandLine) -> int:
             _ = os.dup2(log.fileno(), 1), os.dup2(log.fileno(), 2)
     old, new = options.old, options.new
     journal_reference = old
+    producer_lifecycle.forget_absent_producer_rename(old, new)
     if not (producer_lifecycle.pending_rename(old) or producer_lifecycle.pending_admission(old)):
         record = staff.initial_snapshot()
         if producer_lifecycle.lookup(old, record) is None:

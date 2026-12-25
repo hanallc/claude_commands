@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
 from enum import Enum
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -74,6 +75,23 @@ def lookup(name: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
 
 def pending_rename(old: str) -> bool:
     return _path("rename", old).exists()
+
+
+def forget_absent_producer_rename(old: str, new: str) -> None:
+    """Remove a saved rename whose producer has no staff row, so the member that has the name now can be renamed."""
+    path = _path("rename", old)
+    if not path.exists():
+        return
+    with staff.slot_operation("producer-lifecycle", old):
+        saved = _read(path)
+        if not saved:
+            return
+        record = staff.authority_snapshot()
+        if record.by_id(staff.StaffId(_text(saved, "staff"))) is not None:
+            return
+        if record.completeness is not staff.StaffCompleteness.COMPLETE:
+            raise ValueError(f"{path}: incomplete staff record. Run agents rename {old} {new} again.")
+        path.unlink(missing_ok=True)
 
 
 def pending_test_rename_reference(old: str, new: str, record: staff.StaffSnapshot) -> staff.StaffId | None:
@@ -242,6 +260,10 @@ def _clone_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
     return saved.get("native") in (row.id, row.current_session)
 
 
+def _rename_is_of(row: staff.StaffRow, saved: Mapping[str, object]) -> bool:
+    return saved.get("staff") == row.id
+
+
 def _name_is_free(name: str, record: staff.StaffSnapshot) -> bool:
     """Tell if no staff row and no open creation has the name."""
     held = {held.casefold() for row in record.all_rows for held in row.current_and_former_names}
@@ -250,27 +272,40 @@ def _name_is_free(name: str, record: staff.StaffSnapshot) -> bool:
 
 
 def _forget_producer_creation(row: staff.StaffRow) -> None:
-    """Remove the producer's own start records, so another producer can use its names."""
+    """Remove the producer's own start and rename records, so another producer can use its names."""
     for name in dict.fromkeys((*row.current_and_former_names, _document_folder(row).name)):
         with staff.slot_operation("producer-first-" + name, name):
             for path, is_own in ((producer_creation.record_path(name), _creation_is_of),
                                  (producer_creation.cast_path(name), _cast_is_of),
-                                 (producer_creation.clone_path(name), _clone_is_of)):
-                if not path.exists():
-                    continue
-                try:
-                    remove = is_own(row, producer_creation.read_record(path))
-                except ValueError as error:
-                    # A damaged record names no owner. No start can use it.
-                    record = staff.authority_snapshot()
-                    if record.completeness is not staff.StaffCompleteness.COMPLETE:
-                        raise ValueError(f"{path}: incomplete staff record. Run agents retire {row.id} again.") from error
-                    remove = _name_is_free(name, record)
-                    result = ("removed a damaged record: " + " ".join(str(error).splitlines()) if remove
-                              else "kept a damaged record: the name is in use")
-                    print(f"anomaly: {path}: {result}", file=sys.stderr)
-                if remove:
-                    path.unlink(missing_ok=True)
+                                 (producer_creation.clone_path(name), _clone_is_of),
+                                 (_path("rename", name), _rename_is_of)):
+                _forget_own_record(row, path, is_own, partial(_name_is_free, name))
+    # A rename command can give the staff ID or the conversation ID as the old name.
+    # The ID can be the earlier conversation of another producer, so the content names the owner.
+    for reference in dict.fromkeys((row.id, row.current_session)):
+        # No member can have an ID as its name.
+        _forget_own_record(row, _path("rename", reference), _rename_is_of, lambda _record: True)
+
+
+def _forget_own_record(row: staff.StaffRow, path: Path,
+                       is_own: Callable[[staff.StaffRow, Mapping[str, object]], bool],
+                       is_free: Callable[[staff.StaffSnapshot], bool]) -> None:
+    """Remove the record if the producer owns it, or if it is damaged and its name is free."""
+    if not path.exists():
+        return
+    try:
+        remove = is_own(row, producer_creation.read_record(path))
+    except ValueError as error:
+        # A damaged record names no owner. No start can use it.
+        record = staff.authority_snapshot()
+        if record.completeness is not staff.StaffCompleteness.COMPLETE:
+            raise ValueError(f"{path}: incomplete staff record. Run agents retire {row.id} again.") from error
+        remove = is_free(record)
+        result = ("removed a damaged record: " + " ".join(str(error).splitlines()) if remove
+                  else "kept a damaged record: the name is in use")
+        print(f"anomaly: {path}: {result}", file=sys.stderr)
+    if remove:
+        path.unlink(missing_ok=True)
 
 
 def _list_keeper_id(record: staff.StaffSnapshot, action: str) -> staff.StaffId:
