@@ -1287,6 +1287,9 @@ It retires recovered removal authority after the transfer succeeds.
 The removals through `CheckedRemovalTree`, the copy to a move stage and the moves through `rename_checked` use an open folder or a saved identity.
 `rename_checked` moves a worktree and a conversation folder. It refuses a replaced source and an occupied destination.
 Before it moves a linked worktree, `worktrees.py` makes the checks of `git worktree move`. After the move, `git worktree repair` records the new path.
+The exit code of that command also covers other worktrees. The move thus reads the registration and the `.git` pointer of its own worktree.
+If they are wrong, a move without a journal puts the folder and its registration back. A move with a journal completes on its next run.
+After a stop between the move and the repair, the next run of the same move repairs Git and completes.
 The operations in this table use the name of a folder or file after its check.
 A program that replaces the entry between the two gets the write or the move.
 All these operations keep the name because they can lose no work of a person.

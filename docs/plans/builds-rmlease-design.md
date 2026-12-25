@@ -75,10 +75,10 @@ See `scripts/lib/build_copies.py:496–563,616–619`.
 
 The worktree tool holds exact output names during a unit rename. It checks the output and child leases before moving the output.
 Managed worktree moves also hold former names. For a destination outside the managed layout, the unit move tool uses the same checked rename and Git repair, without a move journal.
-See `scripts/worktree/worktrees.py:1392–1429,1506–1543,2168–2189` and `scripts/production/unit_move.py:152–168,703–718`.
+See `scripts/worktree/worktrees.py:1392–1429,1506–1543,2168–2189` and `relocate_linked_checkout` in both `scripts/worktree/worktrees.py` and `scripts/production/unit_move.py`.
 The generic removal code stages and restores names. Mirror recovery uses that code and also creates a replacement directory.
 See `scripts/lib/build_folders.py:3469–3476,3593–3641` and `scripts/copies/copies.py:3297–3313`.
-These are distinct move paths in the pinned code. They must use the same move lease before the design can rely on it.
+These are distinct move paths. They must use the same move lease before the design can rely on it.
 
 The sweep groups process and staff reads for candidate discovery.
 On Linux the removal scan reads process paths. On macOS it reads `lsof` and the finished output check also reads process arguments.

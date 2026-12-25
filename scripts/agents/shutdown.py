@@ -5206,6 +5206,9 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
             if isinstance(row.worktree, staff.WorktreeUnfilled):
                 raise RenameRefused(f"{old}: no unit worktree")
             checkout = unit_move.move_checkout(record, row)
+            if pending is not None and pending.branch == to_branch and not checkout.exists():
+                # A stopped move can leave Git with the former path. The apply step repairs it and checks the branch.
+                return RenamePlan(row, name, UnitBranchMove(pending.source_branch, to_branch))
             return RenamePlan(row, name, UnitBranchMove(rename_check_branch(checkout, to_branch), to_branch))
         return RenamePlan(row, name, KeepDocBranch())
     staff.validate_name(row.kind, new)
@@ -5776,6 +5779,7 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
         replaced_pending = False
         saved = pending
         if pending is not None:
+            unit_move.repair_interrupted_move(row.id, pending.source, pending.destination)
             pending = unit_move.current_rename(row, pending)
         if pending is not None and (pending.name != request.name or isinstance(request.move, UnitBranchMove)
                                     and request.move.branch != pending.branch):

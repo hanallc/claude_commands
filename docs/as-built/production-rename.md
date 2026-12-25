@@ -120,6 +120,8 @@ The old checkout path is absent after a successful move.
 On failure, the command restores the checkout, project folders, and records.
 The command then resumes the session in the old folder.
 The command reports the records it restores.
+If the command stopped after the checkout move, run it again. It repairs Git and completes the move.
+It then prints an anomaly line, because the earlier run can leave the session stopped and the timers disabled.
 
 ## Producer rename
 

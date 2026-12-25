@@ -185,15 +185,15 @@ class CleanupReady:
 
 
 def git(repo: Path, *arguments: str, check: bool = True, env: dict[str, str] | None = None,
-        input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        input_text: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     changing_checkout = len(arguments) >= 2 and arguments[0] == "worktree" and arguments[1] in {
-        "add", "move", "remove", "repair",
+        "add", "remove", "repair",
     }
     with build_folders.child_publication_descriptors(
         (), repository=repo if changing_checkout else None, git_changes=(),
     ) as descriptors:
         result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, env=env,
-                                capture_output=True, text=True, check=False, pass_fds=descriptors)
+                                capture_output=True, text=True, check=False, pass_fds=descriptors, timeout=timeout)
     if check and result.returncode:
         raise Refused(1, failure_detail(result))
     return result
@@ -2617,43 +2617,68 @@ def _check_linked_move_lock(entry: Path) -> None:
         raise ValueError(f"kept: {lock} held")
 
 
-def _check_linked_move(old: Path, new: Path, git_entry: Path) -> None:
+def _check_linked_move(old: Path, new: Path, git_entry: Path, *, timeout: float | None = None) -> None:
     """Make the checks of `git worktree move` before the checked rename of a linked checkout."""
     if git_files.at(old).git_dir != git_entry:
         raise ValueError(f"{old}: the Git worktree entry changed")
     _check_linked_move_lock(git_entry)
-    registered = {tree.path.resolve() for tree in linked_trees(old)}
-    if old.resolve() not in registered:
+    if not git_files.registration_names(git_entry, old):
         raise ValueError(f"{old}: Git does not register this linked worktree")
-    if new.resolve() in registered:
+    if any(git_files.registration_names(entry, new) for entry in git_entry.parent.iterdir()):
         raise FileExistsError(f"{new}: Git already registers the move destination")
-    modes = git(old, "ls-files", "--format=%(objectmode)").stdout.split()
+    modes = git(old, "ls-files", "--format=%(objectmode)", timeout=timeout).stdout.split()
     if (git_entry / "modules").is_dir() or "160000" in modes:
         raise ValueError(f"{old}: cannot move a worktree that contains submodules")
 
 
-def _repair_linked_checkout(git_entry: Path, new: Path) -> None:
-    """Point Git to the new path. Start from the saved Git entry because the checkout pointer can be relative."""
-    _ = git(git_entry, "worktree", "repair", str(new))
-
-
-def relocate_linked_checkout(old: Path, new: Path, identity: FolderIdentity) -> None:
-    """Move the checked linked checkout without a move journal.
-
-    With `old` equal to `new`, only repair Git after a stop between the rename and the repair.
-    """
-    git_entry = git_files.at(old).git_dir
-    if old == new:
-        _repair_linked_checkout(git_entry, new)
-        return
-    _check_linked_move(old, new, git_entry)
-    new.parent.mkdir(parents=True, exist_ok=True)
-    _rename_copy_directory(old, new, identity)
+def _linked_checkout_complete(git_entry: Path, checkout: Path) -> bool:
+    """Check that the Git entry and the checkout point to each other."""
     try:
-        _repair_linked_checkout(git_entry, new)
+        return git_files.registration_names(git_entry, checkout) and git_files.at(checkout).git_dir == git_entry
+    except git_files.GitFilesError:
+        return False
+
+
+def _repair_linked_checkout(git_entry: Path, checkout: Path, *, timeout: float | None = None) -> None:
+    """Point Git to the checkout. Start from the saved Git entry because the checkout pointer can be relative.
+
+    The exit code of Git also covers other worktrees, so only this checkout decides the result.
+    """
+    if _linked_checkout_complete(git_entry, checkout):
+        return
+    result = git(git_entry, "worktree", "repair", str(checkout), check=False, timeout=timeout)
+    if not _linked_checkout_complete(git_entry, checkout):
+        raise Refused(1, f"{checkout}: Git did not repair this linked worktree: {failure_detail(result)}")
+
+
+def relocate_linked_checkout(old: Path, new: Path, identity: FolderIdentity, *, timeout: float) -> None:
+    """Move the checked linked checkout without a move journal. The timeout limits each Git command."""
+    git_entry = git_files.at(old).git_dir
+    _check_linked_move(old, new, git_entry, timeout=timeout)
+    new.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _rename_copy_directory(old, new, identity)
+        _repair_linked_checkout(git_entry, new, timeout=timeout)
     except BaseException:
-        _rename_copy_directory(new, old, identity)
+        if identity.matches(new):
+            _rename_copy_directory(new, old, identity)
+            _repair_linked_checkout(git_entry, old, timeout=timeout)
         raise
+
+
+def repair_interrupted_move(old: Path, new: Path, lock_reason: str, *, timeout: float) -> None:
+    """Point Git to the linked checkout of a move that stopped before its Git repair.
+
+    The Git lock proves that a checkout at the new path belongs to the caller's move.
+    """
+    git_entry = git_files.moved_registration(old, new)
+    if git_entry is None:
+        return
+    checkout = new if os.path.lexists(new) else old
+    lock = git_entry / "locked"
+    if checkout == new and (not lock.is_file() or lock.read_text().strip() != lock_reason):
+        return
+    _repair_linked_checkout(git_entry, checkout, timeout=timeout)
 
 
 def _worktree_copy_required(source: Path, destination: Path) -> bool:
@@ -2803,10 +2828,13 @@ def _copy_checkout_into(source: Path, stage: Path, directory: int) -> None:
 def _rename_copy_directory(source: Path, destination: Path, identity: FolderIdentity) -> None:
     try:
         build_folders.rename_checked(source, destination, (identity.device, identity.inode))
-    except FileExistsError:
-        raise FileExistsError(f"{destination}: worktree destination already exists") from None
-    except OSError as error:
-        if error.errno != errno.EXDEV:
+    except (OSError, ValueError) as error:
+        if identity.matches(destination):
+            # The rename is complete. The caller continues, because a stop here leaves Git with the former path.
+            return
+        if isinstance(error, FileExistsError):
+            raise FileExistsError(f"{destination}: worktree destination already exists") from None
+        if not isinstance(error, OSError) or error.errno != errno.EXDEV:
             raise
         # A mount can appear after the mount check. A managed move keeps its plan, so a rerun copies the folder.
         raise Refused(1, f"{source} -> {destination}: {error.strerror}") from error
@@ -2929,12 +2957,13 @@ def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_leas
         if journal.git_entry != Path(".git"):
             _repair_linked_checkout(journal.git_entry, new)
         else:
-            _ = git(new, "worktree", "repair", *map(str, members))
+            _ = git(new, "worktree", "repair", *map(str, members), check=False)
         checkout = git_files.at(new)
         if checkout.git_dir != (new / ".git" if journal.git_entry == Path(".git") else journal.git_entry):
             raise ValueError(f"{new}: the move changed the Git worktree entry")
         for member in members:
-            if git_files.at(member).common_dir != checkout.common_dir:
+            linked = git_files.at(member)
+            if linked.common_dir != checkout.common_dir or not git_files.registration_names(linked.git_dir, member):
                 raise ValueError(f"{member}: Git still points to the old clone store")
         _check_former_worktree_path(old, new)
         cleanup_names(journal)

@@ -335,6 +335,35 @@ def worktree_back_pointer(registration: Path, *, parent: int) -> Path:
     return (registration / target).resolve()
 
 
+def registration_names(registration: Path, checkout: Path) -> bool:
+    """Check that a worktree registration names the checkout."""
+    try:
+        parent = os.open(registration.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return worktree_back_pointer(registration, parent=parent) == (checkout / ".git").resolve()
+        finally:
+            os.close(parent)
+    except (OSError, ValueError):
+        return False
+
+
+def moved_registration(old: Path, new: Path) -> Path | None:
+    """Find the registration of a linked checkout that is at one of two paths, also after a stopped move.
+
+    A relative pointer can still start from the path that the checkout left.
+    """
+    present = [folder for folder in (old, new) if os.path.lexists(folder)]
+    if len(present) != 1:
+        return None
+    try:
+        entry = _read_entry(present[0] / ".git")
+        registrations = [linked_registration_path(folder, entry) for folder in (old, new)]
+    except (FileNotFoundError, GitFilesError):
+        return None
+    return next((registration.resolve() for registration in registrations
+                 if registration_names(registration, old) or registration_names(registration, new)), None)
+
+
 def at(toplevel: Path, *, on_link: Callable[[Path], None] | None = None) -> Checkout:
     """Read the checkout whose `.git` entry is in this folder, with no search of parent folders."""
     dot_git = toplevel / ".git"

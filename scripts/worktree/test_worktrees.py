@@ -1265,17 +1265,15 @@ for path in paths:
         self.layout_fixture()
         old = self.add_linked_tree(self.migration_main(), self.trees / "legacy", "legacy")
         new = self.trees / "origin/fixture-unit/demo"
-        linked_trees = worktrees.linked_trees
+        check = worktrees._check_linked_move  # pyright: ignore[reportPrivateUsage]
         saved: list[Path] = []
 
-        def replace_after_check(repository: Path) -> tuple[worktrees.RegisteredTree, ...]:
-            trees = linked_trees(repository)
-            if not saved:
-                saved.append(self.replace_with_copy(old))
-            return trees
+        def replace_after_check(source: Path, target: Path, git_entry: Path) -> None:
+            check(source, target, git_entry)
+            saved.append(self.replace_with_copy(old))
 
         with (patch.dict(os.environ, self.environment, clear=True),
-              patch.object(worktrees, "linked_trees", replace_after_check),
+              patch.object(worktrees, "_check_linked_move", replace_after_check),
               self.assertRaisesRegex(OSError, f"{re.escape(str(old))}: the move source changed")):
             _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
         self.check_replacement_stays(old, new, *saved)
@@ -1303,22 +1301,73 @@ for path in paths:
                 rename.finish()
         self.check_replacement_stays(old, new, *saved)
 
-    def test_an_unfinished_repair_puts_a_relocated_checkout_back(self) -> None:
+    def add_worktree_that_git_cannot_repair(self, main: Path) -> None:
+        """Make `git worktree repair` exit 1 for the repository because of another worktree."""
+        other = self.add_linked_tree(main, self.trees / "other", "other")
+        (other / ".git").unlink()
+        (other / ".git").mkdir()
+        result = subprocess.run(["git", "-C", str(main), "worktree", "repair"], env=self.environment,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+    def assert_registered(self, main: Path, checkout: Path, former: Path) -> None:
+        listed = self.git(main, "worktree", "list", "--porcelain")
+        self.assertIn(f"worktree {checkout}\n", listed)
+        self.assertNotIn(f"worktree {former}\n", listed)
+        self.assertEqual(self.git(checkout, "rev-parse", "--show-toplevel"), str(checkout))
+
+    def test_another_broken_worktree_does_not_stop_a_move(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        self.add_worktree_that_git_cannot_repair(main)
+        old = self.add_linked_tree(main, self.trees / "legacy", "legacy")
+        new = self.trees / "former/legacy"
+        edit = self.add_linked_tree(main, self.trees / "origin/fixture-unit/edit", "edit")
+        renamed = self.trees / "origin/renamed-unit/edit"
+        with patch.dict(os.environ, self.environment, clear=True):
+            worktrees.relocate_linked_checkout(old, new, worktrees.FolderIdentity.read(old), timeout=30)
+            self.assert_registered(main, new, old)
+            rename = worktrees.unit_folder_rename(edit, renamed)
+            assert rename is not None
+            with rename.hold_copy_allocations(), rename.hold_outputs():
+                rename.finish()
+        self.assert_registered(main, renamed, edit)
+
+    def test_an_unfinished_repair_puts_the_checkout_and_its_registration_back(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        old = self.trees / "legacy"
+        _ = self.git(main, "worktree", "add", "--relative-paths", "-b", "legacy", str(old))
+        new = self.trees / "former/legacy"
+        # Git writes the registration first. It then cannot write this pointer, which is wrong from the new path.
+        (old / ".git").chmod(0o444)
+        with patch.dict(os.environ, self.environment, clear=True):
+            identity = worktrees.FolderIdentity.read(old)
+            with self.assertRaisesRegex(worktrees.Refused, "Git did not repair this linked worktree"):
+                worktrees.relocate_linked_checkout(old, new, identity, timeout=30)
+            self.assertFalse(os.path.lexists(new))
+            self.assertTrue(identity.matches(old))
+            self.assert_registered(main, old, new)
+            (old / ".git").chmod(0o644)
+            worktrees.relocate_linked_checkout(old, new, identity, timeout=30)
+        self.assertTrue(identity.matches(new))
+        self.assert_registered(main, new, old)
+
+    def test_an_error_after_the_rename_does_not_skip_the_git_repair(self) -> None:
         self.layout_fixture()
         main = self.migration_main()
         old = self.add_linked_tree(main, self.trees / "legacy", "legacy")
         new = self.trees / "former/legacy"
-        with patch.dict(os.environ, self.environment, clear=True):
-            identity = worktrees.FolderIdentity.read(old)
-            with (patch.object(worktrees, "_repair_linked_checkout", side_effect=worktrees.Refused(1, "fixture repair failure")),
-                  self.assertRaisesRegex(worktrees.Refused, "fixture repair failure")):
-                worktrees.relocate_linked_checkout(old, new, identity)
-            self.assertFalse(os.path.lexists(new))
-            self.assertTrue(identity.matches(old))
-            self.assertIn(f"worktree {old}\n", self.git(main, "worktree", "list", "--porcelain"))
-            worktrees.relocate_linked_checkout(old, new, identity)
-        self.assertTrue(identity.matches(new))
-        self.assertIn(f"worktree {new}\n", self.git(main, "worktree", "list", "--porcelain"))
+        rename_checked = build_folders.rename_checked
+
+        def fail_after_rename(source: Path, destination: Path, identity: tuple[int, int]) -> None:
+            rename_checked(source, destination, identity)
+            raise OSError("fixture sync failure")
+
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(build_folders, "rename_checked", fail_after_rename)):
+            worktrees.relocate_linked_checkout(old, new, worktrees.FolderIdentity.read(old), timeout=30)
+        self.assert_registered(main, new, old)
 
     def test_unit_rename_repairs_git_after_a_stop_before_the_repair(self) -> None:
         self.layout_fixture()

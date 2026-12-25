@@ -42,7 +42,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
-from scripts.lib import build_folders, limit_stops
+from scripts.lib import build_folders, git_files, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import use_default_code_mode
@@ -57,6 +57,16 @@ def setUpModule() -> None:
     use_direct_git_locks()
     # Session fixtures have no panes unless a test supplies pane evidence.
     _ = unittest.enterModuleContext(mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[]))
+
+
+def stop_before_git_repair(unit: staff.StaffId, source: Path, destination: Path, *, relative: bool) -> None:
+    """Leave the files as a hard stop does between the rename and the Git repair."""
+    entry = git_files.at(source).git_dir
+    if relative:
+        _ = (source / ".git").write_text(f"gitdir: {os.path.relpath(entry, source)}\n")
+    _ = (entry / "locked").write_text(f"staff:{unit}\n")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _ = source.rename(destination)
 
 
 class BoundDirectorLifecycleTests(unittest.TestCase):
@@ -598,20 +608,41 @@ print(finished_output.staff_home_output_use(path, root))
                 self.assertEqual(staff.by_id(self.owner.id), self.owner)
 
     def test_a_move_repairs_git_after_a_stop_before_the_repair(self) -> None:
+        # From another depth, a relative pointer leads to no Git folder.
+        destination = self.source.parent / "moved" / self.source.name
         for move in (unit_move.move_idle_folder, unit_move.move_folder):
-            with self.subTest(move=move.__name__), saved_fixture(self.root) as restore, ExitStack() as recovery:
-                _ = recovery.callback(restore)
-                _ = self.git("worktree", "lock", "--reason", f"staff:{self.owner.id}", str(self.source))
-                # A stop between the rename and the repair leaves the former path in Git.
-                _ = self.source.rename(self.destination)
+            for relative in (False, True):
+                with (self.subTest(move=move.__name__, relative=relative), saved_fixture(self.root) as restore,
+                      ExitStack() as recovery):
+                    _ = recovery.callback(restore)
+                    stop_before_git_repair(self.owner.id, self.source, destination, relative=relative)
+                    self.assertIn(f"worktree {self.source}\n", self.git("worktree", "list", "--porcelain"))
+                    with FolderSessionFixture(self.owner, live=False).installed():
+                        self.assertTrue(move(self.owner.id, destination, branch=unit_move.KeepBranch.CURRENT))
+                    listed = self.git("worktree", "list", "--porcelain")
+                    self.assertIn(f"worktree {destination}\n", listed)
+                    self.assertNotIn(f"worktree {self.source}\n", listed)
+                    self.assertEqual(self.git("rev-parse", "--show-toplevel", cwd=destination), str(destination))
+                    self.assertEqual(staff.by_id(self.owner.id), replace(self.owner,
+                        worktree=staff.PresentWorktree(remote.local_machine(), destination)))
+
+    def test_a_git_command_that_hangs_ends_the_move_at_the_command_limit(self) -> None:
+        real_git = shutil.which("git")
+        assert real_git is not None
+        tools = self.root / "tools"
+        tools.mkdir()
+        _ = write_config_fixture(self.configuration, "rename_command_timeout_seconds=1\n")
+        for hung in ("ls-files", "worktree repair"):
+            with self.subTest(hung=hung):
+                wrapper = tools / "git"
+                _ = wrapper.write_text(f'#!/bin/sh\ncase "$*" in *"{hung}"*) exec sleep 5;; esac\nexec {real_git} "$@"\n')
+                wrapper.chmod(0o755)
+                with (mock.patch.dict(os.environ, {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}),
+                      self.assertRaises(subprocess.TimeoutExpired)):
+                    _ = unit_move.relocate_linked_checkout(self.source, self.destination,
+                                                           worktrees.FolderIdentity.read(self.source))
+                self.assertFalse(os.path.lexists(self.destination))
                 self.assertIn(f"worktree {self.source}\n", self.git("worktree", "list", "--porcelain"))
-                with FolderSessionFixture(self.owner, live=False).installed():
-                    self.assertTrue(move(self.owner.id, self.destination, branch=unit_move.KeepBranch.CURRENT))
-                listed = self.git("worktree", "list", "--porcelain")
-                self.assertIn(f"worktree {self.destination}\n", listed)
-                self.assertNotIn(f"worktree {self.source}\n", listed)
-                self.assertEqual(staff.by_id(self.owner.id), replace(self.owner,
-                    worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
 
     def test_managed_set_worktree_requires_proof_on_both_hosts(self) -> None:
         root = build_folders.build_root().resolve()
@@ -2037,6 +2068,25 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         self.assertEqual((self.target_timer / "state").read_text(), self.timer_state)
         self.assertEqual((self.paused_timer / "state").read_text(), self.paused_timer_state)
 
+    def test_showrunner_move_completes_after_a_stop_before_the_git_repair(self) -> None:
+        self.live = False
+        doc = staff.LiveDoc(remote.local_machine(), self.new_checkout / self.doc_relative)
+        for relative in (False, True):
+            with self.subTest(relative=relative), saved_fixture(self.root) as restore, ExitStack() as recovery:
+                _ = recovery.callback(restore)
+                stop_before_git_repair(self.showrunner.id, self.old_checkout, self.new_checkout, relative=relative)
+                with self.native_session():
+                    result = self.move_showrunner()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("an earlier move stopped before its end", result.stderr)
+                listed = self.git("worktree", "list", "--porcelain")
+                self.assertIn(f"worktree {self.new_checkout}\n", listed)
+                self.assertNotIn(f"worktree {self.old_checkout}\n", listed)
+                self.assertNotIn("locked", listed)
+                self.assertEqual(self.git("rev-parse", "--show-toplevel", cwd=self.new_checkout), str(self.new_checkout))
+                self.assertEqual(staff.by_id(self.showrunner.id), replace(self.showrunner, doc=doc))
+                self.assertFalse(os.path.lexists(self.transcript_folder))
+
     def test_showrunner_move_preserves_document_timer_conf_and_state(self) -> None:
         document_before = self.doc.read_bytes()
         state_before = self.state_snapshot()
@@ -2318,6 +2368,22 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                 self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=name,
                     former_names=(self.owner.name,) if name != self.owner.name else (),
                     worktree=staff.PresentWorktree(remote.local_machine(), destination)))
+
+    def test_pending_rename_finishes_after_a_stop_before_the_git_repair(self) -> None:
+        from scripts.agents import shutdown
+
+        _ = unit_move.prepare_rename(self.owner, self.destination, "cargo-liner-destination", self.new_name)
+        row = staff.rename(self.owner.id, self.new_name)
+        stop_before_git_repair(row.id, self.source, self.destination, relative=False)
+        with (FolderSessionFixture(row, live=False).installed(),
+              mock.patch.object(shutdown, "rename_repair_displays", return_value=False)):
+            result = self.command()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(unit_move.pending_rename(row.id))
+        self.assertIn(f"worktree {self.destination}\n", self.git("worktree", "list", "--porcelain"))
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
+        self.assertEqual(staff.by_id(row.id), replace(row,
+            worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
 
     def test_unstarted_pending_name_finishes_its_recorded_move(self) -> None:
         from scripts.agents import shutdown
