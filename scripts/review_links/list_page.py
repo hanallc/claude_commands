@@ -43,7 +43,7 @@ from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.review_links import for_you, for_you_page, form_nonce, list_question_delivery, needs_me_items
 from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import former_owner, image_store, images, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
+from scripts.review_links import former_owner, image_store, images, item_details, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
@@ -4283,9 +4283,11 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     today = the_list.now().astimezone(user_zone())
     names = staff_names.StaffNames(staff.snapshot())
     imported = the_list.closed_import(item)
+    item_details.end_step("names")
     changes = (ItemChangesSection() if imported else item_changes(
         entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone())))
     replies = unread_item_replies(item, changes)
+    item_details.end_step("changes")
     reviews: ReviewRecords = {}
     if not imported and review_detail_keys(item, change_keys=changes.keys):
         # Only matching records need handoff checks. Keep the published copies when available.
@@ -4296,9 +4298,11 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
             read=lambda keys: read_opened_reviews(root, names.members, keys,
                                                   (list_records.ScannedListRow(entry.keeper, item),)))
         reviews = {review_page.review_key(key): value for key, value in selected.items()}
+    item_details.end_step("reviews")
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
                   else list_question_delivery.QuestionAttention())
+    item_details.end_step("question")
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
     settings = conf.read("review_links")
@@ -4306,23 +4310,31 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     secret = form_secret(root)
     folder = record_store.live_list_folder(list_records.list_folder_identity(entry.keeper))
     held = () if held_unlinks is None else held_unlinks.get(folder, ())
+    item_details.end_step("settings")
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
+    item_details.end_step("links")
     model = list_settings.read_model(list_records.folder(entry.keeper))
     plan = plan_panel.load(entry.keeper, item, model)
     if isinstance(plan, plan_panel.PlanDetail):
         entry = ListRecord(entry.keeper, plan.view.shown(item))
+    item_details.end_step("plan")
     with new_item_dialog.saved_submission_settings(settings):
+        progress = item_progress(item, names, schedule)
+        item_details.end_step("progress")
+        linked_items = sequence_html(entry, links.group(item, today, model=model), names.members, secret,
+                                     model=model, definition=definition)
+        item_details.end_step("sequence")
+        # List 2929: a Closed item shows its changes too; most old finished items are Closed.
+        changes_html = render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
+                                           frozenset(reply.change.key for reply in replies.linked), names.members,
+                                           definition=definition)
+        item_details.end_step("change rows")
         body = details(entry, today, secret, reviews, names, visibility, replies, plan=plan,
                        parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
                        schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
-                       progress=item_progress(item, names, schedule), routing=routing, root=root,
-                       linked_items=sequence_html(entry, links.group(item, today, model=model), names.members, secret,
-                                                  model=model, definition=definition), links=links,
-                       # List 2929: a Closed item shows its changes too; most old finished items are Closed.
-                       changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
-                                                        frozenset(reply.change.key for reply in replies.linked), names.members,
-                                                        definition=definition),
-                       change_keys=changes.keys, definition=definition)
+                       progress=progress, routing=routing, root=root, linked_items=linked_items, links=links,
+                       changes_html=changes_html, change_keys=changes.keys, definition=definition)
+    item_details.end_step("text")
     # A fragment can name a Closed item that the initial page omitted.
     row = ""
     if item.state is list_records.ItemState.CLOSED:
