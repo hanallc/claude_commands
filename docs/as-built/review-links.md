@@ -1445,7 +1445,10 @@ Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
 The producer and assignee notices show the List number or the title.
 The reply command keeps the native key so the answer reaches the correct record.
-The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
+One New item message asks for a short summary title, with the exact `the_list.py update --title` command.
+If nate chose a showrunner or a unit as the assignee, that assignee gets this request. If not, the producer gets it.
+When an agent filed its own words, the producer gets it.
+The command has `--source` when the List producer gets the request.
 This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
 A Scheduled item gets no request: its instruction is its title.
