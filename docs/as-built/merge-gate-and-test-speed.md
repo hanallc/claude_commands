@@ -1627,11 +1627,25 @@ A group run stops at its first red command (fail fast). Its result holds only th
 Inside one command, a gate step stops at its first module that fails again alone. A Rust command runs all its tests (`--no-fail-fast`).
 
 The search has no limit of its own. Each run is a merge test at the top of the build queue, and the machine places decide how many run at one time.
-A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`), one run at a time.
+A run merges its rows and selects its commands in one shared checkout (`<gate checkout>-search0`, or the first free number when that path exists), one run at a time.
 When its first command is a verify command, the run then waits in the build queue for that first step.
-Only after the queue admits the step does the run take a numbered retained checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
+Only after the queue admits the step does the run take a numbered checkout (`<gate checkout>-search<N>`, the lowest free number) in the merge unit's folder on /build.
 So memory admission and the /build free space floor bound the numbered checkouts. The first verify process takes the held grant and runs its step under it. A local grant stays held until the verify step adopts it: verify reads the shell grant, uses the sidecar of the held request and sends no new request. If no verify step adopts the grant, the run ends it at close. When the first command returns and its attempt is still current (the verify process died before its finish), the run ends the grant with status 1. When the queue service does not answer for the whole run, the reservation stays until the search process ends. So no other run takes the memory in the gap, and the numbered checkouts are not more than the steps that run at one time.
 A run whose first command is not a verify command takes its numbered checkout at once.
+
+A search uses and removes only checkouts that it made (`search_checkouts.py`). A number whose path exists before the search is not free.
+
+- Each search has its own random mark, also when two searches belong to one group. The mark is the Git lock reason of its checkouts: `checkpoint-gate-level:<random hex>`.
+- At its end, also after a fault, a search removes the exact paths that it made, with their build output. So each search builds all again.
+- A checkout of a killed search stays. No later search uses or removes it.
+- An absent path gives no line, because nothing stays there. A link stays, and so does the checkout that it names.
+- A checkout stays when its Git record does not show the mark, a process works in it, or a lock of it or of its build output is held. It also stays when it has an untracked file, an ignored file that no build or tool makes again, or a commit of HEAD that no ref holds. A `validation` ref does not count, because a later run deletes it.
+- Before the removal, `git reset --hard` discards the changes of tracked files in the checkout.
+- A temporary merge needs no ref: its second parent is a row of the group, and the mark names the search. The form of a merge does not prove its content. This is acceptable because only the search commits there.
+- One line on stderr names each checkout that stays. It does not change the result of the group.
+- Only the end after a normal search waits for a worktree move, at most `disk_cleanup.lock_wait_seconds`. A stop ends the wait.
+- A stop during the end gives no line for the checkouts that remain.
+
 A stop makes each run that still waits in the queue leave it. A publication waits until the live runs end.
 At a publication, only second runs of red rows can be live. The longest wait is one gate run.
 

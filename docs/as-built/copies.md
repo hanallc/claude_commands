@@ -64,21 +64,23 @@ Removal rescues work under the removal lease and retains the rescue in the sourc
 The rescue includes clean local branches, tags, and every stash reflog entry.
 When no local source remains, removal exports the rescue into a sibling bare repository named `<workspace-root>-rescues.git`.
 Removal verifies the exported rescue before it deletes the workspace.
-`copies.py clone` creates a task folder directly under `roots.build` and returns its path.
+`copies.py clone` creates a task folder at `<roots.build>/<repo>/<unit>/<name>-<suffix>` and returns its path (see the forms in `build-folders.md`).
 The clone record and registration use the source repository name from `copies.repository_name`, as `remove --repo` does.
 The command follows local origins to the upstream repository. It uses the main checkout name if the repository has no origin.
 An explicit `--repository` sets the name directly.
 If the command cannot identify the repository, it stops before it creates the folder.
-The `--name` option controls only the folder name. Its default is `hana`.
+The `--name` option controls only the first part of the folder name. Its default is `hana`.
+The command refuses a folder name that a worktree of the same repo and unit has.
 The clone and its `target/` stay together, even when the caller has a session folder.
 The maker uses the `scratch` pattern. Each clone has one task hold.
 `scratch.py end` records the end in the hold and the task record. It keeps the folder for the manual removal list.
-The folder audit only lists task clones in the build root. It keeps the clone and its `target/` even when the Mac needs space.
+The folder audit only lists task clones in the unit folders and directly in the build root. It keeps the clone and its `target/` even when the Mac needs space.
 `scratch.py new` still uses the session folder when the caller has one.
 Its Git children inherit the destination lease and busy lock.
 A Git child that only reads the source checkout takes no exclusive hold on it.
 A Git child that changes a checkout waits up to `locks.probe_wait_seconds` for a short hold of another run.
-Before `copies.py clone` creates a checkout, it selects clone folders by the owner's prefix.
+Before `copies.py clone` creates a checkout, it selects the owner's clones in the unit folders by the owner in the task record.
+It selects older clones by the owner's prefix in the folder name.
 The task record ties each clone path to its owner, repository, and session.
 The guard checks that identity against the local mirror record and any readable registry record for that path.
 A clone without `--owner` uses the caller's owner when available and needs no remote registry write.
