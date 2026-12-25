@@ -4127,9 +4127,9 @@ def prepare_worker_change(row: StaffRow, hold: worker_panes.WorkerLockHold, *, c
     """Clear or close a switch that has no session to start, or read what a resume of the change starts.
 
     A switch that did not change the worker is cleared when the model row names the old program.
-    With `close_finished`, a finished switch is closed. The normal restore then starts the session of the worker.
-    The model row can still name the old program.
-    Without a saved request, only a resume `by_name` stops the old session of an active worker. Another restore ignores the switch."""
+    With `close_finished`, a finished switch is closed, and the normal restore starts the session. Without it, the switch stays open.
+    Without a saved request, only a resume `by_name` can stop the old session of an active worker.
+    Another restore ignores the switch while that session is not proved stopped."""
     session = str(row.current_session)
     try:
         claim = moves.read_member_move_claims(row.id).admitted
@@ -4150,7 +4150,8 @@ def prepare_worker_change(row: StaffRow, hold: worker_panes.WorkerLockHold, *, c
                 and journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED)
                 and not isinstance(herdr.read_conversation(row.current_session, move.original.kind), herdr.StoppedConversation)):
             return NoOpenProfileMove.CURRENT
-        if journal.terminal and close_finished:
+        # A worker that started a new conversation left the switch before the journal got its last step.
+        if close_finished and (journal.terminal or _left_live_switch(row) and journal.step is not ProfileSwitchStep.ADMITTED):
             _close_worker_change(row, move, hold)
             return NoOpenProfileMove.CURRENT
         return _worker_change_start(move, journal)

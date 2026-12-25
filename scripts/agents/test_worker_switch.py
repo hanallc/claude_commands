@@ -18,6 +18,7 @@ from pathlib import Path
 from threading import Barrier, Event
 from typing import cast, override
 from unittest.mock import patch
+from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, test_accounts
 from scripts.agents import detached_runs, member_launch, restart, set_model, shutdown, stop_results, stop_resume, worker_switch
@@ -1463,6 +1464,41 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             case.check_resume_starts_one_session(source, session, account, new)
 
         self.check_finished_switches(check)
+
+    def test_a_resume_starts_the_worker_that_cleared_its_conversation_before_the_switch_saved_its_end(self) -> None:
+        for first, second, account, profile in (("claude", "codex", "codex1", "codex:gpt-test:high"),
+                                                ("codex", "claude", "claude2", "claude:opus:high")):
+            with self.subTest(first=first), ExitStack() as scope:
+                case = set_up_fixture(scope.callback, WorkerSwitchCommandTests())
+                source = case.worker("codex" if first == "codex" else "claude")
+                with case.connected(source):
+                    case.leave_unsaved_switch(source, "codex" if second == "codex" else "claude", "prompt")
+                    self.assertIn(stop_resume.ProfileSwitchStep.DESTINATION_PROVED.value, case.switch_journal(source).read_text())
+                    published = case.current(source)
+                    transcript, cleared = case.transcript(published), staff.native_id(str(uuid4()))
+                    _ = transcript.with_name(transcript.name.replace(published.current_session, cleared)).write_text(
+                        transcript.read_text().replace(published.current_session, cleared))
+                    current = staff.update_current_session(published.current_session, cleared)
+                    # The director sent the task again to the new conversation.
+                    case.write(current, "user", progress_history.dispatch_delivery(
+                        worker_panes.worker_pass(current, case.fixture.run_dir)).line)
+                    case.fixture.world.end_agent(case.pane(source))
+                    case.check_resume_starts_one_session(source, cleared, account, profile)
+
+    def test_a_run_result_starts_a_parked_worker_with_a_finished_switch(self) -> None:
+        source = self.worker("claude")
+        assert isinstance(source.parent, staff.ReportsTo)
+        run, instance = self.fixture.run_dir, f"dispatch-{source.name}"
+        with self.connected(source):
+            self.leave_finished_switch(source, saved=False)
+            session, launches = self.current(source).current_session, len(self.fixture.world.requests)
+            launch = progress_history.ParkedWorkerLaunch(str(session), "codex", "gpt-test", "high", "", "", "")
+            self.assertTrue(progress_history.record_worker_park(run, source.id, instance, instance, launch=launch))
+            with worker_panes.worker_lock(source.parent.id, staff.WorkerName.parse(source.name)) as hold:
+                assert isinstance(hold, worker_panes.WorkerLockHold)
+                self.assertIs(worker.restore_parked_worker(self.current(source), source.parent.id, hold), True)
+        self.assertEqual(self.check_worker_runs(source, "codex1", "codex:gpt-test:high").current_session, session)
+        self.assertEqual(len(self.fixture.world.requests) - launches, 1)
 
     def test_the_start_checks_and_a_normal_restore_keep_a_held_worker_with_a_finished_switch_stopped(self) -> None:
         source = self.worker("claude")

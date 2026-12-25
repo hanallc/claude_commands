@@ -609,7 +609,7 @@ An account move ends an open switch between Claude and Codex before it moves the
 - A switch that reserved a pane cannot continue until its account has quota.
 
 A group move also selects a worker whose old session ended, because its row names no program until the switch ends.
-The move refuses when another process runs the switch, the worker is paused or exited, the switch journal is damaged or missing, or a step fails.
+The move refuses when another process runs the switch, the worker is paused or exited, the switch journal is damaged, only the journal is missing, or a step fails.
 Without a saved request, it also refuses when the switch needs its work file and that file is missing or damaged. A work file without `run` is damaged.
 It also refuses the switch of a test worker when no saved request has the operation ID of its claim, because a group move of test workers releases the worker lock between two steps.
 A group move of test workers with two or more directors gives such IDs. A repeat of its `set-model` request finishes the switch.

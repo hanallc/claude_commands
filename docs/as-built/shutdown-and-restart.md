@@ -886,10 +886,6 @@ It does this for an open pane also, because the new session can wait there for i
 The command prints the new session, its program, its account and its pane.
 It can also finish a switch that has no saved request, from the claim, the journal and the model row, as the account move does (`accounts.md`).
 The restore holds the worker lock, which proves that no other process runs this switch. The open task of the worker stays.
-A restore that is not `agents resume <worker>` does not stop the old session of an active worker for a switch without a saved request.
-If the switch did not stop that session, and it runs or its state is unknown, the switch stays open. The restore continues as for a worker with no open change.
-If the switch already fenced this worker, the restore cannot read its transcript. It then exits 8 and prints `worker transcript backend is unavailable`.
-`agents move <staff ID> <account>` or `agents resume <staff ID>` then finishes the switch.
 If the model row names the old program again before the switch finishes, the old session returns on its old account.
 If the switch also did not change the worker, the restore clears the switch and continues as for a worker with no open change.
 If the switch already finished and the worker has no open pane, the restore closes the switch. It then checks the holds and starts the session of the worker, as for a worker with no open change.
@@ -906,6 +902,9 @@ These cases keep the change open:
 - No-worker mode is on and the change starts Codex.
 - A hold on worker starts applies to the program or the account that the change starts.
 - The switch has no saved request and cannot be read. The restore exits 8 and prints the reason.
+- The switch has no saved request and did not stop the old session of an active worker. That session runs, or its state is unknown.
+  Only `agents resume <staff ID>` or `agents move <staff ID> <account>` finishes this switch. Another restore continues as for a worker with no open change.
+  For a fenced worker, it exits 8 and prints `worker transcript backend is unavailable`.
 - The process of the Move still runs. The restore changes nothing, exits 8 and names `agents resume <staff ID>` for a later time.
 
 A group move keeps the claim of each finished worker until the group ends. In that time, a restore handles this worker as a worker with no open change, also if its pane stopped.

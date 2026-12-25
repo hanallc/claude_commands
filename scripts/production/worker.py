@@ -4065,7 +4065,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
 
     def finish_change(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
                       hold: worker_panes.WorkerLockHold) -> bool:
-        """Start or finish a change between Claude and Codex. Return false for a worker that has no step left."""
+        """Start or finish a change between Claude and Codex. Return false when the normal restore must continue."""
         nonlocal changed
         row = state.row
         kept_stopped = worker_hold is WorkerHold.KEEP and staff.is_paused_or_exited(row)
