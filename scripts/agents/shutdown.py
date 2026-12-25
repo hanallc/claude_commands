@@ -634,11 +634,11 @@ def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeU
         workers = (quota_state.no_worker_notice() if quota_state.no_worker_mode()
                    else review_hold.RESUME_WORKERS_NOTICE)
         text = f"{text} {workers}"
-    if row.mailbox_owner == staff.MailboxOwner.CARGO_COURIER:
-        return _resume_with_courier(row, pending, text, started=started)
-    delivery = (_message(row, text, require_live=True, key=pending.key) if keep_workers
+    courier = row.mailbox_owner == staff.MailboxOwner.CARGO_COURIER
+    delivery = (_continue_with_courier(row, text) if courier
+                else _message(row, text, require_live=True, key=pending.key) if keep_workers
                 else _message(row, text, key=pending.key))
-    if restart_support.message_was_accepted(delivery):
+    if restart_support.message_was_accepted(delivery) or courier and delivery["kind"] == "kept":
         current = staff.finish_resume(row.id, pending.key)
         if isinstance(current.paused, staff.Active) and isinstance(current.exited, staff.Active):
             shutdown_record.remove_started([str(row.id)])
@@ -650,13 +650,11 @@ def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeU
     return 1
 
 
-def _resume_with_courier(row: staff.StaffRow, pending: staff.ResumePending, text: str, *,
-                         started: stop_resume.ClaudeUp | None) -> int:
-    """End the pause first, because cargo-courier has no rules for a pause message. Then the text is ordinary mail."""
-    current = staff.finish_resume(row.id, pending.key)
-    active = isinstance(current.paused, staff.Active) and isinstance(current.exited, staff.Active)
-    if active:
-        shutdown_record.remove_started([str(row.id)])
+def _continue_with_courier(row: staff.StaffRow, text: str) -> restart_support.MessageSendOutcome:
+    """Send the continuation as ordinary mail, because cargo-courier has no rules for a pause message.
+
+    The pause already ended. The pending resume stays until a send is accepted, so a stop here loses no message.
+    """
     prefix = "codex:" if isinstance(staff.backend(row), staff.CodexBackend) else "session:"
     try:
         result = restart_support.send_message(prefix + row.current_session, "agents lifecycle", text, urgent=True)
@@ -664,10 +662,7 @@ def _resume_with_courier(row: staff.StaffRow, pending: staff.ResumePending, text
         result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
     if result["kind"] not in ("sent", "kept"):
         print(f"anomaly: {row.name}: continuation delivery: {result}", file=sys.stderr)
-        return 1
-    if active and started is None:
-        print(f"{row.name}: active")
-    return 0
+    return result
 
 
 def _finish_tasks(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:

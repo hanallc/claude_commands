@@ -16267,11 +16267,12 @@ def _hand_over(options: Options, message: Message, transfer: mailbox_guard.Mailb
             result = _repeat_accepted(options, message.key, granted)
         else:
             result = Result("pending", granted.reason)
-    if keeps_failed_send(options) and not options.broadcast_notice:
+    address = STAFF_PREFIX + attempt.claim["staff_id"]
+    # The old mailbox keeps no copy of a send with --recipient-kind. The outbox keeps it as each other send.
+    if keeps_failed_send(options._replace(selection=RosterLookup(address))) and not options.broadcast_notice:
         result = _keep_undelivered(message, attempt, result)
     if result.outcome == "pending" and message.once_per_key:
         result = result._replace(detail=_pending_once(result.detail, message.key))
-    address = STAFF_PREFIX + attempt.claim["staff_id"]
     log_attempt(options, replace(message, to=address), result, started)
     if options.report_recipient:
         print(f"SEND_RECIPIENT: {address}", file=sys.stderr)
@@ -16291,7 +16292,8 @@ def _keep_undelivered(message: Message, attempt: CourierAttempt, result: Result)
                         urgent=message.urgent or attempt.claim["urgent"])
         save_in_outbox(saved, member, result.detail, now(), membership=membership)
         if message.key is not None and not changed:
-            # The outbox has the message. A repeat of the key must not make a second copy.
+            # The outbox has the message, so a later repeat of the key makes no second copy. A stop before this point can
+            # let a repeat make one. The other order could lose the message.
             if message.once_per_key:
                 record_once(message.key)
             with key_states() as states:

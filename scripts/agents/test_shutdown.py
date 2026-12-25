@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -1383,31 +1384,47 @@ class ProductionResumeTests(StaffTestCase):
         director = local_unit("selected", fixture_member("showrunner", name="production").id)
         pause = staff.Paused("2026-11-24T08:31:00-08:00", "director", "review")
         text = "Continue where you stopped. Resume your existing workers. Do not open new workers."
-        for outcome, code in (("SENT", 0), ("KEPT", 0), ("PENDING", 1)):
+        director = staff.set_mailbox_owner(director, staff.MailboxOwner.CARGO_COURIER)
+
+        def resume(deliver: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[int, str, str]:
+            with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
+                  patch.object(quota_state, "no_worker_mode", return_value=False),
+                  patch.dict(os.environ, SHUTDOWN_SEND="send.py"),
+                  patch.object(subprocess, "run", side_effect=deliver) as run,
+                  patch.object(shutdown_record, "remove_started") as remove,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = shutdown.main(["resume", director.name])
+            run.assert_called_once()
+            self.assertEqual(remove.call_count, 0 if code else 1)
+            return code, output.getvalue(), errors.getvalue()
+
+        def answer(outcome: str, code: int) -> Callable[..., subprocess.CompletedProcess[str]]:
+            def deliver(command: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+                # The pause ended before the send, and the text is no pause message with a key.
+                row = staff.by_id(director.id)
+                assert row is not None
+                self.assertIsInstance(row.paused, staff.Active)
+                self.assertEqual((input, "--key" in command), (text, False))
+                self.assertIn("--urgent", command)
+                return subprocess.CompletedProcess(command, code, f"{outcome}: a reason\n", "")
+
+            return deliver
+
+        def stop(*_arguments: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            raise KeyboardInterrupt
+
+        for outcome in ("SENT", "KEPT"):
             with self.subTest(outcome=outcome):
-                director = staff.set_mailbox_owner(director, staff.MailboxOwner.CARGO_COURIER)
                 _ = staff.set_hold(str(director.id), pause)
                 _ = staff.begin_resume(director.id, pause)
-
-                def deliver(command: list[str], *, input: str, outcome: str = outcome,
-                            **_options: object) -> subprocess.CompletedProcess[str]:
-                    # The pause ended before the send, and the text is no pause message with a key.
-                    self.assertEqual(staff.by_id(director.id), director)
-                    self.assertEqual((input, "--key" in command), (text, False))
-                    self.assertIn("--urgent", command)
-                    return subprocess.CompletedProcess(command, 0 if outcome != "PENDING" else 5, f"{outcome}: a reason\n", "")
-
-                with (patch.object(herdr, "reboot_lock", side_effect=ExitStack),
-                      patch.object(quota_state, "no_worker_mode", return_value=False),
-                      patch.dict(os.environ, SHUTDOWN_SEND="send.py"),
-                      patch.object(subprocess, "run", side_effect=deliver) as run,
-                      patch.object(shutdown_record, "remove_started") as remove,
-                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(shutdown.main(["resume", director.name]), code, errors.getvalue())
-                run.assert_called_once()
-                remove.assert_called_once_with([str(director.id)])
-                self.assertEqual(output.getvalue(), "" if code else "selected: active\n")
-                self.assertEqual("anomaly: selected: continuation delivery" in errors.getvalue(), bool(code))
+                if outcome == "SENT":
+                    # A stop in the send and a send without a result leave the continuation for the next command.
+                    with self.assertRaises(KeyboardInterrupt):
+                        _ = resume(stop)
+                    code, _, errors = resume(answer("PENDING", 5))
+                    self.assertEqual((code, "anomaly: selected: continuation delivery" in errors), (1, True), errors)
+                self.assertEqual(resume(answer(outcome, 0)), (0, "selected: active\n", ""))
+                self.assertEqual(staff.by_id(director.id), director)
 
     def test_production_resume_reads_the_pause_mode_after_the_previous_resume(self) -> None:
         owner = fixture_member("showrunner", name="production")

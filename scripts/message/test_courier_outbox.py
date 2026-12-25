@@ -11,7 +11,7 @@ from unittest import mock
 
 from scripts.lib import conf
 from scripts.message import review_hold, send
-from scripts.message.courier_result_test_support import FAILED, RESULT_TABLE, SAVED, UNCERTAIN
+from scripts.message.courier_result_test_support import FAILED, HELD, RESULT_TABLE, SAVED, UNCERTAIN
 from scripts.message.send_test_support import setUpModule as setUpModule
 from scripts.message.test_courier_guard import BODY, MEMBER, OWNER_KEY
 from scripts.message.test_courier_send import NO_RECORD, ONCE, REFUSED, SILENT, Call, CourierSendFixture
@@ -155,6 +155,48 @@ class CourierOutboxTests(CourierSendFixture):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             _ = send.release_waiting_batches()
         self.assertEqual(self.calls(), [])
+
+    def test_a_held_message_stays_in_the_outbox(self) -> None:
+        self.answer(HELD)
+        self.save_run_result()
+        _ = self.release()
+        self.assertEqual(len(self.outbox()), 1)
+        self.answer(SAVED)
+        _ = self.release()
+        self.assertEqual((len(self.sends()), self.outbox()), (2, []))
+
+    def test_a_slow_send_does_not_stop_the_outbox_of_another_member(self) -> None:
+        other = self.add_reader()
+        self.set_mailbox(identity=other)
+        self.save_run_result()
+        send.queue_run_result(other, f"{RUN}-other", BODY)
+        self.assertEqual((len(self.outbox()), len(self.outbox(other))), (1, 1))
+
+        def answer(command: list[str], *_arguments: object, **_options: object) -> tuple[int, str, str]:
+            if command[command.index("--to") + 1] == OWNER_KEY:
+                # The program still handles the first member.
+                _ = self.release(other)
+                self.assertEqual(self.outbox(other), [])
+            return SAVED.exit_code, SAVED.text, ""
+
+        with mock.patch.object(send, "run", side_effect=answer) as run:
+            _ = self.release()
+        self.assertEqual((run.call_count, self.outbox()), (2, []))
+
+    def test_a_send_with_a_recipient_kind_is_not_lost(self) -> None:
+        reader = self.add_reader()
+        kind = self.staff_rows[MEMBER].kind
+        for answer, outcome, saved, copies in ((FAILED, "kept", 1, 0), (REFUSED, "kept", 1, 0), (SILENT, "pending", 0, 1)):
+            with self.subTest(answer=answer.text):
+                self.answer(answer)
+                self.assertEqual(self.send_report("--recipient-kind", kind, to=MEMBER).outcome, outcome)
+                self.assertEqual((len(self.outbox()), len(self.take(reader))), (saved, copies))
+                self.answer(SAVED)
+                _ = self.release()
+                self.assertEqual(self.outbox(), [])
+        with mock.patch.object(courier_index, "find_courier", side_effect=ABSENT):
+            self.assertEqual(self.send_report("--recipient-kind", kind, to=MEMBER).outcome, "kept")
+        self.assertEqual([entry["text"] for entry in self.outbox()], [BODY])
 
     def test_the_time_limit_ends_the_tries(self) -> None:
         reader = self.add_reader()
