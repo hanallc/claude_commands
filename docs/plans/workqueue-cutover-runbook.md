@@ -4,7 +4,7 @@ The sneezy director runs these commands from one shell on natedev.
 simone reads the reports, decides whether to release or restore, and sends the messages to nate.
 
 Three full runs on fresh sealed copies gave these times: two on 2026-12-23, and one on 2026-12-25 (commit a3e19c5b22).
-The sealed copy has one server. The live run also restarts the server on the Mac.
+The sealed copy has one server. The live run also restarts one server, the server on natedev.
 Expect the times of Dec 25. The load on natedev is higher now than on Dec 23.
 
 | Part | Row | Dec 23, two runs | Dec 25, one run |
@@ -29,11 +29,11 @@ Do the rows in this order on Dec 26. All times are +07.
 | Time | Row | Main |
 | --- | --- | --- |
 | 10:30 to about 12:00 | 1A, validate the release | can change |
-| 12:30 | 0, read the facts of the two Macs, at the same time as row 1B | must not change |
+| 12:30 | 0, read the facts of natedev, at the same time as row 1B | must not change |
 | 12:30 to about 13:45 | 1B, prove the release | must not change |
 | 14:00 to about 14:10, or later if row 1B is not complete | 2 through 7, the stop | must not change |
 | after row 7 | 8 and 9 | can change |
-| after row 9, when nate is here and workqueue says so | 10, move the owners sleepy and cables | can change |
+| 16:00, planned; the time waits for simone | 10, move the owners sleepy and cables: two stops of about 1 minute, about 10 minutes in total | can change |
 
 ## 1A. Validate the release
 
@@ -42,7 +42,7 @@ Main is not held. A commit on main in this time does not stop these runs.
 This row finds faults early. Row 1B does the same runs again on the last commit.
 R1 is the commit of main at the start of this row.
 
-1. This row can run before nate approves the report of `APPROVED`. Row 2 cannot start before his approval.
+1. nate approved the move on Dec 25 at 23:22:48 +07. Row 2 starts only if the validation agrees with the report of `APPROVED`.
 2. Wait for workqueue to confirm the change from dopey on main.
    During a stop, the page must read queue order files from the backup.
 3. Confirm that main includes `list_copy.py validate --part` and the compare rules of commit a23db51f5b8627bf3098f375efc899154f3cff01.
@@ -53,6 +53,7 @@ R1 is the commit of main at the start of this row.
    - ce49e7e01d1fa7111f8a06884bb533262aea9ac5: List 6410. The Description shows the words that filed the item.
    - 6b5069b6422b80f94bf8e44866257b908138f8cd: the copy tool approves only the Plan document that the operation wrote.
    - 12b82c009bb4461acc7be44a6f65e7dee3789e03: the picture step waits for a slow Studio page.
+   - bfee515f0cafacdc1c9c3dc6832b3e5f4da1e8b6: the cutover restarts and reads only the server on natedev. A Mac cannot stop it.
    - f5c316e95cea9bd54a4071938646fdcc9a63fff5: the copy tool reads an item only after Studio shows its current details.
 6. Check each marked command against today's main before the stop. Run the scan start only in row 8.
 7. `APPROVED` is the first final run of happy, on commit 5c9b03a4e5413b2da65cb47e3646daeb63981be3. It has one folder for each part.
@@ -221,60 +222,45 @@ If a waiting notice caused a difference, run that part one more time and write t
 On another difference, give simone the new report for a new Go from nate.
 On a machine fault, repair it and repeat row 1A. The List still runs the old model.
 
-## 0. Read the facts of the two Macs
+## 0. Read the facts of natedev
 
 Do this 90 minutes before the start: on Dec 26 at 12:30 +07, for the start at 14:00 +07.
-The commands only read. They do not stop the List and change no data.
-The cutover package is on main since 923d4aa73c. The facts command reads each server one time.
-A trial of this row passed for natedev, the Mac and `max` on Dec 25 at 15:52 +07.
+The command only reads. It does not stop the List and changes no data.
+The run needs only natedev. No row reads a Mac, restarts a Mac or waits for a Mac.
 
 First look for a saved answer that did not finish. Use the command and the rule at the start of row 2.
 
-Then compare the checkout on the Mac with natedev:
+Then read the facts:
 
 ```sh
 cd ~/.claude
 git rev-parse HEAD
-ssh mac 'git -C ~/.claude rev-parse HEAD; echo "rev-parse rc=$?"'
-```
-
-If the Mac shows an older commit, wait 15 minutes for one run of `claude-sync` on the Mac. Then compare again.
-With an old checkout on the Mac, the facts command ends with "Mac command failed".
-When the two commits are equal, read the facts:
-
-```sh
 scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
 ```
 
-The second line of the facts is the Mac. Send these three values to workqueue:
+Expect one line, for natedev, and no error. Send these three values to workqueue:
 
-1. `checkout`: the commit of the checkout on the Mac.
-2. `loaded`: the revision that the Mac server runs.
-3. `started`: the start time of the Mac server.
+1. `checkout`: the commit of the checkout.
+2. `loaded`: the revision that the server runs.
+3. `started`: the start time of the server.
 
-Expect no error. `checkout` and `loaded` must both be the commit that `git rev-parse HEAD` prints.
-
-Then read the second Mac, `max`. The facts command does not read it. These commands only read:
-
-```sh
-ssh max 'git -C ~/.claude rev-parse HEAD; echo "rev-parse rc=$?"; git -C ~/.claude status --porcelain --untracked-files=no; echo "status rc=$?"'
-ssh max 'curl -s -m 10 http://100.101.47.74:8765/console/loaded-revision; echo "curl rc=$?"'
-```
-
-If `ssh` cannot connect to `max`, write "max does not answer" in the report and continue. A Mac that is off or asleep cannot write.
-If `max` answers, expect `rc=0` three times and no changed file.
-The commit of the checkout and the `revision` value must both be the commit that `git rev-parse HEAD` prints on natedev.
-If a value is different, wait 15 minutes for one run of `claude-sync` on `max`. Then read both values again.
-Send the two values to workqueue. `ssh` can exit 0 after a failed command, so read the `rc` lines.
-
-Row 0 fails for the first Mac if its command gives an error, if it does not answer, or if one of its values is different.
-Row 0 fails for `max` only if it answers and one of these is true: a command gives an error, a file is changed, or a value is still different after the wait.
-Then the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
-After a repair of a Mac, repeat row 0 from its first command.
+`checkout` and `loaded` must both be the commit that `git rev-parse HEAD` prints.
+If the command gives an error or a value is different, the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
+After a repair, repeat row 0 from its first command.
+A line for a Mac means that commit bfee515f0c is not on main. Do not start row 2, and tell workqueue.
 
 Row 0 does not replace the facts command of row 1B. Main can change between the two rows.
-Keep the Mac on until row 7 is complete. The run restarts the server on the Mac.
-If the Mac does not answer during the run, the run restores the old data and exits with status 1.
+
+### The Macs during and after the run
+
+The List is only on natedev. The Macs do not change the result of the run.
+
+- A Mac is on: it sends each List press and command to natedev before it saves anything. During the stop, a new action waits as on natedev. After the release, natedev uses the new model for it at once.
+- A Mac is off or asleep: it sends nothing. The run and the release do not wait for it.
+- A Mac comes back: its `claude-sync` job gets main, usually in 15 minutes, and its page server loads the new commit by itself. A press that the Mac kept goes to natedev with its first request ID. Nobody runs a command on the Mac.
+- A Mac gets no connection to natedev: the page says "Nothing was sent" and keeps the words.
+
+Old notes on a Mac can come back with it. The end of row 9 has one read for them.
 
 ## 1B. Prove the release
 
@@ -282,7 +268,9 @@ Do this on Dec 26 at 12:30 +07, at the same time as row 0. Row 0 only reads. R i
 The compare ends at about 13:45 +07.
 The List stops at 14:00 +07 and opens between 14:05 and 14:10 +07.
 Main must not change from 12:30 +07 until row 7 is complete, at about 14:10 +07.
-Wait for workqueue to confirm that simone has the word of nate for a still main.
+nate gave his word: "Go", in the simone tab on Dec 25 at 23:22:48 +07. workqueue read it in the record.
+It covers the move of the List on Dec 26 at 14:00 +07, after a validation that agrees with the approved report. It also covers a main that does not change from 12:30 +07 until the List opens.
+Thus the start at 12:30 +07 applies. The case for 13:00 +07 and the steps "Without that word" apply only if workqueue says so.
 If nate permits a still main only from 13:00 +07, start this row at 13:00 +07 and do these steps:
 
 1. Put `W` on R, as below. Then find the files that changed after R1 with the `changed_files.py` block below, before you start a run.
@@ -290,7 +278,7 @@ If nate permits a still main only from 13:00 +07, start this row at 13:00 +07 an
    - Only the proof, about 25 minutes. Row 2 starts at 14:00 +07. The parts and the compare of row 1A count, and there is no compare in this row.
    - All five runs with the compare, about 75 minutes. Row 2 starts at about 14:20 +07.
 
-If nate says no, use the steps "Without that word" at the end of this row.
+If nate takes his word back, use the steps "Without that word" at the end of this row.
 The start of row 2 waits until each run of this row ends with exit 0. If the runs end after 14:00 +07, the start moves.
 Nobody makes a run shorter.
 
@@ -394,7 +382,7 @@ scripts/lib/py -c 'import time; from scripts.production.cutover import LiveProgr
 scripts/lib/py scripts/production/owner_report.py
 ```
 
-Both checkouts and both servers must show R.
+The checkout and the server of natedev must show R.
 Check the start times. Review open files on natedev. They do not stop the change.
 
 Give simone the owner counts and the items for each producer.
@@ -402,9 +390,39 @@ simone gives each producer its items.
 Each producer corrects the owner when a named unit does the work.
 Keep the owner if the producer does not answer. Correct it after release.
 
-If main changes while nate's word for a still main is in force, do not start row 2. Tell workqueue at once.
+### If main moved
 
-Without that word, do this immediately before row 2:
+nate can change a setting or a role model on a page at any time. Nobody asks him to wait. Such a change makes a config commit on main.
+Use these steps directly before row 2 and directly before the release in row 7. Wait until no run of this row is active.
+
+1. Read main and the checkout. If both print R, continue with the row.
+
+   ```sh
+   git -C ~/.claude ls-remote origin refs/heads/main
+   git -C ~/.claude rev-parse HEAD
+   ```
+
+2. If main is not R, wait until both print the same commit. Then find the changed files. The command only reads:
+
+   ```sh
+   NEW=$(git -C ~/.claude rev-parse HEAD)
+   ( cd "$W" && scripts/lib/py "$REPORT/changed_files.py" "$R" "$NEW" )
+   echo "changed files rc=$?"
+   ```
+
+3. Look at each file. `changed_files.py` prints `READ` for each config file, also for a file that the List does not load. So use the list of sneezy:
+   - The files in `config/` that the List does not load: sneezy proves them, and this list is empty until then. A file that is not in this list counts as loaded.
+4. If each changed file is in that list, set `R="$NEW"` and read the facts. No run starts again, and the planned time stays.
+   `checkout` must be the new R. `loaded` can still be the old R, because the page server does not restart for a config file. The run of row 2 restarts it.
+   Send the new R to simone. simone gives the message of the row again with the new hash.
+5. In each other case, stop and tell workqueue at once. Before a release, the List stays stopped until simone decides.
+
+If a config commit arrives while the run of row 2 is active, the run can end with "has a different revision". Then it restores the old data and opens the List.
+Use the steps above, and wait for a new "start on commit <hash>" of simone.
+
+### Without that word
+
+Without nate's word for a still main, do this immediately before row 2:
 
 1. Run `git ls-remote origin refs/heads/main`. If it prints R, start row 2.
 2. If it prints another commit, wait until `git -C ~/.claude rev-parse HEAD` prints that commit. Set `NEW` to it.
@@ -415,12 +433,14 @@ Without that word, do this immediately before row 2:
 
    Set `R="$NEW"`. In `W`, start these runs with the rules and the commands of row 1A. Before each part, move its old report folder away with the `mv` command there.
    Wait for exit 0. After all five runs, do the compare and the late notice check of this row again.
-   Read the facts again. Both checkouts and both servers must show the new R. Then do these steps again from step 1.
-5. If each file shows `other`, set `R="$NEW"` and read the facts again. Both checkouts and both servers must show the new R. Then start row 2.
+   Read the facts again. The checkout and the server of natedev must show the new R. Then do these steps again from step 1.
+5. If each file shows `other`, set `R="$NEW"` and read the facts again. The checkout and the server of natedev must show the new R. Then start row 2.
 
 ## 2. Stop the List
 
-Do not start this row before workqueue confirms that nate approved the report of `APPROVED`.
+nate approved the move: "Go", Dec 25 at 23:22:48 +07 (row 1B). It applies only if the validation agrees with the approved report.
+Do not start this row before workqueue confirms that the compare of row 1B agrees.
+Then do the steps "If main moved" at the end of row 1B.
 
 Before each List stop, look for a saved answer that did not finish. This command only reads:
 
@@ -434,11 +454,12 @@ Nobody removes the file by hand. It holds an answer that the List did not comple
 With such a file, a save of the List can wait for its own lock (List 6380).
 
 Write the start time of this row in the report. Row 7 has a limit of 15 minutes from this time.
-simone tells nate. The director starts one command for rows 2 through 6.
+The director waits for the message of simone: "start on commit <hash>". The hash must be the current R. With another hash, or without the message, do not start. Tell simone and workqueue.
+Then the director sends the message to nate and starts one command for rows 2 through 6.
 Run it once. Use the commands in rows 3 through 6 to inspect the result.
 
 ```sh
-scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="List cutover" --value description="The List change starts now. New actions will wait."
+scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="Move to the new work queue" --value description="The List stops now for about 5 to 10 minutes. The page keeps each action that you send, and applies it when the List opens."
 scripts/lib/py scripts/production/cutover.py run --revision "$R" --report "$REPORT"
 RUN_STATUS=$?
 printf 'Run status %s\n' "$RUN_STATUS"
@@ -446,6 +467,13 @@ printf 'Run status %s\n' "$RUN_STATUS"
 
 Expect the operations in progress to end within the drain limit.
 New actions wait. A drain failure leaves the data unchanged.
+
+If the run ends with "These processes still change the List: <process numbers>", no data changed and the List is open.
+One known cause is an answer to a question of a Mac that does not answer. It ends within 90 seconds.
+
+1. Wait until these processes end by themselves. Stop no process.
+2. Start the same `cutover.py run` command again, with its two status lines. Do not send the message to nate again.
+3. After a second such end, tell workqueue and do not start again.
 
 If the tool dies or the report is incomplete, use `restore` for this stop.
 A refusal or drain failure only prints the fault. It keeps the previous report.
@@ -457,10 +485,10 @@ scripts/lib/py scripts/production/cutover.py restore
 ```
 
 Expect `released`. After a change, `restore` returns the files from the backup before release.
-The `restore` command always restarts both servers and prints their facts.
+The `restore` command always restarts the server on natedev and prints its facts.
 Repeat `restore` if a restart fails. After release, it leaves the data unchanged.
 On a fault, `run` recovers its own stop and exits with status 1.
-It restarts both servers only after the switch.
+It restarts the server on natedev only after the switch.
 Check the state before another attempt.
 
 ## 3. Check the backup
@@ -498,7 +526,7 @@ Expect a count for each reason and no faults.
 Check the total stop time and the time for each part.
 A record fault restores the backup. Use row 2 for an interrupted run.
 
-## 6. Check both servers and the work reads
+## 6. Check the server and the work reads
 
 The director checks the state. simone checks the program facts and the read results in row 5.
 
@@ -506,34 +534,33 @@ The director checks the state. simone checks the program facts and the read resu
 scripts/lib/py scripts/list_stop/list_stop.py status
 ```
 
-Expect `switched`. Both servers must show R and new start times.
-Do not restart or read `max` in this row. It has no List folder and no model setting. Its List pages, saves and List commands go to natedev, and natedev uses the new model at once.
+Expect `switched`. The server on natedev must show R and a new start time.
 The List and org chart must load. Each owner read must succeed.
 If the report shows a List page notice, simone checks the missing sources before the decision.
 A notice alone does not indicate a record fault.
 Working items stay Working. The queue keeps its items and gains only the planned entries.
-A fault after the switch restores the files and restarts both servers.
-If either revision changed, repeat row 1B.
+A fault after the switch restores the files and restarts the server on natedev.
+If the revision changed, do the steps "If main moved" at the end of row 1B.
 On simone's “restore”, use row 2. simone tells nate the result.
 
 ```sh
-scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="List cutover" --value description="The List runs the old model again."
+scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="Move to the new work queue" --value description="The move to the new work queue did not complete. The List is open again and works as before."
 ```
 
 ## 7. Release the stop
 
 The state `switched` alone does not permit release.
 The run compares the commit one time, after the switch and the restart. It does not find a later commit on main.
-The page servers load a later commit by themselves, and nothing restores the data. So compare by hand before the release:
+The page server loads a later commit by itself, and nothing restores the data. So compare by hand before the release:
 
 ```sh
 git ls-remote origin refs/heads/main
 scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
 ```
 
-The commit of main and the `loaded` revision of both servers must be R.
-If one is different, do not release. Tell simone and workqueue at once. simone decides.
-Without nate's word for a still main, first use steps 2 and 3 at the end of row 1B to see the changed files.
+The commit of main, the `checkout` and the `loaded` revision of the server on natedev must be R.
+If main moved, do the steps "If main moved" at the end of row 1B. After them, `loaded` can be the R of the run.
+In each other case, do not release. Tell simone and workqueue at once. simone decides.
 
 If the List is not open 15 minutes after row 2 started, tell workqueue at once.
 
@@ -542,8 +569,8 @@ Release only if all five conditions hold.
 1. The current `run` ended with status 0.
 2. The current `report.md` is complete.
 3. Its Faults section shows no fault.
-4. Main and both servers show R.
-5. simone says “release”.
+4. Main and the checkout show R. The server shows R, or the R of the run if only files changed that the List does not load.
+5. The message of simone is here: "release on commit <hash>". The hash is R. The director waits for this message.
 
 If the tool died or the report is incomplete, use `restore` in row 2.
 
@@ -569,23 +596,28 @@ curl -sS -f -m 300 --retry 5 -o /dev/null -w '%{http_code} %{time_total} s\n' 'h
 
 Expect exit 0 and one line such as `200 1.9 s`. The command changes no List record and marks no answer as read.
 With another exit code or status, run it one more time. If it fails again, stop, do not tell nate that the List is open, and tell workqueue. Do not restore after a release.
-Row 7 is complete only after both reads.
+Directly after the two reads, tell nate that the List is open:
+
+```sh
+scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="Move to the new work queue" --value description="The List is open and uses the new work queue."
+```
+
+Expect a send result of `SENT`. Row 7 is complete only after both reads and this message.
 Each held action applies once. Repair any later fault on the new model.
 
 ## 8. Start the daily scan
 
 The copy tool deletes each sealed copy when its command ends.
-Keep the reports. The director starts the scan. simone tells nate.
+Keep the reports. The director starts the scan. nate gets no message for it.
 
 ```sh
 # Director, check this command on today's main before the stop.
 scripts/lib/py scripts/production/workflow_scan_job.py start
-scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="List cutover" --value description="The List runs the new model. The daily scan is on."
 ```
 
-Expect one daily Scheduled item and a send result of `SENT`.
+Expect one daily Scheduled item.
 If the start fails, repair it and repeat the start. A second start keeps one item.
-Send the result only after the scan starts. Repair later faults on the new model.
+Repair later faults on the new model.
 
 ## 9. Show the changes that nate can check now
 
@@ -635,9 +667,27 @@ scripts/lib/py scripts/production/change_review.py edit --production workqueue -
 
 This command also prints a new image ID, for a copy of `after.png` of picture d8f5d799569a.
 
+### After a Mac comes back
+
+Row 10 does not wait for this read. A Mac that was off can bring old edits of the notes. natedev gets them with the hourly sync of the notes.
+sneezy does this one time, after the first sync that follows the return of the Mac. The commands only read the notes. Set `START` to the start time of row 2:
+
+```sh
+START='<start time of row 2, with +07:00>'
+git -C ~/rust/hanadocs fetch origin main
+git -C ~/rust/hanadocs log refs/remotes/origin/main --since="$START" --grep='^vault: Mac edits$' --format='%H %ci' --name-only -- 'issues/*.md' 'change-review/*.md'
+echo "log rc=$?"
+```
+
+The sync saves the edits of the Mac in a commit with the subject `vault: Mac edits`. A merge commit follows it, for example `vault: merge Mac edits`. The merge holds no other edits of the Mac.
+Expect only `log rc=0`. Then there is nothing to do.
+If the command prints a file, read its change with `git -C ~/rust/hanadocs show <commit> -- <file>`.
+If the file is `issues/question-*.md`, a proposal in `issues/` or a file in `change-review/`, put its new words on the List item and tell workqueue.
+
 ## 10. Move the owners sleepy and cables to the List
 
-This is step 32. Do it on Dec 26 after rows 8 and 9. Main can change in this row.
+This is step 32. Do it on Dec 26 after rows 8 and 9, planned at 16:00 +07. The time waits for simone.
+The List stops two times, for about 1 minute each. The row takes about 10 minutes in total. Main can change in this row.
 A List stop starts only when nate is here and workqueue says so.
 Before the first command, workqueue confirms the answer to point 6 of simone.
 If a program acts wrongly on the saved state of a Plan, its repair must be on main first.
