@@ -223,7 +223,7 @@ stroke-linejoin:round}
 .sequence-parallel{margin-bottom:10px}
 .sequence-label:has(.sequence-now:not(:empty)){color:light-dark(#835600,#f0b648)}
 .sequence-step:has(~.sequence-step:not([hidden]))::before,.sequence-step:has(~.sequence-step:not([hidden]))::after{
- content:"";position:absolute;right:7px;top:78px;width:20px;height:2px;background:var(--ink-3);opacity:.65}
+ content:"";position:absolute;right:16px;top:78px;width:11px;height:2px;background:var(--ink-3);opacity:.65}
 .sequence-step:has(~.sequence-step:not([hidden]))::after{right:4px;top:73px;width:0;height:0;background:none;
  border:6px solid transparent;border-left-color:var(--ink-3)}
 .sequence-step>ol{display:flex;flex-direction:column;gap:10px}
