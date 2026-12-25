@@ -1097,6 +1097,30 @@ def _latest_dispatch(worker_id: staff.StaffId, reads: DispatchReads
                             pass_recorder.string(latest.get("instance_id")) or missing, pass_recorder.string(latest.get("status")) or missing)
 
 
+def history_lines(state: dict[str, object]) -> list[str]:
+    """Read the history ledger of one run."""
+    ledger = pass_recorder.string(state.get("history_file"))
+    if not ledger:
+        raise ValueError("the recorder state names no history ledger")
+    with Path(ledger).open(encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        return handle.read().splitlines()
+
+
+def last_started_phase(worker_id: staff.StaffId, lines: list[str]) -> str | NoDispatchRecorded:
+    """Read the phase of the newest pass that one history ledger has for a worker."""
+    # The newest line answers, so an unreadable line of other work cannot stop the read.
+    for line in reversed(lines):
+        if worker_id not in line or '"pass_started"' not in line:
+            continue
+        event = pass_recorder.json_object(line)
+        if event is None:
+            raise ValueError("a pass record of the worker in the history ledger is unreadable")
+        if event.get("event_type") == "pass_started" and event.get("worker_id") == worker_id:
+            return pass_recorder.string(event.get("phase_id"))
+    return NoDispatchRecorded()
+
+
 def _last_finished_phase(state: dict[str, object]) -> dict[str, object] | None:
     """Read the last finished phase."""
     phase = pass_recorder.object_dict(state.get("phase"))

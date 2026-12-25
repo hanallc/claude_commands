@@ -285,6 +285,7 @@ class StartRefusal(Enum):
     BUSY_ROLE_CHANGE = "role change blocked by active work"
     ACCOUNT_UNAVAILABLE = "account unavailable"
     PANE_NOT_AT_SHELL = "start requires a stopped pane"
+    LAST_PASS_UNREADABLE = "the last pass of the worker is unreadable"
 
 
 @dataclass(frozen=True)
@@ -1203,6 +1204,60 @@ def _worker_passes_in(row: staff.StaffRow, fields: dict[str, object],
             or current.parent != staff.ReportsTo(owner.id)):
         return []
     return [item for item in reversed(_passes(fields)) if item.get("worker_id") == current.id]
+
+
+class LastPass(Enum):
+    """Compare the last pass of a worker with an assigned run and phase."""
+
+    NONE = "the worker has no earlier pass"
+    THIS_PHASE = "the last pass has this run and this phase"
+    OPEN_PHASE = "the last pass has another open phase of this run"
+    OTHER_WORK = "the last pass has a different run or a phase that is not open"
+
+
+@dataclass(frozen=True)
+class LastPassUnreadable:
+    reason: str
+
+
+def run_history(run: Path) -> list[str]:
+    return progress_history.history_lines(run_state(run))
+
+
+def last_pass(row: staff.StaffRow, run: Path, phase: str, *, record: staff.StaffSnapshot | None = None,
+              read: Callable[[Path], dict[str, object]] = run_state,
+              history: Callable[[Path], list[str]] = run_history) -> LastPass | LastPassUnreadable:
+    """Decide if an assignment in this run and phase is new work for the worker."""
+    try:
+        passed = worker_pass(row, run, record=record, read=read)
+        recorded = pass_recorder.string((pass_recorder.object_dict(passed.get("phase")) or {}).get("id"))
+        # The recorder saves an open pass before it links the run.
+        if passed.get("status") in ("active", "refused") and recorded == phase:
+            return LastPass.THIS_PHASE
+        linked = progress_history.recorded_dispatch_run(row.id)
+        if linked is progress_history.DispatchRunNotRecorded.MISSING and not passed:
+            return LastPass.NONE
+        if linked is progress_history.DispatchRunNotRecorded.DELETED_RUN:
+            return LastPass.OTHER_WORK
+        if isinstance(linked, progress_history.BrokenDispatchRunLink):
+            return LastPassUnreadable(f"{linked.path}: the linked recorder state is unavailable")
+        if isinstance(linked, progress_history.RecordedDispatchRun) and linked.directory != run.resolve():
+            return LastPass.OTHER_WORK
+        if not passed:
+            # A new phase clears the pass slots, but the history ledger keeps each pass.
+            started = progress_history.last_started_phase(row.id, history(run))
+            if isinstance(started, progress_history.NoDispatchRecorded):
+                # An earlier run of this unit folder holds the pass.
+                return LastPass.OTHER_WORK
+            recorded = started
+        open_phases = recorder_state.open_phase_ids(read(run))
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        return LastPassUnreadable(f"{run}: {' '.join(str(error).splitlines())}")
+    if not recorded:
+        return LastPassUnreadable(f"{run}: the last pass has no recorded phase")
+    if recorded == phase:
+        return LastPass.THIS_PHASE
+    return LastPass.OPEN_PHASE if recorded in open_phases else LastPass.OTHER_WORK
 
 
 def dispatch_role(row: staff.StaffRow) -> WorkerRole | WorkerRoleUnavailable:
@@ -2558,6 +2613,12 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                     run = worker_run(owner, record=record, scanned=runs)
             else:
                 run = dispatch_run.directory.absolute()
+            # Only an assignment names both its run and its phase. A document reviewer keeps its conversation.
+            last = (last_pass(existing, run, phase, record=record)
+                    if existing is not None and isinstance(dispatch_run, DispatchRun) and phase
+                    and role != "astra-reviewer" else LastPass.NONE)
+            if isinstance(last, LastPassUnreadable):
+                return StartRefused(StartRefusal.LAST_PASS_UNREADABLE, last.reason)
             if isinstance(paths, EnrolledPaths):
                 if refusal := review_run_refusal(owner, run, paths):
                     return refusal
@@ -2569,6 +2630,12 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 return AdmissionRefused(f"{run}: the run has ended dispatch admission")
             allowed = worker_admission.WorkerStartAllowed(name.value, parent, run,
                 worker_admission.ExistingWorkerSlot(existing) if existing is not None else worker_admission.NewWorkerSlot())
+            conversation = worker_admission.SourceConversation.HAND_OFF
+            if last in (LastPass.OPEN_PHASE, LastPass.OTHER_WORK):
+                conversation = worker_admission.SourceConversation.LEAVE
+            elif (last is LastPass.THIS_PHASE and existing is not None
+                    and worker_admission.replaced_session(run, existing) is not None):
+                conversation = worker_admission.SourceConversation.FROM_REPLACED
             target = SelectedWorkers(frozenset({name.value})) if selection == "by_name" else selection
             with worker_admission.worker_operation(allowed):
                 if fields is None:
@@ -2585,7 +2652,8 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 berth_session = phase_reservation.phase_session_for_owner(owner, run, phase) if phase else ""
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
-                                       recorder_lock=recorder_lock, berth_session=berth_session, binding=binding)
+                                       recorder_lock=recorder_lock, berth_session=berth_session, binding=binding,
+                                       conversation=conversation)
                 if isinstance(result, OpenWorker) and existing is not None:
                     wake_worker_results(held, result.row.id)
                 if isinstance(result, OpenWorker) and result.row.role != staff.KnownWorkerRole(role):
@@ -2657,7 +2725,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                   selection: SelectedWorkers | SelectedWorkerRows,
                   dispatch_run: DispatchRun | HolderRun,
                   recorder_lock: ExitStack, berth_session: str,
-                  binding: WorkerLaunchBinding | BaseWorkerLaunch = BaseWorkerLaunch.CURRENT) -> WorkerStart:
+                  binding: WorkerLaunchBinding | BaseWorkerLaunch = BaseWorkerLaunch.CURRENT,
+                  conversation: worker_admission.SourceConversation = worker_admission.SourceConversation.HAND_OFF
+                  ) -> WorkerStart:
     from scripts.accounts import accounts
 
     started = time.monotonic()
@@ -2694,14 +2764,27 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     current = next((state for state in evidence.states if state.row.name == name.value), None)
     row = current.row if current is not None else None
     backend = staff.backend(row) if row is not None else staff.BACKEND_UNAVAILABLE
-    switching = not isinstance(backend, staff.BackendUnavailable) and backend.family != policy.settings.kind
-    restored_switch = RestoredPassClose(allowed.run, role) if switching else None
     explicit = isinstance(dispatch_run, DispatchRun)
     recheck_run_before_restart = False
     if row is not None and not lock.owns(row):
         return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, "the worker changed before startup")
     if isinstance(current, (ProcessUnknownWorker, UncertainWorker)):
         return current
+    # A start that stopped before the first prompt leaves a Claude session that has no conversation to resume.
+    never_prompted = False
+    if (explicit and isinstance(current, (StoppedWorker, ClosedWorker)) and policy.settings.kind == "claude"
+            and not isinstance(backend, staff.CodexBackend)):
+        try:
+            never_prompted = not worker_admission.has_transcript(current.row, backend)
+        except (OSError, ValueError) as error:
+            return _uncertain(current.row, f"cannot find the Claude conversation: {error}")
+        if never_prompted and conversation is worker_admission.SourceConversation.HAND_OFF:
+            conversation = worker_admission.SourceConversation.KEEP_HANDOFF
+    replacing = conversation is not worker_admission.SourceConversation.HAND_OFF
+    # New work, a session with no prompt and a family change each start a new native session for the row.
+    switching = row is not None and (replacing or (
+        not isinstance(backend, staff.BackendUnavailable) and backend.family != policy.settings.kind))
+    restored_switch = RestoredPassClose(allowed.run, role) if switching and not replacing else None
     if isinstance(paths, EnrolledPaths):
         try:
             if isinstance(current, OpenWorker):
@@ -2873,7 +2956,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             changing_run = explicit and not same_run
         if explicit and not current.status.idle:
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, f"agent state is {current.status.value}")
-        proof = LegacyPassCloseProof.RESTART_REPLY if changing_run else LegacyPassCloseProof.DISPATCH_DONE
+        proof = LegacyPassCloseProof.RESTART_REPLY if changing_run or replacing else LegacyPassCloseProof.DISPATCH_DONE
         closable = can_close(current, lock=lock, legacy_proof=proof, restored_switch=restored_switch)
         if isinstance(closable, Kept):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, closable.blocker)
@@ -2881,7 +2964,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             fields = _lock_dispatch_run(owner, allowed.run, paths, recorder_lock)
             if isinstance(fields, AdmissionRefused):
                 return fields
-    elif switching and current is not None:
+    elif switching and current is not None and not never_prompted:
         closable = can_close(current, lock=lock, restored_switch=restored_switch)
         if isinstance(closable, Kept):
             return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, closable.blocker)
@@ -2940,7 +3023,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if isinstance(current, (OpenWorker, StoppedWorker)):
                 if not client.close_tab_confirmed(current.pane, target=str(current.row.current_session), terminal=current.terminal):
                     raise herdr_types.HerdrFailure("source pane close is incomplete")
-                _retire_launch(current.row, client, record)
+                # Only a Codex launch retires, and a session with no transcript names no program.
+                if not never_prompted:
+                    _retire_launch(current.row, client, record)
             fresh = read_evidence(record)
             selected = _destination(owner, name.value, fresh, client)
             if isinstance(selected, StartRefused):
@@ -3059,9 +3144,12 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     try:
         if switching:
             request = hashlib.sha256(f"{row.current_session if row else ''}:{policy.settings.kind}".encode()).hexdigest()
+            linked = progress_history.recorded_dispatch_run(row.id) if row is not None else None
+            last_run = (linked.directory if isinstance(linked, progress_history.RecordedDispatchRun)
+                        and linked.directory != allowed.run.resolve() else None)
             published = worker_admission.switch_worker(allowed, policy.settings.kind, start=start,
                 dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION, cleanup=cleanup, request=request,
-                launch_home=launch_home)
+                launch_home=launch_home, conversation=conversation, last_run=last_run)
             row = published.row
             switched = True
         else:

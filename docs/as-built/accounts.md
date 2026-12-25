@@ -1021,7 +1021,7 @@ Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Unknown process identity keeps its pane and reports its reason.
 Closing the idle pane writes no move journal row.
-The next assign resumes it on the group account.
+The next assign starts the worker on the group account. It resumes the conversation only for the same run and phase.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
 A closed worker has nothing to move if it has no active dispatch and no live detached run.
