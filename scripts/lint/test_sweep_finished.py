@@ -2317,7 +2317,22 @@ class FinishedWorktreeTests(unittest.TestCase):
         check("it is no longer a finished worktree")
         changed.unlink()
         _ = self.unit_run().write_text('{"open_phases":[{"id":"landed"}]}')
-        check("it is no longer a finished worktree (open phase landed)")
+        check("it is no longer a finished worktree (open phase landed of unit names no worktree)")
+
+    @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
+    def test_a_listed_worktree_that_the_removal_keeps_does_not_count(self) -> None:
+        landed = self.push_landed(built=True)
+        self.git(landed, "commit", "-q", "--allow-empty", "-m", "Work that is only on the origin branch")
+        ahead = worktrees.git(landed, "rev-parse", "HEAD").stdout.strip()
+        self.git(landed, "push", "-q", "origin", "landed")
+        self.git(landed, "reset", "-q", "--hard", "HEAD~1")
+        reason = f"landed: work has not reached main (origin): {ahead}"
+        lines, measured = self.first_run_of("landed")
+        self.assertIn(f"\tstays: {reason}", lines)
+        self.assertIn("total: 1 rows, 0 go now and 1 stay, no build folders to remove", lines)
+        self.assertEqual(measured, [])
+        self.assertIn(f"kept {str(landed)!r}: {reason}\n", self.sweep("remove"))
+        self.assertEqual(self.parts(), (True, True, True, True))
 
     @unittest.skipUnless(sys.platform == "linux", "the first-run list of this kind is on natedev")
     def test_a_listed_worktree_without_its_checkout_goes_only_with_a_started_end_of_its_kind(self) -> None:
@@ -2549,68 +2564,49 @@ class FinishedWorktreeTests(unittest.TestCase):
                 row["run"] = str(run)
         _ = record.write_text(json.dumps({"schema": 2, "rows": rows}))
 
-    def test_an_open_phase_without_a_checkout_file_keeps_the_worktree_with_its_name(self) -> None:
+    def test_an_open_phase_that_names_no_worktree_keeps_each_worktree_that_it_can_use(self) -> None:
         state = self.unit_run()
         run = state.parent
         landed = self.workspace / "proof/unit/landed"
         listed = f"kept for a manual removal list: {landed} (sweep, finished worktree)"
 
-        def check(phase: str, *, kept: bool, others: tuple[str, ...] = ()) -> None:
-            _ = state.write_text(json.dumps({"open_phases": [{"id": name} for name in (*others, phase) if name]}))
+        def check(owner: str, *phases: str) -> None:
+            """Without an owner, the worktree goes on the list."""
+            _ = state.write_text(json.dumps({"open_phases": [{"id": phase} for phase in phases]}))
             printed = self.sweep("report")
-            self.assertEqual(f"kept {landed}: open phase {phase}\n" in printed, kept, printed)
-            self.assertEqual(listed in printed, not kept, printed)
+            self.assertEqual(f"kept {landed}: open phase l6307 of {owner} names no worktree\n" in printed, bool(owner), printed)
+            self.assertEqual(listed in printed, not owner, printed)
             self.assertIn(f"kept {landed.with_name('home')}: the worktree is a unit home\n", printed)
 
-        for name, open_phases, expected in (
-            ("l1293", ("l1293p2", "l1293p3"), "l1293p2"), ("p169b", ("169",), "169"),
-            ("p169b", ("16", "169"), "169"), ("P6182", ("6182",), "6182"),
-            ("gate-lock", ("L6403-gate-lock",), "L6403-gate-lock"), ("p7", ("7",), "7"), ("gc2467", ("l2467",), "l2467"),
-            ("l1293p3", ("l1293", "l1293p3"), "l1293p3"), ("landed", ("l6307",), ""), ("p12", ("l12x",), ""),
-            ("a618", ("b6182",), ""), ("", ("l6307",), ""),
-        ):
-            with self.subTest(name=name, open_phases=open_phases):
-                found = finished_worktrees.phase_of_names(
-                    {name}, tuple(finished_worktrees.OpenPhase("unit", phase) for phase in open_phases))
-                self.assertEqual(found.phase if found is not None else "", expected)
-        for case, phase, kept in (("no phase folder", "landed", True), ("upper case", "LANDED", True),
-                                  ("another phase", "l6307", False), ("closed phase", "", False)):
-            with self.subTest(case=case):
-                check(phase, kept=kept)
-        with self.subTest(case="two phases in one run"):
-            check("landed", kept=True, others=("l6307",))
-        for owner, kept in (("other", False), ("proof", False), ("impl", True)):
-            with self.subTest(owner=owner):
-                self.move_run(run, owner)
-                check("landed-near", kept=kept)
+        with self.subTest(case="no phase folder"):
+            check("unit", "l6307")
+        with self.subTest(case="no open phase"):
+            check("")
+        # The unit "other" has the same showrunner, and "proof" is that showrunner.
+        for run_owner, owner in (("other", ""), ("proof", "proof"), ("impl", "unit")):
+            with self.subTest(run_owner=run_owner):
+                self.move_run(run, run_owner)
+                check(owner, "l6307")
         self.move_run(run, "unit")
-        (run / "phases/landed").mkdir(parents=True)
+        (run / "phases/l6307").mkdir(parents=True)
         with self.subTest(case="phase folder without the file"):
-            check("landed", kept=True)
-        _ = (run / "phases/landed/worktree").write_text(str(landed.with_name("home")))
+            check("unit", "l6307")
+        _ = (run / "phases/l6307/worktree").write_text(str(landed.with_name("home")))
         with self.subTest(case="checkout file of another worktree"):
-            check("landed", kept=False)
+            check("", "l6307")
 
-        record = worktree_records.record_file(landed)
-        fields = cast(dict[str, object], json.loads(record.read_text()))
-        _ = record.write_text(json.dumps({**fields, "branch": "Unit-L6307-fix"}))
-        with self.subTest(case="recorded branch with a near name"):
-            check("l6307", kept=True)
-        _ = record.write_text(json.dumps(fields))
-        self.git(landed, "switch", "-q", "-c", "unit-l6307")
-        with self.subTest(case="record of another branch and the HEAD branch"):
-            check("l6307", kept=True)
-        record.unlink()
-        with self.subTest(case="no record and the HEAD branch"):
-            check("l6307", kept=True)
-        with self.subTest(case="the unit name in the HEAD branch"):
-            check("unit", kept=False)
-        self.git(landed, "switch", "-q", "--detach")
-        with self.subTest(case="no record and a detached HEAD"):
-            check("l6307", kept=False)
-        self.git(landed, "switch", "-q", "landed")
-        with self.subTest(case="no record and another HEAD branch"):
-            check("l6307", kept=False)
+    def test_work_of_a_staff_member_covers_the_units_below_it(self) -> None:
+        with isolated_staff_file(self.base / "deep-staff.json", {}):
+            producer = fixture_member("producer", name="bob")
+            upper = fixture_member("showrunner", name="upper", parent=producer.id)
+            lower = fixture_member("showrunner", name="lower", parent=upper.id)
+            near = fixture_member("unit", name="near", parent=upper.id)
+            deep = fixture_member("unit", name="deep", parent=lower.id)
+            snapshot = staff.snapshot()
+            for owner, units in ((producer, {"near", "deep"}), (upper, {"near", "deep"}), (lower, {"deep"}),
+                                 (near, {"near"}), (deep, {"deep"}), (None, {"near", "deep"})):
+                with self.subTest(owner=owner.name if owner is not None else "unknown"):
+                    self.assertEqual(finished_worktrees.units_below(owner, snapshot), units)
 
     def test_a_phase_that_opens_after_the_list_keeps_the_worktree_with_its_name(self) -> None:
         state = self.unit_run()
@@ -2634,8 +2630,9 @@ class FinishedWorktreeTests(unittest.TestCase):
 
         for target, name, replacement, reason in (
             (sweep, "finished_worktree_rows", list_then_open,
-             "it is no longer a finished worktree (open phase landed)"),
-            (finished_worktrees, "hold_checkout_lock", open_then_hold, "open phase landed"),
+             "it is no longer a finished worktree (open phase landed of unit names no worktree)"),
+            (finished_worktrees, "hold_checkout_lock", open_then_hold,
+             "open phase landed of unit names no worktree"),
         ):
             _ = state.write_text("{}")
             with self.subTest(name=name), mock.patch.object(target, name, replacement):

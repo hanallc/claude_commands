@@ -6327,8 +6327,8 @@ MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMA
 def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> GoingWorktree | StayingWorktree:
     """Find the parts that go with the checkout, or the reason that the worktree stays.
 
-    A checkout that exists gets the check that the sweep runs before the removal. Without the checkout, the sweep
-    continues only an end that it started, with the kind in the marker.
+    A checkout that exists gets the checks that the sweep and finish run before the removal, also of the branch on
+    origin. Without the checkout, the sweep continues only an end that it started, with the kind in the marker.
     """
     try:
         record = worktree_records.checkout_record(path)
@@ -6338,6 +6338,11 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> G
             row = FinishedWorktree(Path(record.repo), listed_unit_folder(path), path, kind)
             if reason := worktrees.head_branch_change(path, record.branch) or WorktreeEndCheck(row).keep_reason():
                 return StayingWorktree(removal_guard.single_line(reason))
+            checked = finished_worktrees.check_finish(
+                path, record, timeout=build_folders.repository_git_timeout(),
+                accept_equal_changes=kind is removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL)
+            if not isinstance(checked, finished_worktrees.CheckedFinish):
+                return StayingWorktree(removal_guard.single_line(checked.reason))
         else:
             try:
                 started = WorktreeEnd.read(worktree_end_marker(path)).kind

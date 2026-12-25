@@ -786,12 +786,10 @@ A worktree is finished when all of these are true:
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 5. No lint copy is in the worktree or in its build output (`finished_worktrees.worktree_lint_copy_keep`). `finish` makes the same check before its first removal.
 6. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
-   An open phase can have no phase folder, or no `worktree` file in it. Then the sweep compares the phase name with each worktree of the unit that owns the run.
-   The names of a worktree are its short name, its recorded branch and its HEAD branch. The prefix `<unit>-` of a branch does not count.
-   The sweep keeps a worktree if one of its names is equal to the folder form of the phase name, if one name contains the other, or if both have the same number of 3 or more digits.
-   Upper and lower case are equal. An equal name gives the reason before a near name. Of several near names, the longest phase name gives the reason. The unit home always stays (point 1).
-   The printed reason is `open phase <phase>`.
-   The run of a worker counts for its unit. For the run of a showrunner or a producer, only the `worktree` file and the worker tasks count.
+   An open phase can have no phase folder, or no `worktree` file in it. Then nothing proves which worktree it uses, so each worktree that it can use stays.
+   A phase of a unit or of its worker can use each worktree of that unit. A phase of a showrunner or a producer can use the worktrees of each unit below it, at any depth (`finished_worktrees.units_below`).
+   With an owner that the staff record does not know, every worktree stays. The unit home always stays (point 1).
+   The printed reason is `open phase <phase> of <owner> names no worktree`. End the phase, or write its `worktree` file, and the worktree gets its check again.
    The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
@@ -1060,7 +1058,7 @@ For a checkout that exists, `first-run` runs the check that the sweep runs befor
 For a checkout that is gone, `first-run` reads the marker of the started end. Without a marker of the kind of the row, the worktree stays.
 A worktree that is now of the other kind, or that is no longer finished, gets the line `stays: <reason>`. It does not count in the worktrees that go or in the size.
 Only these two kinds measure at `first-run`: they measure the build folder of each worktree that goes. A folder with a part that it cannot read is `not measured`. A folder without files has the size `0.00 GiB`.
-The sweep checks each worktree again before the removal and can keep it. It then also checks the branch here and on origin, and that no process uses the build output.
+`first-run` runs all checks of `finish` for each worktree (`finished_worktrees.check_finish`), also of the branch here and on origin. A worktree that the removal keeps counts as one that stays. The sweep checks each worktree again before the removal.
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
 `A yes also covers later rows of this kind.` and `<kind words>: <total> (<kind> <first 12 characters of the digest>)`.
