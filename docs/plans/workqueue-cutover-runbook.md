@@ -3,19 +3,20 @@
 The sneezy director runs these commands from one shell on natedev.
 simone reads the reports, decides whether to release or restore, and sends the messages to nate.
 
-Two full runs on fresh sealed copies gave these times on 2026-12-23.
+Three full runs on fresh sealed copies gave these times: two on 2026-12-23, and one on 2026-12-25 (commit a3e19c5b22).
 The sealed copy has one server. The live run also restarts the server on the Mac.
+Expect the times of Dec 25. The load on natedev is higher now than on Dec 23.
 
-| Part | Row | Time |
-| --- | --- | --- |
-| Drain | 2 | 1.0 to 1.2 s |
-| Backup | 3 | 1.9 to 2.2 s |
-| Change | 4 | 13.7 to 13.9 s |
-| Check | 5 | 3.7 to 4.1 s |
-| Switch and restart | 6 | 2.7 to 2.8 s |
-| Read checks | 6 | 14.3 to 15.1 s |
-| Total stop, rows 2 through 6 | | 38.1 to 38.7 s |
-| Restore, with the server restart | 2 | 2.7 to 15.4 s |
+| Part | Row | Dec 23, two runs | Dec 25, one run |
+| --- | --- | --- | --- |
+| Drain | 2 | 1.0 to 1.2 s | 18.3 s |
+| Backup | 3 | 1.9 to 2.2 s | 1.8 s |
+| Change | 4 | 13.7 to 13.9 s | 34.7 s |
+| Check | 5 | 3.7 to 4.1 s | 7.2 s |
+| Switch and restart | 6 | 2.7 to 2.8 s | 7.8 s |
+| Read checks | 6 | 14.3 to 15.1 s | 35.4 s |
+| Total stop, rows 2 through 6 | | 38.1 to 38.7 s | 105.4 s |
+| Restore, with the server restart | 2 | 2.7 to 15.4 s | 5.7 to 43.6 s |
 
 The longest stop is 887 s for a run that passes, and 1491 s for a run that restores.
 These times are the sums of the time limits and of the times at a load of 130 to 145 on natedev.
@@ -23,11 +24,97 @@ They do not include the restart command on natedev, which has no time limit.
 
 The stop continues until simone decides and the director runs row 7.
 
+Do the rows in this order on Dec 26. All times are +07.
+
+| Time | Row | Main |
+| --- | --- | --- |
+| 10:30 to 13:00 | 1A, validate the release | can change |
+| 12:30 | 0, read the facts of the two Macs | can change |
+| 13:00 | 1B, prove the release | must not change |
+| 14:00, or later if row 1B is not complete | 2 through 7, the stop | must not change |
+| after row 7 | 8 and 9 | can change |
+
+## 1A. Validate the release
+
+Do this on Dec 26 from 10:30 +07. All parts and the proof must end by 13:00 +07.
+Main is not held. A commit on main in this time does not stop these runs.
+This row finds faults early. Row 1B does the same runs again on the last commit.
+R1 is the commit of main at the start of this row.
+
+1. Wait for workqueue to confirm nate's Go on the step 30 report.
+2. Wait for workqueue to confirm the change from dopey on main.
+   During a stop, the page must read queue order files from the backup.
+3. Confirm that main includes `list_copy.py validate --part` and `list_copy.py compare`.
+4. Confirm that main includes `workflow_scan_job.py start` from step 28.
+5. Check each marked command against today's main before the stop. Run the scan start only in row 8.
+6. Use the approved report folder as `APPROVED`. It has one folder for each part. workqueue gives you the path.
+7. Use a unit worktree whose HEAD is R1, and use its path as `W`.
+   The `list_copy.py` commands stop with exit 1 in `~/.claude`. They run only from a worktree.
+8. Use your run folder as `RUN`.
+9. Keep the report folder outside the List stores. The `mktemp` command creates it there.
+
+Set the values. Stop if the two commits are different:
+
+```sh
+R1=$(git -C ~/.claude rev-parse HEAD)
+W='<path of the worktree>'
+APPROVED='<path of the approved report>'
+RUN='<path of your run folder>'
+git -C "$W" rev-parse HEAD
+REPORT=$(mktemp -d "$HOME/list-cutover.XXXXXXXX")
+printf '%s\n' "$R1" "$REPORT"
+cd "$W"
+```
+
+Start the proof of the cutover and the four parts of the validation. Each is its own detached run, and all five run at the same time.
+Do not put the parts in one run. One run with all parts reached its memory limit of 8 GiB on Dec 25.
+
+```sh
+# Director, check these commands on today's main before the stop.
+scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "cutover proof" -- scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
+for PART in base work plans flow; do
+  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validation/$PART" --part "$PART"
+done
+```
+
+Each part must end with exit 0. The times and the memory of Dec 25, with a high load on natedev:
+
+| Part | Time | Most memory |
+| --- | --- | --- |
+| base | 17 min | 4.8 GiB |
+| work | 27 min | 2.5 GiB |
+| plans | 22 min | 2.8 GiB |
+| flow | 33 min | 2.6 GiB |
+
+These times are one measurement with the four parts together, without the proof. Plan 40 minutes for all five runs.
+The five runs together have no measurement before this row. Send their times to workqueue, because row 1B does the same runs.
+
+When the four parts are complete, compare each part with the approved report:
+
+```sh
+# Director, check this command on today's main before the stop.
+for PART in base work plans flow; do
+  scripts/lib/py scripts/list_copy/list_copy.py compare "$APPROVED/$PART" "$REPORT/validation/$PART"
+  echo "$PART rc=$?"
+done
+```
+
+Expect `rc=0` four times and no other line.
+This compare is not ready on Dec 25 at 16:10 +07. Two correct runs of `work` gave three differences, because a notice lists the late items of the real List.
+Wait for workqueue to confirm that the repair is on main and that `APPROVED` comes from a run after that repair.
+
+The proof must also end with exit 0. It took 22 minutes on Dec 25. Each proof check must print PASS and its time.
+Expect no missing operations and no differences in records, outbox, work rows or page results.
+
+On a difference, give simone the new report for a new Go from nate.
+On a machine fault, repair it and repeat row 1A. The List still runs the old model.
+
 ## 0. Read the facts of the two Macs
 
 Do this 90 minutes before the start: on Dec 26 at 12:30 +07, for the start at 14:00 +07.
 The commands only read. They do not stop the List and change no data.
-The facts command needs the cutover package of sneezy on main. It reads each server one time.
+The cutover package is on main since 923d4aa73c. The facts command reads each server one time.
+A trial of this row passed for natedev, the Mac and `max` on Dec 25 at 15:52 +07.
 
 First look for a saved answer that did not finish. Use the command and the rule at the start of row 2.
 
@@ -73,41 +160,97 @@ Row 0 fails for `max` only if it answers and one of these is true: a command giv
 Then the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
 After a repair of a Mac, repeat row 0 from its first command.
 
-Row 0 does not replace the facts command of row 1. Main can change between the two rows.
+Row 0 does not replace the facts command of row 1B. Main can change between the two rows.
 Keep the Mac on until row 7 is complete. The run restarts the server on the Mac.
 If the Mac does not answer during the run, the run restores the old data and exits with status 1.
 
-## 1. Prepare the release
+## 1B. Prove the release
 
-1. Wait for workqueue to confirm that main is held from row 1 to row 7.
-   A commit on main in this time changes the revision, and the run then restores.
-2. Wait for workqueue to confirm nate's Go on the step 30 report.
-3. Wait for workqueue to confirm the change from dopey on main.
-   During a stop, the page must read queue order files from the backup.
-4. Confirm that main includes `list_copy.py validate` from step 30.
-5. Confirm that main includes `list_copy.py compare` from step 30.
-6. Confirm that main includes `workflow_scan_job.py start` from step 28.
-7. Check each marked command against today's main before the stop. Run the scan start only in row 8.
-8. Use the approved report folder as `APPROVED`.
-9. Keep the report folder outside the List stores. The `mktemp` command creates it there.
-10. Run the following commands one at a time. Stop on an error.
+Do this on Dec 26 at 13:00 +07, after row 0. R is the commit of main at this time.
+Main must not change from 13:00 +07 until row 7 is complete, at the longest about 14:40 +07.
+Wait for workqueue to confirm that simone has the word of nate for a still main.
+The start of row 2 waits until each run of this row ends with exit 0. If the runs end after 14:00 +07, the start moves.
+Nobody makes a run shorter.
+
+Put the worktree `W` on R:
+
+```sh
+R=$(git -C ~/.claude rev-parse HEAD)
+git ls-remote origin refs/heads/main
+git -C "$W" checkout --detach "$R"
+cd "$W"
+git rev-parse HEAD
+printf '%s\n' "$R"
+```
+
+Stop if the three commits are not the same. Then start the proof and the four parts on R:
+
+```sh
+scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "cutover proof" -- scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
+for PART in base work plans flow; do
+  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validation-R/$PART" --part "$PART"
+done
+```
+
+While they run, find the files that changed after row 1A. The command only reads, and it takes about 3 minutes:
+
+```sh
+cat > "$REPORT/changed_files.py" <<'PY'
+import subprocess, sys
+from pathlib import Path
+from scripts.production.affected_modules import dependency_graph
+
+imports, _ = dependency_graph(Path.cwd())
+production = "scripts/production/"
+todo = [production + name for name in ("cutover.py", "cutover_proof.py", "the_list.py", "change_review.py",
+                                       "owner_report.py", "workflow_scan_job.py")]
+todo += ["scripts/list_stop/list_stop.py", "scripts/list_copy/list_copy.py",
+         "scripts/review_links/serve.py", "scripts/message/send.py"]
+assert all(path in imports for path in todo)
+loaded = set(todo)
+while todo:
+    new = imports[todo.pop()] - loaded
+    loaded |= new
+    todo += new
+changed = subprocess.run(["git", "diff", "--name-only", "--no-renames", *sys.argv[1:3]],
+                         capture_output=True, text=True, check=True).stdout.splitlines()
+for path in changed:
+    data = path.startswith(("scripts/", "config/")) and not path.endswith((".py", ".md"))
+    print("LOADED" if path in loaded else "READ  " if data else "other ", path)
+print(len(loaded), "loaded files,", len(changed), "changed files")
+PY
+scripts/lib/py "$REPORT/changed_files.py" "$R1" "$R"
+echo "changed files rc=$?"
+```
+
+Expect `changed files rc=0` as the last line. Each changed file has one of these words:
+
+- `LOADED`: the List programs, the page server or the cutover import this file.
+- `READ`: this file is not Python, but a program can read it. Read its change.
+- `other`: a document, a test, or a Python file that these programs do not import.
+
+The command does not follow a Python program that starts as a separate process.
+Write the list in the report. simone and workqueue read it. It gives information only: the runs on R are always necessary.
+
+When all five runs are complete with exit 0, compare the four parts with the approved report:
+
+```sh
+for PART in base work plans flow; do
+  scripts/lib/py scripts/list_copy/list_copy.py compare "$APPROVED/$PART" "$REPORT/validation-R/$PART"
+  echo "$PART rc=$?"
+done
+```
+
+Expect `rc=0` four times and no other line. On a difference, do not start row 2. Tell simone and workqueue.
+
+Then read the facts and the owners:
 
 ```sh
 cd ~/.claude
-R=$(git rev-parse HEAD)
-REPORT=$(mktemp -d "$HOME/list-cutover.XXXXXXXX")
-printf '%s\n' "$R" "$REPORT"
-# Director, check this command on today's main before the stop.
-scripts/lib/py scripts/list_copy/list_copy.py validate --report "$REPORT/validation"
-# Director, check this command on today's main before the stop.
-scripts/lib/py scripts/list_copy/list_copy.py compare "$APPROVED" "$REPORT/validation"
-scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
 scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
 scripts/lib/py scripts/production/owner_report.py
 ```
 
-Expect no missing operations and no differences in records, outbox, work rows or page results.
-Each proof check must print PASS and its time.
 Both checkouts and both servers must show R.
 Check the start times. Review open files on natedev. They do not stop the change.
 
@@ -116,9 +259,15 @@ simone gives each producer its items.
 Each producer corrects the owner when a named unit does the work.
 Keep the owner if the producer does not answer. Correct it after release.
 
-On a difference, give simone the new report for a new Go from nate.
-If the revision of main changes after the validation, repeat row 1.
-On a machine fault, repair it and repeat row 1. The List still runs the old model.
+If main changes while nate's word for a still main is in force, do not start row 2. Tell workqueue at once.
+
+Without that word, do this immediately before row 2:
+
+1. Run `git ls-remote origin refs/heads/main`. If it prints R, start row 2.
+2. If it prints another commit, wait until `git -C ~/.claude rev-parse HEAD` prints that commit. Set `NEW` to it.
+3. Run `git -C "$W" checkout --detach "$NEW"`. In `W`, run `scripts/lib/py "$REPORT/changed_files.py" "$R" "$NEW"`.
+4. If a file shows `LOADED` or `READ`, do not start. Tell workqueue at once.
+5. If each file shows `other`, set `R="$NEW"` and read the facts again. Both checkouts and both servers must show the new R. Then start row 2.
 
 ## 2. Stop the List
 
@@ -212,7 +361,7 @@ If the report shows a List page notice, simone checks the missing sources before
 A notice alone does not indicate a record fault.
 Working items stay Working. The queue keeps its items and gains only the planned entries.
 A fault after the switch restores the files and restarts both servers.
-If either revision changed, repeat row 1.
+If either revision changed, repeat row 1B.
 On simone's “restore”, use row 2. simone tells nate the result.
 
 ```sh
@@ -222,12 +371,25 @@ scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value se
 ## 7. Release the stop
 
 The state `switched` alone does not permit release.
-Release only if all four conditions hold.
+The run compares the commit one time, after the switch and the restart. It does not find a later commit on main.
+The page servers load a later commit by themselves, and nothing restores the data. So compare by hand before the release:
+
+```sh
+git ls-remote origin refs/heads/main
+scripts/lib/py -c 'import time; from scripts.production.cutover import LivePrograms; print(*LivePrograms().facts(time.monotonic()), sep="\n")'
+```
+
+The commit of main and the `loaded` revision of both servers must be R.
+If one is different, do not release. Tell simone and workqueue at once. simone decides.
+Without nate's word for a still main, first use steps 2 and 3 at the end of row 1B to see the changed files.
+
+Release only if all five conditions hold.
 
 1. The current `run` ended with status 0.
 2. The current `report.md` is complete.
 3. Its Faults section shows no fault.
-4. simone says “release”.
+4. Main and both servers show R.
+5. simone says “release”.
 
 If the tool died or the report is incomplete, use `restore` in row 2.
 
@@ -259,21 +421,36 @@ Send the result only after the scan starts. Repair later faults on the new model
 Do this after row 8 is complete. nate can see four changes of the Plan and of the step only after the cutover.
 Run each command alone. Stop on an error.
 
+First give the old row C4993 the words and the image of its change. It now says that nate has nothing to check.
+Do this before `live`. `live` counts C4993 as one of the four changes, also after a withdrawal.
+Do not withdraw C4993: then nate would get three changes, not four.
+
 ```sh
-scripts/lib/py scripts/production/change_review.py live --merged 9ab86b80bc --step cutover --repo ~/.claude --production workqueue
-scripts/lib/py scripts/production/change_review.py show --production workqueue
+scripts/lib/py scripts/production/change_review.py edit --production workqueue --row linus/C4993 --change "The List shows the current step of an item in work" --check "On natedev, open the console List page and look at an item with the Working pill" --see "The step shows beside the pill" --image 9de971d2ed7e
 ```
 
-Find the row “A Plan row says why an item did not start” in the result of `show`.
-Copy its `--row` argument as ROW. Attach the correct image at once.
+Then add the other three changes:
+
+```sh
+scripts/lib/py scripts/production/change_review.py live --merged 9ab86b80bc --step cutover --repo ~/.claude --production workqueue > "$REPORT/live.txt"
+echo "live rc=$?"
+cat "$REPORT/live.txt"
+```
+
+Expect `rc=0` and three lines. The first cell of each line is the key of the change.
+With no line, read the error text: `live` also exits 0 when `git fetch` fails. Then run it again.
+With another number of lines, send the output to dopey before the next command.
+
+Find the line “A Plan row says why an item did not start” and copy its key as `ROW`. Read the change:
+
+```sh
+ROW='<key>'
+scripts/lib/py scripts/production/change_review.py show --production workqueue --row "$ROW"
+```
+
+Without `--row`, `show` prints only the next change that waits for nate.
+Attach the correct image at once:
 
 ```sh
 scripts/lib/py scripts/production/change_review.py edit --production workqueue --row "$ROW" --image d8f5d799569a
-```
-
-Then withdraw the old row C4993, which says that nate has nothing to check before the cutover.
-Copy its `--row` argument from `show`. The command requires a reason.
-
-```sh
-scripts/lib/py scripts/production/change_review.py withdraw --production workqueue --row linus/C4993 --reason "Superseded: the List changed to its new form, and each change now has its own row."
 ```

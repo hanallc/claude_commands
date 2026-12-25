@@ -106,10 +106,11 @@ The page server sends a pending message again only when it starts. A proof of a 
 The copy gets one library file, `library_address` in `config/list_copy.conf`, before the box starts. The browser answers that address from the file. The Workflows page loads no library.
 
 `list_copy.py run -- <program>` runs one program on a fresh copy and gives its output and exit code. Use the paths in the box.
+Run each `list_copy.py` command from the root of a worktree. In `~/.claude`, the command stops with exit 1.
 
 ## The proof of the seal
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --report <folder>`.
+Run `./scripts/lib/py scripts/list_copy/list_copy.py prove --report <folder>` from a worktree.
 It makes a fresh copy and prints one line for each check. Exit 0 means that each check passed.
 The proof checks that the server retries a failed send without a restart.
 It compares the recipient and the full message with the first failed send.
@@ -128,9 +129,9 @@ Run the proof again after a change to `scripts/list_copy/` or to the stores of t
 
 ## Validate the List
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py validate --report <folder>`.
+1. Run `./scripts/lib/py scripts/list_copy/list_copy.py validate --report <folder>` from a worktree.
 2. Read `<folder>/report.json`.
-3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>`.
+3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
 
 Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
 It uses a fresh sealed copy and the actions in `validation_list.py`.
