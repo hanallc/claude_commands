@@ -1424,6 +1424,25 @@ stop_verify_helper() {
     VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
 }
 
+# Remove the lock file of the helper and its signal marker.
+remove_verify_helper_lock() {
+    [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || return 0
+    # The helper can write a signal marker until it stops.
+    stop_verify_helper
+    rm -f -- "$VERIFY_HELPER_LOCK" "$VERIFY_HELPER_LOCK.signal"
+}
+
+# Remove the files that a killed run left beside its tool folder. Each name holds the process id of its run.
+remove_ended_verify_files() {
+    # Match only the names that mktemp makes, so a file of a person stays.
+    local file form='/verify-(plan|helper|exit|result)\.([0-9]+)\.[A-Za-z0-9]{6}(\.signal)?$'
+    [[ -n "${LINT_TEMP_PARENT:-}" ]] || return 0
+    for file in "$LINT_TEMP_PARENT"/verify-{plan,helper,exit,result}.*; do
+        [[ -f "$file" && ! -L "$file" && "$file" =~ $form ]] || continue
+        kill -0 "${BASH_REMATCH[2]}" 2>/dev/null || rm -f -- "$file" || true
+    done
+}
+
 # Remove the tool folder $2 with build_folders.py remove. An empty $2 does nothing.
 # $1 names the removal in the line that a failure prints.
 # Status 1 means that another process holds the lock. The folder stays for collection.
@@ -1493,7 +1512,7 @@ run_verify_verbs() {
     offset=0
     VERIFY_VERB_PREVIOUS_JOB=${!:-}
     trap 'finish_verify_verb_list "$?" "$BASH_COMMAND"' EXIT
-    VERIFY_PLAN_PROGRESS=$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-plan.XXXXXX"}) || return $?
+    VERIFY_PLAN_PROGRESS=$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-plan.$$.XXXXXX"}) || return $?
     if (( has_lint )); then start_lint_commit; fi
     plan_total=$plan_remaining
     # Keep the parent helper for plan cleanup. Each child opens its own helper.
@@ -1536,7 +1555,7 @@ verify_helper() {
         [[ -f "$verify_helper_script" ]] || return 0
         # A restarted helper keeps the lock file of the stopped helper.
         [[ -n "${VERIFY_HELPER_LOCK:-}" ]] ||
-            VERIFY_HELPER_LOCK="$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-helper.XXXXXX"} 2>/dev/null)" || return 0
+            VERIFY_HELPER_LOCK="$(mktemp ${LINT_TEMP_PARENT:+"$LINT_TEMP_PARENT/verify-helper.$$.XXXXXX"} 2>/dev/null)" || return 0
         coproc VERIFY_CALLS {
             # The copy owner exits when Verify closes its pipe.
             if [[ -n "${DOC_COPY_LEASE_FD:-}" ]]; then eval "exec $DOC_COPY_LEASE_FD>&-"; fi
@@ -1814,11 +1833,7 @@ finish_verify_run() {
     if [[ -n "${UNIT_DETACHED_RECORD:-}" ]]; then
         verify_helper "$DETACHED_RUNS_SCRIPT" record-exit "$UNIT_DETACHED_RECORD" "$1" --pid "$$" || true
     fi
-    if [[ -n "${VERIFY_HELPER_LOCK:-}" ]]; then
-        # The helper can write a signal marker until it stops.
-        stop_verify_helper
-        rm -f -- "$VERIFY_HELPER_LOCK" "$VERIFY_HELPER_LOCK.signal"
-    fi
+    remove_verify_helper_lock
     if [[ -n "${LINT_CHANGED_FILES:-}" ]]; then report_lint_commit; fi
 }
 STEP_RECORD_ACTIVE=0
@@ -2031,6 +2046,9 @@ finish_verify_detach() {
         *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
     esac
 }
+remove_ended_verify_files
+# A call can end before its run starts: it detaches, or its arguments are wrong. The traps of the run replace this one.
+trap 'remove_verify_helper_lock; finish_verify_script_pin' EXIT
 verify_helper --start
 if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSION_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
@@ -7218,7 +7236,7 @@ verify_exit() {
         if (( EXIT_STATUS == 0 )); then outcome=completed; else report_stop "$2" "${FUNCNAME[1]:-main}"; fi
         local exit_output=""
         # Keep result messages on stdout and release resources before writing to the pipe.
-        exit_output="$(mktemp "$LINT_TEMP_PARENT/verify-result.XXXXXX" 2>/dev/null)" || exit_output=""
+        exit_output="$(mktemp "$LINT_TEMP_PARENT/verify-result.$$.XXXXXX" 2>/dev/null)" || exit_output=""
         [[ -n "$exit_output" ]] && {
             verify_cleanup "$outcome"
             finish_verify_run "$EXIT_STATUS"
@@ -7245,7 +7263,7 @@ verify_exit() {
     exit "$EXIT_STATUS"
 }
 # The hold folder is removed during cleanup. Keep diagnostics in the run's temp folder.
-exit_diagnostics="$(mktemp "$LINT_TEMP_PARENT/verify-exit.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
+exit_diagnostics="$(mktemp "$LINT_TEMP_PARENT/verify-exit.$$.XXXXXX" 2>/dev/null)" || exit_diagnostics=""
 trap 'verify_exit "$?" "$BASH_COMMAND"' EXIT
 stop_verify_step() {
     local latest_job=${!:-} step_pid=$RUN_STEP_PID
