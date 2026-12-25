@@ -2829,7 +2829,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                 saved = self.saved_action(target)
                 self.assertIsInstance(saved.stage, kill_action.StopRequested)
                 self.assertEqual(actions.options(15, frozenset({run.reference})), ({}, [saved.result]))
-                self.finish_run(target, stop_reason=reason, stop_pass_requested=True, stop_notice_id=action.id)
+                self.finish_run(target, stop_reason=reason, run_stop_committed=True, stop_notice_id=action.id)
                 targets.return_value = {}
                 return False
 
@@ -3065,7 +3065,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         acknowledge_stop_notice = detached_runs.acknowledge_stop_notice
 
         def finish_run(action: kill_action.SavedKillAction) -> bool:
-            self.finish_run(target, stop_pass_requested=True, stop_notice_id=action.id)
+            self.finish_run(target, run_stop_committed=True, stop_notice_id=action.id)
             return True
 
         def acknowledge_notice(path: Path, notice_id: str) -> None:
@@ -3120,17 +3120,20 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         raw = worker_lifecycle.read_json_object(record)
         self.assertNotIn("stop_notice_id", raw)
         self.assertEqual(raw["status"], "running")
-        self.assertIs(raw["stop_pass_requested"], True)
+        self.assertIs(raw["run_stop_committed"], True)
         self.assertEqual(list(folder.glob("*.notice")), [])
 
     def test_builds_recognizes_a_committed_run_stop(self) -> None:
         target = self.detached_target()
-        for status, expected in (("running", kill_action.RunningDetachedRun(True, False)),
-                                 ("finished", kill_action.EndedDetachedRun(True))):
-            with self.subTest(status=status):
-                self.write_run(target, status=status, run_stop_committed=True, stop_notice_id="notice")
-                self.assertEqual(kill_action.detached_run_state(target.route, target.recipient, notice_id="notice"),
-                                 expected)
+        original = target.route.record.read_bytes()
+        for name in ("run_stop_committed", "stop_pass_requested"):
+            for status, expected in (("running", kill_action.RunningDetachedRun(True, False)),
+                                     ("finished", kill_action.EndedDetachedRun(True))):
+                with self.subTest(name=name, status=status):
+                    _ = target.route.record.write_bytes(original)
+                    self.write_run(target, status=status, stop_notice_id="notice", **{name: True})
+                    self.assertEqual(kill_action.detached_run_state(target.route, target.recipient, notice_id="notice"),
+                                     expected)
 
     def save_unfinished_request(self, target: kill_action.KillTarget, *, committed: bool = False) -> None:
         actions = kill_action.KillActions(self.root)
@@ -3138,7 +3141,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
 
         def interrupt(action: kill_action.SavedKillAction) -> bool:
             if committed:
-                self.write_run(target, stop_reason=action.message.partition("\n")[0], stop_pass_requested=True,
+                self.write_run(target, stop_reason=action.message.partition("\n")[0], run_stop_committed=True,
                                stop_notice_id=action.id)
             raise InterruptedError("fixture stopped before the notice")
 
@@ -3184,7 +3187,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(reason, saved.message.partition("\n")[0])
             self.assertTrue(check())
             send.assert_not_called()
-            self.finish_run(target, stop_reason=reason, stop_pass_requested=True, stop_notice_id=stop_notice_id)
+            self.finish_run(target, stop_reason=reason, run_stop_committed=True, stop_notice_id=stop_notice_id)
             return True
 
         with (patch.object(detached_runs, "stop_command", side_effect=stop) as requested,
@@ -3219,7 +3222,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(stopped, run_slice)
             record = cast(dict[str, object], json.loads(target.route.record.read_text()))
             self.assertEqual(record.get("stop_reason"), self.saved_action(target).message)
-            self.assertIs(record.get("stop_pass_requested"), True)
+            self.assertIs(record.get("run_stop_committed"), True)
             _ = events.write_text("populated 0\n")
 
         with (patch.object(kill_action, "live_targets", return_value={reference: target}),
@@ -3338,17 +3341,17 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         target = self.detached_target()
         reference = target.candidate.reference
         actions = kill_action.KillActions(self.root)
-        attempts: list[list[str]] = []
+        attempts: list[tuple[list[str], str]] = []
 
         def stop(action: kill_action.SavedKillAction) -> bool:
             self.assertEqual(action, self.saved_action(target))
             self.finish_run(target, stop_reason=action.message.partition("\n")[0],
-                            stop_pass_requested=True, stop_notice_id=action.id)
+                            run_stop_committed=True, stop_notice_id=action.id)
             self.expire_run(target)
             return False
 
-        def send(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            attempts.append(argv)
+        def send(argv: list[str], *, input: str, **_options: object) -> subprocess.CompletedProcess[str]:
+            attempts.append((argv, input))
             if len(attempts) == 1:
                 return subprocess.CompletedProcess(argv, -signal.SIGTERM, "", "")
             path = target.route.record
@@ -3375,8 +3378,9 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                          (kill_action.StopState.STOPPED, kill_action.DeliveryState.QUEUED))
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
-        self.assertEqual(attempts[0][attempts[0].index("--key") + 1], f"builds-kill:{saved.id}")
-        self.assertEqual(attempts[0][attempts[0].index("--text") + 1], saved.message)
+        command, message = attempts[0]
+        self.assertEqual(command[command.index("--key") + 1], f"builds-kill:{saved.id}")
+        self.assertEqual(message, saved.message)
         self.assertTrue(saved.message.endswith("\nUse the next slot."))
 
     def press_kill(self, actions: kill_action.KillActions, reference: str) -> kill_action.KillResult:

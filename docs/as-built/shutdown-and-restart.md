@@ -338,12 +338,12 @@ It can retire a prompt observed before the stop and preserves a prompt first obs
 Stall-watch retries a failed retirement.
 A move reuses the prepared launch and pane when they identify the same live unit.
 Before launch, Herdr checks that the selected pane contains its empty shell.
-Herdr resets the keyboard mode on the shell terminal before each Ctrl-G.
-It writes the reset and a random title together.
+Before each Ctrl-G, Herdr turns off both extended key modes on the shell terminal: the Kitty keyboard protocol and xterm `modifyOtherKeys`.
+It writes both resets and a random title together.
 It waits for the pane to report that title, then restores the printable characters of the previous title.
 If the terminal lookup or write fails, Herdr prints a warning and sends Ctrl-G.
 Ctrl-G clears unfinished shell input.
-If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
+If the last line ends in `3;5u` or `103~`, Herdr repeats the reset and Ctrl-G.
 For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
 If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
 The error names the missing step.
@@ -654,6 +654,10 @@ Supply the staff ID or unique name of an active unit, showrunner, or producer. A
 Use `agents retire NAME --duty-to STAFF` to retire a holder.
 Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
 Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
+Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.
+A change of the staff between this check and a later move can still refuse that move. The earlier duties then stay with their new holders.
+If no member can hold all duties, the text lists the eligible staff for each duty.
 For producer retirement, `--to PRODUCER` selects the recipient of open List items.
 
 Retirement reads process facts on the worktree host.

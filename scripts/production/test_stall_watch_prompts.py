@@ -283,6 +283,36 @@ class StallWatchTests(StallWatchFixture):
         other = stall_watch.PendingTool("toolu_1", "WebFetch", {"url": "https://example.com"}, START)
         self.assertEqual(stall_watch.prompt_request(EDIT_PROMPT, other), "edit panes.py")
 
+    def test_a_code_mode_call_names_the_command_on_screen_or_its_description(self) -> None:
+        path = self.projects / "project" / "code-mode.jsonl"
+        script = tool_call("REPL", {"code": "x", "description": "Read a message."}, START)
+        bash = stall_watch.PendingTool("x", "Bash", {"command": "API_TOKEN=made-up cat /tmp/saved.txt"}, START)
+        self.assertEqual(stall_watch.prompt_request("", bash), "run API_TOKEN=[redacted]")
+        plain = " Bash command\n\n   {}\n   Run shell command\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        ruled = CLAUDE_PROMPT_50.replace("Push the branch", "run shell command.").replace("│ git push", "│ {}")
+        for entries in (script, script + tool_result() + tool_call("Poll", {}, START + 1, "toolu_2")):
+            _ = path.write_text(entries)
+            call = stall_watch.transcript_pending(path)
+            self.assertEqual(stall_watch.prompt_request("", call), "run a script: Read a message")
+            for pane, pending, command, request in (
+                *((pane, pending, command, request) for pane in (plain, ruled) for pending in (call, None) for command, request in (
+                    ("git log --oneline |\n │ cat - /tmp/saved.txt", "run git log --oneline | cat - saved.txt"),
+                    ("cargo run --release -- --job nightly API_TOK\n │ EN=made-up go",
+                     "run cargo run --release -- --job nightly API_TOK EN=[redacted]"),
+                    ("cargo run --release -- --job nightly -H \"Coo\n │ kie: session=made-up; csrf_token=made-up\" go",
+                     "run cargo run --release -- --job nightly -H \"Coo kie: [redacted]"),
+                    ("echo 日本語日本語日本語日本語 gh\n │ p_made-up go", "run echo 日本語日本語日本語日本語 gh p_[redacted]"),
+                    ("PASSWORD='it'\\''s made-\\\n │ up' go", "run PASSWORD=[redacted]"),
+                    ("TOKEN=abc\"made-up\n │ go\" url", "run TOKEN=[redacted]"),
+                    ("curl -s https://example.com -H 'Authorization:\n │ Basic bWFkZQ==' url",
+                     "run curl -s https:example.com -H 'Authorization: [redacted]"))),
+                (plain.replace("Run shell command", ""), call, "Push the branch\n   git push", "run git push"),
+                (plain.replace("Bash command", "Bash command (unsandboxed)"), None, "git push", "run git push"),
+                (" Run command\n   {}\n   Run shell command\n ❯ 1. Yes\n   2. No\n", None, "git push", "run git push"),
+            ):
+                with self.subTest(pane=pane, pending=pending, command=command):
+                    self.assertEqual(stall_watch.prompt_request(pane.format(command), pending), request)
+
     def test_a_wrapped_prompt_with_the_outside_warning_reads_as_a_whole_sentence(self) -> None:
         from scripts.production import stall_watch
         self.assertEqual(stall_watch.prompt_request(OUTSIDE_PROMPT),
@@ -1039,6 +1069,18 @@ class StallWatchTests(StallWatchFixture):
                 self.assertEqual(self.priority_escapes(), [])
                 self.assertEqual(self.permission_refusals(), [])
 
+    def test_a_credential_prompt_after_escape_logs_no_new_decision(self) -> None:
+        for index, (command, subject) in enumerate((("git push", "permission"), (TOP_PRIORITY_COMMAND, "top priority"))):
+            with self.subTest(command=command):
+                at = START + index * (self.priority_delay() + 2)
+                _ = self.stage_priority_prompt(command=command, at=at, tool=f"toolu_escaped_{index}")
+                at += self.priority_delay()
+                self.assertEqual(self.decisions(self.tick(at).stderr), [f"unit-one: {subject} prompt: Escape sent"])
+                self.panes["unit-one"]["pane"] = "Paste your token:\n[Esc] Cancel"
+                result = self.tick(at + 1)
+                self.assertIn("pane shows a credential prompt", result.stderr)
+                self.assertEqual(self.decisions(result.stderr), [])
+
     def test_permission_refusal_rechecks_for_a_credential_prompt(self) -> None:
         _ = self.stage_priority_prompt(command="git push")
         dialog = str(self.panes["unit-one"]["pane"])
@@ -1102,6 +1144,8 @@ class StallWatchTests(StallWatchFixture):
         result = self.tick(at)
         self.assertEqual(result.returncode, 0)
         self.assertIn("Bash prompt layout missing", result.stderr)
+        self.assertEqual(self.decisions(result.stderr),
+                         [f"{name}: top priority prompt: not refused: Bash prompt layout missing"])
         path, = (self.state / "top-priority").glob("*.json")
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual(saved.get("last_skip", ""), "Bash prompt layout missing")
@@ -1111,16 +1155,20 @@ class StallWatchTests(StallWatchFixture):
         self.panes[name].update(pane=PANE, agent_status="working")
         result = self.tick(at + 1)
         self.assertIn("producer pane is not blocked", result.stderr)
+        self.assertEqual(self.decisions(result.stderr), [])
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertEqual((saved.get("last_skip", ""), saved.get("last_skip_at")), ("producer pane is not blocked", at + 1))
 
+        self.panes[name].update(pane=wrong, agent_status="blocked")
+        self.assertEqual(self.decisions(self.tick(at + 2).stderr), [])
+
         self.panes[name].update(pane=valid, agent_status="blocked")
         with mock.patch.object(herdr, "check_target", return_value=False):
-            result = self.tick(at + 2)
+            result = self.tick(at + 3)
         self.assertIn("would send keys to an unproved target", result.stderr)
         saved = stall_watch.read_top_priority_attempt(path)
         self.assertIn("would send keys to an unproved target", saved.get("last_skip", ""))
-        self.assertEqual(saved.get("last_skip_at"), at + 2)
+        self.assertEqual(saved.get("last_skip_at"), at + 3)
         self.assertEqual(self.priority_escapes(), [])
 
     def test_top_priority_refusal_rechecks_the_prompt_before_pressing_escape(self) -> None:

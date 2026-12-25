@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from collections.abc import Mapping
 from contextlib import nullcontext, redirect_stderr
 from decimal import Decimal
+from html import unescape
 from http.client import HTTPConnection
 from http.server import HTTPServer
 from io import StringIO
@@ -27,9 +28,31 @@ from scripts.aws_target import instance_catalog, ledger, machines
 from scripts.lib import conf, waiting_rows
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import console_tune, for_you, machines_page, new_item, page_frame, save_receipts, send_hold, serve
+from scripts.review_links.browser_test_support import shared_chrome
 
 MERGE = machines_page.ListName.MACHINES
 HANA_GPU = machines_page.ListName.TEST_MACHINES
+# Report the column count, and each word in a table that wraps inside itself or goes over the edge of its cell.
+LAYOUT_PROBE = r'''<script>
+const faults = [];
+for (const cell of document.querySelectorAll('.machine-grid :is(td,th)')) {
+ const edge = cell.getBoundingClientRect().right + 0.5;
+ const texts = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+ for (let text; (text = texts.nextNode());) for (const word of text.data.matchAll(/\S+/g)) {
+  const range = document.createRange();
+  range.setStart(text, word.index); range.setEnd(text, word.index + word[0].length);
+  const boxes = [...range.getClientRects()].filter(box => box.width);
+  if (new Set(boxes.map(box => Math.round(box.top))).size > 1) faults.push('broken ' + word[0]);
+  if (boxes.some(box => box.right > edge)) faults.push('over ' + word[0]);
+ }
+ for (const child of cell.querySelectorAll('*'))
+  if (child.getBoundingClientRect().right > edge) faults.push('over ' + child.tagName);
+}
+const layout = document.createElement('output'); layout.id = 'layout';
+layout.textContent = JSON.stringify({
+ columns: getComputedStyle(document.querySelector('.machine-grid')).gridTemplateColumns.split(' ').length, faults});
+document.body.append(layout);
+</script>'''
 
 
 class MachinesPageTests(unittest.TestCase):
@@ -147,6 +170,30 @@ class MachinesPageTests(unittest.TestCase):
         self.assertIn('data-lane="lanes.cargo-aws.cargo-liner" data-shown="4"', body)
         for name in ('bevy', 'studio'):
             self.assertIn(f'<th scope="row">{name}</th>', body)
+
+    def layout(self, width: int) -> object:
+        """Draw the page with the longest machine and zone names, and return its columns and layout faults."""
+        folder = self.fixture()
+        names = {MERGE: ('m7a.16xlarge', 'c7a.16xlarge'), HANA_GPU: ('g4dn.12xlarge', 'g6e.12xlarge')}
+        _ = (folder / 'spot-prices.json').write_text(json.dumps({'prices': [{
+            'region': 'eu-central-1', 'zone': 'eu-central-1c', 'instance_type': name,
+            'usd_per_hour': '0.1934', 'read_at': 100010,
+        } for group in names.values() for name in group]}), encoding='utf-8')
+        kinds = {MERGE: instance_catalog.Kind.CPU, HANA_GPU: instance_catalog.Kind.GPU}
+        page = machines_page.render(folder, now=100020, read_lists=lambda: {
+            key: tuple(machines_page.ListedType(name, True, 64, kinds[key]) for name in group)
+            for key, group in names.items()})
+        path = folder / 'machines.html'
+        _ = path.write_text(page.decode().replace('</body>', LAYOUT_PROBE + '</body>'), encoding='utf-8')
+        shown = shared_chrome(self).dom(path, 'layout', reduced_motion=True, window_size=(width, 900)).stdout
+        return cast(object, json.loads(unescape(re.sub(r'<[^>]*>', '', shown))))
+
+    def test_a_narrow_page_shows_the_machines_in_one_column(self) -> None:
+        self.assertEqual(self.layout(1196), {'columns': 1, 'faults': []})
+
+    def test_two_columns_start_when_each_table_fits(self) -> None:
+        self.assertEqual(self.layout(1435), {'columns': 1, 'faults': []})
+        self.assertEqual(self.layout(1436), {'columns': 2, 'faults': []})
 
     def test_page_shows_the_real_hana_limits_and_the_unused_machines(self) -> None:
         folder = self.fixture()
@@ -546,7 +593,7 @@ global.requestSettingSave = fields => {
             new_item_token: str = 'fixture-token'
             studio_cache: mock.Mock = mock.Mock(saving=nullcontext, record_save=nullcontext)
             review_cache: mock.Mock = mock.Mock()
-            largest_save_bytes: int = the_list.LIST_POST_MAX_BYTES
+            largest_save_bytes: int = serve.FALLBACK_SAVE_BYTES
             send_holds: serve.StudioSendHolds = serve.StudioSendHolds(
                 folder / send_hold.HOLD_FOLDER, replay,
                 tracked_paths=frozenset((console_tune.PAGE_PATH,)))
@@ -840,7 +887,6 @@ global.requestSettingSave = fields => {
                         outcome = machines_page.switch_save(key[7:], value, shown)
                         self.assertIsInstance(outcome.result, console_tune.Saved)
                         self.assertEqual(limit.call_args.args[:3], (expected[1], value, shown))
-                        self.assertEqual(limit.call_args.kwargs['page'], console_tune.LanePage.MACHINES)
                         continue
                     result = machines_page.save(key, value, folder)
                     self.assertIsInstance(result, console_tune.Saved)
@@ -910,6 +956,37 @@ global.requestSettingSave = fields => {
             with self.subTest(open_task=opened), mock.patch.object(machines_page, '_open_task', return_value=opened):
                 self.assertEqual(receipt('add.machines', 'c7a.2xlarge', ''), expected)
 
+    def test_a_choice_after_a_restart_applies_after_the_old_choice(self) -> None:
+        folder = self.fixture()
+        review_file = folder / 'review_links.conf'
+        _ = review_file.write_text(review_file.read_text().replace('save.retry_seconds=5', 'save.retry_seconds=1'))
+        reply = send_hold.HeldResponse(200, 'application/json', b'{}')
+        for old, new in (('add.machines', 'remove.machines'), ('off.machines', 'on.machines')):
+            with self.subTest(old=old, new=new):
+                sent: list[bytes] = []
+
+                def replay(_path: str, _headers: Mapping[str, str], body: bytes, sent: list[bytes] = sent) -> send_hold.HeldResponse:
+                    sent.append(body)
+                    return reply
+
+                bodies = [urlencode({'page': machines_page.PAGE, 'key': key, 'value': 'c7a.4xlarge'}).encode() for key in (old, new)]
+                first, second = send_hold.new_hold_id(), send_hold.new_hold_id()
+                store = folder / old / send_hold.HOLD_FOLDER
+                before = serve.StudioSendHolds(store, replay)
+                with before.direct(console_tune.PAGE_PATH, {}, bodies[0], first) as running:
+                    # The handler gives no result, as when the server stops during the save.
+                    self.assertIsInstance(running, send_hold.DirectSave)
+                self.assertTrue(before.stop_if_idle())
+                with mock.patch.object(save_receipts, 'check', side_effect=[OSError('The settings are busy.'), send_hold.NotDone()]):
+                    after = serve.StudioSendHolds(store, replay)
+                    self.addCleanup(after.stop_if_idle)
+                    after.recover()
+                    after.wait_for_recovery()
+                    with after.direct(console_tune.PAGE_PATH, {}, bodies[1], second) as later:
+                        self.assertIsInstance(later, dict)
+                    self.assertEqual(after.result(second, wait=5), reply)
+                self.assertEqual(sent, bodies)
+
     def test_local_columns_and_switches_follow_renamed_targets(self) -> None:
         folder = self.fixture()
         names = {'natedev': 'linux-worker', 'mac': 'native-worker', 'mac-linux': 'guest-worker'}
@@ -923,8 +1000,7 @@ global.requestSettingSave = fields => {
                 + '# whole: 0..\nlanes.linux-worker.with-override=2\n'
                 + '# whole: 0..\nlanes.linux-worker.with-override.native-worker=3\n')
         registry = conf.read('build_targets')
-        self.assertEqual(console_tune.editable_lanes(registry, console_tune.LanePage.BUILDS)
-                         ['lanes.linux-worker.hana.gpu_tests'], '0')
+        self.assertEqual(console_tune.editable_lanes(registry)['lanes.linux-worker.hana.gpu_tests'], '0')
         body = machines_page.render(folder).decode()
         self.assertIn('data-lane="lanes.linux-worker.hana" data-shown="6"', body)
         self.assertIn('data-lane="lanes.linux-worker.new-work" data-shown="6"', body)

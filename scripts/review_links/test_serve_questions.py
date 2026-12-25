@@ -18,7 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPConnection
+from functools import partial
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -81,10 +82,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)
         self.assertEqual(the_list.answerable_asks(saved, staff.snapshot()), ())
-        note = self.post_kept(go_ledger.GO_PATH, body, "Go", "")
-        self.assertEqual((note.keeper, note.identity, note.producer), (morty.id, item.id, saved.producer))
+        # A second press of the same Go gets the reply of the first Go.
+        with patch.object(staff, "snapshot", return_value=members):
+            code, again, delivery = self.post_go(body)
+        self.assertEqual((code, cast(dict[str, str], json.loads(again))["state"]), (200, "sent"), again)
+        delivery.assert_not_called()
         self.assertEqual(list_records.load(morty.id, item.id).asks, saved.asks)
-        self.assertEqual(len(self.go_ledger_records()), 1)
+        self.assertEqual(self.go_ledger_records(), [entry])
 
     def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
         morty, unit, _, _, body = self.go_fixture()
@@ -353,7 +357,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_list_answer_waits_for_a_send_that_the_timer_started(self) -> None:
         morty, _unit, item, forms = self.list_answer_forms()
         started, release = threading.Event(), threading.Event()
-        save_go = list_page.save_go
+        save_go, save_go_no = list_page.save_go, list_page.save_go_no
         request = uuid4().hex
         card: dict[str, list[str]] = {"keeper": [morty.id], "id": [item.id], "request": [request],
                 "token": [list_page.request_token(self.root, morty.id, item.id, request)]}
@@ -373,10 +377,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 return saved
 
-            for name, words in (("Go", ""), ("Undo", "Keep the notes.")):
+            def save_no_before_the_timer(root: Path, body: str, *, replay: bool, token_checked: bool) -> list_page.GoNo:
+                closed = save_go_no(root, body, replay=replay, token_checked=token_checked)
+                _ = timer.submit(list_page.recover_notices, self.root)
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                return closed
+
+            for name, words in (("No", ""), ("Go", ""), ("Undo", "Keep the notes.")):
                 path, body = forms[name]
                 body += "&" + urlencode({"words": words})
                 with (self.subTest(name), patch.object(list_page, "save_go", side_effect=save_before_the_timer),
+                      patch.object(list_page, "save_go_no", side_effect=save_no_before_the_timer),
                       patch.object(change_page, "send_to_staff", side_effect=slow) as sent):
                     started.clear()
                     release.clear()
@@ -384,18 +395,23 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         code, reply = self.post(path, body)
                         self.assertEqual(code, 200, reply)
                         check = cast(dict[str, str], json.loads(reply))["delivery"]
+                        holds = set((self.root / send_hold.HOLD_FOLDER).glob("*.json"))
                         with patch.object(send_hold, "result_wait", return_value=0.2):
                             self.assertEqual(self.list_send_status(path, body, check), serve.SEND_CONTINUES)
-                        # The card offers no Retry while the first send runs.
-                        during = list_page.saved_words_retries(self.root, self.root, card)
-                        self.assertEqual((during.retries, during.complete), ([], False))
-                        # The browser keeps the words, and no page calls the send unconfirmed.
-                        states = list_page.go_words_states(self.root, self.root, [body])
-                        self.assertEqual(states, ["stored"])
+                        if name != "No":
+                            # The card offers no Retry while the first send runs.
+                            during = list_page.saved_words_retries(self.root, self.root, card)
+                            self.assertEqual((during.retries, during.complete), ([], False))
+                            # The browser keeps the words, and no page calls the send unconfirmed.
+                            states = list_page.go_words_states(self.root, self.root, [body])
+                            self.assertEqual(states, ["stored"])
                     finally:
                         release.set()
                     self.assertEqual(self.list_send_result(path, body, check)["words_delivery"], "delivered")
                     self.assertEqual(len({call.args[0] for call in sent.call_args_list}), sent.call_count)
+                    # The answer has its hold. A read of its result adds none.
+                    self.assertTrue(holds)
+                    self.assertEqual(set((self.root / send_hold.HOLD_FOLDER).glob("*.json")), holds)
 
     def test_list_answer_keeps_the_text_of_a_failed_send(self) -> None:
         _morty, _unit, _item, forms = self.list_answer_forms()
@@ -687,7 +703,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         wire = Mock(side_effect=[stopped, sent, stopped, stopped, stopped, sent])
         with (patch.object(staff, "snapshot", return_value=members),
               patch("scripts.message.send.review_copies", return_value=0),
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+              patch("scripts.message.session_send.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
             for count in range(1, 5):
                 self.server.resend_list_words()
@@ -741,7 +757,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(staff, "authority_snapshot", return_value=members),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+              patch("scripts.message.session_send.subprocess", Mock(run=wire))):
             for step in range(5):
                 self.server.resend_list_words()
                 notice = the_list.feedback_requests(list_records.load(morty.id, item.id))[request]
@@ -903,7 +919,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             send.write_key_states(keys)
             held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting", "")
             wire = Mock(return_value=held)
-            with (patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire)),
+            with (patch("scripts.message.session_send.subprocess", Mock(run=wire)),
                   patch.object(worker_admission, "transcript_record", wraps=worker_admission.transcript_record) as decode):
                 # The first round learns the keys. Each later start replaces the key file.
                 self.server.resend_list_words()
@@ -960,7 +976,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 return scan(source, receipts, previous, matches, checkpoint)
 
             with (patch.object(waiting_notice, "scan", side_effect=hold), ThreadPoolExecutor(1) as pool,
-                  patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+                  patch("scripts.message.session_send.subprocess", Mock(run=wire))):
                 timer = pool.submit(self.server.resend_list_words)
                 try:
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
@@ -1343,19 +1359,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(for_you, "console_address", side_effect=failed), self.assertRaisesRegex(OSError, "console server address"):
             _ = go_check.server_address()
 
+    def run_go_command(self, command: Callable[[list[str]], int], *args: str, session: str) -> tuple[int, str]:
+        output = StringIO()
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": session}),
+              redirect_stdout(output), redirect_stderr(output)):
+            result = command(list(args))
+        return result, output.getvalue()
+
+    def test_go_commands_ask_for_a_repeat_when_the_server_stops_during_its_answer(self) -> None:
+        _morty, unit, item, ask, body = self.go_fixture()
+        self.assertEqual(self.post_go(body)[0], 200)
+        entry, = self.go_ledger_records()
+        _ = self.enterContext(patch.object(go_check, "server_address", return_value=("127.0.0.1", self.port)))
+        _ = self.enterContext(patch.object(serve.ReviewLinksHandler, "log_message"))  # Its lines go to the same stderr.
+        run = partial(self.run_go_command, session=unit.current_session)
+        give_back = ("go-result", item.id, ask.ask_id, "--state", "not-started", "--result", "The answer was lost.")
+        with patch.object(HTTPResponse, "read", side_effect=IncompleteRead(b"{", 9)):
+            answers = (run(go_check.main, entry.stem), run(the_list.main, *give_back))
+        reason = "the server is not available (the answer is not complete: IncompleteRead(1 bytes read, 9 more expected)). "
+        self.assertEqual(answers, ((1, f"go refused: {reason}Run the same command again.\n"),
+                                   (1, f"the_list: {reason}Run the same command again\n")))
+        self.assertEqual(run(the_list.main, *give_back), (0, f"{item.id} {ask.ask_id} given\n"))
+
     def test_go_result_not_started_frees_the_go_through_the_server(self) -> None:
         morty, unit, item, ask, body = self.go_fixture()
         self.assertEqual(self.post_go(body)[0], 200)
         entry, = self.go_ledger_records()
         address = self.enterContext(patch.object(go_check, "server_address", return_value=("127.0.0.1", self.port)))
         _ = self.enterContext(patch.object(serve.ReviewLinksHandler, "log_message"))  # Its lines go to the same stderr.
-
-        def run(command: Callable[[list[str]], int], *args: str, session: str = unit.current_session) -> tuple[int, str]:
-            output = StringIO()
-            with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": session}),
-                  redirect_stdout(output), redirect_stderr(output)):
-                result = command(list(args))
-            return result, output.getvalue()
+        run = partial(self.run_go_command, session=unit.current_session)
         give_back = ("go-result", item.id, ask.ask_id, "--state", "not-started", "--result", "The session stopped & lost 1 + 1.")
         accepted = (0, "go ok: Merge needsme to main.\n")
         self.assertEqual(run(go_check.main, entry.stem), accepted)

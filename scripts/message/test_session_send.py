@@ -192,6 +192,15 @@ class SessionSendTests(unittest.TestCase):
         result = self.probe("caught")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_words_of_any_length_go_to_the_sender_on_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sender = Path(directory) / "sender.py"
+            _ = sender.write_text("import os, sys\nprint(len(sys.stdin.read()), os.environ.get('FIXTURE'), *sys.argv[1:])\n")
+            with mock.patch.object(session_send, "SEND_SCRIPT", sender):
+                result = session_send.send_words("w" * 200_000, "--to", "session:fixture", urgent=True, timeout=TEST_HANG_GUARD_SECS,
+                                                 environment={**os.environ, "FIXTURE": "kept"})
+        self.assertEqual((result.returncode, result.stdout), (0, "200000 kept --to session:fixture --urgent\n"), result.stderr)
+
     def test_general_command_keeps_arguments_and_accepts_a_sender_override(self) -> None:
         arguments = ("retire", "--to", "session:fixture", "--key", "fixture key")
         for sender in (session_send.SEND_SCRIPT, Path("/fixture/sender.py")):

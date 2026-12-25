@@ -7765,9 +7765,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertTrue(kept_result.startswith('aws/results/'))
                 if not retried:
                     # The store keeps the first result of a record id, as it keeps the first record.
-                    self.assertEqual(json.loads(gzip.decompress((buildlog / kept_result).read_bytes())), result)
+                    self.assertEqual(json.loads(gzip.decompress((buildlog / kept_result).read_bytes())),
+                                     {name: value for name, value in result.items() if name != 'record'})
                 records = [ledger.mapping(cast(object, json.loads(line))) for line in destination.read_text().splitlines()]
                 self.assertEqual([row['id'] for row in records], ['gate-attempt'])
+                self.assertEqual(records[0], result['record'])
                 self.assertEqual((records[0]['host'], records[0]['step']), ('fixture-guest', 'gate'))
                 modules = ledger.rows(records[0], 'modules')
                 if retried:
@@ -9454,6 +9456,21 @@ print('200', end='')
         _ = kept.write_bytes(gzip.compress(b'{"gate": {}}')[:-9])
         with self.assertRaisesRegex(ValueError, 'The kept AWS gate result is damaged'):
             _ = cloud_gate_run.wait_for_aws_gate_result(state, mock.Mock(), 0, 0)
+
+    def test_kept_result_gives_the_verdict_with_or_without_its_record(self) -> None:
+        result = self.root / 'holder.json'
+        kept = self.root / 'kept.json.gz'
+        cloud_gate.save(result, {'attempt': 'fixture', 'result_file': str(kept)})
+        state = cloud_gate_run.AwsGateRequestWait('holder', self.root / 'removed.json', result)
+        run = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK'),), 1, 0)
+        without_record: dict[str, object] = {'gate': gate_box.encode_run(run)}
+        for saved in (without_record, {**without_record, 'record': {'id': 'gate-fixture'}}):
+            with self.subTest(fields=sorted(saved)):
+                _ = kept.write_bytes(gzip.compress(json.dumps(saved).encode()))
+                with redirect_stdout(StringIO()):
+                    outcome = cloud_gate_run.wait_for_aws_gate_result(state, mock.Mock(), 0, 0)
+                assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+                self.assertEqual(outcome.run, gate_box.decode_run(without_record['gate']))
 
     def test_same_request_shares_the_verdict_after_an_import_error(self) -> None:
         with mock.patch.object(cloud_gate_run, 'import_record', side_effect=OSError('fixture import error')):

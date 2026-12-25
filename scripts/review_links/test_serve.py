@@ -48,13 +48,14 @@ from scripts.build_queue import kill_action, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import SYNC, TimerFixture, journal_run
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
+from scripts.review_links.start_order import StartOrder
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_browser, for_you, for_you_page, go_ledger, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, picture_saves, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
+from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.whoami import agent_accounts, run_out, usage_store
@@ -186,7 +187,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(mac.forward, "send", wraps=mac.forward.send) as send,
               patch.object(list_page, "go_words_states", wraps=list_page.go_words_states) as states):
             status, reply = self.post(go_ledger.GO_WORDS_PATH, urlencode({"go-words": "keeper=x"}))
-            self.assertEqual((status, json.loads(reply)), (200, {"go_words": ["unknown"], "closed": [False]}))
+            self.assertEqual((status, json.loads(reply)),
+                             (200, {"go_words": ["unknown"], "closed": [False], "words_field": [True]}))
             self.assertEqual(states.call_args.args[:2], (self.server.root, self.server.store_folder))
             self.assertEqual(self.request(f"{go_ledger.GO_RETURN_PATH}?{no_caller}").status, 403)
             for path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
@@ -1141,6 +1143,72 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertIn(f'data-saved-link="{html.escape(destination)}"'.encode(), plain.body)
             self.assertEqual(self.request(card, headers={"Sec-Fetch-Dest": "iframe"}).status, 404)
             self.assertEqual(self.request(review_page.card_url(key + ".missing")).status, 404)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_clear_records_each_command_and_rebuild_from_needs_me_once(self) -> None:
+        from scripts.for_you.action import ActionStore, action_id
+        from scripts.rebuild import need
+        from scripts.review_links import for_you, for_you_page, save_receipts
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        store = ActionStore()
+        action = store.add(title="Check the release", command="./check-release", machine="natedev", cwd="/work/release",
+                           requested_by="release", reason="Check the release before publication.", waits="Release",
+                           concerns="tools", dedupe_key="release-check")
+        need.add_need("mac", "a" * 40, "Install the new tools.", "tools", "release")
+        writes: list[Path] = []
+        write = atomic_file.write_text_atomic
+
+        def record_write(path: Path, text: str, *, new_file_mode: int | None = None,
+                         before_replace: Callable[[], None] | None = None) -> None:
+            write(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
+            writes.append(path)
+
+        _ = self.enterContext(patch.object(atomic_file, "write_text_atomic", record_write))
+        evaluate = self.open_for_you_browser()
+        for row, count, detail in ((for_you.action_row(action, "release"), 1, "Asked at"),
+                                   (next(row for row in for_you.read().open_rows if row.kind == "rebuild"),
+                                    0, "Rebuild details")):
+            with self.subTest(kind=row.kind):
+                body = urlencode({"card": row.clear_id}).encode()
+                path = for_you_page.CLEAR_PATH
+                self.assertIsInstance(save_receipts.check(path, {}, body, ""), save_receipts.NotDone)
+                evaluate(f"""
+(async()=>{{
+ const selector='[data-clear-id="{row.clear_id}"]';
+ await until(()=>stops().querySelector(selector));
+ const card=stops().querySelector(selector);
+ check(card.innerText.includes('{detail}'),'The row shows the action details before Clear.');
+ check(!card.innerText.includes('Completion'),'Only Then explains how the card closes.');
+ const saved=[];
+ const record=event=>{{
+  if(event.key?.startsWith('console-save:') && event.oldValue===null && event.newValue){{
+   const entry=JSON.parse(event.newValue);
+   if(entry.path==='{path}') saved.push(new URLSearchParams(entry.body).get('card'));
+  }}
+ }};
+ // The top page stores each save, so its frame receives the storage event.
+ const view=page().defaultView;
+ view.addEventListener('storage',record);
+ try{{
+  const clear=card.querySelector('[data-for-you-clear]');
+  clear.click();
+  clear.click();
+  await until(()=>stops().querySelector('[data-for-you-cards][data-count="{count}"]'));
+  await until(()=>saved.length);
+  check(saved.length===1 && saved[0]===card.dataset.clearId,'Expected one stored Clear request. Got '+saved);
+ }}finally{{view.removeEventListener('storage',record);}}
+ check(!stops().querySelector(selector),'The fresh read removes the cleared card.');
+}})();
+""")
+                self.assertEqual(save_receipts.check(path, {}, body, ""), save_receipts.Done({}))
+                completed = (store.folder / f"{action_id(action.key)}.json" if row.kind == "action"
+                             else for_you.rebuild_clear_path(row.clear_id))
+                assert completed is not None
+                self.assertEqual(writes.count(completed), 1)
+        self.assertEqual(store.get(action.key).evidence, "Cleared in For you.")
+        self.assertEqual(len(need.read_needs()), 1)
+        self.assertEqual(for_you.read().open_rows, ())
 
     def test_quota_clear_changes_the_nav_until_an_escalation_or_reset(self) -> None:
         from scripts.accounts import accounts
@@ -3189,11 +3257,11 @@ const choose=async(group,target,when)=>{
             self.assertEqual((status, json.loads(reply)), (400, {"reason": "The move is invalid."}))
             self.assertEqual(self.server.send_holds.active_bodies(serve.QUEUE_MOVE_PATH), ())
 
-    def test_build_kill_requires_origin_operator_token_and_bounded_body(self) -> None:
+    def test_build_kill_requires_origin_operator_token_and_valid_words(self) -> None:
         settings = self.root.parent / "kill-config"
         settings.mkdir()
         _ = write_config_fixture(settings / "review_links.conf",
-                                 "page_refresh_seconds=17\n# whole: 1024..65536\nkill.request_bytes=4096")
+                                 "page_refresh_seconds=17\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(settings)})))
         origin = f"http://127.0.0.1:{self.port}"
         token = self.server.new_item_token
@@ -3244,7 +3312,7 @@ const choose=async(group,target,when)=>{
                 ("", form, 403),
                 ("http://wrong.invalid", form, 403),
                 (origin, {**form, "token": "wrong"}, 403),
-                (origin, {**form, "words": "x" * 4097}, 400),
+                (origin, {**form, "words": "\0"}, 400),
             ):
                 with self.subTest(origin=sent_origin, status=expected):
                     self.assertEqual(self.post(kill_action.PATH, urlencode(values), origin=sent_origin)[0], expected)
@@ -3285,7 +3353,7 @@ const choose=async(group,target,when)=>{
     def test_build_kill_waits_for_undo_and_undo_keeps_the_run(self) -> None:
         """List 281: a confirmed Kill waits for the Undo time. Undo stops it; undo_seconds 0 sends it at once."""
         _ = write_config_fixture(conf.path("review_links"),
-                                 "undo_seconds=1\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                 "undo_seconds=1\n")
         reference, handle = "a" * 64, "b" * 64
         form = urlencode({"token": self.server.new_item_token, "reference": reference, "handle": handle,
                           "words": "Use the next slot.", "kill_number": "0"}).encode()
@@ -3318,7 +3386,7 @@ const choose=async(group,target,when)=>{
             stop.assert_called_once()
             operator.return_value = True
             _ = write_config_fixture(conf.path("review_links"),
-                                     "undo_seconds=0\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                     "undo_seconds=0\n")
             self.assertEqual(self.held_http("POST", kill_action.PATH, form, headers=marked),
                              (200, "", {"result": result}))
             self.assertEqual(stop.call_count, 2)
@@ -3513,7 +3581,7 @@ const choose=async(group,target,when)=>{
         self.assertIn('"code": "AuthFailure"', page.read_text())
         self.assertIn('"quota_amounts": {"standard": {"us-east-2": 256}', page.read_text())
 
-    def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
+    def test_machines_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
         document = "build_targets"
         config = conf.path(document)
         key = "lanes.natedev.hana.gpu_tests"
@@ -3529,9 +3597,8 @@ const choose=async(group,target,when)=>{
             _ = config.write_text(initial.replace(f"{key}=4", f"{key}=3"), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, stdout="")
 
-        form = {"page": "builds", "key": key, "value": "3", "shown_value": "4"}
+        form = {"page": "machines", "key": key, "value": "3", "shown_value": "4"}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(user_zone, "user_zone", return_value=timezone.utc),
               patch.object(subprocess, "run", side_effect=save) as publish):
             reply = self.request(console_tune.PAGE_PATH)
             self.assertEqual(reply.status, 200)
@@ -3550,7 +3617,7 @@ const choose=async(group,target,when)=>{
             self.assertEqual((result["state"], result["live_value"]), ("saved", "3"))
             self.assertIsInstance(result["live_read_at"], float)
             publish.assert_called_once()
-            self.assertEqual(publish.call_args.args[0][:7],
+            self.assertEqual(publish.call_args.args[0],
                              (*console_tune.CONSOLE_TUNE, "--build-limit", "--", key, "3", "4"))
             stale = {**form, "token": token, "value": "5"}
             status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
@@ -3562,42 +3629,25 @@ const choose=async(group,target,when)=>{
             self.assertIn(f"{key}=3", config.read_text())
             self.assertIn(f"{cloud_key}=8", config.read_text())
 
-    def test_builds_tune_holds_writes_for_undo_and_replays_only_a_confirmed_hold(self) -> None:
+    def test_a_setting_save_has_no_undo_and_refuses_a_wrong_replay_proof(self) -> None:
         path = console_tune.PAGE_PATH
         origin = f"http://127.0.0.1:{self.port}"
-        result = console_tune.TuneOutcome(console_tune.Saved(), conf.UsableLiveValue("off"), 123.0)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(settings_page, "undo_seconds", return_value=30),
-              patch.object(console_tune, "save", return_value=result) as save):
-            form = {"page": "builds", "key": "enabled.mac-linux", "shown_value": "on", "value": "off",
-                    "token": self.server.new_item_token}
-            headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
-            status, _ = self.post(path, urlencode({**form, "token": "wrong"}), origin=origin, headers=headers)
-            self.assertEqual(status, 403)
-            status, _ = self.post(path, urlencode(form), origin=origin,
+              patch.object(console_tune, "save") as save):
+            token = self.server.new_item_token
+            lane = {"page": "machines", "key": "lanes.natedev.hana", "shown_value": "4", "value": "3", "token": token}
+            setting = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": token}
+            status, _ = self.post(path, urlencode(lane), origin=origin,
                                   headers={send_hold.REPLAY_HEADER: "1", send_hold.REPLAY_PROOF_HEADER: "wrong"})
             self.assertEqual(status, 409)
-            other_page = {"page": "settings", "key": "github_unlock_days", "value": "7", "token": self.server.new_item_token}
-            status, body = self.post(path, urlencode(other_page), origin=origin, headers=headers)
-            self.assertEqual(status, 400, body)
-            self.assertIn(b"Use Undo on the Builds page.", body)
-            for undo in (True, False):
-                hold = send_hold.new_hold_id()
-                status, body = self.post(path, urlencode(form), origin=origin,
-                                         headers={**headers, send_hold.REQUEST_HEADER: hold})
-                self.assertEqual(status, 202, body)
-                save.assert_not_called()
-                endpoint = f"{send_hold.HOLD_PATH}/{hold}"
-                if undo:
-                    self.assertEqual(self.post(endpoint + "/undo", "", origin=origin)[0], 200)
-                    self.assertFalse(self.server.send_holds.send_now(hold))
-                else:
-                    self.assertTrue(self.server.send_holds.send_now(hold))
-                    response = self.request(endpoint)
-                    self.assertEqual(response.status, 200, response.body)
-                    self.assertEqual(json.loads(response.body),
-                                     {"state": "saved", "live_value": "off", "live_read_at": 123.0})
-                    save.assert_called_once_with("builds", "enabled.mac-linux", "off", shown_value="on")
+            for form in (lane, setting):
+                with self.subTest(page=form["page"]):
+                    status, body = self.post(path, urlencode(form), origin=origin, headers={
+                        send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: send_hold.new_hold_id()})
+                    self.assertEqual(status, 400, body)
+                    self.assertIn(b"This setting has no Undo.", body)
+            save.assert_not_called()
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
@@ -4552,7 +4602,7 @@ class SnapshotSweepTests(unittest.TestCase):
             os.utime(folder, (modified, modified))
         state = self.root.with_name(self.root.name + "-list-state")
         with (patch("scripts.production.change_review.lists_directory", return_value=listing),
-              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state)})):
+              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root)})):
             # An absent List can hide the name of a picture, so the sweep keeps each one.
             self.assertEqual(serve.sweep_snapshots(self.root, now), 0)
             self.assertTrue((self.root / "change-images" / "000000000000").is_dir())
@@ -4719,6 +4769,188 @@ class SnapshotSweepTests(unittest.TestCase):
                                   if line.startswith("review-links Delivered cleanup:")]
                 self.assertEqual(len(cleanup_errors), 1)
 
+    @contextmanager
+    def serving(self) -> Generator[serve.ReviewLinksServer]:
+        """Serve requests and do not wait for the first sweep."""
+        with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}),
+              ReviewLinksTestServer(("127.0.0.1", 0), self.root) as server):
+            loop = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            loop.start()
+            try:
+                yield server
+            finally:
+                server.shutdown()
+                loop.join(TEST_HANG_GUARD_SECS)
+
+    def finish_sweep(self, server: serve.ReviewLinksServer) -> None:
+        assert server.snapshot_sweep is not None
+        server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
+        self.assertFalse(server.snapshot_sweep.is_alive())
+
+    def assert_page_answers(self, server: serve.ReviewLinksServer) -> None:
+        connection = HTTPConnection("127.0.0.1", server.server_port, timeout=TEST_HANG_GUARD_SECS)
+        with contextlib.closing(connection):
+            connection.request("GET", "/abc123/review.html")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"<title>Snapshot</title>", response.read())
+
+    def test_page_answers_while_the_first_sweep_runs(self) -> None:
+        _ = self.snapshot("", "abc123", time.time())
+        entered, release = threading.Event(), threading.Event()
+
+        def held(_root: Path, _now: float, *, stopping: Callable[[], bool]) -> int:
+            self.assertFalse(stopping())
+            entered.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return 0
+
+        with patch.object(serve, "sweep_snapshots", side_effect=held), self.serving() as server:
+            try:
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                self.assert_page_answers(server)
+                assert server.snapshot_sweep is not None
+                self.assertTrue(server.snapshot_sweep.is_alive())
+            finally:
+                release.set()
+            self.finish_sweep(server)
+
+    def test_page_answers_while_the_hourly_sweep_runs(self) -> None:
+        _ = self.snapshot("", "abc123", time.time())
+        entered, release = threading.Event(), threading.Event()
+
+        def held(_root: Path, _now: float, *, stopping: Callable[[], bool]) -> int:
+            self.assertFalse(stopping())
+            entered.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return 0
+
+        with self.serving() as server:
+            self.finish_sweep(server)
+            with patch.object(serve, "sweep_snapshots", side_effect=held):
+                try:
+                    server.next_sweep = 0.0
+                    # The accept loop makes this call, so its return lets the loop take the next request.
+                    serve.ReviewLinksServer.service_actions(server)
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    self.assert_page_answers(server)
+                    assert server.snapshot_sweep is not None
+                    self.assertTrue(server.snapshot_sweep.is_alive())
+                finally:
+                    release.set()
+                self.finish_sweep(server)
+
+    def test_a_due_sweep_does_not_start_beside_a_running_sweep(self) -> None:
+        release = threading.Event()
+
+        def held(_root: Path, _now: float, *, stopping: Callable[[], bool]) -> int:
+            self.assertFalse(stopping())
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return 0
+
+        with patch.object(serve, "sweep_snapshots", side_effect=held) as sweep, self.serving() as server:
+            try:
+                running = server.snapshot_sweep
+                server.next_sweep = 0.0
+                serve.ReviewLinksServer.service_actions(server)
+                self.assertIs(server.snapshot_sweep, running)
+            finally:
+                release.set()
+            self.finish_sweep(server)
+            self.assertEqual(sweep.call_count, 1)
+            server.next_sweep = 0.0
+            serve.ReviewLinksServer.service_actions(server)
+            self.finish_sweep(server)
+            self.assertEqual(sweep.call_count, 2)
+
+    def old_change_image(self, identity: str) -> Path:
+        folder = self.root / image_store.CHANGE_FOLDER / identity
+        folder.mkdir(parents=True)
+        _ = (folder / "image.png").write_bytes(b"fixture image")
+        os.utime(folder, (1, 1))
+        return folder
+
+    def test_sweep_keeps_an_old_picture_that_a_save_links_during_the_read(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
+        linked, unused = self.old_change_image("111111111111"), self.old_change_image("222222222222")
+        listing = self.root / "lists"
+        listing.mkdir()
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock = self.root / ".change-image-references.lock"
+        read_claimed = serve.claimed_change_images
+        locks: list[file_lock.LockAvailability] = []
+
+        def read(stopping: Callable[[], bool]) -> set[str]:
+            locks.append(file_lock.probe_existing_exclusive(lock))
+            claimed = read_claimed(stopping)
+            if len(locks) == 1:
+                self.assertEqual(claimed, set())
+                _ = (listing / (change_review.PREFIX + "test.md")).write_text(
+                    f"## To review\n\n| # | {change_review.IMAGE} |\n| --- | --- |\n| C1 | {linked.name} |\n")
+            return claimed
+
+        with (patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "REVIEW_LINKS_ROOT": str(self.root),
+                                      "CHANGE_REVIEW_DIR": str(listing)}),
+              patch.object(serve, "claimed_change_images", side_effect=read)):
+            self.assertEqual(serve.sweep_change_images(self.root, time.time()), 1)
+        self.assertTrue(linked.is_dir())
+        self.assertFalse(unused.exists())
+        # A save waits only for the second read and the removal.
+        self.assertEqual(locks, [file_lock.LockAvailability.AVAILABLE, file_lock.LockAvailability.HELD])
+
+    def test_an_unreadable_list_keeps_the_pictures_and_snapshots_still_expire(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "change_image_unclaimed_days=10\n")
+        picture = self.old_change_image("111111111111")
+        expired = self.snapshot("", "abc123", 1)
+        unreadable = list_records.ListError("first line\nsecond line")
+        with (redirect_stderr(StringIO()) as errors,
+              patch.object(serve, "claimed_change_images", side_effect=unreadable)):
+            self.assertEqual(serve.sweep_snapshots(self.root, time.time()), 1)
+        self.assertTrue(picture.is_dir())
+        self.assertFalse(expired.exists())
+        self.assertEqual(errors.getvalue().splitlines(), ["review-links sweep: first line second line"])
+
+    def test_a_stop_ends_the_sweep_before_the_next_folder_of_a_session(self) -> None:
+        folders = [self.snapshot("session", name, 1) for name in ("first", "second", "third")]
+        removed = serve.sweep_snapshots(self.root, time.time(),
+                                        stopping=lambda: not all(folder.exists() for folder in folders))
+        self.assertEqual(removed, 1)
+        self.assertEqual(sum(folder.exists() for folder in folders), 2)
+
+    def test_a_failed_sweep_is_one_line_and_the_next_sweep_runs(self) -> None:
+        with (redirect_stderr(StringIO()) as errors,
+              patch.object(serve, "sweep_snapshots", side_effect=[ValueError("first line\nsecond line"), 0]) as sweep,
+              self.serving() as server):
+            self.finish_sweep(server)
+            server.next_sweep = 0.0
+            serve.ReviewLinksServer.service_actions(server)
+            self.finish_sweep(server)
+            self.assertEqual(sweep.call_count, 2)
+        self.assertEqual([line for line in errors.getvalue().splitlines() if line.startswith("review-links sweep:")],
+                         ["review-links sweep: first line second line"])
+
+    def test_close_ends_a_running_sweep_and_starts_no_other(self) -> None:
+        picture = self.old_change_image("111111111111")
+        entered, pause = threading.Event(), threading.Event()
+
+        def read_until_stop(stopping: Callable[[], bool]) -> set[str]:
+            entered.set()
+            while not stopping():
+                _ = pause.wait(0.01)
+            return set()
+
+        with (redirect_stderr(StringIO()) as errors,
+              patch.object(serve, "claimed_change_images", side_effect=read_until_stop)):
+            with self.serving() as server:
+                self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+            ended = server.snapshot_sweep
+            assert ended is not None
+            self.assertFalse(ended.is_alive())
+            server.start_snapshot_sweep()
+            self.assertIs(server.snapshot_sweep, ended)
+        self.assertNotIn("Snapshot sweep", errors.getvalue())
+        self.assertTrue(picture.is_dir())
+
     def test_server_sweeps_on_startup_and_again_after_an_hour(self) -> None:
         now = 1_800_000_000.0
         expired_at_start = self.snapshot("session", "expired-at-start", now - 8 * 24 * 60 * 60)
@@ -4737,6 +4969,7 @@ class SnapshotSweepTests(unittest.TestCase):
             self.assertTrue(flat_later.exists())
             elapsed.return_value = 100.0 + 3600.0
             serve.ReviewLinksServer.service_actions(server)
+            self.finish_sweep(server)
             self.assertFalse(expires_later.exists())
             self.assertFalse(flat_later.exists())
 
@@ -5562,6 +5795,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.review_attempts = serve.ReviewSaveAttempts(root / "attempts")
         server.next_tailscale_check = 200.0
         server.next_sweep = 300.0
+        server.snapshot_sweep = None
+        server.studio_cache = cast(studio_cache.StudioPageCache, Mock(readers=Mock(start_order=StartOrder())))
         server.next_code_check = 400.0
         server.bound_address = "127.0.0.1"
         server.root = Path("unused")
@@ -5586,6 +5821,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
             elapsed.return_value = 300.0
             server.service_actions()
             self.assertEqual(read.call_count, 2)
+            assert server.snapshot_sweep is not None
+            server.snapshot_sweep.join(TEST_HANG_GUARD_SECS)
             sweep.assert_called_once()
             self.assertEqual(server.next_sweep, 3900.0)
 
