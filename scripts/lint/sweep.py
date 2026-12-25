@@ -2203,6 +2203,9 @@ def sweep_output_parts(output: Path, plan: removal_guard.RemovalList | removal_g
         except KeyError:
             parts.owner = f"uid {owner}"
         return parts, 0
+    if copy := finished_output.lint_copy_keep(output):
+        parts.keep(copy)
+        return parts, 0
     # The times are read before the judgment, so a build that changes the output meanwhile makes its record differ.
     folders = target_leftovers.folder_times(output) if judged is not None else ""
     if judged is not None and judged.skips(output, folders, cutoff):
@@ -2277,6 +2280,8 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
     """
     if row.reason not in PART_REASONS or not target_leftovers.names_part(row.path):
         return removal_guard.Kept("the row names no target folder part")
+    if copy := finished_output.lint_copy_keep(row.anchor):
+        return removal_guard.Kept(copy)
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
         return remove_old_unit(row, guard, stage)
     with guard.check_part(row.anchor, row.path) as checked, ExitStack() as locks:
@@ -6888,6 +6893,9 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 if isinstance(assessment, finished_worktrees.KeptWorktree):
                     print(f"kept {path}: {assessment.reason.value}")
                     continue
+                if copy := finished_worktrees.worktree_lint_copy_keep(path):
+                    print(f"kept {path}: {copy}")
+                    continue
                 rows.append(FinishedWorktree(source, unit_folder, path))
                 print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
                 if isinstance(plan, removal_guard.RemovalList):
@@ -7000,12 +7008,14 @@ class WorktreeEndCheck:
         return ""
 
     def under_lock(self) -> staff.StaffSnapshot | str:
-        """Check the open work and HEAD again, then save the start of the end."""
+        """Check the open work, the lint copies and HEAD again, then save the start of the end."""
         current = staff.authority_snapshot()
         reason = finished_worktrees.open_work_keep_reason(
             self.row.path, self.row.unit_folder.name, finished_worktrees.open_work(current))
         if reason is not None:
             return reason.value
+        if copy := finished_worktrees.worktree_lint_copy_keep(self.row.path):
+            return copy
         record = worktree_records.read_record(worktree_records.record_file(self.row.path))
         if change := worktrees.head_branch_change(self.row.path, record.branch):
             return change

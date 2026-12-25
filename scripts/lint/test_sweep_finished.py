@@ -401,6 +401,37 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertEqual(result, removal_guard.Kept(removal_guard.GIT_METADATA))
         self.assertTrue(folder.is_dir())
 
+    def test_a_lint_copy_that_comes_after_the_last_walk_keeps_the_output(self) -> None:
+        folder = self.finished_output_for_removal()
+        copy = folder / "package/verify-lint-copy"
+        verify = removal_guard.ListedEntry.verify
+
+        def verify_then_copy(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> None:
+            verify(row, checked)
+            copy.mkdir(parents=True)
+
+        with mock.patch.object(removal_guard.ListedEntry, "verify", verify_then_copy):
+            self.assertEqual(finished_worktrees.remove_output(folder), finished_output.LINT_COPY_REASON)
+        self.assertTrue(copy.is_dir())
+
+    def test_only_a_lint_copy_or_an_unreadable_folder_keeps_an_output(self) -> None:
+        folder = output(self.build, "gone")
+        package = folder / "target/package"
+        self.assertEqual(finished_output.lint_copy_keep(folder), "")
+        (package / "proof-0.1.0").mkdir(parents=True)
+        (folder / "package").symlink_to(self.base / "linked")
+        (self.base / "linked/verify-lint-copy").mkdir(parents=True)
+        self.assertEqual(finished_output.lint_copy_keep(folder), "")
+        for parent in ("alt/target", "x86_64-unknown-linux-gnu/target"):
+            with self.subTest(parent=parent):
+                copy = folder / parent / "package/verify-lint-copy"
+                copy.mkdir(parents=True)
+                self.assertEqual(finished_output.lint_copy_keep(folder), finished_output.LINT_COPY_REASON)
+                copy.rmdir()
+        package.chmod(0)
+        self.addCleanup(package.chmod, 0o700)
+        self.assertRegex(finished_output.lint_copy_keep(folder), "^cannot look for a lint copy: .*Permission denied")
+
     def kernel_hidden_process(self, folder: Path) -> Path:
         (self.proc / "self").mkdir()
         _ = (self.proc / "self/status").write_text(f"CapPrm:\t0000000000000000\nNSpid:\t{os.getpid()}\n")
@@ -2691,6 +2722,30 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
         self.assertNotIn('"copy release"', self.records())
 
+    def test_expired_copy_with_a_lint_copy_stays(self) -> None:
+        listed, late, nested = self.idle_copy(1), self.idle_copy(2), self.idle_copy(3)
+        # Git status shows no empty folder.
+        lint_copy = "target/package/verify-lint-copy"
+        nested_copy = "target/alt/target/package/verify-lint-copy"
+        (listed / lint_copy).mkdir(parents=True)
+        (nested / nested_copy).mkdir(parents=True)
+        claim = build_copies.claim_unused_build_folder
+
+        def add_lint_copy(candidate: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
+            (candidate / lint_copy).mkdir(parents=True, exist_ok=True)
+            return claim(candidate)
+
+        with mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=add_lint_copy):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertNotIn(f"listed for removal: {listed}", printed)
+        self.assertNotIn(f"listed for removal: {nested}", printed)
+        self.assertIn(f"listed for removal: {late}", printed)
+        for path, copy in ((listed, lint_copy), (late, lint_copy), (nested, nested_copy)):
+            self.assertIn(f"kept {str(path)!r}: {finished_output.LINT_COPY_REASON}\n", printed)
+            self.assertTrue((path / copy).is_dir())
+        self.assertNotIn('"copy release"', self.records())
+
     def test_expired_copy_with_commits_outside_main_stays(self) -> None:
         path = self.idle_copy(1)
         _ = (path / "source.txt").write_text("unpublished work\n")
@@ -3030,6 +3085,7 @@ exec "$real_git" "$@"
         stage = interrupt_copy_after_staging(path)
         # A delete that stopped in the middle leaves the staged checkout with deleted files.
         (stage / "source.txt").unlink()
+        (stage / "target/package/verify-lint-copy").mkdir(parents=True)
         with mock.patch.object(sweep, "send_sweep_keep") as send:
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
@@ -3471,6 +3527,25 @@ def changed(path, cutoff, found=None):
 
 part_kind = target_leftovers.part_kind
 with patch.object(target_leftovers, "locked_leftover", side_effect=changed):
+    raise SystemExit(sweep.main(["--unused-folders"]))
+"""
+# A lint run makes its copy after the sweep listed the parts and before their removal.
+LATE_LINT_COPY_PROOF = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import removal_guard
+from scripts.lint import sweep
+
+remove = removal_guard.remove_listed_rows
+
+def copy_then_remove(*arguments, **options):
+    Path("/build/proof/unit/live/target/package/verify-lint-copy").mkdir(parents=True)
+    return remove(*arguments, **options)
+
+with patch.object(removal_guard, "remove_listed_rows", copy_then_remove):
     raise SystemExit(sweep.main(["--unused-folders"]))
 """
 # A build changes each kind 1 and kind 2 part after the check, while the sweep holds no Cargo lock. The old mtimes stay.
@@ -4008,10 +4083,12 @@ class OldUnitProofTests(unittest.TestCase):
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
-        for name in ("live", "held"):
+        for name in ("live", "held", "copied"):
             sandbox.host_path(sandbox.home / "worktrees/proof/unit" / name).mkdir(parents=True)
         live = unit_profile(build / "proof/unit/live/debug")
         held = unit_profile(build / "proof/unit/held/debug")
+        copied = unit_profile(build / "proof/unit/copied/debug")
+        (build / "proof/unit/copied/target/package/verify-lint-copy").mkdir(parents=True)
         if proved:
             sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         with ExitStack() as locks:
@@ -4033,13 +4110,15 @@ class OldUnitProofTests(unittest.TestCase):
         for path in unused:
             self.assertTrue(listed[path].startswith("kind 3: "), listed[path])
         self.assertTrue(listed[session].startswith("kind 2: "), listed[session])
-        # One line for the output, not one for each row (List 2901).
-        self.assertEqual(printed.count("sweep parts of "), 1, printed)
-        self.assertIn(f"sweep parts of {PRIVATE / 'live'}: 3 listed (", printed)
+        # One line for each output, not one for each row (List 2901).
+        self.assertEqual(printed.count("sweep parts of "), 2, printed)
+        self.assertEqual(printed.count(f"sweep parts of {PRIVATE / 'live'}: 3 listed ("), 1, printed)
+        self.assertRegex(printed, rf"(?m)^sweep parts of {PRIVATE / 'copied'}: 0 listed \([^)]+\); "
+                                  + f"kept 1: {finished_output.LINT_COPY_REASON}$")
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         for key in ("newest_crate", "newest_unit"):
             self.assertEqual((live[key] / "out/output").read_text(), CANARY, key)
-        for key, path in held.items():
+        for key, path in (*held.items(), *copied.items()):
             self.assertTrue(path.is_dir(), key)
         self.assertEqual((live["session"] / "output").read_text(), CANARY)
         return sandbox, live, held, printed
@@ -4170,6 +4249,13 @@ class OldUnitProofTests(unittest.TestCase):
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         # The first row can lose the files below its read-only folder; the other two rows are not tried.
         self.assertGreaterEqual(len(self.intact(live)), 2, printed)
+
+    def test_a_lint_copy_that_comes_after_the_list_keeps_each_part(self) -> None:
+        sandbox, live, _, printed = self.run_one_output(LATE_LINT_COPY_PROOF)
+        self.assertRegex(printed, rf"(?m)^sweep parts of {PRIVATE / 'live'}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
+                                  + f"kept 3: {finished_output.LINT_COPY_REASON}$")
+        self.assertEqual(sorted(self.intact(live)), ["old_crate", "old_unit", "session"], printed)
+        self.assertEqual(self.removed_parts(sandbox), [], printed)
 
     def test_a_stop_signal_finishes_the_part_in_work_and_stops(self) -> None:
         """List 2901: SIGTERM ends the sweep after the part in work, with its record, its line and the list."""
@@ -5025,6 +5111,9 @@ if mode == "keeps":
     (units / "dirty/new.txt").write_text("keep")
     (units / "ignored/handoff.md").write_text("keep")
     (units / "extra/handoff.md").write_text("keep")
+    # Git status shows no empty folder.
+    (units / "lint-tree/package/verify-lint-copy").mkdir(parents=True)
+    Path("/build/proof/unit/lint-output/target/package/verify-lint-copy").mkdir(parents=True)
     (units / "file-link/.claude").mkdir()
     (units / "file-link/.claude/settings.local.json").symlink_to(template)
     (home / "folder").mkdir()
@@ -5078,6 +5167,19 @@ if mode == "stop":
         "from scripts.worktree import finished_worktrees\\n"
         "finished_worktrees.remove_output = lambda output: os._exit(9)\\n"
         "sweep.main(['--unused-folders'])\\n"), checkout]
+if mode == "copies":
+    # A lint run makes its copy after the sweep listed the worktree.
+    sweep = [sweep[0], "-c", (
+        "import sys\\n"
+        "from pathlib import Path\\n"
+        "sys.path.insert(0, sys.argv[1])\\n"
+        "from scripts.lint import sweep\\n"
+        "remove = sweep.remove_finished_worktree\\n"
+        "def copy_then_remove(row, *arguments, **options):\\n"
+        "    (Path('/build/proof/unit') / row.path.name / 'package/verify-lint-copy').mkdir(parents=True)\\n"
+        "    return remove(row, *arguments, **options)\\n"
+        "sweep.remove_finished_worktree = copy_then_remove\\n"
+        "sys.exit(sweep.main(['--unused-folders']))\\n"), checkout]
 if mode == "changes":
     # The settings file changes after all checks of finish, in the release of the reservations.
     sweep = [sweep[0], "-c", (
@@ -5120,6 +5222,8 @@ KEPT_PARTS = {
     "locked": checkout_safety.WorktreeKeepReason.LOCK_HELD.value,
     "process": checkout_safety.WorktreeKeepReason.IN_USE.value,
     "lease": "the build output /build/proof/unit/lease is in use: ",
+    "lint-tree": finished_output.LINT_COPY_REASON,
+    "lint-output": finished_output.LINT_COPY_REASON,
     "link": "",
 }
 
@@ -5199,6 +5303,13 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
         self.assertIn(f"kept {str(path)!r}: ignored files that only the worktree holds: .claude/settings.local.json", printed)
         self.assertEqual(self.parts(sandbox, "current"), (True, True, True, True), printed)
         self.assertEqual(sandbox.host_path(path / ".claude/settings.local.json").read_text(), "changed")
+
+    def test_a_lint_copy_that_comes_after_the_list_keeps_all_four_parts(self) -> None:
+        sandbox = self.sandbox("landed")
+        printed = self.run_sweep(sandbox, "copies", "landed")
+        path = sandbox.home / "worktrees/proof/unit/landed"
+        self.assertIn(f"kept {str(path)!r}: {finished_output.LINT_COPY_REASON}", printed)
+        self.assertEqual(self.parts(sandbox, "landed"), (True, True, True, True), printed)
 
     def test_a_finished_worktree_without_approval_or_proof_keeps_all_four_parts(self) -> None:
         kind = removal_approval.RemovalKind.FINISHED_WORKTREE
