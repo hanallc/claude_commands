@@ -7570,9 +7570,15 @@ window.fetch=async(path,options)=>{
   const openRuns=runs, openReceipts=receipts;
   runs=[{...openMove,state:'failed',reason:'The account is full.'}];
   await refreshMoves();
-  check(memberMark()?.textContent==='Not moved: The account is full.' && !memberMark().title &&
+  check(memberMark()?.textContent==='Not moved: The account is full.' && memberMark().title==='The account is full.' &&
    sameColor(memberMark(),'error') && getComputedStyle(memberMark()).fontWeight===weight,
    'A failed session row has the error color and the same weight.');
+  const longReason='The path /'+'fixture'.repeat(40)+' is not available. '.repeat(8);
+  runs=[{...openMove,state:'failed',reason:longReason}];
+  await refreshMoves();
+  const lines=memberMark().getBoundingClientRect().height/parseFloat(getComputedStyle(memberMark()).lineHeight);
+  check(lines>2.5 && lines<3.2 && memberMark().scrollHeight>memberMark().clientHeight && memberMark().title===longReason,
+   'A long reason has three lines in the row. Its title has the full reason.');
   runs=openRuns;receipts=openReceipts;
   await refreshMoves();
   const asked=requests.length;
@@ -7630,7 +7636,7 @@ Object.defineProperty(window,'saveOutbox',{get:()=>store,set(outbox){
  try{
   releaseMoveData();await flush();await flush();
   check(submits.length===2 && mark('producer')==='Saving' && mark('showrunner')==='Saving','Show the saves that wait.');
-  answers['timed-producer'](Response.json({state:'refused',reason:'The account is full.'},{status:409}));
+  answers['timed-producer'](Response.json({state:'refused',reason:'the account is full',short_reason:'The account is full.'},{status:409}));
   answers['timed-showrunner'](Response.json({state:'scheduled'}));
   await flush();await flush();
   check(mark('producer')==='Not moved: The account is full.','The row shows the reason of the server.');

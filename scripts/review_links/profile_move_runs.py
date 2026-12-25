@@ -10,22 +10,14 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import NamedTuple, cast
 
+from scripts.accounts import accounts
+
 
 class MoveRunState(StrEnum):
     MOVING = "moving"
     PENDING = "pending"
     ENDED = "ended"
     FAILED = "failed"
-
-
-# A longer reason makes the row too tall. Its full text is in the title of the reason.
-ROW_REASON_LENGTH = 56
-
-
-def row_reason(reason: str) -> str:
-    """Give a reason that fits in a row."""
-    text = " ".join(reason.split())
-    return text if len(text) <= ROW_REASON_LENGTH else text[:ROW_REASON_LENGTH].rsplit(" ", 1)[0].rstrip(".,:;") + "…"
 
 
 class MoveReply(NamedTuple):
@@ -62,7 +54,7 @@ class MoveReply(NamedTuple):
         reasons = self._member_reasons(state, "short_reason")
         if len(reasons) > 1:
             return f"{len(reasons)} sessions wait." if state == MoveRunState.PENDING else f"{len(reasons)} sessions."
-        return row_reason("".join(reasons) or reason)
+        return "".join(reasons) or accounts.move_reason_sentence(reason)
 
     def _reason(self) -> str:
         return str(self.payload.get("reason") or "The move result is unavailable.")

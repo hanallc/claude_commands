@@ -344,6 +344,12 @@ class SessionResult:
     state: SessionState
     reason: str = ""
     account: str = ""
+    short_reason: str = ""
+
+
+def _short_reason_key(identity: staff.StaffId) -> str:
+    """Name the separate field of the short reason. A caller that does not know this field ignores it."""
+    return f"{identity}:short_reason"
 
 
 def _moving_sessions(rows: list[staff.StaffRow]) -> dict[staff.StaffId, SessionResult]:
@@ -476,7 +482,8 @@ def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple
     for row in rows:
         match payload.get(row.id):
             case [str() as state, str() as reason, str() as account] if command[0] in ("prove-profile", "move-account") and state in allowed:
-                results[row.id] = SessionResult(SessionState(state), reason, account)
+                short = payload.get(_short_reason_key(row.id))
+                results[row.id] = SessionResult(SessionState(state), reason, account, short if isinstance(short, str) else "")
             case [str() as state, str() as reason] if state in allowed:
                 results[row.id] = SessionResult(SessionState(state), reason)
             case _:
@@ -530,7 +537,10 @@ def on_remote(arguments: list[str]) -> int:
         if target is not None:
             result = results.pop(row.id)
             fields = [result.state, result.reason, result.account] if prove else [result.state, result.reason]
-            print(json.dumps({row.id: fields}), flush=True)
+            reply: dict[str, object] = {row.id: fields}
+            if result.short_reason:
+                reply[_short_reason_key(row.id)] = result.short_reason
+            print(json.dumps(reply), flush=True)
     if results:
         print(json.dumps({identity: [result.state, result.reason] for identity, result in results.items()}), flush=True)
     return 0
@@ -1657,7 +1667,8 @@ def _move_peer_account(row: staff.StaffRow, record: staff.StaffSnapshot, owner: 
         _ = _pilot_profile_account(destination, settings, models_registry.preview_snapshot())
     outcome = accounts.move_profile_account(row, record, destination, operation, source)
     if not isinstance(outcome, stop_results.ClaudeUp):
-        return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome))
+        return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome),
+                             short_reason=accounts.move_result_short_reason(outcome))
     current = staff.initial_snapshot().by_id(row.id) or row
     return _prove_profile_pane(current, _observe([current])[current.id], settings)
 
@@ -1714,8 +1725,8 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                                               limit=remote.WhileLinkAlive(kind="while link alive"))[row.id]
                         if proof.state is not SessionState.CONFIRMED or proof.account != target.account:
                             result["reason"] = proof.reason or "the destination native account is unproved"
-                            result["short_reason"] = result["reason"].removeprefix(f"{row.id}: ").removeprefix(
-                                f"{row.current_session}: ").removeprefix("not moved: ").removeprefix("move pending: ")
+                            if proof.short_reason:
+                                result["short_reason"] = proof.short_reason
                             continue
                         result["observed_account"], result["observed_profile"] = proof.account, profile
                         result["status"], result["reason"] = "confirmed", ""
