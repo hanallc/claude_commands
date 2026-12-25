@@ -4564,6 +4564,7 @@ The right end of each Scheduled row shows the start time or the repeat rule and 
 The chart hides empty parts. An unreadable order file stops only that owner's queue from opening.
 
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
+  New answer shows one time, in the color of `list_page.MARK_TONES`, also when it is the state mark.
 - A blue bar runs along the left side of the whole open queue.
 - A Working row shows its ETA. Marks show with the row in its saved queue part.
 - In the new model, a Queued Plan follows the other Queued rows. It has no grip or place.
