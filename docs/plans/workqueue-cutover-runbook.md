@@ -53,7 +53,7 @@ R1 is the commit of main at the start of this row.
    - ce49e7e01d1fa7111f8a06884bb533262aea9ac5: List 6410. The Description shows the words that filed the item.
    - 6b5069b6422b80f94bf8e44866257b908138f8cd: the copy tool approves only the Plan document that the operation wrote.
    - 12b82c009bb4461acc7be44a6f65e7dee3789e03: the picture step waits for a slow Studio page.
-   - 560c199b0f181c3fe44cc0e833ad73a9124981ba: the cutover restarts and reads only the server on natedev. A Mac cannot stop it.
+   - fd822dea63e76a816cf1c0044c9ef445a058786c: the cutover restarts and reads only the server on natedev. A Mac cannot stop it.
       A commit of only config files during the run does not restore the data.
    - f5c316e95cea9bd54a4071938646fdcc9a63fff5: the copy tool reads an item only after Studio shows its current details.
 6. Check each marked command against today's main before the stop. Run the scan start only in row 8.
@@ -248,7 +248,7 @@ Expect one line, for natedev, and no error. Send these three values to workqueue
 `checkout` and `loaded` must both be the commit that `git rev-parse HEAD` prints.
 If the command gives an error or a value is different, the cutover does not start and no data changes. The director tells workqueue, and workqueue tells simone at once.
 After a repair, repeat row 0 from its first command.
-A line for a Mac means that commit 560c199b0f is not on main. Do not start row 2, and tell workqueue.
+A line for a Mac means that commit fd822dea63 is not on main. Do not start row 2, and tell workqueue.
 
 Row 0 does not replace the facts command of row 1B. Main can change between the two rows.
 
