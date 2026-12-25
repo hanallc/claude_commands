@@ -372,7 +372,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.git("commit", "-am", "Use main for the child")
         _ = self.git("push", "origin", "main")
         base = self.git("rev-parse", "main")
-        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep"):
+        with mock.patch.object(output_sweep_request, "submit_merged_worktree_sweep"):
             demote.finish_demotion(child, read_production(self.parent), self.plan_relative)
         tip = self.git("-C", str(self.root / "origin.git"), "rev-parse", "main")
         self.assertEqual(self.git("rev-parse", "main"), tip)

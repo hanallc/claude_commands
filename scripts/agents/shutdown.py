@@ -1170,7 +1170,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     # A self-rename continues in a detached process, which writes its output to --log.
     _ = command.add_argument("--log", type=Path, help=argparse.SUPPRESS)
     _ = command.add_argument("--requester", default="", help=argparse.SUPPRESS)
-    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.",
+    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>, or a Codex worker to <codexN>.",
                                   epilog="Use agents move ROLE ROLE to swap the accounts of two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
     _ = command.add_argument("target", metavar="ACCOUNT")
@@ -3887,7 +3887,7 @@ def report_unowned_group(target: str, receipt: str, reason: str, saved: Path, re
     key = f"missing-recipient:owner:director-group:{target}:{receipt}"
     if send.once_accepted(key):
         return
-    reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+    reader = send.message_notice_holder(record)
     _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
                                  f"Check the saved group in {saved} and restore its delivery route.")
     print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)

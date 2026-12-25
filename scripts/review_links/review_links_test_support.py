@@ -3028,7 +3028,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return code, output.getvalue()
 
         with ExitStack() as switch_fixture:
-            _ = switch_fixture.enter_context(patch.object(output_sweep_request, "submit_unused_folder_sweep"))
+            _ = switch_fixture.enter_context(patch.object(output_sweep_request, "submit_merged_worktree_sweep"))
             _ = switch_fixture.enter_context(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_status", return_value=reading))
             _ = switch_fixture.enter_context(patch.object(accounts, "read_authoritative_role_map", return_value=routes))
@@ -3531,8 +3531,8 @@ SAVE_STAGE_MARKS = {
         'const pendingSaves=new Map(),recovering=new Map();'
         + 'window.fixtureSavePage=()=>({saves:pendingSaves.size,rowMotion:view.hasActiveRowAnimations});',
     'await saved(result);': "traceFixtureSave('saved start');await saved(result);traceFixtureSave('saved end');",
-    'await finished(conflict);':
-        "traceFixtureSave('finished start');await finished(conflict);traceFixtureSave('finished end');",
+    'await finished(conflict,result);':
+        "traceFixtureSave('finished start');await finished(conflict,result);traceFixtureSave('finished end');",
     "if(outcome==='later') await afterRowAnimations(applySaved);":
         "if(outcome==='later'){traceFixtureSave('later wait');await afterRowAnimations(applySaved);"
         + "traceFixtureSave('later applied');}",

@@ -24,7 +24,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
 from scripts.lib import conf
-from scripts.review_links import save_log
+from scripts.review_links import press_order, save_log
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.list_stop import admission
 
@@ -40,8 +40,10 @@ HOLD_FOLDER = ".review-link-holds"
 # Keep the body type, origin checks, agent mark, and receipt request for replay.
 REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
 PICTURES_HEADER = "X-Save-Pictures"
-REPLAY_HEADERS = frozenset((PICTURES_HEADER.lower(), "x-review-save-attempt", "content-type", "origin", "host", "accept",
-                            AGENT_HEADER.lower(), REVIEW_DELIVERY_RESULT_HEADER.lower()))
+# The page names the older presses of its browser that had no answer at the press.
+OLDER_HEADER = "X-Save-Older"
+REPLAY_HEADERS = frozenset((PICTURES_HEADER.lower(), OLDER_HEADER.lower(), "x-review-save-attempt", "content-type",
+                            "origin", "host", "accept", AGENT_HEADER.lower(), REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 RESULT_WAIT_SECONDS = 25.0
@@ -173,8 +175,16 @@ class PictureBatch(TypedDict):
     alert: NotRequired[PictureAlert]
 
 
+class ReplacedPresses(TypedDict):
+    """An applied press and the older presses that had no answer when the user made it."""
+
+    press: press_order.ListPress
+    requests: list[str]
+
+
 class ReleasedFile(TypedDict):
     log_offset: NotRequired[int]
+    replaces: NotRequired[ReplacedPresses]
     pictures: NotRequired[PictureBatch]
     state: Literal["released"]
     status: int
@@ -188,6 +198,7 @@ class ReleasedFile(TypedDict):
 
 
 class ConfirmedFile(TypedDict):
+    replaces: NotRequired[ReplacedPresses]
     pictures: NotRequired[PictureBatch]
     state: Literal["confirmed"]
     digest: str
@@ -392,6 +403,10 @@ def draft_identity(body: bytes) -> bytes:
     return json.dumps(draft, sort_keys=True).encode()
 
 
+def _header(saved: PendingFile, name: str) -> str:
+    return next((value for key, value in saved["headers"].items() if key.lower() == name.lower()), "")
+
+
 def _refused(saved: ReleasedFile) -> bool:
     return 400 <= saved["status"] < 500
 
@@ -449,6 +464,8 @@ class Holds:
         self.list_stopped: bool = False
         # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
         self._picture_waits: dict[str, float] = {}
+        # Each applied press with its older presses, from its hold file.
+        self._replaces: dict[str, ReplacedPresses] = {}
         self._unwritten: dict[str, ReleasedFile] = {}
         self._confirmed_during_release: set[str] = set()
         self._record_outcome: RecordHoldReplay = record_replay
@@ -974,6 +991,20 @@ class Holds:
         del saved
         return frozenset()
 
+    def list_press(self, path: str, body: bytes) -> press_order.ListPress | None:
+        """A server can describe a List press. Only a described press can replace an older press."""
+        del path, body
+        return None
+
+    def late_press(self, hold_id: str, path: str, body: bytes) -> press_order.Answer:
+        """Tell what the newer presses that already applied do to this press."""
+        with self._lock:
+            newer = [applied["press"] for applied in self._replaces.values() if hold_id in applied["requests"]]
+        older = self.list_press(path, body) if newer else None
+        if older is None:
+            return press_order.Answer.APPLIES
+        return max(press_order.answer(press, older) for press in newer)
+
     def order_values(self, hold_id: str, saved: PendingFile) -> frozenset[str]:
         """Return the values that put this request behind each earlier request with one of them."""
         # A status request can read the saved words while the owner message waits.
@@ -1348,9 +1379,14 @@ class Holds:
         target = self._targets[hold_id]
         released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
         saved = self._active[hold_id]
-        count = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
-        if count and self._picture_receipt and 200 <= response.status < 300:
+        accepted = 200 <= response.status < 300
+        count = _header(saved, PICTURES_HEADER)
+        if count and self._picture_receipt and accepted:
             released["pictures"] = self._picture_receipt(count, saved, response)
+        older = _header(saved, OLDER_HEADER).split()
+        if older and accepted and not outcome.kept and (
+                press := self.list_press(saved["path"], base64.b64decode(saved["body"]))):
+            released["replaces"] = {"press": press, "requests": older}
         digest = saved.get("digest")
         if saved["path"] in self.new_item_paths:
             original = base64.b64decode(saved["body"])
@@ -1359,6 +1395,7 @@ class Holds:
         released["digest"] = digest or _digest(saved["path"], base64.b64decode(saved["body"]))
         with self._lock:
             self._track_pictures(hold_id, released)
+            self._track_replaced(hold_id, released)
         try:
             self._write(hold_id, released)
         except OSError as error:
@@ -1405,6 +1442,18 @@ class Holds:
                 self._picture_waits[hold_id] = batch["alert"]["since"] if "alert" in batch else applied
         except (KeyError, TypeError, AttributeError) as error:
             print(f"review-links pictures of send hold {hold_id}: {error}", file=sys.stderr)
+
+    def _track_replaced(self, hold_id: str, saved: HoldFile | BadFile) -> None:
+        """Remember an applied press and its older presses. The caller holds the lock."""
+        if saved is BadFile.UNREADABLE or saved["state"] not in ("released", "confirmed") or "replaces" not in saved:
+            return
+        try:
+            press, requests = saved["replaces"]["press"], saved["replaces"]["requests"]
+            # The rule reads each field that it needs, so a value of the wrong shape stops here.
+            _ = press_order.answer(press, press), hold_id in requests
+            self._replaces[hold_id] = {"press": press, "requests": requests}
+        except (KeyError, TypeError, AttributeError) as error:
+            print(f"review-links older presses of send hold {hold_id}: {error}", file=sys.stderr)
 
     def picture_waits(self) -> dict[str, float]:
         """Return the start of the alert time of each applied save that waits for a picture."""
@@ -1456,6 +1505,8 @@ class Holds:
                     # The alert time starts when the server applies the save, not at the confirmation.
                     _ = saved["pictures"].setdefault("alert", {"since": saved["released_at"]})
                     confirmed["pictures"] = saved["pictures"]
+                if "replaces" in saved:
+                    confirmed["replaces"] = saved["replaces"]
             if isinstance(browser, save_log.BrowserDelay):
                 target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
                 save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser,
@@ -1543,6 +1594,7 @@ class Holds:
         else:
             with self._lock:
                 self._track_pictures(hold_id, saved)
+                self._track_replaced(hold_id, saved)
 
     def _retry_read(self, hold_id: str) -> None:
         with self._turn(hold_id):
@@ -1593,6 +1645,8 @@ class Holds:
                             or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])
                             or saved["state"] == "closing" and saved["closed_at"] < oldest):
                         path.unlink(missing_ok=True)
+                        with self._lock:
+                            _ = self._replaces.pop(path.stem, None)
                 except (OSError, KeyError, TypeError) as error:
                     print(f"review-links send hold cleanup {path.name}: {error}", file=sys.stderr)
 

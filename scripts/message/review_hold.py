@@ -2074,10 +2074,20 @@ def _has_release_timer(state: RecipientBatchState) -> bool:
 
 
 def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
-    """Replace the service that owns the worker or restore a missing timer."""
+    """Replace the service that owns the worker or restore a missing timer.
+
+    A mailbox that send.py does not own gets no new timer.
+    """
+    from scripts.message import mailbox_guard
+
     with try_director_release_locks(), _locked(key.state_path):
         state = _read_state(key.state_path)
         if not (state.messages or state.reservations or _pause_transfer_needs_recovery(key, state)):
+            return
+        owner = state.director_owner
+        try:
+            mailbox_guard.require_old_mailbox(key.value, "" if isinstance(owner, NoDirectorBatchOwner) else owner)
+        except mailbox_guard.MailboxNotOwned:
             return
         if not unit:
             scheduled = _schedule_pending(key, state, time())
@@ -2692,8 +2702,12 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED,
                           director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED,
                           ) -> AlreadyKeptForReview | ProducerReleaseTime:
+    # The guard imports this module.
+    from scripts.message import mailbox_guard
+
     path = key.state_path
     with _locked(path):
+        mailbox_guard.require_old_mailbox(key.value, "" if isinstance(director_owner, NoDirectorBatchOwner) else director_owner)
         state = _read_state(path)
         if (wait is BatchWait.DIRECTOR and state.saved
                 and (state.generation != generation or (
