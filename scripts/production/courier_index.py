@@ -1,7 +1,8 @@
 """Build the index of the staff record for cargo-courier, and report a build that fails again and again.
 
 The staff writer calls `refresh` in the staff lock, so one process at a time uses the state of a failure.
-It calls `add_wakes` in the lock and `start_due` after its release.
+It calls `add_wakes` in the lock and `start_due` after its release. The scan timer calls `refresh_with_notice` in the same lock when
+`needs_build` is true, and `send_due_notices`. It starts no wake and no restore.
 """
 from __future__ import annotations
 
@@ -12,7 +13,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -30,14 +32,19 @@ FAULT_STATE = "staff.index.fault.json"
 NOTICE_PROGRAM = "courier_index_notice.py"
 NOTICE_LOG = "staff.index.notice.log"
 NOTICE_FAILURES = 2
+# The time that a scan waits for its notice processes. Systemd stops them at the end of the scan.
+NOTICE_WAIT_SECONDS = 15
 # Each file in this folder names a mailbox that needs a wake, or a restore of the timers. The file holds its reason:
 # the time when it became due and a unique word. Its change time is the time of the last start, and 0 before the first start.
+# A scan saves its try of a notice there also: `NOTICE_SENT` after a good send, or the time of a failed one.
 COURIER_DUE = "staff.courier.due"
 RESTORE = "restore"
 # The time without a new start of the same due file.
 DUE_PAUSE_SECONDS = 60
-# The age of a due file that gets a notice.
+# The age of a due file that gets a notice, and the length of each period with one try of a notice that is not sent.
 DUE_NOTICE_SECONDS = 600
+# The last second that each file system can save.
+NOTICE_SENT = 2 ** 31 - 1
 # A later reason keeps its file when an earlier start ends with 0.
 DUE_SCRIPT = 'due=$1 reason=$2; shift 2; "$@" && [ "$(cat "$due")" = "$reason" ] && rm -f "$due"'
 # The boot whose restore was due last.
@@ -82,27 +89,37 @@ def find_courier() -> str:
     return program
 
 
-def start_wake(member_id: str) -> None:
-    """Tell cargo-courier about mail for a transferred member. A failed start gives one line and stops no caller."""
+def start_wake(record: Path, mailboxes: Sequence[str]) -> None:
+    """Tell cargo-courier about mail in each mailbox. A failed start gives one line, and stops no other start and no caller."""
     try:
-        _ = subprocess.Popen([find_courier(), "wake", "--mailbox", f"staff-{member_id}"], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        program = find_courier()
     except (OSError, conf.Unusable) as error:
-        print(f"cargo-courier has no wake for staff-{member_id}: {_one_line(error)}", file=sys.stderr)
+        print(f"cargo-courier has no wake for {', '.join(mailboxes)}: {_one_line(error)}", file=sys.stderr)
+        return
+    for name in mailboxes:
+        try:
+            _ = _start_detached(record.with_name(COURIER_LOG), [program, *_due_words(name)])
+        except OSError as error:
+            print(f"cargo-courier has no wake for {name}: {_one_line(error)}", file=sys.stderr)
 
 
 def refresh(record: Path) -> None:
-    """Give cargo-courier the index of the new record. A failure leaves the staff write complete.
+    """Give cargo-courier the index of the new record. A failure leaves the staff write complete."""
+    _ = refresh_with_notice(record)
+
+
+def refresh_with_notice(record: Path) -> subprocess.Popen[bytes] | None:
+    """Do the work of `refresh`, and return the process of the notice that a failure started.
 
     The old index names the old record, so cargo-courier refuses it as stale. A private record gets no index.
     """
     if "STAFF_FILE" in os.environ:
-        return
+        return None
     state = record.with_name(FAULT_STATE)
     fault = _read_fault(state)
     now = time.time()
     if _is_recent(fault.stopped_at, now, COURIER_INDEX_PAUSE_SECONDS):
-        return
+        return None
     try:
         built = subprocess.run([find_courier(), "staff-index", "build", "--staff", str(record)], stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
@@ -111,42 +128,54 @@ def refresh(record: Path) -> None:
             raise OSError(built.stderr or f"exit {built.returncode}")
     except (OSError, conf.Unusable, subprocess.SubprocessError) as error:
         if isinstance(error, CourierAbsent) and not record.with_name(COURIER_INDEX).exists():
-            return
+            # A saved failure would keep the scan at work for a machine that does not use cargo-courier.
+            _forget_failures(state)
+            return None
         text = _one_line(error)
         print(f"staff: no new cargo-courier index: {text}", file=sys.stderr)
         stopped_at = time.time() if isinstance(error, subprocess.TimeoutExpired) else fault.stopped_at
-        _record_failure(record, replace(fault, failures=fault.failures + 1, text=text, first_at=fault.first_at or now,
-                                        stopped_at=stopped_at), now)
-    else:
-        _forget_failures(state)
+        return _record_failure(record, replace(fault, failures=fault.failures + 1, text=text,
+                                               first_at=fault.first_at or now, stopped_at=stopped_at), now)
+    _forget_failures(state)
+    return None
 
 
-def add_wakes(record: Path, members_to_wake: Iterable[str]) -> None:
-    """Save that the mailbox of each staff ID needs a wake, before the write that lets it take mail."""
+def needs_build(record: Path) -> bool:
+    """True after a failed build, or after a writer that stopped between the record and its index."""
+    if record.with_name(FAULT_STATE).exists():
+        return True
+    index = record.with_name(COURIER_INDEX)
+    return index.exists() and index.stat().st_mtime_ns < record.stat().st_mtime_ns
+
+
+def add_wakes(record: Path, mailboxes: Iterable[str]) -> None:
+    """Save that each mailbox needs a wake, before the write that lets its member take mail."""
     if "STAFF_FILE" in os.environ:
         return
-    for name in map(_mailbox, members_to_wake):
+    for name in mailboxes:
         try:
             _ = _add_due(record.with_name(COURIER_DUE) / name, time.time())
         except OSError as error:
             print(f"staff: the wake of {name} is not saved: {_one_line(error)}", file=sys.stderr)
 
 
-def start_due(record: Path, members: Iterable[str], members_to_wake: Iterable[str]) -> None:
-    """Start each due file whose last start is not recent, and each member of `members_to_wake` in any case.
+def start_due(record: Path, mailboxes: Iterable[str], mailboxes_to_wake: Iterable[str]) -> None:
+    """Start each due file whose last start is not recent, and each mailbox of `mailboxes_to_wake` in any case.
 
-    `members` are the staff IDs of this machine whose mail cargo-courier owns. No start waits, and no failure is raised.
+    `mailboxes` are all mailboxes of this machine that cargo-courier owns. The due file of another mailbox goes away.
+    No start waits, and no failure is raised.
     """
     if "STAFF_FILE" in os.environ:
         return
     now, folder = time.time(), record.with_name(COURIER_DUE)
     _add_restore(record, now)
-    current, new = {RESTORE, *map(_mailbox, members)}, set(map(_mailbox, members_to_wake))
+    current, new = {RESTORE, *mailboxes}, set(mailboxes_to_wake)
     try:
         # A name with a dot is a file that atomic_file has not completed.
         saved = {name for name in os.listdir(folder) if not name.startswith(".")} if folder.exists() else set[str]()
         for name in saved - current:
-            (folder / name).unlink(missing_ok=True)
+            if not _has_new_reason(folder / name):
+                (folder / name).unlink(missing_ok=True)
     except OSError as error:
         report_no_start(error)
         saved = set[str]()
@@ -161,10 +190,88 @@ def start_due(record: Path, members: Iterable[str], members_to_wake: Iterable[st
         return
     for name, reason in starts.items():
         try:
-            _start_detached(record.with_name(COURIER_LOG),
-                            ["/bin/sh", "-c", DUE_SCRIPT, "sh", str(folder / name), reason, program, *_due_words(name)])
+            _ = _start_detached(record.with_name(COURIER_LOG),
+                                ["/bin/sh", "-c", DUE_SCRIPT, "sh", str(folder / name), reason, program, *_due_words(name)])
         except OSError as error:
             report_no_start(error)
+
+
+def send_due_notices(record: Path, mailboxes: Sequence[str], deadline: float) -> None:
+    """Send the notice of each due file that owes one, and wait for it until the monotonic time `deadline`.
+
+    `mailboxes` are all mailboxes of this machine that cargo-courier owns. An old file of another mailbox goes away.
+    It starts no due file. A failed notice moves the next start of a staff write by one pause at most.
+    """
+    current = {RESTORE, *mailboxes} if mailboxes else set[str]()
+    # A name with a dot is a file that atomic_file has not completed.
+    for due in sorted(record.with_name(COURIER_DUE).glob("[!.]*")):
+        # An absent file is a start that ended with 0 a moment ago.
+        with suppress(FileNotFoundError):
+            # An earlier send can take seconds, so each file needs the present time.
+            last_start, now = due.stat().st_mtime, time.time()
+            try:
+                reason = due.read_text(encoding="utf-8")
+                since, _ = reason.split()
+                is_owed = _owes_notice(last_start, float(since), now)
+            except ValueError:
+                # A damaged file gets a new reason.
+                _ = _add_due(due, now)
+                continue
+            if not is_owed:
+                continue
+            if due.name not in current:
+                due.unlink()
+                continue
+            if time.monotonic() >= deadline:
+                return
+            state = (f"The cause: {_cause(record, last_start, float(since))}\n"
+                     + "Its held mail can wait. cargo-courier or a staff write starts it again.")
+            is_sent = ends_well(_start_due_notice(record, due.name, since, state), deadline)
+            mark = NOTICE_SENT if is_sent else now
+            # A staff write can start the file or save a new reason during the send.
+            if (due.stat().st_mtime, due.read_text(encoding="utf-8")) == (last_start, reason):
+                os.utime(due, (mark, mark))
+
+
+def ends_well(notice: subprocess.Popen[bytes] | None, deadline: float) -> bool:
+    """Wait for a notice process until the monotonic time `deadline`. A process that did not start is a failure."""
+    try:
+        return notice is not None and notice.wait(max(0.0, deadline - time.monotonic())) == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def _owes_notice(last_start: float, since: float, now: float) -> bool:
+    """The one rule for the notice of a due file: one try in each period of `DUE_NOTICE_SECONDS` after the first.
+
+    A staff write tries the notice at its first start in a period, and a scan saves its try. A later period tries again,
+    because a send can fail. send.py accepts the key of the reason one time.
+    """
+    return (now - since) // DUE_NOTICE_SECONDS > max(0, (last_start - since) // DUE_NOTICE_SECONDS)
+
+
+def _cause(record: Path, last_start: float, since: float) -> str:
+    try:
+        _ = find_courier()
+    except (OSError, conf.Unusable) as error:
+        return _one_line(error)
+    if not last_start:
+        return "no start was made"
+    log = record.with_name(COURIER_LOG)
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.stat().st_mtime > since else []
+    except OSError:
+        lines = []
+    return "no start ended with 0" + (f". The last line of the log is: {lines[-1]}" if lines else "")
+
+
+def _has_new_reason(due: Path) -> bool:
+    """Another writer saves this file before its row, so a caller with an older row list does not know the mailbox."""
+    try:
+        since, _ = due.read_text(encoding="utf-8").split()
+        return _is_recent(float(since), time.time(), DUE_PAUSE_SECONDS)
+    except (FileNotFoundError, ValueError):
+        return False
 
 
 def _claim_start(record: Path, name: str, now: float, *, is_new: bool) -> str | None:
@@ -180,14 +287,15 @@ def _claim_start(record: Path, name: str, now: float, *, is_new: bool) -> str | 
         try:
             reason = due.read_text(encoding="utf-8").strip()
             since, _ = reason.split()
-            notice = last_start < float(since) + DUE_NOTICE_SECONDS <= now
+            notice = _owes_notice(last_start, float(since), now)
         except ValueError:
             # A damaged file gets a new reason.
             reason, since, notice = _add_due(due, now), "", False
         os.utime(due, (now, now))
         # The file of a new reason that is not saved holds an old time.
         if notice and not is_new:
-            _start_due_notice(record, name, since)
+            _ = _start_due_notice(record, name, since,
+                                  "Its held mail can wait. Staff writes start it again until it ends with 0.")
         return reason
     except OSError as error:
         # An absent file is a last start that ended with 0 a moment ago.
@@ -198,10 +306,6 @@ def _claim_start(record: Path, name: str, now: float, *, is_new: bool) -> str | 
 
 def report_no_start(error: Exception) -> None:
     print(f"staff: cargo-courier is not started: {_one_line(error)}", file=sys.stderr)
-
-
-def _mailbox(member: str) -> str:
-    return f"staff-{member}"
 
 
 def _due_words(name: str) -> list[str]:
@@ -232,20 +336,19 @@ def _add_restore(record: Path, now: float) -> None:
         report_no_start(error)
 
 
-def _start_due_notice(record: Path, name: str, since: str) -> None:
+def _start_due_notice(record: Path, name: str, since: str, state: str) -> subprocess.Popen[bytes] | None:
     subject = "the restore of the timers" if name == RESTORE else f"the wake of the mailbox {name}"
-    _start_notice(record, f"courier-due:{name}:{since}", subject,
-                  f"cargo-courier did not complete {subject} in {DUE_NOTICE_SECONDS // 60} minutes. "
-                  + "Its held mail can wait. Staff writes start it again until it ends with 0.\n"
-                  + f"The errors are in {record.with_name(COURIER_LOG)}\n"
-                  + f"Run this command by hand: {shlex.join(['cargo-courier', *_due_words(name)])}")
+    return _start_notice(record, f"courier-due:{name}:{since}", subject,
+                         f"cargo-courier did not complete {subject} in {DUE_NOTICE_SECONDS // 60} minutes. {state}\n"
+                         + f"The errors are in {record.with_name(COURIER_LOG)}\n"
+                         + f"Run this command by hand: {shlex.join(['cargo-courier', *_due_words(name)])}")
 
 
-def _start_detached(log: Path, command: list[str]) -> None:
+def _start_detached(log: Path, command: list[str]) -> subprocess.Popen[bytes]:
     # A retained stderr pipe would make captured CLI callers wait for the process.
     with log.open("a", encoding="utf-8") as errors:
-        _ = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
-                             start_new_session=True)
+        return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
+                                start_new_session=True)
 
 
 def _is_recent(at: float, now: float, seconds: float) -> bool:
@@ -260,7 +363,7 @@ def _forget_failures(state: Path) -> None:
         print(f"staff: the old failure of the cargo-courier index is not removed: {_one_line(error)}", file=sys.stderr)
 
 
-def _record_failure(record: Path, fault: IndexFault, now: float) -> None:
+def _record_failure(record: Path, fault: IndexFault, now: float) -> subprocess.Popen[bytes] | None:
     """Save the failure, then start the notice from the second failure on.
 
     A later failure starts the notice again, because a send can fail. send.py accepts the key of the series one time.
@@ -272,9 +375,8 @@ def _record_failure(record: Path, fault: IndexFault, now: float) -> None:
         atomic_file.write_text_atomic(record.with_name(FAULT_STATE), json.dumps(asdict(fault)) + "\n")
     except OSError as error:
         print(f"staff: the failure of the cargo-courier index is not saved: {_one_line(error)}", file=sys.stderr)
-        return
-    if notice:
-        _start_index_notice(record, fault)
+        return None
+    return _start_index_notice(record, fault) if notice else None
 
 
 def _read_fault(state: Path) -> IndexFault:
@@ -291,23 +393,24 @@ def _read_fault(state: Path) -> IndexFault:
             return IndexFault()
 
 
-def _start_index_notice(record: Path, fault: IndexFault) -> None:
-    _start_notice(record, f"courier-index:{fault.first_at}", "the cargo-courier index",
-                  f"cargo-courier did not build its index of the staff record {fault.failures} times in sequence. "
-                  + f"The last error is: {fault.text}\n"
-                  + "cargo-courier refuses the old index, so mail through cargo-courier waits until a build is good.\n"
-                  + f"Run this command by hand: cargo-courier staff-index build --staff {record}")
+def _start_index_notice(record: Path, fault: IndexFault) -> subprocess.Popen[bytes] | None:
+    return _start_notice(record, f"courier-index:{fault.first_at}", "the cargo-courier index",
+                         f"cargo-courier did not build its index of the staff record {fault.failures} times in sequence. "
+                         + f"The last error is: {fault.text}\n"
+                         + "cargo-courier refuses the old index, so mail through cargo-courier waits until a build is good.\n"
+                         + f"Run this command by hand: cargo-courier staff-index build --staff {record}")
 
 
-def _start_notice(record: Path, key: str, subject: str, message: str) -> None:
+def _start_notice(record: Path, key: str, subject: str, message: str) -> subprocess.Popen[bytes] | None:
     """Send the notice from its own process, so the caller does not wait for it."""
     source = Path(__file__).resolve()
     try:
         # An import of the notice program would make an import cycle with the staff writer.
-        _start_detached(record.with_name(NOTICE_LOG),
-                        [str(source.parents[1] / "lib/py"), str(source.with_name(NOTICE_PROGRAM)), key, message])
+        return _start_detached(record.with_name(NOTICE_LOG),
+                               [str(source.parents[1] / "lib/py"), str(source.with_name(NOTICE_PROGRAM)), key, message])
     except OSError as error:
         print(f"staff: no notice about {subject}: {_one_line(error)}", file=sys.stderr)
+        return None
 
 
 def _one_line(error: Exception) -> str:

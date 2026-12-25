@@ -5756,6 +5756,9 @@ def _recover_claimed_reply(path: Path, at: datetime, registry: sessions.Registry
                           sent_header=queued_sent_line(entry["time"]), urgent=entry.get("urgent", False))
         live = _live_reply_attempt(message, pid, membership, entry.get("relay_started", ""))
         if live is not None:
+            named = _named_reply(sender, membership)
+            if isinstance(named, ConversationRecipient):
+                mailbox_guard.require_old_mailbox(named.address)
             entry["prior_copies"] = copies + 1
             _write_queue(path, [_new_queue_row(entry)])
             result = relay(live.message, delivery_timeout())
@@ -5865,6 +5868,11 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
             elif attempts.get(identity, 0) >= limit:
                 _archive_socket_reply(checkpoint, remaining, row, identity)
             else:
+                try:
+                    mailbox_guard.require_old_mailbox(_saved_mailbox_key(entry))
+                except mailbox_guard.MailboxNotOwned as error:
+                    lines.append(f"socket queue {path}: {error}; left in place")
+                    continue
                 retry.append((row, stamp, identity))
         cutoff = at - timedelta(hours=24)
         if retry and len(retry) == len(remaining) and all(stamp <= cutoff for _, stamp, _ in retry):
@@ -11559,7 +11567,7 @@ def left_mailbox(target: staff.StaffRow | str) -> MailboxLeft | None:
     except mailbox_guard.MailboxNotOwned as error:
         report_release_error(error.member.id, f"saved messages stay: {error}")
         if error.member.mailbox_owner == staff.MailboxOwner.CARGO_COURIER:
-            courier_index.start_wake(error.member.id)
+            courier_index.start_wake(staff.record_path(), staff.courier_mailboxes(error.member))
         return MailboxLeft("skipped", str(error))
     return None
 
@@ -12074,6 +12082,10 @@ def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch,
             result = send(Options(RosterLookup(address), "send.py", "Undeliverable grouped message", notice_key, None,
                                   LocalThenPeer(), delivery_timeout(), "note", NoUserRecipient(), body, None,
                                   once_per_key=True))
+            if result.outcome == "refused":
+                # No mailbox has this notice. The group can settle after the reader gets it.
+                result = keep_for_reader(address, "send.py", body, result.detail, notice_key, staff.authority_snapshot(),
+                                         context=OrdinaryMessage.ORDINARY)
         except (OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused) as error:
             notice_error = notice_error or error
             continue
@@ -12693,9 +12705,13 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
     except mailbox_guard.MailboxNotOwned as error:
         # An error here would make the finisher try again without end.
         report_release_error(identity, f"{run_id}: no result queued: {error}")
-        if not after_stop:
-            _ = keep_for_reader(address, "detached-runs", text, str(error), "detached-run:" + run_id, membership,
-                                context=OrdinaryMessage.ORDINARY)
+        # A custom done text can omit the exit status and the log path.
+        body = "\n".join([*(line for line in result_details.splitlines() if line not in text), text])
+        row = membership.by_id(identity)
+        director = membership.parent_of(row) if row is not None and base_kind(row.kind) == "worker" else None
+        # After a stop, the worker also cannot give this result to its director.
+        _ = keep_for_reader(address, "detached-runs", body, str(error), "detached-run:" + run_id, membership, director,
+                            context=OrdinaryMessage.ORDINARY)
         return
     review_hold.mark_kept(identity)
 
@@ -13329,8 +13345,13 @@ def queue_result_staff_error(entry: QueuedMessage, error: staff.StaffUnreadable)
         notice = Message(address, "send.py", "Run result", director_text(entry),
                          RESULT_HANDOFF + entry["kept_id"], once_per_key=True, result_context=handoff_context(entry))
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
-        enqueue(notice, reason, now(), recipient=StableRecipient(address), membership=membership,
-                kept_after_busy=True, after_stop=entry.get("after_stop", False))
+        try:
+            enqueue(notice, reason, now(), recipient=StableRecipient(address), membership=membership,
+                    kept_after_busy=True, after_stop=entry.get("after_stop", False))
+        except mailbox_guard.MailboxNotOwned as refused:
+            # The result stays in its queue until the staff record can supply a route. The next result needs its own try.
+            report_release_error(address, f"{entry['kept_id']}: no result queued: {refused}")
+            return
     if review_hold.request_kept_delivery(director):
         record_once(notice_key)
 
@@ -15202,8 +15223,14 @@ def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: re
             continue
         text = "\n".join((detail, *recipients[address]))
         notice = Message(address, "send.py", "Saved producer group", text, notice_key, once_per_key=True)
-        enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
-                membership=membership, kept_after_busy=True)
+        try:
+            enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
+                    membership=membership, kept_after_busy=True)
+        except mailbox_guard.MailboxNotOwned as error:
+            # An error here would keep the archived group, and each later group would wait behind it.
+            report_release_error(address, f"group {batch.id}: no notice for its author: {error}")
+            _ = keep_for_reader(key.value, "send.py", text, str(error), notice_key, membership, context=OrdinaryMessage.ORDINARY)
+            continue
         _ = review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
 
 

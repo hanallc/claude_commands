@@ -426,6 +426,9 @@ class MailboxTransferTests(StaffTestCase):
         self.keep()
         self.assert_refused("queued: 1", "send.py delivers this mail first")
 
+    def wakes(self) -> list[list[str]]:
+        return [["wake", "--mailbox", name] for name in sorted(staff.courier_mailboxes(self.member))]
+
     @contextmanager
     def real_record(self) -> Generator[list[list[str]]]:
         """Use a record that starts the index build and the wake, and collect the started commands."""
@@ -446,11 +449,11 @@ class MailboxTransferTests(StaffTestCase):
               patch.object(subprocess, "Popen", start)):
             yield starts
 
-    def test_the_staff_writer_starts_one_wake(self) -> None:
+    def test_the_staff_writer_starts_one_wake_for_each_mailbox(self) -> None:
         with self.real_record() as starts:
             code, output = self.transfer("start", self.member.id)
             self.assertEqual(code, 0, output)
-        self.assertEqual(starts, [["wake", "--mailbox", f"staff-{self.member.id}"]])
+        self.assertEqual(starts, self.wakes())
 
     def test_a_second_command_completes_the_index_and_the_wake(self) -> None:
         with self.real_record() as starts:
@@ -464,4 +467,4 @@ class MailboxTransferTests(StaffTestCase):
                     self.assertEqual(code, 0, output)
                     self.assertIn("already owns the mailbox", output)
                     stop.assert_called_once()
-        self.assertEqual(starts, [["wake", "--mailbox", f"staff-{self.member.id}"]])
+        self.assertEqual(starts, self.wakes())

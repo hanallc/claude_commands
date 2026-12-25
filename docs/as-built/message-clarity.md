@@ -76,8 +76,13 @@ The check covers the staff ID, the queue key, and the session or socket address 
 - A send is refused with exit 2. The text names the staff row and says `transferred`. Send saves nothing, and the message key stays free.
 - A send from another machine is refused before the receiver saves a record. If the message already waits on the sending machine, it stays there.
 - A release leaves the saved messages in their files and starts no timer. It writes one line to the log.
-- For a transferred row, the release also starts `cargo-courier wake --mailbox staff-<id>` one time. If the program is absent, the release prints one line.
-- A result or a notice for the member goes to the reader for failed messages. A transferred member is not a reader.
+- For a transferred row, the release also starts `cargo-courier wake --mailbox <name>` one time for each of its two mailboxes: `staff-<id>`, and `session-<conversation id>` or `codex-<conversation id>`.
+  If the program is absent, the release prints one line. A failure of one start does not stop the other. Errors of the program go to `staff.courier.log`.
+- A saved socket queue of the member stays in its file. A message that reached the copy limit goes to the archive, as for each member.
+- A saved relay reply to the member stays in its file for up to 15 minutes after the time of the reply. The first recovery after that time moves it to `undelivered-replies`.
+  The sender of the reply then gets a delivery notice. If the sender has no mailbox that `send.py` can use, the reader for failed messages gets it.
+- The run result of a transferred worker goes to its director, also after a stopped pass. If the director is absent or transferred, it goes to the reader for failed messages.
+- Another result or a notice for the member goes to the reader for failed messages. A transferred member is not a reader.
 - The recovery of unread messages does not run for a transferred row.
 - `send.py pending` and the Codex queue hook still show the saved messages of the queue folder to the member. They read only that folder, so they do not show held groups.
 - The sender of a message that waits in a queue or a group of the member gets no late notice. This can occur only if a person writes the field by hand. `start` prevents it, because it requires an empty mailbox.
@@ -654,6 +659,7 @@ If a director group timer cannot start, the new message uses normal delivery.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
 Session start checks for saved groups, unreadable files and retirement journals.
 If any need attention, it arms the shared scan timer.
+It also arms the timer if `staff.needs_courier_scan` is true: always on the machine that writes the staff record, and on another machine for its own cargo-courier members.
 For a director with a saved group, it also starts immediate delivery with `shutdown.py _release-director-groups STAFF-ID`.
 A new retry request arms the scan even before the group file exists.
 Both legacy commands arm the retry timer before they stop their own timer.
@@ -670,6 +676,8 @@ For the Mac timer, run `systemctl --user stop 'director-group-retry-darwin*.time
 After rollback, the old timers return only when a session starts with a saved group.
 The timer stays active when no group waits.
 The launcher checks batch files, retirement journals and staff mailboxes before it loads the delivery code.
+It also checks for an owed notice about cargo-courier, a failed index build and an index older than the staff record. The scan does this work first, before the time limit of the groups starts (see `staff-accessors.md`).
+A fault in one part does not stop the other part.
 A missing folder counts as empty. The scan reports a folder that it cannot read.
 The scan retries the owners in parallel and reports each error immediately.
 The first scan starts after 30 seconds.

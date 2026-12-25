@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+from io import StringIO
 import json
 import os
 import re
@@ -23,11 +24,16 @@ from unittest import mock
 from scripts.build_queue import scheduled_runs
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import journal_files
+from scripts.lib.fsync_test_support import fsync_skipped
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import gate, the_list
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.review_links import review_link
 
 READ_AT = datetime(2026, 12, 7, 20, tzinfo=UTC)
+# The refresh after READ_AT reads the last 60 seconds again.
+NEXT_READ_FROM = READ_AT.timestamp() - 60
 NIGHTLY = "claude-nightly"
 SYNC = "claude-sync"
 BATCH = "producer-batch-fixture"
@@ -135,6 +141,7 @@ class ScheduledRunsTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
+        _ = self.enterContext(fsync_skipped())
         self.output = root / "page"
         self.output.mkdir()
         self.state = root / "gate"
@@ -241,7 +248,7 @@ class ScheduledRunsTests(unittest.TestCase):
         self.assertEqual(len(history_reads), 2)
         first, second = (timers.boundary(command, "--since", 0) for command in history_reads)
         self.assertEqual(first, (READ_AT - timedelta(days=7)).timestamp() * 1_000_000)
-        self.assertEqual(second, READ_AT.timestamp() * 1_000_000)
+        self.assertEqual(second, NEXT_READ_FROM * 1_000_000)
 
     def test_scheduled_history_streams_a_live_size_journal(self) -> None:
         service = f"{SYNC}.service"
@@ -308,7 +315,193 @@ class ScheduledRunsTests(unittest.TestCase):
         self.assertEqual([(fixture.boundary(command, "--since", 0),
                            tuple(arg for arg in command if arg.startswith("USER_UNIT="))) for command in history[1:]],
                          [(cutoff, (f"USER_UNIT={NIGHTLY}.service",)),
-                          (int(READ_AT.timestamp() * 1_000_000), (f"USER_UNIT={SYNC}.service",))])
+                          (NEXT_READ_FROM * 1_000_000, (f"USER_UNIT={SYNC}.service",))])
+
+    def saved_fixture(self) -> tuple[TimerFixture, Path]:
+        """Save one passed, one failed and one running run at READ_AT. The running run then ends."""
+        fixture = TimerFixture((SYNC, NIGHTLY))
+        fixture.journal.extend(journal_run(SYNC, 1, READ_AT - timedelta(hours=1)))
+        fixture.journal.extend(journal_run(NIGHTLY, 2, READ_AT - timedelta(days=2), failed=True))
+        running = journal_run(SYNC, 3, READ_AT - timedelta(minutes=2))
+        fixture.journal.extend(running[:-1])
+        path = self.output / scheduled_runs.SAVED_HISTORY_NAME
+        with fixture.commands_from_fixture():
+            _ = scheduled_runs.ScheduledRuns().refresh_with_save(READ_AT, path)
+        fixture.journal.append(running[-1])
+        fixture.commands.clear()
+        return fixture, path
+
+    def history_reads(self, fixture: TimerFixture) -> list[tuple[float, set[str]]]:
+        """Name the start and the services of each journal read."""
+        return [(fixture.boundary(command, "--since", 0) / 1_000_000,
+                 {word.removeprefix("USER_UNIT=").removesuffix(".service")
+                  for word in command if word.startswith("USER_UNIT=")})
+                for command in fixture.commands if command[0] == "journalctl"]
+
+    def test_saved_history_gives_the_timeline_of_a_full_read(self) -> None:
+        fixture, path = self.saved_fixture()
+        later = READ_AT + timedelta(minutes=5)
+        reader, full = scheduled_runs.ScheduledRuns(), scheduled_runs.ScheduledRuns()
+        with fixture.commands_from_fixture():
+            loaded = scheduled_runs.start_refresh(reader, later, path).result(timeout=TEST_HANG_GUARD_SECS)
+            reads = self.history_reads(fixture)
+            expected = full.refresh(later)
+        self.assertEqual(reads, [(NEXT_READ_FROM, {SYNC, NIGHTLY})])
+        self.assertEqual(loaded, expected)
+        self.assertEqual(reader.invocations, full.invocations)
+        self.assertEqual([job["week"]["count"] for job in sorted(loaded["jobs"], key=lambda job: job["timer"])], [1, 2])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(review_link.private_name(path.name))
+
+    def test_a_record_that_becomes_visible_after_a_refresh_is_not_lost(self) -> None:
+        fixture = TimerFixture((SYNC, NIGHTLY))
+        # Both records of these runs are in the part that is read two times.
+        fixture.journal.extend(journal_run(SYNC, 1, READ_AT - timedelta(seconds=50), seconds=10))
+        fixture.journal.extend(journal_run(NIGHTLY, 2, READ_AT - timedelta(seconds=50), failed=True, seconds=10))
+        late_end = journal_run(SYNC, 3, READ_AT - timedelta(minutes=3), seconds=179)
+        late_run = journal_run(NIGHTLY, 4, READ_AT - timedelta(seconds=5), seconds=4)
+        fixture.journal.extend(late_end[:-1])
+        path = self.output / scheduled_runs.SAVED_HISTORY_NAME
+        running, loaded = scheduled_runs.ScheduledRuns(), scheduled_runs.ScheduledRuns()
+        later = READ_AT + timedelta(minutes=5)
+        with fixture.commands_from_fixture():
+            _ = running.refresh_with_save(READ_AT, path)
+            fixture.journal.extend([late_end[-1], *late_run])
+            expected = scheduled_runs.ScheduledRuns().refresh(later)
+            self.assertEqual([job["week"]["count"] for job in expected["jobs"]], [2, 2])
+            self.assertEqual(running.refresh(later), expected)
+            self.assertEqual(loaded.refresh_with_save(later, path), expected)
+        self.assertEqual(running.invocations, loaded.invocations)
+
+    def test_the_second_read_of_records_stays_in_the_seven_days(self) -> None:
+        fixture, path = self.saved_fixture()
+        later = READ_AT + timedelta(days=7, seconds=-30)
+        with fixture.commands_from_fixture():
+            _ = scheduled_runs.ScheduledRuns().refresh_with_save(later, path)
+        self.assertEqual(self.history_reads(fixture), [((later - timedelta(days=7)).timestamp(), {SYNC, NIGHTLY})])
+
+    def test_a_bad_saved_history_gives_a_full_read(self) -> None:
+        fixture, path = self.saved_fixture()
+        good = path.read_text()
+        later = READ_AT + timedelta(minutes=5)
+        at, sync, identity = READ_AT.timestamp(), f"{SYNC}.service", "f" * 32
+        with fixture.commands_from_fixture():
+            expected = scheduled_runs.ScheduledRuns().refresh(later)
+
+        def field(name: str, value: object) -> str:
+            return json.dumps({**cast(dict[str, object], json.loads(good)), name: value})
+
+        def run(*values: object) -> str:
+            saved = cast(dict[str, list[object]], json.loads(good))
+            return json.dumps({**saved, "runs": [*saved["runs"], list(values)]})
+
+        cases = {
+            "empty": "", "cut": good[:-9], "deep": "[" * 200_000, "not an object": "[]",
+            "other version": field("version", scheduled_runs.SAVED_HISTORY_VERSION + 1), "true version": field("version", True),
+            "other history length": field("history_seconds", scheduled_runs.HISTORY_SECONDS * 2),
+            "no history length": field("history_seconds", None),
+            "text read time": field("read_at", str(at)), "infinite read time": field("read_at", float("inf")),
+            "NaN read time": field("read_at", float("nan")),
+            "later read time": field("read_at", later.timestamp() + 1),
+            "old read time": json.dumps({**cast(dict[str, object], json.loads(good)), "runs": [],
+                                         "read_at": later.timestamp() - scheduled_runs.HISTORY_SECONDS - 1}),
+            "services not a list": field("services", sync), "service not text": field("services", [sync, 1]),
+            "service name": field("services", [sync, f"{NIGHTLY}.service", "other.timer"]),
+            "oneshot not saved": field("oneshot", ["other.service"]),
+            "other oneshot": field("oneshot", [sync]),
+            "runs not a list": field("runs", {}), "run not a list": field("runs", [1]),
+            "short run": run(identity, sync), "long run": run(identity, sync, at - 2, at - 1, "passed", 1),
+            "identity": run("F" * 32, sync, at - 1), "identity type": run(1, sync, at - 1),
+            "same identity": run(f"{1:032x}", sync, at - 1),
+            "other service": run(identity, "other.service", at - 1),
+            "text time": run(identity, sync, "1"), "whole time": run(identity, sync, 1),
+            "infinite start": run(identity, sync, float("-inf")), "NaN start": run(identity, sync, float("nan")),
+            "NaN end": run(identity, sync, at - 1, float("nan"), "passed"),
+            "running run after the read": run(identity, sync, at + 1),
+            "end before start": run(identity, sync, at - 1, at - 2, "passed"),
+            "end after the read": run(identity, sync, at - 1, at + 1, "passed"),
+            "status": run(identity, sync, at - 2, at - 1, "running"),
+            "status type": run(identity, sync, at - 2, at - 1, True),
+        }
+        full_read = [((later - timedelta(days=7)).timestamp(), {SYNC, NIGHTLY})]
+        for name, content in cases.items():
+            with self.subTest(name), fixture.commands_from_fixture(), redirect_stderr(StringIO()):
+                _ = path.write_text(content)
+                fixture.commands.clear()
+                self.assertEqual(scheduled_runs.ScheduledRuns().refresh_with_save(later, path), expected)
+                self.assertEqual(self.history_reads(fixture), full_read)
+                self.assertEqual(json.loads(path.read_text())["read_at"], later.timestamp())
+        with self.subTest("not UTF-8"), fixture.commands_from_fixture(), redirect_stderr(StringIO()):
+            _ = path.write_bytes(b"\xff")
+            self.assertEqual(scheduled_runs.ScheduledRuns().refresh_with_save(later, path), expected)
+        with self.subTest("absent"), fixture.commands_from_fixture(), redirect_stderr(StringIO()) as errors:
+            path.unlink()
+            self.assertEqual(scheduled_runs.ScheduledRuns().refresh_with_save(later, path), expected)
+            self.assertEqual(errors.getvalue(), "")
+
+    def test_a_changed_service_type_reads_the_full_history_again(self) -> None:
+        fixture, path = self.saved_fixture()
+        later = READ_AT + timedelta(minutes=5)
+        reader = scheduled_runs.ScheduledRuns()
+        with fixture.commands_from_fixture():
+            _ = reader.refresh_with_save(READ_AT, path)
+            fixture.service_properties[f"{SYNC}.service"] = {"Type": "simple"}
+            expected = scheduled_runs.ScheduledRuns().refresh(later)
+            self.assertEqual(reader.refresh_with_save(later, path), expected)
+        self.assertEqual(json.loads(path.read_text())["oneshot"], [f"{NIGHTLY}.service"])
+
+    def test_a_new_service_after_the_load_gets_a_full_read(self) -> None:
+        fixture, path = self.saved_fixture()
+        fixture.timers += ("usage-collect",)
+        fixture.journal.extend(journal_run("usage-collect", 4, READ_AT - timedelta(days=3)))
+        later = READ_AT + timedelta(minutes=5)
+        with fixture.commands_from_fixture():
+            loaded = scheduled_runs.ScheduledRuns().refresh_with_save(later, path)
+            reads = self.history_reads(fixture)
+            self.assertEqual(loaded, scheduled_runs.ScheduledRuns().refresh(later))
+        self.assertEqual(reads, [((later - timedelta(days=7)).timestamp(), {"usage-collect"}),
+                                 (NEXT_READ_FROM, {SYNC, NIGHTLY})])
+        self.assertEqual(json.loads(path.read_text())["read_at"], later.timestamp())
+
+    def test_only_a_full_read_saves_the_history(self) -> None:
+        fixture, path = self.saved_fixture()
+        before = path.read_bytes()
+        reader = scheduled_runs.ScheduledRuns()
+        with fixture.commands_from_fixture():
+            for minutes in (5, 10):
+                _ = reader.refresh_with_save(READ_AT + timedelta(minutes=minutes), path)
+                self.assertEqual(path.read_bytes(), before)
+            reader.save(path)
+            fixture.commands.clear()
+            _ = scheduled_runs.ScheduledRuns().refresh_with_save(READ_AT + timedelta(minutes=15), path)
+        self.assertEqual(self.history_reads(fixture),
+                         [((READ_AT + timedelta(minutes=9)).timestamp(), {SYNC, NIGHTLY})])
+
+    def test_a_save_after_a_failed_refresh_keeps_the_last_good_history(self) -> None:
+        fixture, path = self.saved_fixture()
+        reader = scheduled_runs.ScheduledRuns()
+        with fixture.commands_from_fixture():
+            _ = reader.refresh_with_save(READ_AT, path)
+            before = cast(dict[str, object], json.loads(path.read_text()))
+            fixture.timers += ("usage-collect",)
+            fixture.journal.extend(journal_run("usage-collect", 4, READ_AT - timedelta(days=3)))
+            with (mock.patch.object(reader, "read_new_history", side_effect=subprocess.TimeoutExpired("journalctl", 1)),
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                _ = reader.refresh_with_save(READ_AT + timedelta(minutes=5), path)
+            reader.save(path)
+        self.assertEqual(json.loads(path.read_text()), before)
+
+    def test_a_failed_save_prints_one_line_and_keeps_the_timeline(self) -> None:
+        fixture, path = self.saved_fixture()
+        path.unlink()
+        path.mkdir()
+        with fixture.commands_from_fixture(), redirect_stderr(StringIO()) as errors:
+            reader = scheduled_runs.ScheduledRuns()
+            timeline = reader.refresh(READ_AT)
+            reader.save(path)
+        self.assertEqual(len(timeline["jobs"]), 2)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("The timer history is not saved", errors.getvalue())
 
     def test_only_a_later_refresh_names_the_journal_files(self) -> None:
         folder = journal_files.JOURNAL_ROOTS[0] / "fixture-machine"

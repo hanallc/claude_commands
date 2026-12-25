@@ -162,6 +162,9 @@ that turns it on again.
   `SystemExit` supplies the exit code. Hook files can still run directly as scripts.
 - The dispatcher enforces each deadline. It kills and reaps a child that exceeds its budget.
   The dispatcher discards that child's output and continues with the next hook.
+- The basedpyright hook runs its check in a separate process group.
+  It starts to stop the complete group after 10 seconds, and also when SIGTERM, SIGINT or SIGHUP ends the hook.
+  SIGKILL of the hook does not stop the group.
 - The dispatcher uses no signal handler. Each hook runs with its own signal state.
 - A separate worker has 10 seconds to preload the shared libraries and report readiness.
   If the worker misses the deadline, the dispatcher kills and reaps it. The dispatcher then runs the hooks without shared imports.

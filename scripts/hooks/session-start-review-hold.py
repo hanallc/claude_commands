@@ -41,7 +41,10 @@ def main() -> None:
     if not isinstance(session, str) or not session:
         return
     try:
-        review_hold.arm_director_group_scan()
+        if staff.needs_courier_scan():
+            review_hold.arm_director_group_retry()
+        else:
+            review_hold.arm_director_group_scan()
     except OSError as error:
         print(f"director group: {error}", file=sys.stderr)
     try:
