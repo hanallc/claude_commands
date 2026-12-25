@@ -52,12 +52,35 @@ class CourierUnreadTests(CourierGuardFixture):
         self.assertIn('this report: "The first alert."', text)
         # A second alert in the same condition gives no second push.
         remove_second = self.save("The second alert.", 20)
+        self.assertEqual(self.pushes(1), [])
         remove_first()
         self.assertEqual(self.pushes(1), [])
         remove_second()
         self.assertEqual(self.pushes(1), [])
         _ = self.save("The third alert.", 15)
         self.assertEqual(len(self.pushes()), 1)
+
+    def test_an_alert_that_cargo_courier_does_not_send_again_hides_no_later_alert(self) -> None:
+        _ = self.save("The first alert.", 40)
+        first = next(courier_index.pending_folder(f"staff-{self.holder}").glob("*.json")).stem
+        self.assertEqual(len(self.pushes()), 1)
+        claim = courier_index.delivery_folder(f"staff-{self.holder}") / "one.json"
+        claim.parent.mkdir(parents=True)
+        # The next try can still come, so the condition stays.
+        _ = claim.write_text(json.dumps({"state": "rejected", "retry_at": "2026-12-26T00:00:00Z", "messages": [first]}))
+        remove_second = self.save("The second alert.", 30)
+        self.assertEqual(self.pushes(), [])
+        remove_second()
+        for number, state in enumerate(("rejected", "uncertain")):
+            with self.subTest(state=state):
+                _ = claim.write_text(json.dumps({"state": state, "retry_at": None, "messages": [first]}))
+                self.assertEqual(self.pushes(), [])
+                remove = self.save(f"Alert {number}.", 20)
+                text, = self.pushes()
+                self.assertIn(f"Alert {number}.", text)
+                self.assertEqual(self.pushes(), [])
+                remove()
+                self.assertEqual(self.pushes(), [])
 
     def test_only_a_late_alert_for_the_holder_gives_a_push(self) -> None:
         _ = self.save("A message of a session.", 60, reason="no_session")
@@ -80,6 +103,11 @@ class CourierUnreadTests(CourierGuardFixture):
         self.assertEqual(self.pushes(), [])
 
     def test_nate_gets_no_push_when_the_alert_is_off(self) -> None:
-        _ = self.save("The alert.", 15)
+        remove = self.save("The alert.", 15)
+        self.assertEqual(len(self.pushes()), 1)
         with mock.patch.object(switch, "allowed", return_value=False):
+            remove()
+            _ = self.save("The next alert.", 15)
             self.assertEqual(self.pushes(), [])
+        # The push comes when the alert is on again.
+        self.assertEqual(len(self.pushes()), 1)
