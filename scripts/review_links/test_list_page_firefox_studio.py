@@ -109,6 +109,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const group=()=>recordDetails(row()).querySelector('[data-sequence]');
  const step=()=>group().querySelectorAll('.sequence-step')[1];
  const heading=()=>step().querySelector('.sequence-parallel').innerText;
+ const visible=()=>step().querySelectorAll('[data-sequence-number]:not([hidden])').length;
  const button=()=>group().querySelector('[data-unlink-item="667"]');
  const card=()=>button()?.closest('li');
  const state=()=>row().querySelector('.list-row [data-label="State"]');
@@ -126,10 +127,10 @@ class ListPageFirefoxTests(ListPageFixture):
   if(String(path).startsWith('/send-hold/') && String(path).endsWith('/send')) earlyReleases.push(path);
   return request(path,options);
  };
- check(heading()==='STEP 2 · IN PARALLEL','Step 2 starts with two items.');
+ check(heading()==='STEP 2' && visible()===2,'Step 2 starts with two items.');
  button().click();
- check(card().hidden && heading()==='STEP 2','Unlink hides the box and changes the heading at once.');
- check(getComputedStyle(step()).borderLeftWidth==='2px','A step with one item keeps its line.');
+ check(card().hidden && heading()==='STEP 2' && visible()===1,'Unlink hides one card at once.');
+ check(getComputedStyle(step().querySelector('[aria-current]')).borderLeftWidth==='3px','The current card keeps its edge.');
  await wait(notice);
  check(notice().textContent==='Unlinked #667. 5 seconds left.Undo' && notice().getAnimations()[0].effect.getTiming().duration===5000 &&
   notice().parentElement.hasAttribute('data-send-undo-stack'),'Undo uses the shared five-second notice.');
@@ -140,7 +141,7 @@ class ListPageFirefoxTests(ListPageFixture):
   'A fresh read of the source shows the held unlink.');
  notice().querySelector('button').click();
  await wait(()=>!card().hidden && !notice());
- check(heading()==='STEP 2 · IN PARALLEL' && posts.length===1 &&
+ check(heading()==='STEP 2' && visible()===2 && posts.length===1 &&
   !(await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
   'Undo cancels the hold and restores the box on both pages.');
  button().click();

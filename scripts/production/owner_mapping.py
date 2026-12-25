@@ -15,6 +15,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import cast
@@ -57,11 +58,19 @@ class Drop:
 
 
 @dataclass(frozen=True)
+class NateApproval:
+    """The exact words of nate that approve a plan, and the time of the words."""
+    words: str
+    said: datetime
+
+
+@dataclass(frozen=True)
 class Keep:
     item: int | None = None
     proof: bool = False
     approval: str = ""
     working: bool = False
+    approved: NateApproval | None = None
 
 
 class Action(StrEnum):
@@ -143,6 +152,7 @@ class NewProposal:
 class MakePlan:
     container: int | None
     lines: tuple[str, ...]
+    approved: NateApproval | None = None
 
 
 @dataclass(frozen=True)
@@ -286,7 +296,7 @@ def classify(reviewed: tuple[Reviewed, ...], facts: ListFacts) -> dict[str, Resu
         keep = review if isinstance(review, Keep) else Keep()
         if entry.source is Source.PLAN:
             lines = tuple(line for line, plan in phases.items() if plan == key)
-            results[key] = MakePlan(keep.item, lines)
+            results[key] = MakePlan(keep.item, lines, keep.approved)
             continue
         wait = facts.waits.get(key, Wait())
         if wait.entries:
@@ -511,7 +521,7 @@ def mapping_path(owner: staff.StaffId) -> Path:
 
 # Each tag names a type in this file. Nested records load before their parent.
 _RECORDS: dict[str, Callable[..., object]] = {
-    kind.__name__: kind for kind in (OwnerMapping, ListFacts, Entry, Reviewed, Drop, Keep, AddOnKeep, Wait, UseItem, NewItem,
+    kind.__name__: kind for kind in (OwnerMapping, ListFacts, Entry, Reviewed, Drop, NateApproval, Keep, AddOnKeep, Wait, UseItem, NewItem,
                                      NotMoved, NewProposal, MakePlan, AddToPlan, FoundQuestion, RemovalQuestion,
                                      StyleTeamItem, owner_report.OwnerReportEntry, owner_report.UnitMatch)
 }
@@ -522,6 +532,8 @@ def _encode(value: object) -> object:
         return sorted(cast(frozenset[str], value))
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
     if isinstance(value, NotReviewed):
         return {"type": "NotReviewed"}
     if isinstance(value, staff.StaffRow):
@@ -542,6 +554,8 @@ def _decode(fields: dict[str, object]) -> object:
         fields.update(path=Path(str(fields["path"])), source=Source(fields["source"]))
     elif tag == "AddOnKeep":
         fields.update(action=Action(fields["action"]), answer=Answer(fields["answer"]))
+    elif tag == "NateApproval":
+        fields["said"] = datetime.fromisoformat(str(fields["said"]))
     elif tag == "NewItem":
         fields["state"] = ItemState(fields["state"])
     elif tag == "OwnerMapping":
@@ -653,6 +667,8 @@ class Arguments(argparse.Namespace):
     proof: bool = False
     approval: str = ""
     working: bool = False
+    approved: str = ""
+    approved_at: datetime | None = None
     action: Action = Action.ADD
     answer: Answer = Answer.NONE
     target: str = ""
@@ -671,7 +687,16 @@ def _review(args: Arguments, key: str) -> Review:
     if key.startswith(f"{Source.ADD_ON}-"):
         return AddOnKeep(args.action, args.answer, args.target, args.same_as, args.finished,
                          args.ask_on, args.recommend, args.done_when)
-    return Keep(args.item, args.proof, args.approval, args.working)
+    if args.approval and key.startswith(f"{Source.PLAN}-"):
+        raise ValueError("Use --approved and --approved-at for the words of nate about a plan. --approval is for other work.")
+    approved = None
+    if args.approved or args.approved_at is not None:
+        if not key.startswith(f"{Source.PLAN}-"):
+            raise ValueError("Use --approved only for a plan.")
+        if not args.approved.strip() or args.approved_at is None or args.approved_at.tzinfo is None:
+            raise ValueError("Give the exact words of nate with --approved, and their time and zone with --approved-at.")
+        approved = NateApproval(args.approved, args.approved_at)
+    return Keep(args.item, args.proof, args.approval, args.working, approved)
 
 
 def main(arguments: list[str]) -> int:
@@ -685,10 +710,11 @@ def main(arguments: list[str]) -> int:
         _ = read.add_argument(option, action="append", type=Path, default=[])
     _ = edit.add_argument("entry", nargs="+")
     _ = edit.add_argument("mark", choices=("keep", "drop"))
-    for option in ("--reason", "--approval", "--target", "--same-as", "--recommend", "--done-when"):
+    for option in ("--reason", "--approval", "--approved", "--target", "--same-as", "--recommend", "--done-when"):
         _ = edit.add_argument(option, default="")
     for option in ("--item", "--ask-on"):
         _ = edit.add_argument(option, type=int)
+    _ = edit.add_argument("--approved-at", type=datetime.fromisoformat)
     for option in ("--proof", "--working", "--finished"):
         _ = edit.add_argument(option, action="store_true")
     _ = edit.add_argument("--action", type=Action, default=Action.ADD)

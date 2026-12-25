@@ -128,6 +128,15 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.row_text(alert.clears, configs), "After 4 account reads with no fault")
         self.assertIs(alert.switch, registry.Switch.ON)
 
+    def test_move_fault_has_no_hold_and_uses_the_repeat_of_moves(self) -> None:
+        alert, = (row for row in registry.alerts() if row.number == 82)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.alert_repeat_minutes=45\n")
+        self.assertEqual((alert.name, alert.goes_to), ("Move fault", registry.CodeDuty(Duty.MOVE_FAULTS)))
+        self.assertEqual(registry.parts_source(alert.repeats), "accounts.conf move.alert_repeat_minutes")
+        self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")
+        self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), "Once per cause, at most every 45 min")
+        self.assertIs(alert.switch, registry.Switch.ON)
+
     def test_save_fault_has_no_hold_and_uses_its_own_repeat(self) -> None:
         alert, = (row for row in registry.alerts() if row.number == 79)
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "review_links.conf", "save_fault.repeat_minutes=45\n")

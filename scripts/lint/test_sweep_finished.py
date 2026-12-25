@@ -1591,11 +1591,13 @@ class FinishedWorktreeTests(unittest.TestCase):
                 self.assertTrue(sweep.worktree_end_marker(landed).exists())
                 reason = self.assert_notice(send, landed, notices, printed)
             self.assertIn("removed only a part of the checkout", reason)
-            # A person removes the rest. The next sweep ends the branches.
+            # A person removes the rest. The next sweep ends the branches and deletes the lock of the checkout.
             locked.chmod(0o755)
             shutil.rmtree(landed)
+            self.assertTrue(landed.with_name("landed.lock").is_file())
             printed = self.sweep("remove")
         self.assertEqual(self.parts(), (False, False, False, False), printed)
+        self.assertEqual(list(landed.parent.glob("landed*")), [])
 
     def test_a_removal_that_stops_before_git_ends_the_registration_gives_a_notice_and_keeps_the_branches(self) -> None:
         locked = self.push_locked_folder()
@@ -1991,13 +1993,18 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.git(tree, "rev-parse", "--verify", "HEAD")
 
     def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
-        printed = self.sweep("remove")
         units = self.workspace / "proof/unit"
+        for name in (*FINISHED, *KEPT):
+            with build_folders.folder_removal_lease(units / name, create=True):
+                _ = build_folders.lease_path(units / name).write_text('{"released": true}\n')
+        printed = self.sweep("remove")
         for name in FINISHED:
             self.assertIn(f"removed worktree {str(units / name)!r}", printed)
-            self.assertFalse((units / name).exists(), name)
+            self.assertEqual(list(units.glob(f"{name}*")), [])
         for name in KEPT:
             self.assertTrue((units / name / ".git").exists(), name)
+            self.assertTrue(units.joinpath(f"{name}.lock").is_file(), name)
+            self.assertTrue(build_folders.lease_path(units / name).is_file(), name)
         self.assertEqual((units / "changed/new.txt").read_text(), CANARY)
         records = "".join(path.read_text() for path in (self.base / "buildlog").rglob("*.jsonl"))
         self.assertIn('"finished worktree"', records)
@@ -4722,6 +4729,7 @@ class FinishedWorktreePartsProofTests(unittest.TestCase):
         sandbox = self.sandbox("landed")
         printed = self.run_sweep(sandbox, "stop", "landed", status=9)
         self.assertEqual(self.parts(sandbox, "landed"), (False, True, True, True), printed)
+        self.assertEqual(list(sandbox.host_path(sandbox.home / "worktrees/proof/unit").glob("landed*")), [])
         printed = self.run_sweep(sandbox, "again")
         self.assertEqual(self.parts(sandbox, "landed"), (False, False, False, False), printed)
         records = "".join(path.read_text() for path in sandbox.host_path(sandbox.home / "buildlog").rglob("*.jsonl"))

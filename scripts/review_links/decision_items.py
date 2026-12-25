@@ -144,12 +144,14 @@ def file_new_decision(filing: proposal_issue.NewProposal | NewEfficiency, member
             review_submissions.SubmissionKind.PROPOSAL, filing.owner, path.stem, submission.request_id)
         report = list_records.ListReport(decision.report, key, filing.words, scope)
         reserved = new_records.ReservedRecord(destination, {key: filing.details})
-        if submission is None and list_settings.read_model(path.parent) is list_settings.Model.NEW:
-            maker = (proposal_issue.proposal_proposer(Issue(path, filing.details["fields"]), members)
-                     if proposal else staff.StaffId(filing.details["source_unit"]))
-            member = members.by_id(maker) or members.by_current_session(staff.caller_identity())
-            requester = member.id if member is not None else filing.owner or route.producer
-            reserved = the_list.TypedRecord(destination, reserved.details, list_records.ItemType.ENHANCEMENT)
+        if list_settings.read_model(path.parent) is list_settings.Model.NEW:
+            if submission is None:
+                maker = (proposal_issue.proposal_proposer(Issue(path, filing.details["fields"]), members)
+                         if proposal else staff.StaffId(filing.details["source_unit"]))
+                member = members.by_id(maker) or members.by_current_session(staff.caller_identity())
+                requester = member.id if member is not None else filing.owner or route.producer
+            kind = filing.item_type if proposal else list_records.ItemType.ENHANCEMENT
+            reserved = the_list.TypedRecord(destination, reserved.details, kind)
         state = list_records.ItemState.WORKING if proposal and filing.approved else list_records.ItemState.NEW
         with (filing.publication(path) if proposal else nullcontext()):
             _ = the_list.file_report(destination.keeper, report, filing.title, owner=owner, producer=route.producer,
@@ -282,7 +284,8 @@ def _save_improvement(ledger: Path, owner: staff.StaffId, title: str,
                 issue = next((saved for saved, details in proposal_issue.list_proposals(owner)
                               if details.get("improvement") and saved.value("title") == title), None)
                 if issue is None:
-                    issue = file_new_proposal(proposal_issue.NewProposal(owner, title, title, {"fields": {}, "improvement": True}))
+                    issue = file_new_proposal(proposal_issue.NewProposal(
+                        owner, title, title, {"fields": {}, "improvement": True}, list_records.ItemType.ENHANCEMENT))
                 return list_destination.ListDestination(staff.StaffId(issue.path.parent.parent.name), int(issue.path.stem[1:]))
         if existing is None:
             write_text_atomic(ledger, "\n".join((*lines, f"- {today} {title} — proposed")) + "\n")
