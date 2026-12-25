@@ -2023,6 +2023,7 @@ class NoExchangeFiling(StrEnum):
     UNRESOLVED_QUESTION = "The question has no verified List destination."
 
 
+@the_list.start_notices_after_locks()
 def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges, *,
                 question_filing: the_list.QuestionFiling = the_list.QuestionFiling.LIVE,
                 submission_question: list_records.NativeQuestionItem | list_records.NoQuestionItem = list_records.NoQuestionItem.ORDINARY

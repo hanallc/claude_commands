@@ -401,13 +401,17 @@ def _decode_images(images: tuple[PastedImage, ...], limits: NewItemLimits) -> tu
     return tuple(uploads)
 
 
+# ImageMagick refuses a longer side, and an area at or above the area limit. The crop tool of the page makes its picture fit.
+PICTURE_SIDE_PIXELS = 8192
+PICTURE_AREA_PIXELS = 32_000_000
+
+
 def _identify_image(extension: str, path: Path) -> subprocess.CompletedProcess[bytes]:
-    area_megapixels = 32
     # Q16-HDRI uses 4 bytes per channel. PNG can hold the RGB and RGBA caches at the same time.
-    cache_bytes = str(area_megapixels * 1_000_000 * (3 + 4) * 4)
+    cache_bytes = str(PICTURE_AREA_PIXELS * (3 + 4) * 4)
     return subprocess.run(
-        ["magick", "identify", "-regard-warnings", "-limit", "width", "8192",
-         "-limit", "height", "8192", "-limit", "area", f"{area_megapixels}MP",
+        ["magick", "identify", "-regard-warnings", "-limit", "width", str(PICTURE_SIDE_PIXELS),
+         "-limit", "height", str(PICTURE_SIDE_PIXELS), "-limit", "area", str(PICTURE_AREA_PIXELS),
          "-limit", "list-length", "32", "-limit", "memory", cache_bytes,
          "-limit", "map", cache_bytes, "-limit", "disk", "0",
          "-format", "%m\n", f"{extension}:{path}"],
@@ -2080,13 +2084,18 @@ def _file_question_in_owner_store(recipient: staff.StaffRow, title: str, members
             record, outgoing.before_write, reply_proof=outgoing.details.reply_proof)
 
 
+def answer_reason(name: str) -> str:
+    """Return the waiting reason that New item saves for what nate sent."""
+    return f"{name} answers this"
+
+
 def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
           members: staff.StaffSnapshot, folder: Path | NoNativeFolder,
           before_write: Callable[[str, Path], None],
           route: ListFilingRoute | NoListFiling,
           *, moved_question: bool = False) -> NativeSubmittedRecord:
     title = title_for_kind(kind, words)
-    why = f"{recipient.name} answers this"
+    why = answer_reason(recipient.name)
     match kind:
         case SubmissionKind.QUESTION:
             outgoing = update_registration.QuestionFromReview(words, why, details, before_write)
@@ -3173,8 +3182,10 @@ class SentItem:
 
     Nate opens the first wait with the New item. Each follow-up of nate on its card opens the next wait.
     A Proposal has only the day when nate sent it.
+    The asked agent is the assignee that nate chose, or else the owner.
     """
     owner: staff.StaffId
+    asked: staff.StaffId
     filed: str
     filed_day: str
     awaiting_reply: bool
@@ -3202,13 +3213,18 @@ def sent_item(key: str) -> SentItem:
     if answer is None and isinstance(record, investigation.Investigation) and record.answered:
         answer = SavedAnswer(owner, record.answer)
     follow_ups = sum(event.who == "nate" and event.words.startswith("question: ") for event in log)
-    return SentItem(owner, filed, filed_day, _awaiting_reply(record), answer, record_key, 1 + follow_ups, located.details.reply_token_sha256)
+    asked = new_item_dialog.asked_agent(located.details.assignment, owner)
+    return SentItem(owner, asked, filed, filed_day, _awaiting_reply(record), answer, record_key, 1 + follow_ups, located.details.reply_token_sha256)
 
 
 def list_place(key: str) -> tuple[staff.StaffId, str] | None:
     """Return the List producer and the item ID of a New item. With no active List producer it has no List item."""
     located = _located_reply(key)
-    path, record = located.destination.path, located.record
+    return record_place(located.destination.path, located.record, located.details)
+
+
+def record_place(path: Path, record: NativeSubmittedRecord, details: ReviewSubmission) -> tuple[staff.StaffId, str] | None:
+    """Return the List producer and the item ID of the native record of a New item."""
     if isinstance(record, update_registration.QuestionRecord):
         if path.parent.name == "unallocated-list" or not update_registration.list_question_path(path):
             return None
@@ -3220,24 +3236,28 @@ def list_place(key: str) -> tuple[staff.StaffId, str] | None:
         return row.keeper, row.item.id
     else:
         reservation = cast(Callable[[Path], object], import_module("scripts.production.the_list").review_reservation)
-        place = reservation(list_filing_reservation(located.details))
+        place = reservation(list_filing_reservation(details))
     return (place.keeper, f"L{place.number}") if isinstance(place, list_destination.ListDestination) else None
 
 
 @dataclass(frozen=True)
 class ListReply:
-    """The first agent that can answer a New item on the List, and its answer command. No open wait gives no command.
+    """The agents that can answer a New item on the List, in order, and its answer command. No open wait gives no command.
 
     The guide tells how to answer a Bug, an Investigation or a Proposal.
     """
-    receiver: staff.StaffId
+    route: tuple[staff.StaffId, ...]
     command: str
     guide: str
+
+    @property
+    def receiver(self) -> staff.StaffId:
+        return self.route[0]
 
 
 def list_reply(key: str) -> ListReply | None:
     """Return the reply of a New item on the List. Return None when it has no List item."""
-    reply = cast(Callable[[str], tuple[staff.StaffId, str, str] | None],
+    reply = cast(Callable[[str], tuple[tuple[staff.StaffId, ...], str, str] | None],
                  import_module("scripts.production.the_list").sent_item_reply)(key)
     return ListReply(*reply) if reply is not None else None
 

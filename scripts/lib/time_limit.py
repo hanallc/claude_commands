@@ -29,6 +29,8 @@ TIMED_OUT = 124
 class CommandOutput(Enum):
     INHERIT = "inherit"
     CAPTURE = "capture"
+    # The command also reads no input.
+    DISCARD = "discard"
 
 
 def capture(command: Sequence[str], *, deadline: float, env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
@@ -56,8 +58,10 @@ def run(deadline: float, grace: float, command: Sequence[str], *,
     """Return the command status or TIMED_OUT when the deadline ends its group."""
     if deadline <= time.monotonic():
         return TIMED_OUT
-    pipe = subprocess.PIPE if output is CommandOutput.CAPTURE else None
-    with subprocess.Popen(command, stdout=pipe, stderr=pipe, start_new_session=True) as child:
+    stream = {CommandOutput.INHERIT: None, CommandOutput.CAPTURE: subprocess.PIPE,
+              CommandOutput.DISCARD: subprocess.DEVNULL}[output]
+    stdin = subprocess.DEVNULL if output is CommandOutput.DISCARD else None
+    with subprocess.Popen(command, stdin=stdin, stdout=stream, stderr=stream, start_new_session=True) as child:
         try:
             try:
                 stdout, stderr = child.communicate(timeout=max(0, deadline - time.monotonic()))

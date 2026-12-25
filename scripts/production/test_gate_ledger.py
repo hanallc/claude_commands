@@ -315,7 +315,7 @@ class MergeGateLedgerTests(MergeGateFixture):
 
     @gate_suites(*FIXTURE_FOLDERS)
     def test_clean_pass_records_tree_commit_host_time_checkout_suites_and_source(self) -> None:
-        self.assertTrue(self.fixture_root.is_relative_to(Path("/tmp").resolve()))
+        self.assertTrue(self.fixture_root.is_relative_to(Path(os.environ["CONF_DIR"])))
         result = self.run_gate("--tests-only")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.state / "build-targets/aws/cloud-gate-launches.jsonl").exists())

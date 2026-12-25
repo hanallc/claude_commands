@@ -37,7 +37,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.question_test_support import legacy_question_store
 from scripts.review_links.test_page_question import question_outcome
-from scripts.production import (change_review, delivery_state, investigation, list_exchange, list_settings, record_store,
+from scripts.production import (change_review, delivery_state, investigation, item_changes, list_exchange, list_settings, record_store,
                                 repeat_rule, staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, go_ledger, list_page, serve, settings_page, staff_names, studio_cache, studio_page
@@ -1769,6 +1769,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         value = cast(dict[str, object], result["result"])
         self.assertEqual(value.get("value"), [])
 
+    @staticmethod
+    def clear_list_memory() -> None:
+        """Clear the List items, the rows and the changes that the process keeps, as a restart does."""
+        for module, name in ((the_list, "_after_indexes"), (the_list, "_decoded_projections"), (list_records, "_kept_items"),
+                             (list_records, "_decoded_items"), (item_changes, "_kept_changes")):
+            cast(dict[object, object], getattr(module, name)).clear()
+
     def linked_change_records(self, item: list_records.ListItem | None = None) -> tuple[
             list_records.ListItem, change_page.ReviewPage, change_page.DeliveryStatus]:
         if item is None:
@@ -1806,10 +1813,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         saving = "pendingChangeVerdicts.set(key,action);"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
         finish = "     form.syncSendLabels?.();\n    }\n    refreshAfterListSave(refresh);"
-        read_start = "if(saved || kept) void saveAnswerRead(itemKey,shownReplies,answer);"
-        read_end = "  answer.end(saved);\n  saving--;\n  refreshAfterListSave(true);"
         refresh_ready = "restorePictureDeletes();"
-        for original in (refresh, loads, loaded, change_key, saving, unconfirmed, read_start, read_end, finish, refresh_ready):
+        for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
             self.assertIn(original, list_page.SCRIPT)
         script = (list_page.SCRIPT
                   .replace(refresh, refresh.replace("void", "return"), 1)
@@ -1827,8 +1832,6 @@ document.addEventListener('click',()=>delete window.fixturePendingChange,true);
     if(action) fixtureUnconfirmedVerdict={key,action,view};
     showNotice(reason);
    },undone:showNotice,""", 1)
-                  .replace(read_start, "let answerRead;\n    " + read_start.replace("void ", "answerRead="), 1)
-                  .replace(read_end, read_end.replace("refreshAfterListSave", "await refreshAfterListSave"), 1)
                   .replace(finish, r"""     form.syncSendLabels?.();
     }
     const refreshed=refreshAfterListSave(refresh);
@@ -1836,8 +1839,7 @@ document.addEventListener('click',()=>delete window.fixturePendingChange,true);
      if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
      fixtureChange.dispatchEvent(new Event('fixture-change-finished'));
     };
-    // The save of a read answer holds the first refresh and starts the next one.
-    if(fixtureChange) Promise.all([refreshed,answerRead]).then(()=>{
+    if(fixtureChange) Promise.resolve(refreshed).then(()=>{
      const updated=recordDetails(view.openItem)?.querySelector('[data-studio-change="'+CSS.escape(key)+'"]');
      const loading=updated?.querySelector('[data-change-card][data-session]');
      if(loading) loading.addEventListener('fixture-change-loaded',finishChange,{once:true});

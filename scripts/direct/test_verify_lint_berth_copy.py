@@ -104,6 +104,10 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
         result = self.invoke_verify("lint", "--no-cache", cwd=self.root)
         return result.returncode, result.stdout + result.stderr
 
+    def leave_an_uncommitted_change(self) -> None:
+        """Lint passes on its repairs only when the writer still has a commit to make."""
+        _ = (self.root / "src/lib.rs").write_text("pub fn draft() -> u8 { 1 }\n", encoding="utf-8")
+
     def text(self, relative: str) -> str:
         return (self.root / relative).read_text(encoding="utf-8")
 
@@ -174,6 +178,7 @@ done
 
     def test_held_fix_reaches_the_worktree_through_the_copy(self) -> None:
         use_private_lint_verify(self)
+        self.leave_an_uncommitted_change()
         status, output = self.lint({"src/lib.rs": "pub(crate) fn value() -> u8 { 1 }\n"})
         self.assertEqual(status, 0, output)
         self.assertEqual(self.text("src/lib.rs"), "pub(crate) fn value() -> u8 { 1 }\n")
@@ -255,6 +260,7 @@ done
             snapshot("other-2", self.root.parent / "other", "refs/heads/theirs", "src/foreign.rs"),
             snapshot("own-3", self.root, "refs/heads/mine", "src/free.rs"),
         )
+        self.leave_an_uncommitted_change()
         result = self.invoke_verify("lint", cwd=self.root)
         with self.subTest("lint after claim"):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

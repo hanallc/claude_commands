@@ -606,6 +606,148 @@ class ListPageTests(ListPageFixture):
             self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_and_a_no_in_the_go_box_read_the_answer_of_a_linked_change(self) -> None:
+        item = self.add("Check the window")
+        _ = the_list.mark_read(MORTY.id, item.id, source="nate")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot())),
+              self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries)):
+            for number, answer in enumerate(("go", "no"), start=1):
+                ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                                       what=f"Run gate {number}.", why="The gate needs a Go.", config=False,
+                                       requester=MORTY.id, source="morty")
+                change_review.record_review_log(page.review_list, f"C{number}", "Answer: The window stays open.",
+                                                page.production, OWNER.id, event_time=NOW + timedelta(minutes=number))
+                self.check_studio_linked_changes(f"const number={item.number},answer={json.dumps(answer)};" + r"""
+ const select=show=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+show+'"]').click();
+ const shown=()=>Boolean(row(number)?.getClientRects().length);
+ const send=()=>document.querySelector('[data-stops-now] [data-action]:not([hidden]) [data-go-box-form="'+answer+'"] button');
+ await refreshList();
+ select('answered');
+ await ready(()=>row(number).dataset.replyChip==='answered' && shown(),'the unread linked reply',null);
+ select('needs-me');
+ dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
+ await ready(send,'the Go request',null);
+ send().click();
+ select('answered');
+ check(!shown(),answer+' takes the row out at the press.');
+ // Only the new list changes the reply of the row.
+ await ready(()=>row(number).dataset.replyChip!=='answered','the list after '+answer,null);
+ check(!shown(),answer+' keeps the row out in the new list.');
+""")
+                self.assertEqual(list_page.signed_tag_request(status.root, MORTY.id, item.id)["change_read"], "")
+                saved = next(row for row in list_records.load(MORTY.id, item.id).asks if row.ask_id == ask.ask_id)
+                self.assertFalse(saved.is_open)
+
+    def add_go_ask(self, item: list_records.ListItem) -> list_records.Ask:
+        return the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Run the gate.",
+                                why="The gate needs a Go.", config=False, requester=MORTY.id, source="morty")
+
+    def check_go_kept_the_answer_unread(self, item: list_records.ListItem) -> None:
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertFalse(any(ask.is_open for ask in saved.asks))
+        self.assertTrue(list_records.unread_answer_ids(saved))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_box_newer_than_the_list_leaves_the_new_answer_unread(self) -> None:
+        items = {answer: self.add(f"Check the {answer} window") for answer in ("go", "no")}
+        for item in items.values():
+            _ = self.add_go_ask(item)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot())),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            # Hold each new list, so the rows stay older than the Go box.
+            _ = self.studio_evaluate("""(()=>{
+ const send=window.fetch,held=new Promise(resolve=>{window.releaseList=resolve;});
+ window.fetch=async(path,options={})=>{
+  const url=new URL(path,location.href);
+  if(options.method!=='POST' && url.pathname===location.pathname) await held;
+  return send(path,options);
+ };
+})()""")
+            for item in items.values():
+                _ = self.answer_question_on(item)
+            numbers = json.dumps({answer: item.number for answer, item in items.items()})
+            self.studio_review_check(f"const numbers={numbers};" + r"""
+ const late=label=>new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+ const form=(answer,number)=>document.querySelector('[data-stops-now] [data-action^="list-go/"][data-list-key$="/L'+number+'"]:not([hidden]) [data-go-box-form="'+answer+'"]');
+ for(const [answer,number] of Object.entries(numbers)){
+  dispatchEvent(new MessageEvent('message',{origin:location.origin,data:'for-you-completed'}));
+  await until(()=>{
+   const update=form(answer,number)?.elements.seen_update?.value;
+   return update && !row(number).dataset.titleRequest.includes(update);
+  },late('the newer Go request for '+answer));
+  check(row(number).dataset.replyChip!=='answered',answer+' starts before the List shows the answer.');
+  form(answer,number).querySelector('button').click();
+  await until(()=>!form(answer,number),late(answer));
+ }
+ window.releaseList();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
+ for(const number of Object.values(numbers))
+  await until(()=>row(number).dataset.replyChip==='answered' && row(number).getClientRects().length,late('the new answer in Answered'));
+""")
+        for item in items.values():
+            self.check_go_kept_the_answer_unread(item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_go_before_its_row_loads_leaves_the_answer_unread(self) -> None:
+        items = [self.add(f"Studio item {number}", number=number) for number in range(1, 42)]
+        item = self.answer_question_on(items[-1])
+        _ = self.add_go_ask(item)
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        # The rows below the first screen do not arrive before the press.
+        script = list_page.SCRIPT.replace("const savedStudioTop=", r"""
+ const rowsHeld=new Promise(resolve=>{window.releaseRows=resolve;}),fixtureFetch=window.fetch;
+ window.fetch=async(path,options)=>{
+  if(options?.headers?.['X-Studio-Rows']) await rowsHeld;
+  return fixtureFetch(path,options);
+ };
+const savedStudioTop=""", 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        with (patch.object(list_page, "SCRIPT", script), patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot())),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=parked#show=needs-me")
+            self.studio_review_check(f"const number={item.number};" + r"""
+ const late=label=>new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+ const send=()=>document.querySelector('[data-stops-now] [data-action]:not([hidden]) [data-go-box-form="go"] button');
+ await until(send,late('the Go request'));
+ check(!row(number),'The row is not loaded at the press.');
+ send().click();
+ await until(()=>!send(),late('the Go'));
+ window.releaseRows();
+ document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]').click();
+ await until(()=>row(number)?.dataset.replyChip==='answered' && row(number).getClientRects().length,late('the answer in Answered'));
+""")
+        self.check_go_kept_the_answer_unread(item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_sequence_change_shows_the_reason_of_a_failed_read(self) -> None:
+        item, other = self.answered_item("Check the menu"), self.add("Read the menu")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (self.studio_review_server() as origin,
+              patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked.")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.open_studio_review_fixture(origin, "?show=answered")
+            self.studio_review_check(f"const item=()=>row({item.number}),number={item.number},other={other.number};" + r"""
+ await openRow(item());
+ item().querySelector('[data-sequence-add]').click();
+ const input=item().querySelector('[data-link-add-input]');
+ input.value='#'+other;
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ check(!item().getClientRects().length,'The link takes the row out at the press.');
+ const status=document.querySelector('[data-hidden-action-status]');
+ const late=new Promise(resolve=>setTimeout(()=>resolve('The reason of the failed read did not show.'),8000));
+ await until(()=>!status.hidden && status.textContent.includes('Item '+number+': The answer is still unread.'),late);
+ await until(()=>item().getClientRects().length,late);
+""")
+        self.assertIn("The item is locked.", errors.getvalue())
+        self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_a_tag_removal_reads_the_answer_when_its_undo_time_ends(self) -> None:
         item = self.answered_item("Check the tag")
         _ = the_list.update(MORTY.id, item.id, {"tags": (list_records.Tag("speed"),)}, source="morty")
@@ -723,8 +865,7 @@ class ListPageTests(ListPageFixture):
  }
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
+    def question_item_with_an_unread_answer(self) -> list_records.ListItem:
         item = self.studio_team_question()
         reply = list_exchange.Exchange(
             list_exchange.Source.SCOPED_REPLY, "submission/question/width", "followup:1",
@@ -735,6 +876,11 @@ class ListPageTests(ListPageFixture):
                                         linked=list_destination.ListDestination(MORTY.id, item.number),
                                         owner=OWNER.id, members=staff.snapshot())
         self.assertTrue(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+        return item
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_question_card_reads_the_other_answer_of_the_item(self) -> None:
+        item = self.question_item_with_an_unread_answer()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         with patch.object(change_page, "send_to_staff", return_value=None), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "?show=all")
@@ -749,6 +895,41 @@ class ListPageTests(ListPageFixture):
  button().click();
  await until(()=>row(1)?.dataset.unreadAnswer!=='true');
 """)
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_saved_question_card_reads_the_other_answer_if_the_page_closes(self) -> None:
+        saved = threading.Event()
+        save_review = serve.ReviewLinksHandler.save_review
+
+        def save(handler: serve.ReviewLinksHandler, body: str, fields: dict[str, list[str]], attempt: str) -> None:
+            save_review(handler, body, fields, attempt)
+            saved.set()
+
+        item = self.question_item_with_an_unread_answer()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(change_page, "send_to_staff", return_value=None),
+              patch.object(serve.ReviewLinksHandler, "save_review", save), self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all")
+            # The page gets no result of the save before it closes.
+            self.studio_review_check(r"""
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(url==='/console/studio/card' && options?.method==='POST') await new Promise(()=>{});
+  return response;
+ };
+ const item=row(1),button=()=>recordDetails(item).querySelector('[data-studio-question-card] [value="answer"]');
+ check(item.dataset.unreadAnswer==='true','The item has an unread answer.');
+ await openRow(item);
+ await until(button);
+ const words=button().form.elements.feedback;
+ words.value='Use the wide layout.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ button().click();
+""")
+            self.assertTrue(saved.wait(TEST_HANG_GUARD_SECS))
+            self.chrome().navigate("about:blank")
         self.assertFalse(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -3123,6 +3304,21 @@ class ListPageTests(ListPageFixture):
         assert producer is not None
         assert isinstance(producer.top_item, staff.TopItem)
         self.assertEqual(producer.top_item.number, second.number)
+
+    def test_a_refused_top_with_words_leaves_the_answer_unread(self) -> None:
+        root = self.root / "reviews"
+        item = self.answered_item("Check the menu")
+        unread = list_records.unread_answer_ids(item)
+        self.assertTrue(unread)
+        fields = self.fields(item, "top", words="Check this item.")
+        # The server stops before the priority save, so the repeat of the request saves nothing.
+        with patch.object(staff, "settle_priority_request", side_effect=SystemExit), self.assertRaises(SystemExit):
+            _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
+        with patch.object(change_page, "send_to_staff"):
+            list_page.recover_pending(root)
+            delivery, _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
+        self.assertIs(delivery, list_page.RefusedPriorityWords.NOT_SAVED)
+        self.assertEqual(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)), unread)
 
     def test_priority_words_resolve_a_lost_remote_writer_response(self) -> None:
         root = self.root / "reviews"

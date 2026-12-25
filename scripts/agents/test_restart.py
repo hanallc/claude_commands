@@ -7725,7 +7725,7 @@ class LiveProfileSwitchTests(RestartTestCase):
         _ = self.enterContext(patch.object(shutdown_record, "launch_folder",
                                            return_value=(remote.local_machine(), self.root)))
 
-    def account(self, family: str, _label: str) -> accounts.AccountSelection:
+    def account(self, family: str, _label: str, **_options: bool) -> accounts.AccountSelection:
         return self.codex if family == "codex" else self.claude
 
     def member(self, role: Literal["producer", "showrunner", "unit"], name: str = "switch") -> staff.StaffRow:

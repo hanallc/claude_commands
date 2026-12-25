@@ -302,8 +302,8 @@ class MemoryFeedFixture(unittest.TestCase):
         return future
 
     @staticmethod
-    def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,
-                                  now: datetime) -> Future[scheduled_runs.Timeline]:
+    def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns, now: datetime,
+                                  _saved_history: Path) -> Future[scheduled_runs.Timeline]:
         future: Future[scheduled_runs.Timeline] = Future()
         future.set_result(reader.refresh(now))
         return future
@@ -973,7 +973,8 @@ process.stdout.write(JSON.stringify({
         timeline: scheduled_runs.Timeline = {"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}
         recovered.set_result(timeline)
 
-        def start(_reader: scheduled_runs.ScheduledRuns, _moment: datetime) -> Future[scheduled_runs.Timeline]:
+        def start(_reader: scheduled_runs.ScheduledRuns, _moment: datetime,
+                  _saved_history: Path) -> Future[scheduled_runs.Timeline]:
             starts.append(now)
             return pending if len(starts) == 1 else recovered
 

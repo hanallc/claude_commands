@@ -76,7 +76,7 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    Record the review after it returns, with its real start and end times:
 
    ```sh
-   "$PY" "$DIRECT/progress_history.py" start-activity --session-dir "${SESSION_DIR}" --label "Subagent review" --activity "<what it reviewed>" --started-at "<its start, ISO with zone>"
+   "$PY" "$DIRECT/progress_history.py" start-activity --session-dir "${SESSION_DIR}" --label "Subagent review" --activity "<its lens and what it reviewed>" --started-at "<its start, ISO with zone>"
    "$PY" "$DIRECT/progress_history.py" finish-activity --session-dir "${SESSION_DIR}" --finished-at "<its end, ISO with zone>" --result "<result>"
    ```
 

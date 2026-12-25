@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, parse_qsl, urlencode
 
 from scripts.feature_log import feature_log
 from scripts.lib import conf, file_lock
@@ -32,7 +32,7 @@ from scripts.production import change_move, change_review, item_changes, proposa
 from scripts.agents import remote
 from scripts.production.change_review_test_support import pictured_changes
 from scripts.production import producer_map
-from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
+from scripts.production import family_move, investigation, list_exchange, list_records, list_settings, new_item_answer, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_exchange import ConversationAction, Message, Nate
 from scripts.production.question_test_support import legacy_question_store
@@ -759,6 +759,96 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     self.assertEqual(saved(key), after)
         self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id)), {})
         self.assertEqual(path.read_bytes(), original)
+
+    def press_studio_form(self, form: str, words: str) -> tuple[str, dict[str, object]]:
+        """Press one button two times. Return the request and the first reply. The second press must change nothing."""
+        request = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: request, review_page.SAVE_ATTEMPT_HEADER: request + "0" * 8}
+        status, body = self.post(list_page.STUDIO_CARD_PATH, form, headers=headers)
+        self.assertEqual(status, 200, body)
+        keeper, _, identity = parse_qs(form)["studio_item"][0].partition("/")
+        saved = list_records.load(staff.StaffId(keeper), identity)
+        self.assertEqual(self.post(list_page.STUDIO_CARD_PATH, form, headers=headers)[0], 200)
+        self.assertEqual(list_records.load(staff.StaffId(keeper), identity), saved)
+        reply = cast(dict[str, object], json.loads(body))
+        notices = the_list.feedback_requests(saved)
+        self.assertEqual(request in notices, "kept" in reply, reply)
+        if request in notices:
+            self.assertEqual((reply["applied"], reply["words_saved"], notices[request].words.count(words)), (False, True, 1))
+        return request, reply
+
+    def check_old_studio_forms_after_a_check_request(self, *, moved: bool) -> None:
+        """A check request on one change gives the item to the showrunner. The forms of the other changes stay valid."""
+        cases = ("feedback", "question", "validate", "works", "not works", "not works")
+        case, row, (checked, *keys) = self.filed_changes(len(cases) + 1)
+        path = case.fixture.review_list
+        row = self.link_changes(case, row, (checked, *keys))
+        if moved:
+            self.move_change(case, row, (checked, *keys))
+        _, check = self.old_form(case, row, "studio", checked, "validate", "Check the title.")
+        words = {key: "" if outcome == "works" else f"Keep the {key} title." for key, outcome in zip(keys, cases, strict=True)}
+        forms = {key: self.old_form(case, row, "studio", key, outcome, words[key])[1]
+                 for key, outcome in zip(keys, cases, strict=True)}
+        # A page has no receiver name when it cannot name a recipient.
+        forms[keys[-1]] = urlencode([field for field in parse_qsl(forms[keys[-1]], keep_blank_values=True) if field[0] != "receiver"])
+        if not moved:
+            self.move_change(case, row, (checked, *keys))
+        self.assertNotEqual(list_records.load(row.keeper, row.item.id).owner, case.fixture.showrunner_id)
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            _, reply = self.press_studio_form(check, "Check the title.")
+            self.assertNotIn("kept", reply)
+            self.assertEqual(list_records.load(row.keeper, row.item.id).owner, case.fixture.showrunner_id)
+            for key, outcome in zip(keys, cases, strict=True):
+                with self.subTest(key=key, outcome=outcome):
+                    _, reply = self.press_studio_form(forms[key], words[key])
+                    item = list_records.load(row.keeper, row.item.id)
+                    verdict = change_review.current_verdict(item_changes.cells(item, key)).words
+                    if outcome == "not works":
+                        self.assertEqual((reply.get("reason"), verdict), ("The recipient changed. Open the change again.", ""))
+                        continue
+                    self.assertNotIn("kept", reply)
+                    self.assertEqual(verdict, "works" if outcome == "works" else "")
+                    self.assertEqual([pair.question for pair in item.filed_exchanges if pair.source_key == key],
+                                     [words[key]] if outcome == "feedback" else [])
+                    self.assertEqual([entry.words for entry in list_question_delivery.work_questions(item, key)],
+                                     [words[key]] if outcome == "question" else [])
+                    page = change_page.ReviewPage(path, case.fixture.production, (key.partition("/")[2],), "")
+                    self.assertEqual(case.status.slots(page, page.rows[0]).validation_requested, outcome == "validate")
+
+    def test_old_studio_forms_from_before_the_move_after_a_check_request(self) -> None:
+        self.check_old_studio_forms_after_a_check_request(moved=False)
+
+    def test_old_studio_forms_after_a_check_request(self) -> None:
+        self.check_old_studio_forms_after_a_check_request(moved=True)
+
+    def test_studio_form_that_signs_the_recipients_is_valid_until_they_change(self) -> None:
+        """An older page signs the owner and the producer, and has no field for the recipients."""
+        case, row, keys = self.filed_changes(4)
+        row = self.link_changes(case, row, keys)
+        self.move_change(case, row, keys)
+        cases = tuple(zip(keys, ("feedback", "not works", "validate", "not works"), strict=True))
+        members = staff.snapshot()
+        forms: list[tuple[str, str]] = []
+        for key, outcome in cases:
+            change = review_page.read_linked_changes(case.root, {key}, members, zone=user_zone())[key]
+            target = review_actions.read_linked_change_target(f"{row.keeper}/{row.item.id}", change)
+            fields = dict(parse_qsl(self.old_form(case, row, "studio", key, outcome, "Keep the title.")[1], keep_blank_values=True))
+            del fields["fault_recipients"]
+            forms.append((outcome, urlencode({**fields, "revision": review_page.linked_change_revision(
+                change, target, with_recipients=True)})))
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            for index, (outcome, form) in enumerate(forms):
+                with self.subTest(index=index, outcome=outcome):
+                    _, reply = self.press_studio_form(form, "Keep the title.")
+                    # The third press changes the owner.
+                    self.assertEqual(reply.get("reason"), None if index < 3 else "This change changed. Check it again before saving.")
 
     def test_undo_after_the_move_cancels_a_press_from_each_old_page(self) -> None:
         kinds = ("review", "studio", "changes")
@@ -1766,11 +1856,13 @@ class MovedSaveTests(ReviewLinksServerFixture):
         """Ask a showrunner a question from New item after the move of the questions."""
         return self.runner_item(QUESTION_FORM, words)
 
-    def runner_item(self, form: SentForm, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
-        """Send one New item, and give its List item."""
+    def runner_item(self, form: SentForm, words: str, *, assigned: bool = False
+                    ) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
+        """Send one New item, and give its List item. An assigned item goes to a producer, with a showrunner as its assignee."""
         question = form.kind is new_item_dialog.SubmissionKind.QUESTION
         case, _, row = self.filed_studio_team_question()
-        recipient = fixture_member("producer", name="asked-producer") if form.to_producer else case.ready_submission_recipient()
+        runner = case.ready_submission_recipient()
+        recipient = fixture_member("producer", name="asked-producer") if form.to_producer or assigned else runner
         if form.route is Route.MOVED:
             if not question:
                 family_move.write_plan(family_move.Plan(form.family, row.keeper, ()))
@@ -1782,10 +1874,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
         with (investigation.file_for_list(purpose),
               patch.object(review_submissions, "_list_filing_producer", return_value=producer),
               nullcontext() if question else patch.object(review_submissions, "base_kind", return_value="producer")):
-            saved = review_submissions.submit(replace(
-                case.submission_request(form.kind, recipient.id), words=words, page="studio",
-                page_recipient=new_item_dialog.PageRecipient.SELECTED), initial_delivery=(
-                    review_submissions.NO_INITIAL_DELIVERY if question else review_submissions.InitialDelivery()))
+            request = replace(case.submission_request(form.kind, recipient.id), words=words, page="studio",
+                              page_recipient=new_item_dialog.PageRecipient.SELECTED)
+            if assigned:
+                request = replace(request, page_recipient=new_item_dialog.PageRecipient.PRODUCER,
+                                  assignment=new_item_dialog.ChosenAssignee(runner.id))
+            saved = review_submissions.submit(request, initial_delivery=(
+                    review_submissions.NO_INITIAL_DELIVERY if question and not assigned
+                    else review_submissions.InitialDelivery()))
             review_actions.ensure_submission_list_item(saved.address)
         place = review_submissions.list_place(saved.key)
         assert place is not None
@@ -1808,6 +1904,40 @@ class MovedSaveTests(ReviewLinksServerFixture):
         """Return each agent of the route in order. A producer that nate asked has no other producer."""
         asked, producer, last = self.question_agents(saved)
         return (asked, last) if asked.kind == producer.kind else (asked, producer, last)
+
+    def assigned_item(self, form: SentForm) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId,
+                                                     tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow]]:
+        """Send one New item with an assignee. Give its assignee, its producer and the holder of the last resort duty."""
+        saved, identity, keeper = self.runner_item(form, "Find why the label moved.", assigned=True)
+        producer, mapped, last = self.question_agents(saved)
+        item = list_records.load(keeper, identity)
+        assignee = staff.snapshot().by_id(staff.StaffId(item.owner))
+        assert assignee is not None
+        self.assertEqual((saved.owner, item.producer), (producer.id, producer.id))
+        self.assertNotEqual(assignee.id, producer.id)
+        # The producer of the item is the second agent, also when the map gives the assignee another producer.
+        rows = producer_map.ProducerMapSnapshot({assignee.id.lower(): mapped.id.lower()})
+        _ = self.enterContext(patch.object(producer_map, "read_rows", return_value=rows))
+        return saved, identity, keeper, (assignee, producer, last)
+
+    def first_wait(self, saved: review_submissions.SavedSubmission) -> str:
+        """Return the ID of the first wait of a New item."""
+        sent = new_item_dialog.read_submission_key(saved.key)
+        return saved.id if sent.kind is new_item_dialog.SubmissionKind.QUESTION else sent.item_id
+
+    def first_messages(self) -> tuple[dict[str, str], dict[str, str]]:
+        """Send the first messages that wait. Return the messages of the New item and the copies of its assignee, by receiver."""
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            review_actions.recover_submission_deliveries(self.server.delivery_status, review_page.PAGE_PATH)
+        primary: dict[str, str] = {}
+        copies: dict[str, str] = {}
+        for call in send.call_args_list:
+            message = cast(str, call.args[2])
+            messages = copies if "You are the assignee." in message.splitlines()[0] else primary
+            receiver = cast(str, call.args[0]).removeprefix("staff:")
+            self.assertNotIn(receiver, messages)
+            messages[receiver] = message
+        return primary, copies
 
     def record_order(self, saved: review_submissions.SavedSubmission, identity: str, sent: list[tuple[staff.StaffId, str]]
                      ) -> Callable[..., None]:
@@ -1950,16 +2080,18 @@ class MovedSaveTests(ReviewLinksServerFixture):
             remind(600)
             self.assertEqual(len(sent), 3)
 
+    def asked_time(self, saved: review_submissions.SavedSubmission, identity: str, keeper: staff.StaffId) -> datetime:
+        item = list_records.load(keeper, identity)
+        if new_item_dialog.read_submission_key(saved.key).kind is new_item_dialog.SubmissionKind.QUESTION:
+            waiting, = the_list.waiting_native_questions(item)
+            return datetime.fromisoformat(waiting.question.asked_at)
+        return datetime.fromisoformat(review_submissions.sent_item(saved.key).filed or list_records.time_text(item.opened))
+
     def question_job(self, saved: review_submissions.SavedSubmission, identity: str, keeper: staff.StaffId,
                      stopped: set[staff.StaffId], sent: list[tuple[staff.StaffId, str]]
                      ) -> Callable[[int], list[staff.StaffId]]:
         """Return the reminder job at a number of minutes after the question. It gives the receivers of its orders."""
-        item = list_records.load(keeper, identity)
-        if new_item_dialog.read_submission_key(saved.key).kind is new_item_dialog.SubmissionKind.QUESTION:
-            waiting, = the_list.waiting_native_questions(item)
-            asked = datetime.fromisoformat(waiting.question.asked_at)
-        else:
-            asked = datetime.fromisoformat(review_submissions.sent_item(saved.key).filed or list_records.time_text(item.opened))
+        asked = self.asked_time(saved, identity, keeper)
 
         def is_stopped(member: staff.StaffRow) -> bool:
             return member.id in stopped
@@ -2669,6 +2801,830 @@ class MovedSaveTests(ReviewLinksServerFixture):
         with redirect_stdout(io.StringIO()):
             prove_list_conversation.check_filters(review_link.review_root(), rows)
 
+    def test_an_old_receipt_of_a_question_is_from_its_producer(self) -> None:
+        """An owner receipt has no name. Its order went to the owner of the record, so the assignee gets no late first order."""
+        saved, identity, keeper, (assignee, _, last) = self.assigned_item(QUESTION_FORM)
+        waiting, = the_list.waiting_native_questions(list_records.load(keeper, identity))
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        folder = list_records.folder(keeper) / ".question-reminders"
+        folder.mkdir()
+        _ = (folder / f"{identity}-{saved.id}-owner").write_text(
+            (datetime.fromisoformat(waiting.question.asked_at) + timedelta(minutes=10)).isoformat())
+        self.assertEqual((receivers(11), receivers(19), receivers(20), receivers(300)), ([], [], [last.id], []))
+        self.assertEqual(self.answer_as(assignee, identity, saved.id, "The label was wrong."), "")
+
+    def shown_agent(self, identity: str, keeper: staff.StaffId, *, sent: bool = True,
+                    after_days: int = 1) -> tuple[str, str]:
+        """Return the name of each agent that answers, and the version of the row. Each row and the card must agree.
+
+        The card hides its note while a List question is not sent. The page is read after the orders of the test.
+        """
+        with patch.object(the_list, "now", return_value=datetime.now(UTC) + timedelta(days=after_days)):
+            return self.read_shown_agent(identity, keeper, sent)
+
+    def read_shown_agent(self, identity: str, keeper: staff.StaffId, sent: bool) -> tuple[str, str]:
+        def named(markup: str, note: str, end: str) -> str:
+            shown = re.sub("<[^>]+>", "", markup.split(f" {note}>", 1)[1].split(end, 1)[0])
+            return shown.removesuffix(" answering").removesuffix(" will answer.").replace(" will answer. ", ", ")
+
+        _ = the_list.refresh_list_projections()
+        published = self.row_markup(identity, list_page.StudioRows.PUBLISHED)
+        card = list_page.render_item_detail(
+            review_link.review_root(), list_page.ListRecord(keeper, list_records.load(keeper, identity)),
+            status=self.server.delivery_status, review_records={}).decode()
+        name = named(published, "data-open-question-note", "</small>")
+        self.assertEqual(named(self.row_markup(identity, list_page.StudioRows.RECORDS), "data-open-question-note", "</small>"), name)
+        self.assertEqual(named(card, "data-waiting-note" if sent else "data-waiting-note hidden", "</p>"), name)
+        return name, published.split('data-list-card-version="', 1)[1].split('"', 1)[0]
+
+    def test_the_page_names_the_agent_that_has_the_order_to_answer(self) -> None:
+        saved, identity, keeper, agents = self.assigned_item(QUESTION_FORM)
+        _, producer, last = agents
+        path = list_records.item_store(keeper).path(identity)
+        before = path.read_bytes()
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        versions: list[str] = []
+        for order, agent in enumerate(agents, 1):
+            if order == 1:
+                self.assertEqual(self.shown_agent(identity, keeper)[0], agent.name)
+            self.assertEqual(receivers(10 * order), [agent.id])
+            name, version = self.shown_agent(identity, keeper)
+            self.assertEqual(name, agent.name)
+            versions.append(version)
+        # The item does not change, but its row and its open card do.
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(len(set(versions)), len(agents))
+        self.assertEqual(self.shown_agent(identity, keeper), (last.name, versions[-1]))
+        # An open follow-up on the List adds its recipient. After the answer to the first question, only that agent stays.
+        _ = self.follow_up(saved, identity, keeper, "Which label was wrong?")
+        self.assertEqual(self.shown_agent(identity, keeper, sent=False)[0], f"{last.name}, {producer.name}")
+        self.assertEqual(self.answer_as(last, identity, saved.id, "The label was wrong."), "")
+        self.assertEqual(self.shown_agent(identity, keeper, sent=False)[0], producer.name)
+
+    def test_the_page_names_the_first_agent_at_work_with_no_assignee(self) -> None:
+        saved, identity, keeper, (assignee, producer, last) = self.assigned_item(QUESTION_FORM)
+        members = staff.snapshot()
+        exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+        with patch.object(staff, "snapshot", return_value=replace(members, rows=tuple(
+                replace(row, exited=exited) if row.id == assignee.id else row for row in members.rows))):
+            self.assertEqual(self.shown_agent(identity, keeper)[0], producer.name)
+        store = list_records.item_store(keeper)
+        with store.locked():
+            the_list.save_item(store, replace(list_records.load(keeper, identity),
+                                              owner=list_records.UnassignedOwner.NOT_RECORDED))
+        # An item with no owner keeps the assignee that nate chose as its first agent.
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        self.assertEqual(self.shown_agent(identity, keeper)[0], assignee.name)
+        self.assertEqual((receivers(10), receivers(20), receivers(30)), ([assignee.id], [producer.id], [last.id]))
+        self.assertEqual(self.shown_agent(identity, keeper)[0], last.name)
+
+    def test_the_page_reads_an_old_or_a_damaged_order_record_with_no_write(self) -> None:
+        saved, identity, keeper, (assignee, producer, last) = self.assigned_item(QUESTION_FORM)
+        folder = list_records.folder(keeper) / ".question-reminders"
+        folder.mkdir()
+        moment = datetime.now(UTC).isoformat()
+        for order, name in (("owner", producer.name), ("producer", last.name)):
+            _ = (folder / f"{identity}-{saved.id}-{order}").write_text(moment)
+            self.assertEqual(self.shown_agent(identity, keeper)[0], name)
+        self.assertEqual(len(list(folder.iterdir())), 2)
+        # The orders read the old receipts when the record has a fault, and so does the page.
+        route = folder / f"{identity}-{saved.id}-route"
+        _ = route.write_text("damaged\n")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.shown_agent(identity, keeper)[0], last.name)
+            self.assertEqual(route.read_text(), "damaged\n")
+            for receipt in folder.glob("*-owner"), folder.glob("*-producer"):
+                for path in receipt:
+                    path.unlink()
+            self.assertEqual(self.shown_agent(identity, keeper)[0], assignee.name)
+        # A record with a later time than now is damaged too.
+        route.unlink()
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        self.assertEqual((receivers(10), receivers(20)), ([assignee.id], [producer.id]))
+        self.assertEqual(self.shown_agent(identity, keeper)[0], producer.name)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.shown_agent(identity, keeper, after_days=0)[0], assignee.name)
+
+    def test_an_unreadable_receipt_of_a_question_stops_no_other_item(self) -> None:
+        for damage in ("bytes", "folder"):
+            with self.subTest(damage=damage):
+                # One fixture gives the two items.
+                filed = self.filed_studio_team_question()
+                with patch.object(self, "filed_studio_team_question", return_value=filed):
+                    saved, identity, keeper, (assignee, producer, _) = self.assigned_item(QUESTION_FORM)
+                    second, other, _, _ = self.assigned_item(QUESTION_FORM)
+                self.assertNotEqual(identity, other)
+                folder = list_records.folder(keeper) / ".question-reminders"
+                folder.mkdir()
+                for order in ("route", "owner"):
+                    path = folder / f"{identity}-{saved.id}-{order}"
+                    if damage == "folder":
+                        path.mkdir()
+                    else:
+                        _ = path.write_bytes(b"\xff")
+                # An old receipt says that the producer of the other item has its order.
+                _ = (folder / f"{other}-{second.id}-owner").write_text(datetime.now(UTC).isoformat())
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.shown_agent(identity, keeper)[0], assignee.name)
+                    self.assertEqual(self.shown_agent(other, keeper)[0], producer.name)
+                self.assertIn(f"the_list: {identity}: question reminder: ", errors.getvalue())
+                self.assertNotIn(f"the_list: {other}:", errors.getvalue())
+
+    def test_the_page_names_the_next_agent_when_the_present_one_leaves_the_route(self) -> None:
+        """The page does not wait for the next order. A Parked item has no next order."""
+        for name in ("owner change", "parked", "left the staff"):
+            with self.subTest(name=name):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(QUESTION_FORM)
+                new = fixture_member("showrunner", name="new-assignee")
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual(receivers(10), [assignee.id])
+                self.assertEqual(self.shown_agent(identity, keeper)[0], assignee.name)
+                members = staff.snapshot()
+                target = new
+                if name == "left the staff":
+                    target = producer
+                    exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+                    members = replace(members, rows=tuple(
+                        replace(row, exited=exited) if row.id == assignee.id else row for row in members.rows))
+                else:
+                    _ = the_list.update(keeper, identity, {"owner": new.id}, source="nate")
+                if name == "parked":
+                    store = list_records.item_store(keeper)
+                    with store.locked():
+                        the_list.save_item(store, replace(list_records.load(keeper, identity),
+                                                          parked_until=datetime.now(UTC) + timedelta(days=9)))
+                with patch.object(staff, "snapshot", return_value=members):
+                    self.assertEqual(self.shown_agent(identity, keeper)[0], target.name)
+                    self.assertEqual(receivers(11), [] if name == "parked" else [target.id])
+                    self.assertEqual(self.shown_agent(identity, keeper)[0], target.name)
+
+    def test_the_page_names_each_agent_one_time_with_two_open_questions(self) -> None:
+        """The follow-up goes to the producer. The first question goes along its route."""
+        for orders in (1, 2):
+            with self.subTest(orders=orders):
+                saved, identity, keeper, agents = self.assigned_item(QUESTION_FORM)
+                assignee, producer, _ = agents
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                for order, agent in enumerate(agents[:orders], 1):
+                    self.assertEqual(receivers(10 * order), [agent.id])
+                _ = self.follow_up(saved, identity, keeper, "Which label was wrong?")
+                self.assertEqual(self.shown_agent(identity, keeper, sent=False)[0],
+                                 f"{assignee.name}, {producer.name}" if orders == 1 else producer.name)
+
+    def shown_reasons(self, identity: str, keeper: staff.StaffId) -> tuple[bool, list[str]]:
+        """Tell if the card names the agent that will answer, and return its Waiting reasons. The later read must agree."""
+        entry = list_page.ListRecord(keeper, list_records.load(keeper, identity))
+        root = review_link.review_root()
+        card = list_page.render_item_detail(root, entry, status=self.server.delivery_status, review_records={}).decode()
+
+        def reasons(markup: str) -> list[str]:
+            return [html.unescape(re.sub("<[^>]+>", "", part.split("</span>", 1)[0]))
+                    for part in markup.split("Waiting reason: ")[1:]]
+
+        if review_page.review_detail_keys(entry.item):
+            later = list_page.render_review_updates(root, staff.snapshot(), {})
+            self.assertEqual(reasons(later.split(f'data-list-review-key="{entry.key}"', 1)[1].split("</template>", 1)[0]),
+                             reasons(card))
+        return "<p data-waiting-note>" in card, reasons(card)
+
+    def card_reasons(self, form: SentForm, agent: staff.StaffRow) -> list[str]:
+        """Return the Waiting reasons of a card that names this agent. The card of a moved Proposal has no part for them."""
+        return [] if form == SENT_FORMS[-1] else [review_submissions.answer_reason(agent.name)]
+
+    def later_reasons(self, identity: str, keeper: staff.StaffId) -> tuple[bool, list[str]]:
+        """Read the card after the orders of the test."""
+        with patch.object(the_list, "now", return_value=datetime.now(UTC) + timedelta(days=1)):
+            return self.shown_reasons(identity, keeper)
+
+    def test_the_card_of_a_report_names_the_agent_that_has_its_order(self) -> None:
+        for form in SENT_FORMS[1:]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, last) = self.assigned_item(form)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual(self.shown_reasons(identity, keeper), (False, self.card_reasons(form, assignee)))
+                for minutes, agent in ((10, assignee), (20, producer), (30, last)):
+                    self.assertEqual(receivers(minutes), [agent.id])
+                    folder = list_records.folder(keeper) / ".question-reminders"
+                    before = {path: path.read_bytes() for path in folder.iterdir()}
+                    self.assertEqual(self.later_reasons(identity, keeper), (False, self.card_reasons(form, agent)))
+                    # A read of the card writes nothing.
+                    self.assertEqual({path: path.read_bytes() for path in folder.iterdir()}, before)
+
+    def test_an_unreadable_receipt_of_a_report_stops_no_other_item(self) -> None:
+        for damage in ("bytes", "folder"):
+            with self.subTest(damage=damage):
+                # One fixture gives the two items.
+                filed = self.filed_studio_team_question()
+                with patch.object(self, "filed_studio_team_question", return_value=filed):
+                    saved, identity, keeper, (assignee, producer, _) = self.assigned_item(SENT_FORMS[1])
+                    _, other, _, _ = self.assigned_item(SENT_FORMS[2])
+                self.assertLess(int(identity[1:]), int(other[1:]))
+                receipt = list_records.folder(keeper) / ".question-reminders" / f"{identity}-{self.first_wait(saved)}-owner"
+                receipt.parent.mkdir()
+                if damage == "folder":
+                    receipt.mkdir()
+                else:
+                    _ = receipt.write_bytes(b"\xff")
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.shown_reasons(identity, keeper), (False, self.card_reasons(SENT_FORMS[1], producer)))
+                    self.assertEqual(self.linked_reasons(saved), self.card_reasons(SENT_FORMS[1], producer))
+                    self.assertEqual(self.shown_reasons(other, keeper), (False, self.card_reasons(SENT_FORMS[2], assignee)))
+                self.assertIn(f"the_list: {identity}: question reminder: ", errors.getvalue())
+                self.assertNotIn(f"the_list: {other}:", errors.getvalue())
+                # The reminder job also sends the order of the other item.
+                start = self.asked_time(saved, identity, keeper)
+                with (patch.object(the_list, "now", return_value=start + timedelta(minutes=11)),
+                      patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                      patch.object(the_list, "_session_stopped", return_value=False),
+                      patch.object(the_list, "_send_assignment_notice") as send, redirect_stderr(io.StringIO()) as errors):
+                    the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+                order, = send.call_args_list
+                self.assertIn(f" on List item {other[1:]} ", cast(str, order.args[1]))
+                self.assertIn(f"the_list: {identity}: question reminder: ", errors.getvalue())
+
+    def linked_reasons(self, saved: review_submissions.SavedSubmission) -> list[str]:
+        """Open the linked card of a report, and return its Waiting reason."""
+        key = review_submissions.sent_item(saved.key).record_key
+        cache = review_page.ReviewSnapshotCache(review_link.review_root(), start_worker=False)
+        self.addCleanup(cache.close)
+        with patch.object(self.server, "review_cache", cache):
+            reply = self.request(review_actions.studio_card_url(key) + "&"
+                                 + urlencode({"list-copy": review_page.list_review_copy_at(key, saved.path)}))
+        self.assertEqual(reply.status, 200)
+        shown = re.search(r"<div data-card-settings hidden>(.*?)</div>", reply.body.decode(), re.DOTALL)
+        assert shown is not None
+        entry = cast(dict[str, dict[str, str]], json.loads(html.unescape(shown[1])))["entry"]
+        return [entry["waitingWhy"]] if "waitingWhy" in entry else []
+
+    def test_the_linked_card_of_a_report_names_the_agent_that_has_its_order(self) -> None:
+        for form in SENT_FORMS[1:4]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, assignee))
+                folder = list_records.folder(keeper) / ".question-reminders"
+                for minutes, agent in ((10, assignee), (20, producer)):
+                    self.assertEqual(receivers(minutes), [agent.id])
+                    before = {path: path.read_bytes() for path in folder.iterdir()}
+                    with patch.object(the_list, "now", return_value=datetime.now(UTC) + timedelta(days=1)):
+                        self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, agent))
+                    # A read of the card writes nothing.
+                    self.assertEqual({path: path.read_bytes() for path in folder.iterdir()}, before)
+                # A List question of nate replaces the report. The newest open one names its recipient.
+                key, proposal = review_submissions.sent_item(saved.key).record_key, form.kind is new_item_dialog.SubmissionKind.PROPOSAL
+                for words, agent in (("Which label?", assignee), ("Which page?", producer), ("Which text?", assignee)):
+                    _ = list_question_delivery.ask_work(keeper, identity, key, agent.id, words,
+                                                        self.server.delivery_status)
+                    # The question becomes the reason of a Proposal. That is not a reason of New item, so it stays.
+                    self.assertEqual(self.linked_reasons(saved), [words] if proposal else self.card_reasons(form, agent))
+                for question in list_records.load(keeper, identity).questions:
+                    self.assertEqual(self.answer_as(producer, identity, question.question_id, "The top label."), "")
+                self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, producer))
+
+    def test_the_linked_card_of_a_report_with_no_orders_keeps_its_reason(self) -> None:
+        for form in SENT_FORMS[1:4]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                kept, item = self.card_reasons(form, producer), list_records.load(keeper, identity)
+                assert isinstance(item.opened, datetime)
+                self.assertEqual(self.linked_reasons(saved), self.card_reasons(form, assignee))
+                with patch.object(the_list, "_REPORT_ROUTE_START", item.opened + timedelta(microseconds=1)):
+                    self.assertEqual(self.linked_reasons(saved), kept)
+                with patch.object(review_submissions, "record_place", return_value=None):
+                    self.assertEqual(self.linked_reasons(saved), kept)
+                store = list_records.item_store(keeper)
+                with store.locked():
+                    the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING))
+                self.assertEqual(self.linked_reasons(saved), kept)
+                with store.locked():
+                    the_list.save_item(store, item)
+                reason = "The build must end first."
+                _ = saved.path.write_text(saved.path.read_text(encoding="utf-8").replace(
+                    review_submissions.answer_reason(producer.name), reason), encoding="utf-8")
+                self.assertEqual(self.linked_reasons(saved), [reason])
+
+    def test_the_card_of_a_report_with_no_orders_keeps_its_reason(self) -> None:
+        for form in SENT_FORMS[1:-1]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                kept = (False, self.card_reasons(form, producer))
+                item = list_records.load(keeper, identity)
+                assert isinstance(item.opened, datetime)
+                with patch.object(the_list, "_REPORT_ROUTE_START", item.opened + timedelta(microseconds=1)):
+                    self.assertEqual(self.shown_reasons(identity, keeper), kept)
+                store = list_records.item_store(keeper)
+                with store.locked():
+                    the_list.save_item(store, replace(item, state=list_records.ItemState.WORKING))
+                self.assertEqual(self.shown_reasons(identity, keeper), kept)
+                with store.locked():
+                    the_list.save_item(store, item)
+                self.assertEqual(self.shown_reasons(identity, keeper), (False, self.card_reasons(form, assignee)))
+                self.assertEqual(self.answer_as(assignee, identity, self.first_wait(saved), "The label was wrong."), "")
+                self.assertNotIn(review_submissions.answer_reason(assignee.name), self.shown_reasons(identity, keeper)[1])
+
+    def test_the_card_names_the_present_agent_while_an_agent_waits_for_nate(self) -> None:
+        for form in SENT_FORMS[1:]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual((receivers(10), receivers(20)), ([assignee.id], [producer.id]))
+                self.ask_nate(identity, keeper, assignee, self.asked_time(saved, identity, keeper), None)
+                self.assertEqual(self.later_reasons(identity, keeper)[1], self.card_reasons(form, producer))
+
+    def test_each_report_of_an_item_names_its_own_agent(self) -> None:
+        # One fixture gives the two items.
+        filed = self.filed_studio_team_question()
+        with patch.object(self, "filed_studio_team_question", return_value=filed):
+            _, other, _, _ = self.assigned_item(SENT_FORMS[2])
+            saved, identity, keeper, (assignee, producer, _) = self.assigned_item(SENT_FORMS[1])
+        store, second = list_records.item_store(keeper), list_records.load(keeper, other)
+        assert isinstance(second.report, list_records.ListReport)
+        with store.locked():
+            store.path(other).unlink()
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        self.assertEqual((receivers(10), receivers(20)), ([assignee.id], [producer.id]))
+        item = list_records.load(keeper, identity)
+        with store.locked():
+            the_list.save_item(store, replace(item, later_reports=(second.report,),
+                                              reviews=tuple(dict.fromkeys((*item.reviews, *second.reviews)))))
+        self.assertEqual(self.later_reasons(identity, keeper),
+                         (False, [review_submissions.answer_reason(agent.name) for agent in (producer, assignee)]))
+
+    def test_the_card_hides_the_new_item_reason_while_it_names_who_answers(self) -> None:
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                question = form is QUESTION_FORM
+                self.assertEqual(self.shown_reasons(identity, keeper),
+                                 (True, []) if question else (False, self.card_reasons(form, assignee)))
+                _ = the_list.refresh_list_projections()
+                for rows in list_page.StudioRows:
+                    for agent in (assignee, producer):
+                        self.assertNotIn(review_submissions.answer_reason(agent.name), self.row_markup(identity, rows))
+                if question:
+                    assert isinstance(saved.record, update_registration.QuestionRecord)
+                    update_registration.set_waiting_why(saved.record, "The build must end first.")
+                    self.assertEqual(self.shown_reasons(identity, keeper), (True, ["The build must end first."]))
+
+    def test_the_card_of_a_report_hides_the_reason_while_a_list_question_is_open(self) -> None:
+        waiting = list_question_delivery.WaitingForAnswer()
+        for form in (form for form in SENT_FORMS if form is not QUESTION_FORM):
+            with self.subTest(form=form):
+                _, identity, keeper, (_, producer, _) = self.assigned_item(form)
+                item = replace(list_records.load(keeper, identity), questions=(
+                    question_record.Question("Q1", datetime.now(UTC).isoformat(), "Which label moved?"),))
+                store = list_records.item_store(keeper)
+                with store.locked():
+                    the_list.save_item(store, item)
+                with patch.object(list_question_delivery, "question_visibility", return_value=waiting):
+                    self.assertEqual(self.shown_reasons(identity, keeper), (True, []))
+                    if form != SENT_FORMS[1]:
+                        continue
+                    # An Enhancement has no route, so its card does not change.
+                    assert isinstance(item.report, list_records.ListReport)
+                    with store.locked():
+                        the_list.save_item(store, replace(item, report=replace(
+                            item.report, kind=list_records.ReportKind.ENHANCEMENT)))
+                    self.assertEqual(self.shown_reasons(identity, keeper),
+                                     (True, [review_submissions.answer_reason(producer.name)]))
+
+    def test_only_a_reason_of_new_item_is_hidden(self) -> None:
+        reason = review_submissions.answer_reason("page-producer")
+        reasons = list_page.NewItemReasons(frozenset({reason}), line_shown=True)
+        saved, identity, keeper, _ = self.assigned_item(QUESTION_FORM)
+        self.assertEqual(list_page.shown_reason(reason, new_item_dialog.NoReviewSubmission(), "", reasons), reason)
+        self.assertEqual(self.shown_reasons(identity, keeper), (True, []))
+        # The reason stays when the card has no line.
+        entry = list_page.ListRecord(keeper, list_records.load(keeper, identity))
+        members = staff.snapshot()
+        shown = list_page.new_item_reasons(entry, list_question_delivery.WaitingForAnswer(), members)
+        self.assertIn(review_submissions.answer_reason("asked-producer"), shown.saved)
+        self.assertTrue(shown.line_shown)
+        self.assertFalse(list_page.new_item_reasons(entry, list_question_delivery.QuestionAttention(), members).line_shown)
+        _ = self.follow_up(saved, identity, keeper, "Which label was wrong?")
+        self.assertEqual(self.shown_reasons(identity, keeper), (False, ["Which label was wrong?"]))
+        saved, identity, keeper, _ = self.assigned_item(SENT_FORMS[1])
+        assert isinstance(saved.record, investigation.Investigation)
+        _ = saved.path.write_text(saved.path.read_text(encoding="utf-8").replace(
+            review_submissions.answer_reason("asked-producer"), "The build must end first."), encoding="utf-8")
+        self.assertEqual(self.shown_reasons(identity, keeper), (False, ["The build must end first."]))
+
+    def test_the_assignee_of_a_new_item_has_the_first_order_and_its_producer_the_second(self) -> None:
+        """List 6378: nate chose the assignee, so the assignee answers first."""
+        for form in SENT_FORMS:
+            for place in range(3):
+                with self.subTest(form=form, place=place):
+                    saved, identity, keeper, agents = self.assigned_item(form)
+                    reply = review_submissions.list_reply(saved.key)
+                    assert reply is not None
+                    self.assertEqual(reply.route, tuple(agent.id for agent in agents))
+                    sent: list[tuple[staff.StaffId, str]] = []
+                    receivers = self.question_job(saved, identity, keeper, set(), sent)
+                    self.assertEqual(receivers(9), [])
+                    for order, agent in enumerate(agents[:place + 1], 1):
+                        self.assertEqual(receivers(10 * order), [agent.id])
+                    question = sent[0][1].partition(" --question ")[2].split()[0]
+                    self.assertEqual(self.answer_as(agents[place], identity, question, "The label was wrong."), "")
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                     review_submissions.SavedAnswer(agents[place].id, "The label was wrong."))
+
+    def test_the_new_assignee_of_a_new_item_answers_first(self) -> None:
+        """A wait that runs keeps its start time. An agent that had an order can still answer."""
+        # Before the move, a new owner approves a Proposal, so it waits no more.
+        for form in (form for form in SENT_FORMS if form != SENT_FORMS[3]):
+            for name, before, after, answers_new in (
+                    ("before the first order", {9: None}, {9: None, 10: 3, 20: 0, 30: 1, 40: 2}, True),
+                    ("after the first order", {10: 0}, {11: 3, 20: None, 21: 1, 31: 2}, False),
+                    ("after the order of the producer", {10: 0, 20: 1}, {21: None, 29: None, 30: 2}, True)):
+                with self.subTest(form=form, name=name):
+                    saved, identity, keeper, assigned = self.assigned_item(form)
+                    agents = (*assigned, fixture_member("showrunner", name="new-assignee"))
+                    receivers = self.question_job(saved, identity, keeper, set(), [])
+
+                    def check(expected: Mapping[int, int | None], receivers: Callable[[int], list[staff.StaffId]] = receivers,
+                              agents: tuple[staff.StaffRow, ...] = agents) -> None:
+                        for minutes, place in expected.items():
+                            self.assertEqual(receivers(minutes), [] if place is None else [agents[place].id], minutes)
+
+                    check(before)
+                    _ = the_list.update(keeper, identity, {"owner": agents[3].id}, source="nate")
+                    self.assertEqual(list_records.load(keeper, identity).owner, agents[3].id)
+                    reply = review_submissions.list_reply(saved.key)
+                    assert reply is not None
+                    self.assertEqual(reply.receiver, agents[3].id)
+                    check(after)
+                    answerer = agents[3] if answers_new else agents[0]
+                    question = self.first_wait(saved)
+                    self.assertEqual(self.answer_as(answerer, identity, question, "The label was wrong."), "")
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                     review_submissions.SavedAnswer(answerer.id, "The label was wrong."))
+
+    def change_owner(self, saved: review_submissions.SavedSubmission, identity: str, keeper: staff.StaffId,
+                     owner: staff.StaffRow, route: tuple[staff.StaffRow, ...]) -> None:
+        """Give the item to another agent, and check the route."""
+        _ = the_list.update(keeper, identity, {"owner": owner.id}, source="nate")
+        reply = review_submissions.list_reply(saved.key)
+        assert reply is not None
+        self.assertEqual(reply.route, tuple(agent.id for agent in route))
+
+    def test_the_agent_that_nate_asked_stays_on_the_route_after_an_owner_change(self) -> None:
+        """Before the move, a new owner approves a Proposal, so it waits no more."""
+        sent: list[tuple[staff.StaffId, str]] = []
+        for form in (form for form in SENT_FORMS if form != SENT_FORMS[3]):
+            with self.subTest(form=form, name="a chosen assignee"):
+                saved, identity, keeper, (asked, producer, last) = self.assigned_item(form)
+                self.assertEqual(review_submissions.sent_item(saved.key).asked, asked.id)
+                new = fixture_member("showrunner", name="new-assignee")
+                route = (new, asked, producer, last)
+                self.change_owner(saved, identity, keeper, new, route)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                for order, agent in enumerate(route, 1):
+                    self.assertEqual(receivers(10 * order), [agent.id])
+                    if form is QUESTION_FORM:
+                        self.assertEqual(self.shown_agent(identity, keeper)[0], agent.name)
+                self.assertEqual(receivers(300), [])
+            with self.subTest(form=form, name="no chosen assignee"):
+                saved, identity, keeper = self.runner_item(form, "Find why the label moved.")
+                agents = self.route_agents(saved)
+                self.assertEqual(review_submissions.sent_item(saved.key).asked, agents[0].id)
+                unit = fixture_member("unit", name="label-team", parent=fixture_member("showrunner", name="team-runner").id)
+                receivers = self.question_job(saved, identity, keeper, set(), sent)
+                # The unit takes the question from the agent that nate asked.
+                self.assertEqual(receivers(10), [agents[0].id])
+                self.change_owner(saved, identity, keeper, unit, (unit, *agents))
+                self.assertEqual(receivers(11), [unit.id])
+                self.assertIn("and the item has a new owner. Answer it now.", sent[0][1])
+                self.assertEqual([receivers(minutes) for minutes in (20, 21)], [[], [agents[1].id]])
+
+    def test_each_agent_of_the_longer_route_can_answer(self) -> None:
+        for form in (QUESTION_FORM, SENT_FORMS[4]):
+            for place in range(4):
+                with self.subTest(form=form, place=place):
+                    saved, identity, keeper, agents = self.assigned_item(form)
+                    new = fixture_member("showrunner", name="new-assignee")
+                    self.change_owner(saved, identity, keeper, new, route := (new, *agents))
+                    question = self.first_wait(saved)
+                    self.assertEqual(self.answer_as(route[place], identity, question, "The label was wrong."), "")
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                     review_submissions.SavedAnswer(route[place].id, "The label was wrong."))
+
+    def test_the_route_with_an_asked_agent_that_left_or_that_is_the_owner_again(self) -> None:
+        exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+        for form in (QUESTION_FORM, SENT_FORMS[4]):
+            with self.subTest(form=form, name="left"):
+                saved, identity, keeper, (asked, producer, last) = self.assigned_item(form)
+                new = fixture_member("showrunner", name="new-assignee")
+                members = staff.snapshot()
+                self.change_owner(saved, identity, keeper, new, (new, asked, producer, last))
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                with patch.object(staff, "snapshot", return_value=replace(members, rows=tuple(
+                        replace(row, exited=exited) if row.id == asked.id else row for row in members.rows))):
+                    self.assertEqual([receivers(minutes) for minutes in (10, 20, 30)], [[new.id], [producer.id], [last.id]])
+            # Each agent gets one order, so the question goes on when the asked agent had it.
+            for name, before, after in (("owner again before the order of the new owner", {10: 0}, {11: None, 20: 1, 30: 2}),
+                                        ("owner again after the order of the new owner", {10: 0, 11: 3}, {12: 1, 22: 2})):
+                with self.subTest(form=form, name=name):
+                    saved, identity, keeper, agents = self.assigned_item(form)
+                    new = fixture_member("showrunner", name="new-assignee")
+                    receivers = self.question_job(saved, identity, keeper, set(), [])
+                    self.assertEqual(receivers(10), [agents[0].id])
+                    self.change_owner(saved, identity, keeper, new, (new, *agents))
+                    if 11 in before:
+                        self.assertEqual(receivers(11), [new.id])
+                    self.change_owner(saved, identity, keeper, agents[0], agents)
+                    for minutes, place in after.items():
+                        self.assertEqual(receivers(minutes), [] if place is None else [agents[place].id], minutes)
+
+    def ask_nate(self, identity: str, keeper: staff.StaffId, asker: staff.StaffRow, asked: datetime, answered: datetime | None,
+                 kind: str = "question") -> None:
+        """Save the question of an agent to nate on the item, open or with its answer."""
+        item = list_records.load(keeper, identity)
+        if kind == "choice":
+            item = replace(item, asks=(list_records.Ask(
+                "A1", list_records.AskKind.CHOICE, "Which label?", "The two labels differ.", asker.id, False, asked,
+                list_records.ChoiceDetails(("Old", "New"), "I use it."),
+                list_records.AskOpen() if answered is None else list_records.ChoiceAnswered(answered, "go-1", "Old")),))
+        elif kind == "exchange":
+            key = f"question/{asker.id}/Q9.md"
+            item = replace(item, filed_exchanges=(*(exchange for exchange in item.filed_exchanges
+                                                    if exchange.source_key != key), list_exchange.FiledExchange(
+                list_exchange.Source.STAFF_QUESTION, key, "Q9", list_exchange.Direction.QUESTION_TO_NATE,
+                "Which label?", asked, asker.id, list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN if answered is None
+                else list_exchange.ExchangeAnswer("Old", answered, list_exchange.AnswerRead.READ)),))
+        else:
+            item = replace(item, agent_questions=(list_records.AgentQuestion(
+                "W1", "ask-1", asker.id, "Which label?", asked,
+                list_records.FoundWork("Other label", "Which label?", "It is right.", list_records.ItemType.BUG,
+                                       list_records.FoundWorkAnswer.ADD, "Users see it.")
+                if kind == "found work" else list_records.WaitingWork(),
+                list_records.AgentQuestionOpen() if answered is None
+                else list_records.AgentQuestionAnswer(answered, "Old", list_records.WordsOnly.ANSWER)),))
+        store = list_records.item_store(keeper)
+        with store.locked():
+            the_list.save_item(store, item)
+
+    def test_an_open_question_to_nate_stops_the_orders_and_late(self) -> None:
+        """The turn is with nate. The wait of the present agent starts again at the answer of nate."""
+        cases = [(form, "question") for form in SENT_FORMS] + [(QUESTION_FORM, "choice"), (QUESTION_FORM, "exchange")]
+        for form, kind in cases:
+            with self.subTest(form=form, kind=kind):
+                saved, identity, keeper, (assignee, producer, last) = self.assigned_item(form)
+                start = self.asked_time(saved, identity, keeper)
+
+                def at(minutes: int, start: datetime = start) -> datetime:
+                    return start + timedelta(minutes=minutes)
+
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.ask_nate(identity, keeper, assignee, at(5), None, kind)
+                self.assertEqual((receivers(10), receivers(30)), ([], []))
+                self.ask_nate(identity, keeper, assignee, at(5), at(35), kind)
+                self.assertEqual([receivers(minutes) for minutes in (44, 45, 54, 55)], [[], [assignee.id], [], [producer.id]])
+                self.assertTrue(self.question_is_late(identity, keeper))
+                if form is QUESTION_FORM:
+                    self.assertEqual(self.shown_agent(identity, keeper)[0], producer.name)
+                self.ask_nate(identity, keeper, producer, at(58), None, kind)
+                self.assertFalse(self.question_is_late(identity, keeper))
+                self.assertEqual(receivers(90), [])
+                if form is QUESTION_FORM:
+                    # The note keeps the present agent, because its answer still waits.
+                    self.assertEqual(self.shown_agent(identity, keeper)[0], producer.name)
+                self.ask_nate(identity, keeper, producer, at(58), at(100), kind)
+                self.assertFalse(self.question_is_late(identity, keeper))
+                self.assertEqual(receivers(109), [])
+                self.assertFalse(self.question_is_late(identity, keeper))
+                self.assertEqual(receivers(110), [last.id])
+                self.assertTrue(self.question_is_late(identity, keeper))
+                self.assertEqual(self.answer_as(last, identity, self.first_wait(saved), "The label was wrong."), "")
+                self.assertEqual(receivers(300), [])
+                self.assertFalse(self.question_is_late(identity, keeper))
+
+    def test_after_an_answer_of_nate_an_item_that_an_agent_took_gives_no_order(self) -> None:
+        for form in (form for form in SENT_FORMS if form is not QUESTION_FORM):
+            for state in (list_records.ItemState.QUEUED, list_records.ItemState.WORKING):
+                with self.subTest(form=form, state=state):
+                    saved, identity, keeper, (assignee, *_) = self.assigned_item(form)
+                    start = self.asked_time(saved, identity, keeper)
+                    receivers = self.question_job(saved, identity, keeper, set(), [])
+                    self.ask_nate(identity, keeper, assignee, start, start + timedelta(minutes=5))
+                    store = list_records.item_store(keeper)
+                    with store.locked():
+                        the_list.save_item(store, replace(list_records.load(keeper, identity), state=state))
+                    self.assertEqual((receivers(15), receivers(300)), ([], []))
+                    self.assertFalse(self.question_is_late(identity, keeper))
+
+    def test_an_order_that_failed_before_a_question_to_nate_goes_out_after_the_new_wait(self) -> None:
+        saved, identity, keeper, (assignee, producer, _) = self.assigned_item(QUESTION_FORM)
+        start = self.asked_time(saved, identity, keeper)
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        self.assertEqual(receivers(10), [assignee.id])
+        with patch.object(the_list, "_save_holders"):
+            self.assertEqual(receivers(20), [producer.id])
+        path, = (list_records.folder(keeper) / ".question-reminders").glob("*-route")
+        # The run saved its order, and the send failed.
+        _ = path.write_text(f"{(start + timedelta(minutes=20)).isoformat()} waiting {assignee.id} {producer.id}\nit has no answer\n")
+        self.ask_nate(identity, keeper, assignee, start + timedelta(minutes=21), start + timedelta(minutes=30))
+        self.assertEqual([receivers(minutes) for minutes in (31, 39, 40)], [[], [], [producer.id]])
+
+    def test_a_new_owner_gets_its_order_a_full_wait_after_the_answer_of_nate(self) -> None:
+        for form in (QUESTION_FORM, SENT_FORMS[4]):
+            for failed in (False, True):
+                with self.subTest(form=form, failed=failed):
+                    saved, identity, keeper, (asked, producer, last) = self.assigned_item(form)
+                    start = self.asked_time(saved, identity, keeper)
+                    receivers = self.question_job(saved, identity, keeper, set(), [])
+                    self.assertEqual(receivers(10), [asked.id])
+                    new = fixture_member("showrunner", name="new-assignee")
+                    self.change_owner(saved, identity, keeper, new, (new, asked, producer, last))
+                    if failed:
+                        # The run saved the order to the new owner, and the send failed.
+                        path, = (list_records.folder(keeper) / ".question-reminders").glob("*-route")
+                        _ = path.write_text(f"{(start + timedelta(minutes=10)).isoformat()} waiting {asked.id} {new.id}\n"
+                                            + "the item has a new owner\n")
+                    self.ask_nate(identity, keeper, asked, start + timedelta(minutes=11), start + timedelta(minutes=20))
+                    self.assertEqual([receivers(minutes) for minutes in (20, 29, 30)], [[], [], [new.id]])
+                    self.assertFalse(self.question_is_late(identity, keeper))
+                    self.assertEqual([receivers(minutes) for minutes in (39, 40)], [[], [producer.id]])
+                    self.assertTrue(self.question_is_late(identity, keeper))
+
+    def test_an_answer_time_with_no_zone_is_utc_and_stops_no_order(self) -> None:
+        for kind in ("question", "choice", "exchange"):
+            with self.subTest(kind=kind):
+                filed = self.filed_studio_team_question()
+                with patch.object(self, "filed_studio_team_question", return_value=filed):
+                    first, identity, keeper, (assignee, *_) = self.assigned_item(SENT_FORMS[1])
+                    _, other, _, _ = self.assigned_item(SENT_FORMS[2])
+                self.assertLess(int(identity[1:]), int(other[1:]))
+                start = self.asked_time(first, identity, keeper).astimezone(UTC)
+                answered = (start + timedelta(minutes=5)).replace(tzinfo=None)
+                self.ask_nate(identity, keeper, assignee, start, start + timedelta(minutes=5), kind)
+                load = list_records.load
+
+                def without_zone(keeper: staff.StaffId, item_id: str) -> list_records.ListItem:
+                    item = load(keeper, item_id)
+                    if item_id != identity:
+                        return item
+                    return replace(
+                        item,
+                        agent_questions=tuple(replace(question, status=replace(question.status, time=answered))
+                                              if isinstance(question.status, list_records.AgentQuestionAnswer) else question
+                                              for question in item.agent_questions),
+                        asks=tuple(replace(ask, status=replace(ask.status, closed=answered))
+                                   if isinstance(ask.status, list_records.ChoiceAnswered) else ask for ask in item.asks),
+                        filed_exchanges=tuple(replace(exchange, answer=replace(exchange.answer, time=answered))
+                                              if isinstance(exchange.answer, list_exchange.ExchangeAnswer) else exchange
+                                              for exchange in item.filed_exchanges))
+
+                def job(minutes: int) -> list[str]:
+                    with (patch.object(the_list, "now", return_value=start + timedelta(minutes=minutes)),
+                          patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                          patch.object(the_list, "_session_stopped", return_value=False),
+                          patch.object(list_records, "load", side_effect=without_zone),
+                          patch.object(the_list, "_send_assignment_notice") as send):
+                        the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+                    return [cast(str, call.args[1]).split(" on List item ", 1)[1].split(" ", 1)[0] for call in send.call_args_list]
+
+                number, second = identity[1:], other[1:]
+                self.assertEqual([job(minutes) for minutes in (14, 16)], [[second], [number]])
+                with patch.object(list_records, "load", side_effect=without_zone):
+                    self.assertFalse(the_list.question_late(list_records.load(keeper, identity), keeper))
+                self.assertEqual(job(26), [number, second])
+                with patch.object(list_records, "load", side_effect=without_zone):
+                    self.assertTrue(the_list.question_late(list_records.load(keeper, identity), keeper))
+
+    def test_found_work_does_not_stop_the_orders(self) -> None:
+        saved, identity, keeper, (assignee, *_) = self.assigned_item(QUESTION_FORM)
+        self.ask_nate(identity, keeper, assignee, self.asked_time(saved, identity, keeper), None, "found work")
+        self.assertEqual(self.question_job(saved, identity, keeper, set(), [])(10), [assignee.id])
+
+    def report_names(self, identity: str, keeper: staff.StaffId) -> tuple[list[str], list[str]]:
+        """Return the agents that the row names and the agents that the card names. The published row must agree."""
+        def names(markup: str, note: str, end: str) -> list[str]:
+            return [re.sub("<[^>]+>", "", part.split(end, 1)[0]) for part in markup.split(f" {note}>")[1:]]
+
+        _ = the_list.refresh_list_projections()
+        row, published = (names(self.row_markup(identity, rows), "data-open-question-note", "</small>") for rows in (
+            list_page.StudioRows.RECORDS, list_page.StudioRows.PUBLISHED))
+        self.assertEqual(published, row)
+        card = list_page.render_item_detail(
+            review_link.review_root(), list_page.ListRecord(keeper, list_records.load(keeper, identity)),
+            status=self.server.delivery_status, review_records={}).decode()
+        return row, names(card, "data-waiting-note", "</p>")
+
+    def test_a_report_names_an_agent_only_while_a_list_question_is_open(self) -> None:
+        """The List question replaces the report, so its recipient has the order. An open report shows no line, only its reason."""
+        for form in SENT_FORMS[1:]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                receivers = self.question_job(saved, identity, keeper, set(), [])
+                self.assertEqual((self.report_names(identity, keeper), self.shown_reasons(identity, keeper)),
+                                 (([], []), (False, self.card_reasons(form, assignee))))
+                self.assertEqual((receivers(10), receivers(20)), ([assignee.id], [producer.id]))
+                self.assertEqual((self.report_names(identity, keeper), self.later_reasons(identity, keeper)),
+                                 (([], []), (False, self.card_reasons(form, producer))))
+                proposal = form.kind is new_item_dialog.SubmissionKind.PROPOSAL
+                key = (review_items.proposal_key(proposal_issue.read_proposal(saved.path)) if proposal
+                       else f"investigation/{saved.owner}/{saved.id}")
+                # The card of a report asks its producer. Nate can also ask the assignee.
+                for agent in (producer, assignee):
+                    _ = list_question_delivery.ask_work(keeper, identity, key, agent.id, "Which label moved?",
+                                                        self.server.delivery_status, replace_wait=True)
+                    self.assertEqual(self.report_names(identity, keeper),
+                                     ([f"{agent.name} answering"], [f"{agent.name} will answer."]))
+                    # The agent that both lines name gets the order.
+                    with (patch.object(the_list, "now", return_value=datetime.now(UTC) + timedelta(minutes=11)),
+                          patch.object(the_list, "question_wait_minutes", return_value=(10, 10)),
+                          patch.object(the_list, "_session_stopped", return_value=False),
+                          patch.object(the_list, "_send_assignment_notice") as send):
+                        the_list.remind_unanswered_questions(list_records.item_store(keeper), staff.snapshot())
+                    self.assertEqual([cast(staff.StaffRow, call.args[0]).id for call in send.call_args_list], [agent.id])
+                question = list_records.load(keeper, identity).questions[-1]
+                self.assertEqual(self.answer_as(assignee, identity, question.question_id, "The top label."), "")
+                self.assertEqual(self.report_names(identity, keeper), ([], []))
+
+    def test_a_report_that_an_agent_took_or_answered_names_no_agent(self) -> None:
+        for form in SENT_FORMS[1:]:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, *_) = self.assigned_item(form)
+                self.assertEqual(self.answer_as(assignee, identity, self.first_wait(saved), "The label was wrong."), "")
+                self.assertEqual(self.report_names(identity, keeper), ([], []))
+                store = list_records.item_store(keeper)
+                with store.locked():
+                    the_list.save_item(store, replace(list_records.load(keeper, identity), state=list_records.ItemState.WORKING))
+                self.assertEqual(self.report_names(identity, keeper), ([], []))
+
+    def test_the_first_message_goes_to_the_producer_after_an_owner_change(self) -> None:
+        """The new owner is the first agent of the route. The message still goes to the agent that nate sent it to."""
+        # Before the move, a new owner approves a Proposal, so it waits no more.
+        for form in (form for form in SENT_FORMS if form != SENT_FORMS[3]):
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, _) = self.assigned_item(form)
+                new = fixture_member("showrunner", name="new-assignee")
+                _ = the_list.update(keeper, identity, {"owner": new.id}, source="nate")
+                primary, copies = self.first_messages()
+                self.assertEqual((list(primary), list(copies)), ([producer.id], [assignee.id]))
+                command = the_list.question_answer_command(keeper, identity, self.first_wait(saved))
+                self.assertTrue(primary[producer.id].endswith("\n\n" + command), primary)
+                # The asked agent stays on the route, so it can answer too.
+                self.assertTrue(copies[assignee.id].endswith("\n\n" + command), copies)
+
+    def test_the_first_message_goes_to_the_first_agent_of_the_route_with_no_producer_at_work(self) -> None:
+        for form in SENT_FORMS:
+            with self.subTest(form=form):
+                saved, identity, keeper, (assignee, producer, last) = self.assigned_item(form)
+                members = staff.snapshot()
+                exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+                without_producer = replace(members, rows=tuple(
+                    replace(row, exited=exited) if row.id == producer.id else row for row in members.rows))
+                with patch.object(staff, "snapshot", return_value=without_producer):
+                    reply = review_submissions.list_reply(saved.key)
+                    assert reply is not None
+                    self.assertEqual(reply.route, (assignee.id, last.id))
+                    primary, copies = self.first_messages()
+                self.assertEqual((list(primary), list(copies)), ([assignee.id], [assignee.id]))
+                command = the_list.question_answer_command(keeper, identity, self.first_wait(saved))
+                self.assertTrue(primary[assignee.id].endswith("\n\n" + command), primary)
+
+    def test_a_new_owner_ends_the_wait_of_a_proposal_before_the_move(self) -> None:
+        saved, identity, keeper, _ = self.assigned_item(SENT_FORMS[3])
+        _ = the_list.update(keeper, identity, {"owner": fixture_member("showrunner", name="new-assignee").id}, source="nate")
+        self.assertFalse(review_submissions.sent_item(saved.key).awaiting_reply)
+        reply = review_submissions.list_reply(saved.key)
+        assert reply is not None
+        self.assertEqual(reply.command, "")
+        receivers = self.question_job(saved, identity, keeper, set(), [])
+        self.assertEqual((receivers(10), receivers(300)), ([], []))
+
+    def test_the_producer_of_a_new_item_has_the_first_order_with_no_assignee_at_work(self) -> None:
+        """An item with no owner keeps the assignee that nate chose as its first agent."""
+        for form in SENT_FORMS:
+            for gone in (False, True):
+                with self.subTest(form=form, gone=gone):
+                    saved, identity, keeper, (assignee, producer, last) = self.assigned_item(form)
+                    members = staff.snapshot()
+                    if gone:
+                        exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+                        members = replace(members, rows=tuple(
+                            replace(row, exited=exited) if row.id == assignee.id else row for row in members.rows))
+                    else:
+                        store = list_records.item_store(keeper)
+                        with store.locked():
+                            the_list.save_item(store, replace(list_records.load(keeper, identity),
+                                                              owner=list_records.UnassignedOwner.NOT_RECORDED))
+                    receivers = self.question_job(saved, identity, keeper, set(), [])
+                    question = self.first_wait(saved)
+                    with patch.object(staff, "snapshot", return_value=members):
+                        reply = review_submissions.list_reply(saved.key)
+                        assert reply is not None
+                        route = (producer, last) if gone else (assignee, producer, last)
+                        self.assertEqual(reply.route, tuple(agent.id for agent in route))
+                        # An assignee that left has no wait.
+                        first = 1 if gone else 10
+                        self.assertEqual((receivers(first), receivers(first + 9), receivers(first + 10)),
+                                         ([route[0].id], [], [route[1].id]))
+                    self.assertEqual(self.answer_as(producer, identity, question, "The label was wrong."), "")
+                    self.assertEqual(review_submissions.sent_item(saved.key).answer,
+                                     review_submissions.SavedAnswer(producer.id, "The label was wrong."))
+
     def test_an_answer_to_a_new_item_never_waits_for_a_delivery(self) -> None:
         """A close takes the delivery lock before the owner lock. The save of an answer has the owner lock."""
         delivery = review_link.review_root().resolve() / ".review-link-delivery.lock"
@@ -2676,8 +3632,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
             with self.subTest(form=form):
                 saved, identity, _ = self.runner_item(form, "Find why the label moved.")
                 asked, *_ = self.route_agents(saved)
-                question = (saved.id if form.kind is new_item_dialog.SubmissionKind.QUESTION
-                            else new_item_dialog.read_submission_key(saved.key).item_id)
+                question = self.first_wait(saved)
                 # The limit makes a wait for the delivery lock fail.
                 with file_lock.exclusive(delivery), file_lock.wait_limit(1):
                     self.assertEqual(self.answer_as(asked, identity, question, "The label was wrong."), "")
@@ -2690,8 +3645,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 with self.subTest(form=form, place=place):
                     saved, identity, _ = self.runner_item(form, "Find why the label moved.")
                     agent = self.question_agents(saved)[place]
-                    question = (saved.id if form.kind is new_item_dialog.SubmissionKind.QUESTION
-                                else new_item_dialog.read_submission_key(saved.key).item_id)
+                    question = self.first_wait(saved)
                     self.assertEqual(self.answer_as(agent, identity, question, "The label was wrong."), "")
                     self.assertEqual(review_submissions.sent_item(saved.key).answer,
                                      review_submissions.SavedAnswer(agent.id, "The label was wrong."))
@@ -3083,12 +4037,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
                          review_submissions.SavedAnswer(agent.id, "The label was wrong."))
 
     def test_a_refused_answer_to_an_older_question_gives_the_words_back(self) -> None:
-        failure = update_registration.RegistrationFailure("reply", "The selected Question changed.")
-        with patch.object(change_page, "answer_item", side_effect=failure), redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(change_page.main(["answer-question", "--item", "question/owner/file.md", "--question", "one",
-                                               "--text", "The top label."]), 1)
-        self.assertEqual(errors.getvalue(), "change page: The selected Question changed.\n"
-                         + "The answer is not saved. Your words were:\nThe top label.\n")
+        reason, words = "The selected Question changed.", "The top label."
+        for failure in (update_registration.RegistrationFailure("reply", reason), staff.StaffRefused(reason)):
+            for key in ("question/owner/file.md", new_item_dialog.KEY_PREFIX + "question/owner/file.md/request"):
+                with (self.subTest(failure=type(failure), key=key), patch.object(change_page, "answer_item", side_effect=failure),
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(change_page.main(["answer-question", "--item", key, "--question", "one", "--text", words]), 1)
+                    self.assertEqual(errors.getvalue(), f"change page: {reason}\n" + new_item_answer.refused_answer(
+                        words, (change_page.reply_command(key, "one"),)) + "\n")
 
     def test_an_old_route_in_the_staff_copy_of_the_mac_does_not_stop_an_answer(self) -> None:
         saved, _, _ = self.runner_item(SENT_FORMS[1], "Find why the label moved.")
@@ -3134,6 +4090,13 @@ class MovedSaveTests(ReviewLinksServerFixture):
                   patch.object(producer_map, "read_rows", return_value=producer_map.ProducerMapSnapshot(rows))):
                 self.assertEqual([row.name for row in the_list.question_route(asked.id, record, keeper.id)],
                                  [row.name for row in expected])
+        rows = producer_map.ProducerMapSnapshot({runner.id.lower(): producer.id.lower()})
+        with patch.object(producer_map, "read_rows", return_value=rows):
+            for name, record_owner, expected in (("another record owner", keeper, (unit, keeper, last)),
+                                                 ("the asked agent owns the record", unit, (unit, producer, last))):
+                with self.subTest(name=name):
+                    self.assertEqual([row.name for row in the_list.question_route(unit.id, members, keeper.id, record_owner.id)],
+                                     [row.name for row in expected])
 
     def test_reply_and_resend_agree_for_a_stored_question(self) -> None:
         case, _, row = self.filed_studio_team_question()

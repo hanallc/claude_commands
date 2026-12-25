@@ -46,6 +46,10 @@ from scripts.review_links.list_page_test_support import (
     load_tests as load_tests,
 )
 
+SAVE_FAILED = "Your words are not saved yet. The server tries again."
+NO_ANSWER = "The server does not answer. Your words are still here. The page tries again."
+NOT_RECORDED = "Your answer is not saved yet. The page tries again."
+
 
 class ListPageDeliveryTests(ListPageFixture):
     def test_delivery_park_omits_the_overdue_check(self) -> None:
@@ -4254,6 +4258,295 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.studio_wait(field + "===" + json.dumps(words))
             saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
             self.assertEqual(saved.words, words)
+
+    @contextmanager
+    def failing_saves(self) -> Generator[tuple[str, list[Exception], threading.Event, list[str]]]:
+        """Fail each save of words with the last error in the list. The server reads no send result while the event is clear."""
+        _ = write_config_fixture(conf.path("review_links"), "save.retry_seconds=1\npage_request_timeout_seconds=4\n")
+        errors: list[Exception] = [OSError("The disk is full.")]
+        answers = threading.Event()
+        answers.set()
+        save_feedback, hold_result = the_list.save_feedback, serve.ReviewLinksHandler.hold_result
+        ask_question = list_question_delivery.ask_question
+
+        def save(keeper: staff.StaffId, identity: str, feedback: list_records.PageFeedback) -> list_records.PageFeedback:
+            if errors:
+                error = errors[-1]
+                if isinstance(error, the_list.ActionChanged):
+                    # The server saves its note about these words with the same function.
+                    errors.clear()
+                raise error
+            return save_feedback(keeper, identity, feedback)
+
+        def save_question(keeper: staff.StaffId, identity: str, request: list_records.PageRequest,
+                          status: change_page.DeliveryStatus, *, shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute,
+                          seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate,
+                          route: the_list.OrdinaryQuestion | the_list.QuestionBack
+                          ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
+            if errors:
+                raise errors[-1]
+            return ask_question(keeper, identity, request, status, shown=shown, seen=seen, route=route)
+
+        def read(handler: serve.ReviewLinksHandler, hold_id: str) -> None:
+            _ = answers.wait(TEST_HANG_GUARD_SECS)
+            hold_result(handler, hold_id)
+
+        def tell(*_args: object, **_options: object) -> change_page.DeliveryConfirmed:
+            sends.append("tell")
+            return change_page.DeliveryConfirmed()
+
+        def ask(*_args: object, **_options: object) -> object:
+            sends.append("question")
+            return question_outcome()
+
+        sends: list[str] = []
+        with (patch.object(the_list, "save_feedback", save),
+              patch.object(list_question_delivery, "ask_question", save_question),
+              patch.object(serve.ReviewLinksHandler, "hold_result", read),
+              patch.object(change_page, "send_to_staff", tell), patch.object(change_page, "send_question", ask),
+              self.studio_review_server() as origin):
+            try:
+                yield origin, errors, answers, sends
+            finally:
+                errors.clear()
+                answers.set()
+                _ = self.studio_evaluate("localStorage.clear()")
+
+    def wait_for_words(self, number: int, *, count: int, line: str, words: str, locked: bool) -> None:
+        """Wait until the open or closed item shows this state."""
+        expected = json.dumps([count, bool(count), line, words, locked, locked or not words], separators=(",", ":"), ensure_ascii=False)
+        self.studio_wait(r"""JSON.stringify((()=>{
+ const row=document.querySelector('[data-list-item][data-number="NUMBER"]'),form=recordDetails(row)?.querySelector('[data-feedback-form]');
+ const buttons=[...form?.querySelectorAll('[value="tell"],[value="question"]') ?? []];
+ return [Number(document.getElementById('filter-show-answered').dataset.filterCount),Boolean(row.getClientRects().length),
+  recordDetails(row).querySelector('[data-saved-text]')?.textContent ?? '',form?.elements.words.value,form?.elements.words.readOnly,
+  buttons.length===2 && buttons.every(button=>button.disabled)];
+})())===EXPECTED""".replace("NUMBER", str(number)).replace("EXPECTED", json.dumps(expected)))
+
+    def send_words(self, number: int, action: str, words: str) -> None:
+        self.studio_review_check("""
+ const form=(await openRow(row(NUMBER))).querySelector('[data-feedback-form]'),field=form.elements.words;
+ field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="ACTION"]').click();
+""".replace("NUMBER", str(number)).replace("WORDS", json.dumps(words)).replace("ACTION", action))
+
+    def reload_item(self, number: int) -> None:
+        self.reload_studio()
+        self.studio_review_check(f"await openRow(row({number}));")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_tell_stays_on_its_item_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_words("tell")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_question_stays_on_its_item_until_the_server_saves_it(self) -> None:
+        self.check_unsaved_words("question")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_tell_stays_on_its_item_until_the_server_answers(self) -> None:
+        self.check_unsaved_words("tell", answers=False)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_tell_stays_on_its_item_until_the_server_records_it(self) -> None:
+        item, words = self.answered_item("Check the page layout"), "Make the line shorter."
+        with self.failing_saves() as (origin, errors, _, sends):
+            errors.clear()
+            self.open_studio_review_fixture(origin, "#show=answered")
+            with patch.object(send_hold.Holds, "hold", side_effect=send_hold.StoreError("The disk is full.")):
+                self.send_words(item.number, "tell", words)
+                self.wait_for_words(item.number, count=1, line=NOT_RECORDED, words=words, locked=True)
+            self.wait_for_words(item.number, count=0, line="", words="", locked=False)
+            self.assertEqual(sends, ["tell"])
+
+    def check_unsaved_words(self, action: str, *, answers: bool = True) -> None:
+        line = SAVE_FAILED if answers else NO_ANSWER
+        for reloads in (0, 2):
+            with self.subTest(reloads=reloads):
+                item, words = self.answered_item("Check the page layout"), "Make the line shorter."
+                approves = action == "question" and not reloads
+                if approves:
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=MORTY.id, what="Run it.",
+                                         why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+                with self.failing_saves() as (origin, errors, answered, sends):
+                    self.open_studio_review_fixture(origin, "#show=answered")
+                    if not answers:
+                        answered.clear()
+                    self.send_words(item.number, action, words)
+                    if action == "question":
+                        # The question closed its item, so the reason shows above the rows.
+                        self.studio_wait("document.querySelector('[data-hidden-action-status]').textContent==="
+                                         + json.dumps(f"Item {item.number}: {line}"))
+                        self.studio_review_check(f"await openRow(row({item.number}));")
+                    self.wait_for_words(item.number, count=1, line=line, words=words, locked=True)
+                    if approves:
+                        self.studio_review_check(f"""
+ recordDetails(row({item.number})).querySelector('[data-go-form] button').click();
+ const sent=()=>Object.values(localStorage).map(value=>JSON.parse(value)).find(entry=>entry.path==={json.dumps(go_ledger.GO_PATH)});
+ await until(sent);
+ check(new URLSearchParams(sent().body).get('words')==='','The Go has no unsaved words of the question.');
+""")
+                        self.wait_for_words(item.number, count=1, line=line, words=words, locked=True)
+                    for _ in range(reloads):
+                        self.reload_item(item.number)
+                        self.wait_for_words(item.number, count=1, line=line, words=words, locked=True)
+                    errors.clear()
+                    answered.set()
+                    self.wait_for_words(item.number, count=0, line="", words="", locked=False)
+                    self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                    self.assertEqual(self.studio_evaluate("document.querySelector('[data-hidden-action-status]').textContent"), "")
+                    self.reload_studio()
+                    self.assertIs(self.studio_evaluate(f"""(sessionStorage.getItem('studio-words:'+location.pathname) ?? '')
+                        .includes({json.dumps(words)})"""), False, "The words made no draft.")
+                    current = list_records.load(MORTY.id, item.id)
+                    saved = current.questions if action == "question" else the_list.feedback_requests(current).values()
+                    self.assertEqual([record.words for record in saved].count(words), 1)
+                    self.assertEqual(sends, [action, *(["tell"] if approves else [])])
+                    _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_result_after_failed_saves_gives_the_words_back_once(self) -> None:
+        words = "Make the line shorter."
+        for error, reloads, new_tab in (
+                (list_records.ListError("The test refuses these words."), False, False),
+                (list_records.ListError("The test refuses these words."), True, False),
+                (list_records.ListError("The test refuses these words."), True, True),
+                (the_list.ActionChanged("The item changed."), False, False), (the_list.ActionChanged("The item changed."), True, False)):
+            with self.subTest(error=str(error), reloads=reloads, new_tab=new_tab):
+                kept = isinstance(error, the_list.ActionChanged)
+                item = self.answered_item("Check the page layout")
+                with self.failing_saves() as (origin, errors, _, sends):
+                    self.open_studio_review_fixture(origin, "#show=answered")
+                    self.send_words(item.number, "tell", words)
+                    self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=words, locked=True)
+                    if new_tab:
+                        # A new tab has the storage of the browser, but not the storage of the closed tab.
+                        _ = self.studio_evaluate("addEventListener('pagehide',()=>sessionStorage.clear())")
+                    if reloads:
+                        self.reload_item(item.number)
+                        self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=words, locked=True)
+                    errors.append(error)
+                    # The item keeps the words of an action that was not applied, so the box is empty.
+                    self.wait_for_words(item.number, count=1, line="", words="" if kept else words, locked=False)
+                    for text in (str(error), *([words] if kept else [])):
+                        self.studio_wait("recordDetails(document.querySelector('[data-number=\"" + str(item.number)
+                                         + f"\"]')).textContent.includes({json.dumps(text)})")
+                    if not kept:
+                        self.reload_item(item.number)
+                        self.wait_for_words(item.number, count=1, line="", words=words, locked=False)
+                        self.assertEqual(self.studio_evaluate(
+                            "Object.keys(localStorage).filter(key=>key.startsWith('console-refused:')).length"), 0)
+                    # The one message is the note about the words that were not applied.
+                    self.assertEqual(sends, ["tell"] if kept else [])
+                _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_newer_words_stay_in_the_box_while_the_save_fails(self) -> None:
+        item, words, newer = self.answered_item("Check the page layout"), "Make the line shorter.", "Use a wider column."
+        with self.failing_saves() as (origin, errors, answered, sends):
+            self.open_studio_review_fixture(origin, "#show=answered")
+            answered.clear()
+            self.send_words(item.number, "tell", words)
+            self.reload_item(item.number)
+            self.studio_review_check("""
+ const field=recordDetails(row(NUMBER)).querySelector('[data-feedback-form]').elements.words;
+ field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
+""".replace("NUMBER", str(item.number)).replace("WORDS", json.dumps(newer)))
+            answered.set()
+            self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=newer, locked=False)
+            errors.clear()
+            self.wait_for_words(item.number, count=0, line="", words=newer, locked=False)
+            self.assertEqual(sends, ["tell"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_later_action_does_not_hide_a_save_that_fails(self) -> None:
+        words = "Make the line shorter."
+        for action, newer in (("tell", "Use a wider column."), ("read", "")):
+            with self.subTest(action=action):
+                item = self.answered_item("Check the page layout")
+                shown = f"""!document.querySelector('[data-list-item][data-number="{item.number}"]').hidden &&
+ document.querySelector('[data-hidden-action-status]').textContent==={json.dumps(f"Item {item.number}: {SAVE_FAILED}")}"""
+                with self.failing_saves() as (origin, errors, answered, _):
+                    self.open_studio_review_fixture(origin, "#show=answered")
+                    answered.clear()
+                    self.send_words(item.number, "tell", words)
+                    self.reload_item(item.number)
+                    if newer:
+                        self.studio_review_check("""
+ const field=recordDetails(row(NUMBER)).querySelector('[data-feedback-form]').elements.words;
+ field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
+""".replace("NUMBER", str(item.number)).replace("WORDS", json.dumps(newer)))
+                    answered.set()
+                    self.wait_for_words(item.number, count=1, line=SAVE_FAILED, words=newer or words, locked=not newer)
+                    self.studio_review_check("""
+ recordDetails(row(NUMBER)).querySelector('[data-feedback-form] [value="ACTION"]').click();
+ await until(()=>Object.keys(localStorage).filter(key=>key.startsWith('console-save:')).length===2);
+ row(NUMBER).querySelector('.list-toggle').click();
+""".replace("NUMBER", str(item.number)).replace("ACTION", action))
+                    self.studio_wait(shown)
+                    self.studio_wait("Object.entries(localStorage).filter(([key,value])=>key.startsWith('console-save:') && JSON.parse(value).hold).length===2")
+                    self.assertIs(self.studio_evaluate(shown), True)
+                    errors.clear()
+                    self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+                    self.studio_wait("document.querySelector('[data-hidden-action-status]').textContent===''")
+                _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_failed_save_keeps_the_reason_of_a_failed_read(self) -> None:
+        item = self.answered_item("Check the page layout")
+        read, unread = the_list.mark_read_after_action, f"Item {item.number}: The answer is still unread."
+        status = "document.querySelector('[data-hidden-action-status]').textContent"
+        with (self.failing_saves() as (origin, errors, _, _),
+              patch.object(the_list, "mark_read_after_action", side_effect=OSError("The item is locked.")) as reads,
+              redirect_stderr(io.StringIO())):
+            errors.clear()
+            self.open_studio_review_fixture(origin, "#show=all")
+            close = f"document.querySelector('[data-list-item][data-number=\"{item.number}\"] .list-toggle').click()"
+            self.send_words(item.number, "tell", "Make the line shorter.")
+            self.studio_wait(f"{status}.includes({json.dumps(unread)})")
+            errors.append(OSError("The disk is full."))
+            self.send_words(item.number, "tell", "Use a wider column.")
+            _ = self.studio_evaluate(close)
+            for reason in (f"Item {item.number}: {SAVE_FAILED}", unread):
+                self.studio_wait(f"{status}.includes({json.dumps(reason)})")
+            # The words are saved now, but the read fails again.
+            errors.clear()
+            self.studio_wait(f"{status}==={json.dumps(unread)}")
+            reads.side_effect = read
+            self.send_words(item.number, "tell", "Keep the title.")
+            self.studio_wait(f"{status}===''")
+
+    def test_an_answer_read_sends_the_start_notice_without_locks(self) -> None:
+        """The server can stop after a close and before the start of the follower. The repeat of a read starts it."""
+        keeper = MORTY.id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        for action in ("read", list_page.SHOWN_READ_ACTION):
+            with self.subTest(action=action):
+                item, page, status = self.linked_change_records(self.add("Check the window"))
+                change_review.record_review_log(page.review_list, "C1", "Answer: The window stays open.", page.production,
+                                                OWNER.id, event_time=NOW + timedelta(minutes=1))
+                fields = {**self.rendered_list_read(item, status), "action": action}
+                follower = the_list.add(keeper, "Run the check", owner=OWNER.id, source="nate", changes={
+                    "item_type": list_records.ItemType.TASK,
+                    "blocked_by": (list_records.ItemDependency(item.number, list_records.AFTER_CONDITION),)})
+                with patch.object(the_list, "_start_followers"), patch.object(change_review, "_commit"):
+                    _ = the_list.close(keeper, item.id, "Done.", source="nate")
+                locks = (status.root / ".review-link-delivery.lock", status.root / ".change-image-references.lock",
+                         list_records.item_store(keeper).lock_path())
+                held: list[file_lock.LockAvailability] = []
+
+                def send(owner: staff.StaffRow, words: str, *, once_key: str) -> the_list.AssignmentDelivery:
+                    self.assertEqual(owner.id, OWNER.id)
+                    self.assertIn(f"Item {follower.number} can start", words)
+                    self.assertTrue(once_key)
+                    self.assertEqual([lock for lock in locks if not lock.exists()], [])
+                    held.extend(map(file_lock.probe_existing_exclusive, locks))
+                    return the_list.AssignmentDelivery.ACCEPTED
+
+                with patch.object(the_list, "_send_assignment_notice", send), patch.object(change_review, "_commit"):
+                    for _ in range(2):
+                        _ = list_page.save_action(status.root, urlencode(fields), status)
+                self.assertEqual(held, [file_lock.LockAvailability.AVAILABLE] * len(locks))
+                self.assertIs(list_records.load(keeper, follower.id).state, list_records.ItemState.WORKING)
 
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"

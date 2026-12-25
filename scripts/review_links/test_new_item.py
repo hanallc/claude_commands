@@ -1754,20 +1754,24 @@ class NewItemServerTests(unittest.TestCase):
         def capture(recipient: str, _sender: str, message: str, **_options: str) -> None:
             command = message.splitlines()[-1]
             with delivered:
-                if " answer-question --item " in command or "/the_list.py answer " in command:
-                    received.append((recipient, command))
-                else:
+                if "You are the assignee." in message.splitlines()[0]:
                     copies.append((recipient, message))
+                else:
+                    self.assertTrue(" answer-question --item " in command or "/the_list.py answer " in command, message)
+                    received.append((recipient, command))
                 delivered.notify_all()
 
         def next_delivery(words: str) -> tuple[str, str]:
+            """Return the message of the producer. The assignee gets the same command."""
             with delivered:
                 self.assertTrue(delivered.wait_for(lambda: bool(received and copies), TEST_HANG_GUARD_SECS))
                 copy, = copies
                 self.assertEqual(copy[0], f"staff:{assignee.id}")
                 self.assertIn(words, copy[1])
                 copies.clear()
-                return received.pop()
+                primary = received.pop()
+                self.assertTrue(copy[1].endswith("\n\n" + primary[1]), copy[1])
+                return primary
 
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),

@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, override
@@ -22,7 +23,7 @@ from scripts.production import live_units
 from scripts.production import proposal_issue
 from scripts.production.issues import frontmatter
 from scripts.production import style_units
-from scripts.style import style_ledger, style_config
+from scripts.style import style_ledger, style_config, style_reader
 from scripts.style.ledger_test_support import write_style_units
 from scripts.production import unit_lookup
 from scripts.herdr.herdr import HerdrPlace
@@ -135,6 +136,63 @@ class StyleUnitsTests(unittest.TestCase):
         selected = [live_unit("names", "names")] if units is None else units
         return style_units.table(selected, {} if records is None else records, doc=self.doc, now=NOW, zone=ZONE,
                                  ledger_paths={unit.unit: self.database for unit in selected})
+
+    def test_a_missing_ticket_extension_keeps_the_rows_and_names_the_install_command(self) -> None:
+        with (patch.object(style_reader, "TicketWriter", side_effect=style_reader.ReaderError("no ticket extension")),
+              redirect_stderr(io.StringIO()) as errors):
+            output = self.render([live_unit("names"), live_unit("types")])
+        for unit in ("names", "types"):
+            self.assertIn(f"| {unit} |", output)
+        self.assertIn("no ticket extension. Run scripts/install-cargo-style.sh in cargo-liner.", errors.getvalue())
+
+    def test_a_failed_ledger_read_shows_unavailable_and_never_zero_or_idle(self) -> None:
+        with (patch.object(style_reader, "TicketWriter", side_effect=style_reader.ReaderError("no ticket extension")),
+              redirect_stderr(io.StringIO()) as errors):
+            idle = self.render([live_unit("names")])
+            working = self.render_open_step("test")
+        self.assertEqual(idle.splitlines()[2],
+                         "| names | exited | unavailable | unavailable | unavailable | unavailable | unavailable |")
+        self.assertIn("| names | idle | unavailable | testing | unavailable | unavailable | unavailable |", working)
+        for output in (idle, working):
+            self.assertEqual(output.splitlines()[-1], "All families: unavailable")
+        self.assertIn("no ticket extension", errors.getvalue())
+
+    def test_an_error_in_one_ledger_read_keeps_the_rows_of_the_other_ledgers(self) -> None:
+        _ = self.ticket(unit="types")
+        broken = self.root.resolve() / "broken.sqlite"
+        with closing(sqlite3.connect(self.database)) as source, closing(sqlite3.connect(broken)) as copy:
+            source.backup(copy)
+        write = style_reader.TicketWriter.write
+        for error in (sqlite3.DatabaseError("database disk image is malformed"),
+                      style_reader.ReaderError("cargo style ticket decide-shared returned no result")):
+            def fail_for_broken(writer: style_reader.TicketWriter, action: str,
+                                request: dict[str, object] | tuple[str, ...], error: Exception = error) -> dict[str, object]:
+                opened = cast(tuple[int, str, str], writer.connection.execute("PRAGMA database_list").fetchone())
+                if opened[2] == str(broken):
+                    raise error
+                return write(writer, action, request)
+
+            with (self.subTest(error=type(error).__name__),
+                  patch.object(style_reader.TicketWriter, "write", fail_for_broken),
+                  redirect_stderr(io.StringIO()) as errors):
+                output = style_units.table([live_unit("names"), live_unit("types")], {}, doc=self.doc, now=NOW, zone=ZONE,
+                                           ledger_paths={"names": broken, "types": self.database})
+                self.assertEqual(output.splitlines()[2:4], [
+                    "| names | exited | unavailable | unavailable | unavailable | unavailable | unavailable |",
+                    "| types | exited | #42 · comments-name-code-constructs · cargo-liner · 2 findings | starting 2 findings | 0 | 0 | 0 |",
+                ])
+                self.assertEqual(output.splitlines()[-1], "All families: unavailable")
+                self.assertIn(f"{broken}: {error}", errors.getvalue())
+
+    def test_a_unit_without_a_ledger_path_shows_idle_and_keeps_the_total(self) -> None:
+        output = style_units.table([live_unit("names"), live_unit("types")], {}, doc=self.doc, now=NOW, zone=ZONE,
+                                   ledger_paths={"names": self.database})
+        self.assertEqual(output.splitlines()[2:4], [
+            "| names | exited | idle | idle | 0 | 0 | 0 |",
+            "| types | exited | idle | idle | 0 | 0 | 0 |",
+        ])
+        self.assertEqual(output.splitlines()[-1], "All families: 0 findings built · 0 approved findings left · "
+                         + "0 built in the last 24 h · no ETA: nothing built in 24 h")
 
     def test_same_named_unit_in_another_production_keeps_its_own_ticket(self) -> None:
         _ = self.ticket(number="14")
