@@ -37,6 +37,7 @@
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
 // Use --kill-remote-shot with an output PNG path to capture the Running rows.
+// Use --kill-ci-shot with an output PNG path to show a shared Kill for CI.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
@@ -107,7 +108,8 @@ const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
 // List 1010: each running row kind shows Kill when its run has a stop route.
 const killRemoteShot = previousPage === '--kill-remote-shot';
-const killEveryRow = previousPage === '--kill-every-row' || killRemoteShot;
+const killCiShot = previousPage === '--kill-ci-shot';
+const killEveryRow = previousPage === '--kill-every-row' || killRemoteShot || killCiShot;
 const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
@@ -905,6 +907,7 @@ try {
     recipient_name:'impl3',step:killStep,
     message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
+  const ciRef = '7'.repeat(64);
   // A test run row on AWS and on the mac-linux guest: Kill stops its copies.py run (List 1010).
   const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
     .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
@@ -915,6 +918,8 @@ try {
       everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid, started_by:row.unit,
         recipient_name:row.unit, step:'verify.sh', message:killMessage('verify.sh', pid)};
     }
+    if (killCiShot) everyRowOffers[ciRef] = {handle:'8'.repeat(64), pid:103, started_by:'hana',
+      recipient_name:'hana', step:'CI nextest', message:'Kill the whole CI run on natedev and Mac.'};
   }
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
@@ -1534,14 +1539,17 @@ try {
               name_parts:[{kind:'text',text:'queue: test all'}]},
             {...gpu, key:'every-gpu', machine_name:'g6.2xlarge', started_at:fixtureTime - 100},
             {...mac, key:'every-mac', started_at:fixtureTime - 60},
-            {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55},
-            {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45},
+            {...ciLinux, key:'every-ci-linux', started_at:fixtureTime - 55,
+              ...(killCiShot ? {kill_ref:ciRef} : {})},
+            {...ciMac, key:'every-ci-mac', started_at:fixtureTime - 45,
+              ...(killCiShot ? {kill_ref:ciRef} : {})},
           ];
           // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
           const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
           const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
-          servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
+          servedReading = {...base, walk:killCiShot ? rows.slice(3) : rows, waiters:[], held_places:[],
+            outside_queue:killCiShot ? [] : [outsideBelow],
             staff_names:{...real.staff_names, ...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
@@ -1552,16 +1560,24 @@ try {
               ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
                 'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
           })()`);
-          assert.deepEqual(result, [
-            ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
-            ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
-            ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
-            ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
+          if (killCiShot) {
+            assert.deepEqual(result, ['gpu', 'mac', 'ci-linux', 'ci-mac']
+              .map(key => [`row:every-${key}`, 'Kill this run']));
+            const references = await evaluate(`[...document.querySelectorAll('tr[data-tip^="row:every-ci-"] td[data-kill-ref]')]
+              .map(cell => cell.dataset.killRef)`);
+            assert.deepEqual(references, [ciRef, ciRef]);
+          } else {
+            assert.deepEqual(result, [
+              ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
+              ['row:every-guest', 'Kill this run'], ['row:every-gpu', 'Kill this run'],
+              ['row:every-mac', 'Kill this run'], ['row:every-ci-linux', null],
+              ['row:every-ci-mac', null], ['outside:ffff', 'Kill this run']]);
+          }
           if (comparison) {
             const clip = await evaluate(`(() => {
               const top = document.querySelector('#walk').getBoundingClientRect();
               const rows = document.querySelectorAll('#walk tr[data-tip^="row:every-"]');
-              const bottom = (${killRemoteShot} ? rows[rows.length - 1] : document.querySelector('#outside-queue'))
+              const bottom = (${killRemoteShot || killCiShot} ? rows[rows.length - 1] : document.querySelector('#outside-queue'))
                 .getBoundingClientRect();
               return {x:top.left+scrollX,y:top.top+scrollY,width:Math.max(top.width,bottom.width),
                 height:bottom.bottom-top.top,scale:1};
