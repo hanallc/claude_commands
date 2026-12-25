@@ -1150,7 +1150,7 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
     try:
         guard = removal_guard.read()
         if approval is UnitNameApproval.WORKTREE_RECORD:
-            guard = replace(guard, recorded_outputs=frozenset((path,)))
+            guard = replace(guard, recorded_output=path)
 
         def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
             protected = _protected_outputs(guard.root, staff_folders.local_folder_sources(), HomeOutputRule.OUTPUT_STAYS)

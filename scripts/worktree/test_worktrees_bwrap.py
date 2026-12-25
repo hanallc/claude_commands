@@ -10,6 +10,7 @@ import unittest
 from scripts.lib.removal_bwrap_test_support import (
     LINUX_CHECKOUT, LINUX_PRIVATE_PATHS, RemovalSandbox, inventory, set_removal_mode,
 )
+from scripts.lint import sweep
 
 
 REPOSITORY = """
@@ -139,10 +140,6 @@ class WorktreeFinishProofTests(unittest.TestCase):
         self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 
-if __name__ == "__main__":
-    _ = unittest.main()
-
-
 # "yard" is the name of a showrunner, so no staff unit has it.
 YARD = REPOSITORY + """
 import json
@@ -177,6 +174,35 @@ for path in (outputs / "other", Path("/build/proof/unit/other")):
 """
 
 
+# Each name here is a name that finish can never end.
+YARD_REFUSED = """
+from contextlib import redirect_stderr
+import io
+
+
+def files():
+    state = worktree_records.state_folder()
+    return sorted(str(path) for root in (home / "worktrees", Path("/build"), state) for path in root.rglob("*"))
+
+
+def refs():
+    return subprocess.run(["git", "-C", str(source), "for-each-ref"], check=True, capture_output=True, text=True).stdout
+
+
+before = files(), refs()
+form = "path does not match a configured form"
+for unit, name, reason in (
+        ("_yard", "new", form), ("yard+2", "new", form), ("Main", "new", form), ("yard", "new+2", form),
+        ("scratch", "new", "unit name is not approved: scratch"),
+        ("Scratch", "new", "unit name is not approved: Scratch"),
+        ("mac", "new", "unit name is not approved: mac")):
+    with redirect_stderr(io.StringIO()) as refusal:
+        assert command("make", "proof", unit, name) == 1, unit
+    assert refusal.getvalue() == reason + "\\n", (unit, name, refusal.getvalue())
+    assert (files(), refs()) == before, (unit, name)
+"""
+
+
 YARD_FINISH = """
 (make("trial") / "untracked").write_text("drop this work")
 assert command("finish", "--discard", trees / "trial") == 0
@@ -201,6 +227,15 @@ make("linked")
 (outputs / "linked").rmdir()
 (outputs / "linked").symlink_to(outputs / "other", target_is_directory=True)
 assert command("finish", "--discard", trees / "linked") == 1
+
+# make refuses a reserved name and a machine name. An older record can still have one.
+for unit in ("scratch", "mac"):
+    tree = home / "worktrees/proof" / unit / "old"
+    layout = worktrees.output_record("proof", unit, "old")
+    worktrees.create_checkout(tree, source, build_folders.NewWorktreeBranch(unit + "-old", "HEAD"), layout,
+                              owner=unit, merge_branch="main")
+    (layout.output / "artifact").write_text("old")
+    assert command("finish", "--discard", tree) == 1, unit
 """
 
 
@@ -216,13 +251,17 @@ for name, options in (("branch", ()), ("branch-discard", ("--discard",)),
 """
 
 
+# An earlier sweep removed the checkout and left its marker, so this sweep calls finish for the parts that are left.
 YARD_SWEEP = """
 from scripts.lint import sweep
 
-make("recorded")
+marker = sweep.worktree_end_marker(make("recorded"))
 drop_checkout("recorded")
+marker.parent.mkdir(parents=True)
+marker.write_text(str(trees / "recorded"))
 folder(Path("/build/proof/unit/gone"))
-raise SystemExit(sweep.main(["--unused-folders"]))
+# An end that is not complete gives exit code 1.
+assert sweep.main(["--unused-folders"]) == 1
 """
 
 
@@ -253,6 +292,9 @@ class RecordedUnitNameProofTests(unittest.TestCase):
     def artifact(self, sandbox: RemovalSandbox, output: str) -> str:
         return (sandbox.host_path(sandbox.build / "proof" / output) / "artifact").read_text()
 
+    def test_make_refuses_each_name_that_finish_can_never_end(self) -> None:
+        _ = self.run_yard(self.sandbox(), YARD_REFUSED)
+
     def test_finish_removes_the_build_folder_of_each_worktree_that_make_accepts(self) -> None:
         sandbox = self.sandbox()
         printed = self.run_yard(sandbox, YARD_FINISH)
@@ -266,7 +308,11 @@ class RecordedUnitNameProofTests(unittest.TestCase):
         sandbox = self.sandbox()
         printed = self.run_yard(sandbox, YARD_KEEPS)
         self.assertEqual(printed.count("unit name is not approved: yard"), 2, printed)
-        for output in ("yard/gone", "yard/wrong", "unit/other"):
+        linked = sandbox.build / "proof/yard/linked"
+        self.assertIn(f"{linked}: invalid worktree output in the record", printed)
+        for unit in ("scratch", "mac"):
+            self.assertIn(f"unit name is not approved: {unit}", printed)
+        for output in ("yard/gone", "yard/wrong", "unit/other", "scratch/old", "mac/old"):
             self.assertEqual(self.artifact(sandbox, output), Path(output).name, printed)
 
     def test_a_second_finish_ends_the_parts_that_are_left(self) -> None:
@@ -279,7 +325,14 @@ class RecordedUnitNameProofTests(unittest.TestCase):
     def test_the_sweep_keeps_the_build_folder_of_a_recorded_unit_name(self) -> None:
         sandbox = self.sandbox()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        sandbox.write_proof(sweep.FINISHED_WORKTREE_RULE.record)
         printed = self.run_yard(sandbox, YARD_SWEEP)
+        self.assertIn("kept '/build/proof/yard/recorded': the checkout is removed; its build output stays: "
+                      + "unit name is not approved: yard", printed)
         self.assertIn("kept /build/proof/yard/recorded: unit name is not approved: yard", printed)
         self.assertEqual(self.artifact(sandbox, "yard/recorded"), "recorded", printed)
         self.assertFalse(sandbox.host_path(sandbox.build / "proof/unit/gone").exists(), printed)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

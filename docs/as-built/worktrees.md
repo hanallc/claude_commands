@@ -123,6 +123,9 @@ If the checkout stays, the record names its first branch again.
 `finished_output.remove_finished_output` removes the build output.
 `make` accepts a unit name that no staff unit has, for example the name of a showrunner. The removal guard approves only the names of staff units.
 So the command approves the unit name for one exact folder: the output that the record names, if that output belongs to the path of the ended worktree (`finished_worktrees.unit_name_approval`). All other checks of the guard stay.
+The record approves no reserved name (`main`, `ci`, `scratch`) and no machine name with a `per-repository` build folder.
+`worktrees.py make` asks the guard the same question before it writes anything (`finished_worktrees.checked_paths`). So it refuses each name that `finish` can never end, with the refusal text of the guard.
+`make_worktree.sh` uses the same check without the record approval. It accepts only the names of staff units.
 The sweep gives no such approval. A folder without a worktree record gets none.
 `RecordedUnitNameProofTests` proves these rules in bubblewrap.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
