@@ -264,6 +264,7 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
     """Name the paths and the holders. The worker continues, and the director decides."""
     from pathlib import Path
 
+    from scripts.berth.alerts import HOLDER_UNREAD
     from scripts.berth.holders import FileSentence, Refusal, ShortPart, held_files, notice_in_limit, show_holders
 
     def named(overlap: Overlap) -> str:
@@ -279,8 +280,10 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
         FileSentence(f"{intro}:", held_files((overlap.paths, overlap.holders) for overlap in overlaps))]
     if unclaimed := [overlap.unclaimed for overlap in overlaps if overlap.unclaimed.paths]:
         free = dict.fromkeys(path for each in unclaimed for path in each.paths)
-        short += [FileSentence("The check of", tuple(free), " was not clear:"),
-                  Refusal(" ".join(dict.fromkeys(each.refusal for each in unclaimed)))]
+        short.append(FileSentence("The check of", tuple(free), " was not clear:"))
+        # The refusal of an unread worktree tells what to do, so the short form keeps all of it.
+        short += [refusal if refusal.startswith(f"{HOLDER_UNREAD}: ") else Refusal(refusal)
+                  for refusal in dict.fromkeys(each.refusal for each in unclaimed)]
     text = notice_in_limit(f"{intro}. {' '.join(map(named, overlaps))} {next_step}",
                            [*short, next_step, show_holders([Path(root)])])
     return _notice(text, text)

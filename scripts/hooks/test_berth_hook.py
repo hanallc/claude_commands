@@ -1532,6 +1532,16 @@ class BerthHookTests(unittest.TestCase):
             self.assertIn(text, notice)
         self.assertNotIn(f"{blocked} (", notice)
 
+    def test_a_short_shell_notice_keeps_all_of_the_refusal_of_an_unread_worktree(self) -> None:
+        _ = self.blocked_and_free_file()
+        own = cast(object, json.loads(json.dumps(board_snapshot("own-1")).replace("/tmp/worker", str(self.repo))))
+        self.board_of(own, board_snapshot("product-1"))
+        message = "cargo-berth cannot read a worktree. " * 30 + "Repair the worktree and try again."
+        self.answer({**envelope("holder_unread", message), "exit_code": 6, "blocked_by": [RESERVATION]})
+        notice = str(cast(dict[str, object], json.loads(self.shell_hook().stdout))["systemMessage"])
+        self.assertIn(holders.show_holders([self.repo]), notice)
+        self.assertIn(f"holder_unread: {message} Open reservations of that worktree: {RESERVATION}.", notice)
+
     def board_targets(self, board: dict[str, object]) -> list[object]:
         payload = cast(dict[str, object], board["payload"])
         targets = cast(list[dict[str, list[object]]], cast(dict[str, object], payload["data"])["targets"])

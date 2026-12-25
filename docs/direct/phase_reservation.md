@@ -213,7 +213,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The refusal gives the message of `cargo-berth` and the open reservations of that worktree.
    When the unread worktree did not reserve the file, the change is permitted and the answer has an alert.
    The alert names the folder and the error. `cargo-berth` gives it one time in 24 hours for each folder and error.
-   The edit hooks and `claim` show this alert, also when a later step refuses the change or stops at a time limit.
+   The edit hooks and each command of `phase_reservation.py` show this alert, also when a later step refuses the change or stops at a time limit.
+   One limit stays: when the time limit ends `cargo-berth` itself after it recorded the alert, the text is lost.
    An alert changes no result. The unit sends it to its showrunner.
    An alert of an unknown kind is shown in one plain line. The alerts of the board show only on the board (`scripts/berth/alerts.py`).
 4. The Codex shell hook gives each Bash command to `cargo-berth hook post-tool-use`.
