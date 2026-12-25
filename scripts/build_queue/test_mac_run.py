@@ -1879,7 +1879,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                 return_value=offload.ReportedMacStatus(0, offload.CleanupKept())) as stream,
         ):
             result = offload.run_offload(controller, config, request, time.monotonic())
-        self.assertIsInstance(result, offload.PassedOnMac if request.target == "mac" else offload.PassedOnTarget)
+        self.assertIsInstance(result, offload.PassedOnMac)
         stream.assert_called_once()
         arguments = cast(list[str], stream.call_args.args[0])
         return shlex.split(arguments[-1])
