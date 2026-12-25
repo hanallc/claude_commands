@@ -14,14 +14,15 @@ A path stays when one of these checks fails:
 1. The path is absolute, exists, has no link in it, and is a folder or a regular file.
 2. It is not the home folder, a root of temporary data, a unit worktree, the session folder of a staff row or of a running
    session, a mount point, or a folder above one of them. It is not directly in the home folder.
-   No part of its name is the id of a running session.
+   Neither its name nor the name of an entry in it has the id of a running session.
 3. It is not in another path of the review.
 4. It holds no Git repository and no Git objects, and it is not in one. The saved results of cloud tests are the one exception.
 5. Each entry in it belongs to this user, and none changed after the time `unchanged_since` of the review. The check reads
    the change time, which a program cannot set back.
-   No entry is a link into the Nix store. Such a link can keep a built system in the store.
+   No entry is a link into /nix. Such a link can keep a built system in the Nix store.
    No program accepts connections on a socket in it. A connection to each socket shows this.
-6. No process of this user that the scan can read uses it, and no process names it in its command line.
+6. No process of this user that the scan can read uses it, and no process names it in its command line. The check does not
+   find a relative path, a variable other than HOME, or a pattern in a command line.
 
 Checks 2, 3 and 6 compare files, not names, because one folder can have two names (/session).
 
@@ -80,12 +81,13 @@ OPEN_SOCKET = "a program can have a socket in it open"
 # A repository in another folder can read its objects here.
 OBJECT_FOLDERS = frozenset({"info", "pack"})
 MUST_STAY = "it is, or it holds, a folder that must stay"
-RUNNING_SESSION = "its name has the id of a running session"
+RUNNING_SESSION = "its name, or the name of an entry in it, has the id of a running session"
 IN_HOME = "it is directly in the home folder"
-NIX_STORE = "/nix/store/"
-NIX_LINK = "it holds a link into the Nix store"
+NIX = "/nix"
+NIX_LINK = f"it holds a link into {NIX}"
 # A command line can hold a path in a longer text, as in sh -c 'T="/build/x"; run "$T"'.
-NAMED_PATH = re.compile(r"""/[^\s'"`=:;,()<>|&$]+""")
+NAMED_PATH = re.compile(r"""/[^\s'"`=:;,()<>|&$*?{}\[\]]+""")
+HOME_FORM = re.compile(r"~(?=/)|\$HOME\b|\$\{HOME\}")
 CHANGED = "it changed after the time that the list permits"
 ABSENT = "it does not exist"
 LOCKED = "a program holds a lock on it"
@@ -134,14 +136,17 @@ class Staying:
 
 @dataclass(frozen=True)
 class Protected:
-    """These folders must stay, and each path with the id of a running session in its name."""
+    """These folders must stay, and each path with the id of a running session in its name or in the name of an entry."""
 
     folders: Mapping[FileId, str] = field(default_factory=dict[FileId, str])
     sessions: frozenset[str] = frozenset()
 
+    def names_session(self, name: str) -> bool:
+        return any(session in name for session in self.sessions)
+
     def reason(self, path: Path, file: FileId) -> str:
         """Why the path must stay, or an empty text."""
-        return RUNNING_SESSION if self.sessions.intersection(path.parts) else self.folders.get(file, "")
+        return RUNNING_SESSION if self.names_session(str(path)) else self.folders.get(file, "")
 
 
 @dataclass
@@ -211,12 +216,27 @@ def reasons_by_file(places: Iterable[tuple[Path, str]]) -> dict[FileId, str]:
     return reasons
 
 
+def staff_session_folders(root: Path, record: staff.StaffSnapshot) -> Iterator[Path]:
+    """The session folders of the staff rows. A folder can have another name than its row, so its record counts too."""
+    staff_ids = {str(value) for row in record.all_rows for value in (row.id, row.current_session)}
+    for row in record.all_rows:
+        yield root / session_folder.member_for(row, record).name
+    for folder, owner in session_folder.session_folders(root):
+        if owner is None:
+            # Many old folders have no record. A record that the program cannot read keeps its folder.
+            stays = os.path.lexists(session_folder.record_path(folder))
+        else:
+            stays = not staff_ids.isdisjoint((owner["owner"], owner["session_id"]))
+        if stays:
+            yield folder
+
+
 def protected_places() -> Protected:
     """The folders that never go, with each folder above them, and the ids of the running sessions."""
     home = Path.home()
     machine = remote.local_machine()
-    rows = staff.snapshot().rows
-    worktrees = [row.worktree.path for row in rows
+    record = staff.snapshot()
+    worktrees = [row.worktree.path for row in record.rows
                  if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine]
     running = tmp_sweep.running_session_ids()
     if running is None:
@@ -224,7 +244,7 @@ def protected_places() -> Protected:
     root = session_folder.configured_root()
     sessions = [folder for session in running if (folder := session_folder.folder_for(root, session))]
     kept = (home, home / ".claude", home / removal_guard.LIST_DIRECTORY, *TEMPORARY_ROOTS, *worktrees, *sessions,
-            *(root / str(row.name) for row in rows), *folder_publication.linux_mount_points())
+            *staff_session_folders(root, record), *folder_publication.linux_mount_points())
     return Protected(reasons_by_file((place, MUST_STAY) for path in kept for place in (path, path.resolve())), frozenset(running))
 
 
@@ -256,7 +276,7 @@ def socket_is_open(path: Path) -> bool:
     return True
 
 
-def entry_fault(path: Path, newest_ns: int) -> str:
+def entry_fault(path: Path, newest_ns: int, protected: Protected) -> str:
     """Why one entry of the path keeps it, or an empty text."""
     pending = [path]
     while pending:
@@ -266,7 +286,9 @@ def entry_fault(path: Path, newest_ns: int) -> str:
             return "another user owns an entry in it"
         if info.st_ctime_ns > newest_ns:
             return CHANGED
-        if stat.S_ISLNK(info.st_mode) and os.readlink(entry).startswith(NIX_STORE):
+        if protected.names_session(entry.name):
+            return RUNNING_SESSION
+        if stat.S_ISLNK(info.st_mode) and Path("/", os.path.normpath(entry.parent / os.readlink(entry)).lstrip("/")).is_relative_to(NIX):
             return NIX_LINK
         if stat.S_ISSOCK(info.st_mode) and socket_is_open(entry):
             return OPEN_SOCKET
@@ -313,7 +335,7 @@ def judge(path: Path, newest_ns: int, protected: Protected, reviewed: Mapping[Fi
             return Staying(path, "it is in a Git repository")
         found = removal_guard.survey(path, entries=entries)
         # This check comes after the survey, so the fingerprint is of a state before newest_ns.
-        if fault := entry_fault(path, newest_ns):
+        if fault := entry_fault(path, newest_ns, protected):
             return Staying(path, fault)
     except (OSError, removal_guard.Refused, RecursionError) as error:
         return Staying(path, f"{tmp_sweep.UNREADABLE}: {removal_guard.single_line(error)}")
@@ -322,7 +344,10 @@ def judge(path: Path, newest_ns: int, protected: Protected, reviewed: Mapping[Fi
 
 
 def command_line_paths() -> Iterator[tuple[Path, str]]:
-    """The paths in the command line of each process. A program can use such a path later, with no file open in it now."""
+    """The paths in the command line of each process. A program can use such a path later, with no file open in it now.
+
+    The text does not show what a relative path, a variable or a pattern names.
+    """
     for process in Path(tmp_sweep.PROC_DIR).iterdir():
         if not process.name.isdecimal():
             continue
@@ -331,8 +356,11 @@ def command_line_paths() -> Iterator[tuple[Path, str]]:
         except (FileNotFoundError, ProcessLookupError):
             continue
         for argument in arguments:
-            whole = [argument] if argument.startswith("/") else []
-            for name in (*whole, *cast(list[str], NAMED_PATH.findall(argument))):
+            text = HOME_FORM.sub(lambda _match: str(Path.home()), argument)
+            found = cast(list[str], NAMED_PATH.findall(text))
+            whole = [text] if text.startswith("/") else []
+            # A path can be the end of a sentence.
+            for name in (*whole, *found, *(name.rstrip(".") for name in found if name.endswith("."))):
                 yield Path(name), f"pid {process.name} names it in its command line"
 
 

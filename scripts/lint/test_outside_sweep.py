@@ -137,20 +137,32 @@ class OutsideSweepTests(unittest.TestCase):
         """Nix keeps a built system as long as such a link is there."""
         system, other = self.folder("system"), self.folder("other")
         (system / "below").mkdir()
-        (system / "below/result").symlink_to("/nix/store/0k0vvgpyc67d-nixos-system")
-        (other / "result").symlink_to("/nix/other")
-        self.assertEqual([self.reason(path, time.time_ns()) for path in (system, other)], [outside_sweep.NIX_LINK, ""])
+        link = system / "below/result"
+        for target in ("/nix/store/0k0vvgpyc67d-nixos-system", "//nix/store", "/nix/var/nix/profiles/system", f"{'../' * 40}nix/store/x"):
+            with self.subTest(target):
+                link.symlink_to(target)
+                self.assertEqual(self.reason(system, time.time_ns()), outside_sweep.NIX_LINK)
+                link.unlink()
+        (other / "result").symlink_to("/nixos/other")
+        self.assertEqual(self.reason(other, time.time_ns()), "")
 
     def test_a_command_line_that_names_a_path_keeps_it(self) -> None:
         """A shell can make a folder below the path later. It has no file open in the path now."""
-        named, spaced, free = self.folder("named"), self.folder("with a space"), self.folder("free")
-        command = [sys.executable, "-c", "import sys; _ = sys.stdin.read()", f'T="{named}/later"; run "$T"', str(spaced)]
-        with mock.patch.object(tmp_sweep, "process_uses_with_lsof", return_value=tmp_sweep.ProcessUsesKnown([])):
+        texts = {"text": 'T="{}/later"; run "$T"', "with a space": "{}", "list": "[{}]", "sentence": "Read {}.",
+                 "tilde": "ls ~/tilde", "variable": "ls $HOME/variable/x", "braces": "ls ${HOME}/braces"}
+        folders = {name: self.folder(name) for name in texts}
+        free = self.folder("free")
+        command = [sys.executable, "-c", "import sys; _ = sys.stdin.read()",
+                   *(text.replace("{}", str(folders[name])) for name, text in texts.items())]
+        with (mock.patch.object(tmp_sweep, "process_uses_with_lsof", return_value=tmp_sweep.ProcessUsesKnown([])),
+              mock.patch.object(Path, "home", return_value=self.root)):
             with subprocess.Popen(command, stdin=subprocess.PIPE) as program:
                 uses = outside_sweep.used_files()
             reason = f"pid {program.pid} names it in its command line"
-            self.assertEqual([uses.get(outside_sweep.file_id(path)) for path in (named, spaced, free)], [reason, reason, None])
-            self.assertNotIn(outside_sweep.file_id(named), outside_sweep.used_files())
+            self.assertEqual({name: uses.get(outside_sweep.file_id(folder)) for name, folder in folders.items()},
+                             dict.fromkeys(folders, reason))
+            self.assertNotIn(outside_sweep.file_id(free), uses)
+            self.assertNotIn(outside_sweep.file_id(folders["text"]), outside_sweep.used_files())
 
     def test_a_change_with_an_old_time_keeps_the_path(self) -> None:
         old = 1_790_000_000
@@ -176,7 +188,13 @@ class OutsideSweepTests(unittest.TestCase):
 
     def test_a_mount_and_a_session_keep_each_folder_above_them(self) -> None:
         mounted, session, free = self.folder("around/mounted"), self.folder("sessions/one"), self.folder("free")
-        stopped = self.folder("sessions/stopped")
+        # The record of a session folder names its staff member. A folder can have another name than its row.
+        by_name, by_owner, by_session = (self.folder(f"sessions/{name}") for name in ("unit-impl", "worktree-3", "worktree-4"))
+        unreadable, ended = self.folder("sessions/unreadable"), self.folder("sessions/ended")
+        for folder, owner, session_id in ((by_owner, "row", "old"), (by_session, "old", "now"), (unreadable, "old", "old"),
+                                          (ended, "old", "old")):
+            session_folder.write_record(folder, session_folder.staff_folder_record(owner, session_id))
+        _ = session_folder.record_path(unreadable).write_text("{")
         home, temporary = self.folder("home"), self.folder("temporary")
         own = (home, self.folder("home/.claude"), self.folder(f"home/{removal_guard.LIST_DIRECTORY}"), temporary)
         with (mock.patch.object(Path, "home", return_value=home),
@@ -185,17 +203,21 @@ class OutsideSweepTests(unittest.TestCase):
               mock.patch.object(tmp_sweep, "running_session_ids", return_value=frozenset({"id-1"})),
               mock.patch.object(session_folder, "configured_root", return_value=session.parent),
               mock.patch.object(session_folder, "folder_for", return_value=session),
+              mock.patch.object(session_folder, "member_for", return_value=session_folder.Member("row", "unit-impl")),
               mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(
-                  rows=(SimpleNamespace(name="stopped", worktree=None),)))):
+                  rows=(), all_rows=(SimpleNamespace(id="row", current_session="now"),)))):
             protected = outside_sweep.protected_places()
         self.assertEqual([protected.reason(path, outside_sweep.file_id(path))
-                          for path in (mounted / "file", mounted.parent, session, session.parent, stopped, free)],
-                         [outside_sweep.MUST_STAY] * 5 + [""])
+                          for path in (mounted / "file", mounted.parent, session, session.parent, by_name, by_owner, by_session,
+                                       unreadable, free, ended)],
+                         [outside_sweep.MUST_STAY] * 8 + ["", ""])
         for path in own:
             self.assertEqual(protected.reason(path, outside_sweep.file_id(path)), outside_sweep.MUST_STAY, path)
-        for name, reason in (("id-1", outside_sweep.RUNNING_SESSION), ("id-10", "")):
+        for name in ("id-1", "claude-id-1.jsonl"):
             path = self.folder(f"other/{name}/part")
-            self.assertEqual(protected.reason(path, outside_sweep.file_id(path)), reason)
+            self.assertEqual(protected.reason(path, outside_sweep.file_id(path)), outside_sweep.RUNNING_SESSION)
+        found = outside_sweep.judge(self.root / "other", time.time_ns(), protected, {})
+        self.assertEqual(found, outside_sweep.Staying(self.root / "other", outside_sweep.RUNNING_SESSION))
 
     def test_unknown_running_sessions_give_no_list(self) -> None:
         with (mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows=())),
