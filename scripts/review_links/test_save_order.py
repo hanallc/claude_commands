@@ -254,9 +254,12 @@ class SaveOrderTests(ListPageFixture):
         self.assertEqual(self.check_parked("silent"), ["unpark", "park"])
 
     def check_unanswered(self, first: str, second: str) -> list_records.ListItem:
-        """The newer save leaves one time, after its first try of the older save and three more. The older save arrives last."""
+        """The newer save leaves after its first try of the older save and three more, and applies one time. The older save arrives last."""
         received, item = self.save_twice(first, second, "unanswered")
-        self.assertEqual(received.count(second), 1, received)
+        applied = [event.what for event in item.log
+                   if (isinstance(event.what, list_records.Unparked) if second == "unpark"
+                       else isinstance(event.what, list_records.PageRequest) and event.what.action == second)]
+        self.assertEqual(len(applied), 1, applied)
         newer = received.index(second)
         self.assertEqual(set(received[:newer]), {first}, received)
         # The page does not count a try without a health answer, so a slow answer can only add a try.

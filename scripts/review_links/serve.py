@@ -6675,8 +6675,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.save_list_action(server, body, fields, attempt, stored=stored, accepted_hold=bool(repair_hold),
                                   repair_hold=repair_hold)
 
-    def end_replaced_press(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]], attempt: str = "",
-                           hold_id: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE) -> bool:
+    def end_replaced_press(self, server: ReviewLinksServer, body: str, fields: dict[str, list[str]]) -> bool:
         """Answer an older press that a newer press replaced. Return False when the older press must apply."""
         answer = server.send_holds.late_press(self.save_request_id(), self.path, body.encode())
         if answer is press_order.Answer.APPLIES:
@@ -6686,9 +6685,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         words = [] if names_target else fields.get("words", [])
         typed = any(text.strip() for text in (*words, *fields.get("schedule_words", [])))
         if typed or answer is press_order.Answer.REPLACED_WITH_NOTE:
-            self.keep_action(fields, "A newer press already changed this.", attempt, hold_id)
+            self.keep_action(fields, "A newer press already changed this.")
             return True
-        server.review_attempts.finish(attempt, SavedReviewAttempt(False, hold_id))
         self.json_response(200, {"state": "saved", "kept": True, "applied": False, "words_saved": False,
                                  "delivery_pending": False, "detail_unavailable": True})
         return True
@@ -6738,7 +6736,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 hold_id = server.review_attempts.start_save(attempt)
             if accepted_hold and action != "delete-picture":
                 list_page.validate_held_action(body)
-            if self.end_replaced_press(server, body, fields, attempt, hold_id):
+            if self.end_replaced_press(server, body, fields):
                 return
             with server.list_store_access():
                 submission, current = list_page.save_action(

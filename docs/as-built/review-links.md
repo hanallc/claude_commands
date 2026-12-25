@@ -6329,9 +6329,10 @@ If an older press of the list arrives later, `press_order.py` compares the thing
 
 | Press | Sets |
 | --- | --- |
-| **Park**, **Unpark**, and the schedule buttons | Parking and schedule of the item |
+| **Park**, **Unpark**, and the buttons that remove or start a schedule | Parking and schedule of the item |
+| Save a schedule | Parking, schedule, work state and queue place of the item |
 | **Work on now**, **Add to queue**, and the queue buttons | Work state and queue place of the item |
-| **Close** | Both of these, and the end of the item |
+| **Close** | All of these, and the end of the item |
 | **Top**, **Clear top** | Top priority of the producer. A **Top** that starts work also sets the work state of its item. |
 | Add or remove a tag | This tag of the item |
 
@@ -6342,11 +6343,12 @@ If an older press of the list arrives later, `press_order.py` compares the thing
 | Only a part of it | It does not apply. It gets the `not-applied` note and message. |
 
 For example, a late **Work on now** applies after **Unpark**, and a late **Close** gets a note after **Park**.
+A late **Close** also gets a note after **Top** of the same item, and a late work or queue press gets one after the schedule is removed.
 **Clear top** replaces only presses of its own item. A late **Top** of another item applies.
 A press for this run only does not cover an older press for more runs. The older press gets the note.
 A replaced press with words, or with the instruction of a schedule, always gets the note and message.
 A press that is not in the table applies as if it were not late, for example words, links and text edits.
-**Later** on a Review card also sets the park time of its item, but this rule does not include it.
+This rule does not include three actions that also change an item: **Later** on a Review card (its park time), the choice of a mockup, and the order of the links.
 When the server refuses the newer press, or an Undo ends it, the older press applies.
 The server keeps this list as long as the hold file, `save.result_keep_days` after the confirmation.
 

@@ -772,7 +772,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 ("add-to-queue", "queue-top", "remove", None), ("", "remove", "remove", None),
                 ("", "remove", "park", ""), ("park", "remove", "unpark", ""), ("", "remove", "work-on-now", ""),
                 ("", "remove", "add-to-queue", ""), ("add-to-queue", "remove", "queue-start", ""),
-                ("add-to-queue", "remove", "queue-top", ""), ("", "remove", "top", ""), ("", "top", "add-to-queue", "")):
+                ("add-to-queue", "remove", "queue-top", ""), ("", "remove", "top", ""), ("", "top", "add-to-queue", ""),
+                ("work-on-now", "remove", "top", ""), ("work-on-now", "top", "remove", "")):
             with self.subTest(older=older, newer=newer):
                 item = self.work_item()
                 if first:
@@ -799,6 +800,18 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                 if first:
                     _ = self.apply_press(press(item, first, "First."))
                 self.check_replaced(item, press(item, older, "Older."), press(item, newer, "Newer."), note)
+        for first, older, newer, note, state in (
+                ("", "schedule", "work-on-now", "Older.", list_records.ItemState.WORKING),
+                ("", "schedule", "add-to-queue", "Older.", list_records.ItemState.QUEUED),
+                ("", "work-on-now", "schedule", None, list_records.ItemState.SCHEDULED),
+                ("", "add-to-queue", "schedule", None, list_records.ItemState.SCHEDULED),
+                ("schedule", "queue-top", "unschedule", "", list_records.ItemState.WORKING)):
+            with self.subTest(older=older, newer=newer):
+                item = self.work_item()
+                if first:
+                    _ = self.apply_press(press(item, first, "First."))
+                self.check_replaced(item, press(item, older, "Older."), press(item, newer, "Newer."), note)
+                self.assertIs(list_records.load(item.producer, item.id).state, state)
 
     def test_late_presses_of_a_repeated_item_compare_the_runs(self) -> None:
         _ = self.press_fixture()
@@ -879,9 +892,12 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         _ = self.press_fixture()
         for older, newer, tag, other in (("park", "add-tag", "", "work"), ("add-tag", "add-tag", "view", "work"),
                                          ("top", "park", "", ""), ("park", "top", "", ""), ("tell", "park", "Check it.", ""),
-                                         ("park", "tell", "", "Check it.")):
+                                         ("park", "tell", "", "Check it."), ("remove", "add-tag", "", "work"),
+                                         ("remove", "clear-top", "", "")):
             with self.subTest(older=older, newer=newer):
                 item, late = self.pressed_item(), send_hold.new_hold_id()
+                if newer == "clear-top":
+                    _ = self.apply_press(self.press(item, "top"))
                 body = self.press(item, older, tag)
                 status, reply = self.send_press(send_hold.new_hold_id(), self.press(item, newer, other), late)
                 self.assertEqual(status, 200, reply)

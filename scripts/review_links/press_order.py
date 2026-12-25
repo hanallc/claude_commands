@@ -29,7 +29,7 @@ class Answer(IntEnum):
 SETS: dict[str, tuple[str, ...]] = {
     "park": ("parking",),
     "unpark": ("parking",),
-    "schedule": ("parking",),
+    "schedule": ("parking", "work"),
     "unschedule": ("parking",),
     "start-now": ("parking",),
     "work-on-now": ("work",),
@@ -44,6 +44,11 @@ SETS: dict[str, tuple[str, ...]] = {
     "add-tag": ("tag",),
     "remove-tag": ("tag",),
 }
+# What a newer press keeps although it does not set it all. An older press that sets this gets a note.
+KEEPS: dict[str, tuple[str, ...]] = {
+    "top": ("end",),
+    "unschedule": ("work",),
+}
 
 
 def _sets(press: ListPress) -> set[tuple[str, ...]]:
@@ -53,10 +58,11 @@ def _sets(press: ListPress) -> set[tuple[str, ...]]:
 
 
 def answer(newer: ListPress, older: ListPress) -> Answer:
-    """Replace the older press when the newer press sets the same thing. Add a note when the newer press does not set it all."""
+    """Replace the older press when the newer press sets or keeps the same thing. Add a note when the newer press does not set it all."""
     new, old = _sets(newer), _sets(older)
     clears_other_item = newer["action"] == "clear-top" and newer["item"] != older["item"]
-    if not new & old or clears_other_item:
+    kept = {(thing, newer["item"], newer["tag"]) for thing in KEEPS.get(newer["action"], ())}
+    if not (new | kept) & old or clears_other_item:
         return Answer.APPLIES
     only_this_run = newer["scope"] == "this" and older["scope"] != "this"
     return Answer.REPLACED if old <= new and not only_this_run else Answer.REPLACED_WITH_NOTE
