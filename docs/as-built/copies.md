@@ -219,7 +219,7 @@ Git writes the first entry with no message when it creates the copy. A later ent
 The copy stays if no ref of the repository reaches the commit of such an entry. The refs `refs/bisect`, `refs/worktree` and `refs/rewritten` of the copy do not count, because they go with it.
 Each command prints `only in <path>: <hash> <date> <subject>` for each such commit. The reason names the short hashes and the unit that owns the copy.
 The owner puts each commit on a branch, or names it as not needed: `copies.py remove --copy <path> --not-needed <full hash> ...`.
-`--not-needed` accepts full hashes only and needs `--copy`. It changes no other reason.
+`--not-needed` accepts full hashes only and needs `--copy`. The command refuses a hash that is not in its own list for the copy. It changes no other reason.
 `worktrees.py finish` and the cleanup of finished worktrees do not read the reflog.
 The Hana guest has no module for the check, so a copy there stays.
 

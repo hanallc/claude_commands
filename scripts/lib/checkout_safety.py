@@ -217,7 +217,7 @@ class WorktreeKeepReason(Enum):
     RESCUE_FAILED = "Git could not preserve the commits"
     HEAD_CHANGED = "the checkout HEAD changed after the save"
     COMMIT_UNTOLD = "no message names its commit"
-    OWN_COMMITS = "the reflog of the copy names commits made in the copy that no ref holds"
+    OWN_COMMITS = "the reflog of the copy names commits made in the copy that no branch or other ref holds"
     REFLOG_UNAVAILABLE = "Git could not check the reflog of the copy"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
@@ -278,7 +278,9 @@ class OwnCommit:
 
 @dataclass(frozen=True)
 class OwnCommits:
+    """The commits that keep the copy, and each hash that the owner gave but that names no such commit."""
     commits: tuple[OwnCommit, ...]
+    unknown: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -326,6 +328,7 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
     repository = path
     failure = WorktreeKeepReason.ANCESTRY_UNAVAILABLE
     own: tuple[OwnCommit, ...] = ()
+    unknown: tuple[str, ...] = ()
     try:
         with git_files.hold_checkout(path) as checkout:
             child = checkout.child_paths()
@@ -361,7 +364,7 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                     return failure
                 if reflog is not None:
                     failure = WorktreeKeepReason.REFLOG_UNAVAILABLE
-                    made = set(_reflog_commits_made_here(checkout.registration)) - reflog.not_needed
+                    made = set(_reflog_commits_made_here(checkout.registration))
                     if made:
                         listed = subprocess.run(
                             [*command, "rev-list", "--single-worktree", "--no-commit-header", "--encoding=UTF-8", "--format=%H%x09%cI%x09%s",
@@ -373,6 +376,8 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                             raise ValueError("Git gave a commit list that cannot be read")
                         own = tuple(OwnCommit(commit, date, display_field(subject)) for commit, date, subject in rows
                                     if commit in made)
+                    unknown = tuple(sorted(reflog.not_needed - {commit.commit for commit in own}))
+                    own = tuple(commit for commit in own if commit.commit not in reflog.not_needed)
                 failure = WorktreeKeepReason.STATUS_UNAVAILABLE
                 status = subprocess.run([*command, "status", "--porcelain=v1", "-z", "--ignored=matching",
                                          "--untracked-files=all", "--ignore-submodules=none"],
@@ -390,8 +395,8 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
         return WorktreeKeepReason.DIRTY
     if kept_ignored_files(entries, generated=generated):
         return WorktreeKeepReason.IGNORED_FILES
-    if own:
-        return OwnCommits(own)
+    if own or unknown:
+        return OwnCommits(own, unknown)
     use = checkout_use_reason(path, read_directories=read_directories)
     if use is not None or not retired:
         return use

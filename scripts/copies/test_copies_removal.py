@@ -185,7 +185,7 @@ class StandingTests(StandingCopyFixture):
                     date = self.git(tree, "show", "-s", "--format=%cI", commit)
                     self.assertIn(f"only in {tree}: {commit} {date} {subject}\n", result.stdout)
                 self.assertRegex(result.stdout + result.stderr,
-                                 f"kept {tree}: the reflog of the copy names commits made in the copy that no ref holds: "
+                                 f"kept {tree}: the reflog of the copy names commits made in the copy that no branch or other ref holds: "
                                  + rf"\w{{12}}, \w{{12}}; owner: {tree.parent.name}; put each commit on a branch")
                 self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)
 
@@ -201,6 +201,8 @@ class StandingTests(StandingCopyFixture):
                     arguments = ("--not-needed", commit)
                     refused = self.cli("remove", "--copy", str(tree), "--not-needed", commit[:12])
                     self.assertIn("is not a full commit hash", refused.stderr)
+                    refused = self.cli("remove", "--copy", str(tree), *arguments, self.head)
+                    self.assertIn(f"--not-needed names a commit that is not in the list of this copy: {self.head}", refused.stderr)
                     refused = self.cli("remove", *arguments)
                     self.assertIn("--not-needed applies to one copy", refused.stderr)
                     self.assertTrue(tree.is_dir())
@@ -234,7 +236,7 @@ class StandingTests(StandingCopyFixture):
                                    ("damaged", entries + "damaged\n", "Git could not check the reflog of the copy"),
                                    ("lost commit", f"{entries}{self.head} {'1' * 40} Name <n@example.invalid> 1 +0000\tcommit: x\n",
                                     "Git could not check the reflog of the copy"),
-                                   ("no message", f"{entries}{entry}\n", f"no ref holds: {commit[:12]}; ")):
+                                   ("no message", f"{entries}{entry}\n", f"no branch or other ref holds: {commit[:12]}; ")):
             with self.subTest(case=case):
                 reflog.unlink(missing_ok=True)
                 if text is not None:

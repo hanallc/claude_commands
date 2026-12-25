@@ -2427,6 +2427,9 @@ def check_numbered_checkout(path: Path, location: Path,
             for commit in reason.commits:
                 if on_commit is not None:
                     on_commit(commit)
+            if reason.unknown:
+                raise CopyCheckoutKept("--not-needed names a commit that is not in the list of this copy: "
+                                       + ", ".join(reason.unknown))
             hashes = ", ".join(commit.commit[:12] for commit in reason.commits)
             raise CopyCheckoutKept(f"{kept.value}: {hashes}; owner: {path.parent.name}; put each commit on a branch, "
                                    + "or name its full hash with copies.py remove --copy PATH --not-needed")

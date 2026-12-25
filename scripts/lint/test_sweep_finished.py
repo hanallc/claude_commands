@@ -3438,7 +3438,7 @@ sys.exit(status)
             return finished_output.check_numbered_checkout(path, path, observed.__setitem__, delete_started=False, retired=True)
 
         observed: dict[Path, checkout_safety.WorktreeKeepReason] = {}
-        with self.assertRaisesRegex(finished_output.CopyCheckoutKept, f"no ref holds: {other[:12]}; owner: unit"):
+        with self.assertRaisesRegex(finished_output.CopyCheckoutKept, f"no branch or other ref holds: {other[:12]}; owner: unit"):
             _ = check()
         self.assertEqual(observed, {path: checkout_safety.WorktreeKeepReason.OWN_COMMITS})
         _ = worktrees.git(self.source, "branch", "saved", other)
