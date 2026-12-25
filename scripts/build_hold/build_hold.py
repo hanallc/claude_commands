@@ -45,6 +45,7 @@ from scripts.build_hold.shared_state_defaults import (
     DEFAULT_RELEASE_DIRECTORY as DEFAULT_RELEASE_DIRECTORY,
     DEFAULT_PROC_ROOT,
     StopStatus as StopStatus,
+    has_holder_file as has_holder_file,
     hold_target,
     holder_directory as holder_directory,
     ssh_hold_target,
@@ -850,13 +851,6 @@ def read_holders(directory: Path) -> HoldState:
             continue
     holders = tuple(sorted(found, key=lambda holder: (holder.since, holder.name)))
     return ActiveHolders(holders) if holders else NoHolders()
-
-
-def has_holder_file(directory: Path) -> bool:
-    try:
-        return any(path.is_file() for path in directory.iterdir())
-    except FileNotFoundError:
-        return False
 
 
 def live_holds(cycle: HoldCycle, directory: Path) -> tuple[Holder, ...]:

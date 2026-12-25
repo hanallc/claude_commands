@@ -1294,7 +1294,7 @@ class HoldEnforcerTests(unittest.TestCase):
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", exit_code))
                 self.assertEqual(saved.get("stop_reason"), "stopped for timed test; run again after the release")
-                self.assertIs(saved.get("stop_pass_requested"), True)
+                self.assertIs(saved.get("run_stop_committed"), True)
                 request, = saved.get("hold_stop_requests", [])
                 self.assertTrue(detached_run_record.confirms_hold_stop(record, record.stem, request))
                 result = detached_runs.result_text(saved, detached_runs.command_result(saved))

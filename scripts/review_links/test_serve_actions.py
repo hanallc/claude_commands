@@ -131,6 +131,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(code, 200, reply)
             answer = cast(dict[str, list[object]], json.loads(reply))
             self.assertEqual(answer["closed"], [False] * len(forms))
+            self.assertEqual(answer["words_field"], [True] * len(forms))
             return cast(list[str], answer["go_words"])
 
         def states(*forms: str) -> list[str]:
@@ -2249,7 +2250,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn("frame-src 'self'", headers["content-security-policy"])
         self.assertNotEqual(headers.get("x-frame-options"), "DENY")
         self.assertIn(b"<h1>Hana console</h1>", body)
-        self.assertIn(b'data-url="/console/review.html" data-title="Review"', body)
+        self.assertNotIn(b'data-page="review"', body)
         self.assertIn(b'href="?page=rebuilds" data-page="rebuilds"\ndata-url="/console/rebuilds.html"', body)
         self.assertTrue((self.root / change_page.CONSOLE_FOLDER / change_page.BROWSER_MANIFEST).is_file())
         for path in ("/console", "/console?page=questions"):
@@ -2693,7 +2694,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 (async()=>{
  await until(()=>stops().querySelector('[data-for-you-cards]').dataset.count==='0');
  check(stops().hidden && badge.hidden,'Zero actions give no group and no count.');
- check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
+ check(!document.querySelector('[data-page=review]'),'The navigation has no Review entry.');
 })();
 """)
             action = add_action("Restore GitHub access")
@@ -3567,7 +3568,12 @@ const until=async(test,message)=>{
 
     def test_console_news_records_the_open_page_and_names_pages_with_new_items(self) -> None:
         configuration = conf.path("console")
-        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
+        source = re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M)
+        # The test needs a second page with an items function.
+        _ = configuration.write_text(source
+            + "\npage.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
+            + "page.review.url=python:scripts.review_links.review_page:page_url\n"
+            + "page.review.items=python:scripts.review_links.review_page:waiting_items\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "REVIEW_LINKS_ROOT": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1",
             "STAFF_FILE": str(self.root.parent / "staff.json")})))
