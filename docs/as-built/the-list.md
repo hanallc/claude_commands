@@ -1079,7 +1079,8 @@ The SHA-256 of the document text identifies the revision.
    An item with After entries also gets the Blocked mark and the After words in its next step.
    Each present item also becomes part of the Plan, whatever its state.
    If the item waits for the Plan, the write removes that link and gives the reason in the log.
-   This write starts no work. A Task that waited only for the Plan stays Queued without the Blocked mark until the button starts it.
+   This write starts no work. A Task that waited only for the Plan stays Queued without the Blocked mark, and the button starts it.
+   A Task whose other After items are done is ready, so the scheduled job can start it with its start notice.
    An item that is part of a different Plan stays there, and the producer gets one line.
    A line that names the Plan itself gets no link. That line ends as a fault, and the producer gets one line.
 4. Write the missing After links of each line whose item is New, Queued or Scheduled, no matter who made the item.

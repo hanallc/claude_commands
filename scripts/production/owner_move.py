@@ -268,7 +268,7 @@ def restore(backup: Path) -> tuple[str, bool]:
                     kept.append(f"{item.id}: {row['state']} at the backup, {item.state.value} now: state kept")
             if changes:
                 _ = the_list.update(keeper, item.id, changes, source=WRITE_SOURCE)
-        except list_records.ListError as error:
+        except (OSError, list_records.ListError) as error:
             refused.append(f"{row['id']}: not put back. {error}")
             continue
         owners += "owner" in changes

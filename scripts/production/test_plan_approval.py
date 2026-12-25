@@ -213,6 +213,14 @@ class PlanApprovalTests(unittest.TestCase):
                     self.assertEqual(states, [ItemState.QUEUED] * 3)
                     self.assertEqual(queue_order.read(OWNER.id), (present.id, "L3", "L4"))
 
+    def test_an_item_does_not_wait_for_the_title_of_a_plan_without_a_line(self) -> None:
+        for button in BUTTONS:
+            with self.subTest(button=button), private_plan() as plan:
+                present = queued("Review")
+                text = line(present.number, "Review", after=f'"{plan.title}"')
+                self.assertTrue(plan_approval.approve(KEEPER, plan.id, text, button, REQUEST).approved)
+                self.assertEqual(the_list.after_numbers(load(present.number)), ())
+
     def test_a_new_item_names_the_button_only_when_the_item_shows_it(self) -> None:
         for button in BUTTONS:
             with self.subTest(button=button), private_plan() as plan:

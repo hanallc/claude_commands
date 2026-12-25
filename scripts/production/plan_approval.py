@@ -360,8 +360,8 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
 
     for number, line in lines.items():
         # A Plan ends after its items, so an item that waits for its own Plan never starts.
-        after = tuple(entry for entry in line.after if entry != plan.number
-                      and (isinstance(entry, int) or titles.get(entry.title) != [plan.number]))
+        after = tuple(entry for entry in line.after if entry != plan.number and (isinstance(entry, int) or
+                      set(titles.get(entry.title, [plan.number] if entry.title == plan.title else [])) != {plan.number}))
         if after != line.after:
             problems.append(ProducerLine(line.title, f"After names item {plan.number}, which is this Plan. "
                                                      + "The item does not wait for it."))
