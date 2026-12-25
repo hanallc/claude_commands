@@ -145,8 +145,8 @@ class StandingTests(StandingCopyFixture):
             with ExitStack() as attempt:
                 if len(paths) == 1 and paths[0].name == "run-code":
                     folder = paths[0].parent
-                    state = folder_publication.publication_state((folder.parent,), paths=(folder,))
-                    key = folder_publication.PublicationKey(folder.parent, (folder.name,))
+                    key, = build_folders.publication_keys(build_folders.path_change_names((folder,)))
+                    state = folder_publication.publication_state((key.root,), paths=(folder,))
                     lock = folder_publication.publication_lock_path(state, key)
                     try:
                         _ = attempt.enter_context(folder_publication.publication_lock(

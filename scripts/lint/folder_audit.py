@@ -747,8 +747,11 @@ def audit(rust: Path, temps: list[Path], expected: frozenset[str] | None, now: f
         scratch_settings = conf.read("scratch")
     if clone_roots is None:
         build = copy_record.build_root()
+        clone_roots = [copy_record.root(), build]
+        # The unit list reads the build root. An unsafe root must stop the audit first.
+        _ = checked_scan_roots((rust, rust / RUST_SCRATCH_NAME, *temps, *clone_roots))
         units = build_folders.copy_unit_folders(build, exclude_root_child=build_folders.copy_exclusions())
-        clone_roots = [copy_record.root(), build, *(unit for unit in units if isinstance(unit, Path))]
+        clone_roots.extend(unit for unit in units if isinstance(unit, Path))
     discovered = candidates(rust, temps, expected, clone_roots=clone_roots,
                             scratch_settings=scratch_settings)
     if removing:
