@@ -11808,6 +11808,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 if isinstance(state, worker_panes.StartRefused):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(state.reason.value + ": " + state.detail, result.stderr)
+                if isinstance(state, (worker_panes.StartRefused, worker_panes.AdmissionRefused)):
+                    outcome, = result.outcomes
+                    assert isinstance(outcome, accounts.SessionMoveRefused)
+                    self.assertTrue(outcome.stopped)
                 if isinstance(state, worker_panes.AdmissionRefused):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(state.reason, result.stderr)
@@ -11820,6 +11824,9 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.world.outcome = herdr.PromptNotSubmitted("not ready")
         result = self.move("claude2")
         self.assertIn("source not started", result.stderr)
+        outcome, = result.outcomes
+        assert isinstance(outcome, accounts.SessionMoveRefused)
+        self.assertFalse(outcome.stopped)
         self.assertEqual(len(self.world.launches), 1)
         self.assertEqual(self.world.requests[0][2]["CLAUDE_CONFIG_DIR"], str(self.root / ".claude2"))
         self.assertFalse(any(command[:2] == ("agent", "prompt") for command in self.world.commands))
