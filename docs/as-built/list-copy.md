@@ -106,10 +106,11 @@ The page server sends a failed message again on its timer. It sends the notice o
 The copy gets one library file, `library_address` in `config/list_copy.conf`, before the box starts. The browser answers that address from the file. The Workflows page loads no library.
 
 `list_copy.py run -- <program>` runs one program on a fresh copy and gives its output and exit code. Use the paths in the box.
+Run each `list_copy.py` command from the root of a worktree. In `~/.claude`, the command stops with exit 1.
 
 ## The proof of the seal
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --report <folder>`.
+Run `./scripts/lib/py scripts/list_copy/list_copy.py prove --report <folder>` from a worktree.
 It makes a fresh copy and prints one line for each check. Exit 0 means that each check passed.
 The proof checks that the server retries a failed send without a restart.
 It compares the recipient and the full message with the first failed send.
@@ -213,9 +214,9 @@ A missing result does not change the exit code. Read the page to see if the run 
 
 ## Validate the List
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py validate --report <folder>`.
+1. Run `./scripts/lib/py scripts/list_copy/list_copy.py validate --report <folder>` from a worktree.
 2. Read `<folder>/report.json`.
-3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>`.
+3. Run `./scripts/lib/py scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>` from the worktree.
 
 The output of `compare` has one line `<operation>: <part>` for each difference. Exit 1 means that there is a difference.
 The error stream has the notes. A note does not change the exit code:
