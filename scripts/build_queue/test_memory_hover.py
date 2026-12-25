@@ -1437,7 +1437,8 @@ const runningHeadings = bounds(document.querySelector('.walk-table thead'));
 const title = tip.querySelector('dt.title');
 const range = document.createRange();
 range.selectNodeContents(title);
-const lines = new Set([...range.getClientRects()].map(box => box.top));
+// The line clamp keeps the hidden lines in the range. Measure only the lines in the title box.
+const lines = [...range.getClientRects()].filter(box => box.bottom <= bounds(title).bottom);
 const heading = document.querySelector('.queue-title');
 const bar = heading.parentElement.querySelector('.roomb');
 const titleStatus = bounds(tip.querySelector('dd.title'));
@@ -1451,7 +1452,7 @@ const measured = {
   rowOverlap:overlaps(card, bounds(row)) || overlaps(card, bounds(neighbor)),
   columnHeadingOverlap:overlaps(card, runningHeadings),
   highlightOffset:Math.round(bounds(band).top - bounds(highlighted).top),
-  titleLines:lines.size, titleStatusOverlap:overlaps(range.getBoundingClientRect(), titleStatus),
+  titleLines:new Set(lines.map(box => box.top)).size, titleStatusOverlap:lines.some(box => overlaps(box, titleStatus)),
   headingOverlap:[...heading.children].some(text => overlaps(bounds(text), bounds(bar))),
   sameBand:getComputedStyle(heading.parentElement, '::before').backgroundColor
     === getComputedStyle(document.querySelector('.walk-head')).backgroundColor,
