@@ -33,8 +33,9 @@ class ListPageFirefoxTests(ListPageFixture):
         directory = images.images_root(root)
         overview = image_store.register_file(shot, directory, "Overview")
         pair = image_store.register_file(shot, directory, "Details and revised", before=shot)
-        picture = image_store.register_file(shot, directory, "Layout")
-        links = [f"{images.PAGE_PATH}#image={record['id']}" for record in (overview, pair, picture)]
+        # Only the picture record links the deleted picture to the item.
+        picture = image_store.register_file(shot, directory, "Layout", list_item="L1", list_keeper=MORTY.id)
+        links = [f"{images.PAGE_PATH}#image={record['id']}" for record in (overview, pair)]
         _ = self.add("Check the layout", number=1, evidence=" ".join((*links, "https://example.test/layout")))
         self.check_list_browser_actions(r'''
  const picture=()=>recordDetails(row()).querySelector('[data-list-picture="DELETED_PICTURE"]');
@@ -86,6 +87,7 @@ class ListPageFirefoxTests(ListPageFixture):
   location.reload();
   return;
  }else{
+ if(!picture()) throw Error('The linked picture has no thumbnail in the item.');
  const tokens=[],undos=[];
  let currentHold;
  const fetchPage=window.fetch;

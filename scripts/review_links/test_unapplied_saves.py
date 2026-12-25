@@ -92,6 +92,14 @@ class UnappliedTests(ReviewLinksServerFixture):
         _ = list_page.save_go_no(self.root, urlencode({**fields, "ask": current.ask_id, "token": token}))
         self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
 
+    def test_a_note_shows_the_picture_of_its_words(self) -> None:
+        note = unapplied_saves.Note(staff.StaffId("morty"), "L1", "1", "1", "Go", "2026-12-01T10:00:00+00:00", unapplied_saves.UNSAVED_REASON,
+                                    "", f"Image: /old/pasted/{'0' * 20}.png", staff.StaffId("sdlc"), "", "", "")
+        with patch.object(unapplied_saves, "_item_notes", return_value=(note,)):
+            shown = unapplied_saves.note_html("morty", "L1")
+        self.assertNotIn("/old/pasted", shown)
+        self.assertIn("Picture not found", shown)
+
     def test_words_of_a_lost_go_reach_the_producer_once(self) -> None:
         self.prepare_server()
         keeper, _unit, item, _ask, body = self.go_fixture()

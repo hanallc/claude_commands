@@ -467,7 +467,7 @@ class NativeVerdictTests(unittest.TestCase):
                 self.assertEqual(item.log[-1].words, 'Check found a problem: not works: the spacing differs')
                 saved = next(item for item in change_review.pending(listing) if item['#'] == row)
                 self.assertEqual(change_review.current_verdict(saved), change_review.CurrentChangeVerdict(
-                    change_review.ChangeVerdictKind.NOT_WORKS, 'not works: the spacing differs',
+                    change_review.ChangeVerdictKind.NOT_WORKS, 'not works: the spacing differs', fault_pressed=False,
                 ))
                 slots = change_routing.delivery_slots(record)
                 self.assertFalse(slots.validation_requested)

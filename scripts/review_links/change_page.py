@@ -67,7 +67,7 @@ from scripts.production.production_doc import Refusal as Refusal, read_productio
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
 from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
-from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
+from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, pasted_image, picture_links,
                                   question_record, refusal_answer_index, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.message.review_hold import REVIEW_ASK_LEAD as REVIEW_ASK_LEAD
@@ -422,6 +422,8 @@ class LinkedChange:
     questions: tuple[question_record.Question, ...] = ()
     unread_questions: tuple[str, ...] = ()
     answerers: tuple[tuple[str, staff.StaffId], ...] = ()
+    # The questions with the lines of their later pictures. The signed revision of the card uses the repr, so it has no part of these.
+    shown_questions: tuple[question_record.Question, ...] = field(default=(), repr=False, compare=False)
 
     @property
     def fault_recipients(self) -> tuple[staff.StaffId, ...]:
@@ -1490,6 +1492,12 @@ def save_change_slots(path: Path, row: str, fields: StoredDeliverySlots) -> None
         tag = question["question_id"]
         events = tuple(event for event in log if event.feedback_request_id in (tag, answer_log_id(tag)))
         pairs = change_move.exchanges(key, path, cells, data, events, item, staff.snapshot())
+        if not question.get("delivery"):
+            # Only a send opens a closed exchange again.
+            closed = {pair.exchange_id for pair in item.filed_exchanges
+                      if pair.source_key == key and pair.answer is list_exchange.QuestionWithoutAnswer.CLOSED}
+            pairs = tuple(pair for pair in pairs
+                          if pair.exchange_id not in closed or pair.answer is not list_exchange.QuestionWithoutAnswer.OPEN)
         return change_move.conversation(item, pairs)
 
     item_changes.edit_change(path, row, edit)
@@ -2665,7 +2673,7 @@ def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, fai
     if isinstance(question, NoQuestion):
         return ""
     feedback = isinstance(question, (OpenFeedback, CompletedFeedback))
-    content = ('<h2>Feedback</h2>' if feedback else '<h2>Question</h2>') + review_html(question.text)
+    content = ('<h2>Feedback</h2>' if feedback else '<h2>Question</h2>') + pasted_image.render_words(question.text, review_html)
     if isinstance(question, AnsweredQuestion):
         if feedback:
             names = names if names is not None else staff_names.StaffNames(staff.StaffSnapshot(()))
@@ -2676,7 +2684,7 @@ def question_html(question: NoQuestion | OpenQuestion | AnsweredQuestion, *, fai
                 answer = '<p>' + names.role_label(showrunner, label) + answer[len(prefix):]
             content += answer
         else:
-            content += '<h2>Answer</h2>' + review_html(question.answer)
+            content += '<h2>Answer</h2>' + pasted_image.render_words(question.answer, review_html)
     elif not failed:
         action = "act on" if feedback else "answer"
         content += f'<p>The {showrunner} will {action} this</p>'
@@ -3201,8 +3209,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             current = answer_row(page, row_id)
             if linked is None and change_on_list(current):
                 raise ChangeHandoffRefused("Open the report on the List.")
-            reviewed_fault = linked is not None and change_review.linked_reviewed_fault(current)
-            if current.get("Verdict") and not reviewed_fault:
+            reviewed_without_works = linked is not None and change_review.linked_reviewed_without_works(current)
+            if current.get("Verdict") and not reviewed_without_works:
                 raise ChangeHandoffRefused("this row already has a saved answer")
             slots = status.slots(page, row_id)
             retry = outcome == "question" and review_question_failed(status, page, row_id, slots.question)
@@ -3227,7 +3235,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 raise question_record.AnswerRefused("the saved validator is unavailable")
             _ = row_production(page, row)
             if linked is not None and outcome in ("question", "validate"):
-                if reviewed_fault:
+                if reviewed_without_works:
                     change_review.reopen_linked_fault(page.review_list, current, message_page.production)
                 # TEMPORARY: removed in List 2973 phase 4
                 retain_linked_exchange(status, page, current, slots, message_page.production)

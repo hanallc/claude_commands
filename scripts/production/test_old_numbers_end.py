@@ -348,7 +348,7 @@ class OldNumbersEndTests(unittest.TestCase):
                                      (list_records.ItemType.PROPOSAL, list_records.RequestedBy.NATE))
                 else:
                     self.assertEqual((list_records.item_type(item), item.requested_by),
-                                     (list_records.ItemType.ENHANCEMENT, owner))
+                                     (list_records.ItemType.PROPOSAL if maker == "draft" else list_records.ItemType.ENHANCEMENT, owner))
                 self.assertEqual(list(folder.glob("*.md")), [])
                 self.assertEqual(list((list_records.folder(keeper).parents[1] / "record-ids").glob("proposal.*")), [])
 
