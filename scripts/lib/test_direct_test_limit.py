@@ -326,6 +326,8 @@ class Holder(unittest.TestCase):
         self.environment["CODEX_THREAD_ID"] = "holder"
         _ = self.holding_test()
         self.environment["CODEX_THREAD_ID"] = "sibling"
+        single = self.run_case("test_short")
+        self.assertEqual(single.returncode, 0, single.stdout + single.stderr)
         result = self.invoke(sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases", cwd=checkout)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
