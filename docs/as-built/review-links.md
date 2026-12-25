@@ -6242,6 +6242,12 @@ The outbox stores each request in localStorage under `console-save:<id>` before 
 All callers with the same ID share the entry and the promise of its reply.
 The outbox sends requests in each slot in order, including after a reload.
 With `replace:true`, a new request replaces an unsent request in the same slot.
+The saves of one List item share a group. Before a newer save leaves, the outbox sends each older save of its group that the server did not accept.
+This order also holds for older saves of another tab or of the page before a reload.
+A newer save ends the Undo time of such an older save. A later press on that Undo shows `Too late to undo. Saved.`
+An older save whose Undo the same window shows keeps its Undo time, and the newer save does not wait for it.
+If an older save fails, the newer save tries it again after 1, 2 and 5 seconds. If the older save fails again, the newer save leaves.
+The page shows the result of a newer press at once. Only the request waits.
 The page uses `onStored` to check storage before it clears the words.
 The entry contains the request ID, path, query, headers, body, item, button and first press time.
 The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.

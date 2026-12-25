@@ -13001,7 +13001,7 @@ function bindFeedbackForm(form,view=tableView){
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
 ''', WorkPreview(r'''    if(action==='approve-plan') options.onPending=pendingPlan;
-'''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,onStored:previewSave,
+'''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,group:'item/'+key,onStored:previewSave,
      itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
      hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
      allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);

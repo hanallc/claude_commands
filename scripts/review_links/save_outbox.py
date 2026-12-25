@@ -4,7 +4,7 @@ from scripts.review_links import send_hold
 
 SCRIPT = r'''window.saveOutbox || (() => {
  const prefix='console-save:',refusedPrefix='console-refused:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER;
- const delays=[1000,2000,5000,10000,15000];
+ const delays=[1000,2000,5000,10000,15000],olderTries=3;
  const wakeups=new Set();
  let consoleView=window;
  try{if(window.top.saveOutbox) consoleView=window.top;}catch{}
@@ -13,7 +13,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   addEventListener('pageshow',saveOutbox.resume);
   return;
  }
- const active=new Map(),running=new WeakMap(),slots=new Map();
+ const active=new Map(),running=new WeakMap(),slots=new Map(),undoShown=new Set();
  const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const frameSignals=new WeakMap();
@@ -202,6 +202,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(closedFrame) closedFrame.catch(()=>{});
   for(let attempt=0;;attempt++){
    if(stage==='picture' && triesEnded(entry)) return;
+   const older=stage==='post' ? olderSaves(entry) : [];
+   if(older.length && !await sendOlder(older) && attempt<olderTries){
+    failed(entry);
+    await retryAfter(delays[attempt]);
+    continue;
+   }
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
    const keepalive=!attempt && Boolean(options.keepalive);
@@ -275,7 +281,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const entry=read(key);
   return entry===unavailable ? undefined : entry;
  }
- function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal,hasWords){
+ function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal,hasWords,group){
   const key=prefix+id;
   const existing=active.get(key) ?? read(key);
   if(existing && existing!==unavailable && !existing.refused){staged.delete(id);return existing;}
@@ -285,7 +291,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(batch) headers.set('X-Save-Pictures',String(batch.rows.length));
   const entry={id,key,slot,order:++order,
    path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
-   stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal})};
+   stored:true,timeout:(seconds ?? 30)*1000,...(keepRefusal && {keepRefusal}),group};
   active.set(entry.key,entry);
 
   if(batch){
@@ -444,6 +450,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    const first=await post(entry,options);
    if(!entry.hold) return finish(entry,first);
    if(onHeld){
+    undoShown.add(entry.key);
     try{
      if(await onHeld(await first.json())){
       returnPictures(entry);
@@ -453,10 +460,29 @@ SCRIPT = r'''window.saveOutbox || (() => {
     }catch(error){
      running.set(entry,result(entry));
      throw error;
-    }
+    }finally{undoShown.delete(entry.key);}
    }
   }
   return result(entry,onPending);
+ }
+ // Another tab or an earlier page can still repeat an older save of this group.
+ function olderSaves(entry){
+  return entry.group ? waiting().filter(older=>older.group===entry.group && older.pressedAt<entry.pressedAt &&
+   !older.confirmed && !undoShown.has(older.key)).sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order) : [];
+ }
+ // Return true when the server accepted each older save.
+ async function sendOlder(saves){
+  try{
+   for(const {id,path,headers,body,timeout} of saves){
+    const signal=AbortSignal.timeout(timeout);
+    let response=await window.fetch(path,{method:'POST',headers,body,signal});
+    // The server applies saves in due order, so end the Undo time of the older save.
+    if(response.headers.get('X-Send-Hold')==='held') response=await window.fetch(base+(await response.json()).hold+'/send',
+     {method:'POST',headers:{[requestHeader]:id},signal});
+    if(response.status>=500) return false;
+   }
+   return true;
+  }catch{return false;} // The connection was lost or the answer was slow.
  }
  function send(entry,options,onHeld,onPending,view){
   entry=active.get(entry.key) ?? entry;
