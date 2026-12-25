@@ -2566,7 +2566,8 @@ document.querySelector('#result').textContent = JSON.stringify({
 renderWalk(__READING__);
 const opacity = selector => [...document.querySelectorAll('#walk ' + selector)].map(row => getComputedStyle(row).opacity);
 document.querySelector('#result').textContent = JSON.stringify([
-  opacity('.wrow.held'), opacity('tr.held'), opacity('.wrow.wait'), opacity('tr.wait')]);
+  opacity('.wrow.held'), [...new Set(opacity('tr.held > :not(.kill)'))], opacity('tr.held'), opacity('tr.held > .kill'),
+  opacity('.wrow.wait'), opacity('tr.wait')]);
 """.replace("__READING__", json.dumps(reading))
         with tempfile.TemporaryDirectory(prefix="kept-place-dim-") as folder:
             page = Path(folder) / PAGE_NAME
@@ -2576,7 +2577,7 @@ document.querySelector('#result').textContent = JSON.stringify([
             result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
-        self.assertEqual(cast(list[list[str]], json.loads(output)), [["0.45"], ["0.45"], ["1", "1"], ["1", "1"]])
+        self.assertEqual(cast(list[list[str]], json.loads(output)), [["0.45"], ["0.45"], ["1"], ["1"], ["1", "1"], ["1", "1"]])
 
     def test_memory_bars_of_runs_not_on_natedev_are_see_through(self) -> None:
         """The user, 11-30 (List 893): these bars must not hide text that they meet."""

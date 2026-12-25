@@ -42,7 +42,7 @@
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
 // Use --kill-remote-shot with an output PNG path to capture the Running rows.
-// Use <output-folder> --kill-shared-shot to capture the Kill window of a merge test and of a CI run.
+// Use <output-folder> --kill-shared-shot to capture the Kill window of a merge test, of a CI run and of a kept place.
 // Use --step-count-shot with an output PNG path to capture the planned hold.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
@@ -1424,6 +1424,7 @@ try {
         killReadReferences = new Set(query.getAll('reference'));
         const listed = [
           ...servedReading.walk,
+          ...servedReading.held_places ?? [],
           ...servedReading.outside_queue,
         ].flatMap(row => row.kill_ref ? [row.kill_ref] : []);
         const localIndex = listed.indexOf(killRef);
@@ -2535,6 +2536,11 @@ try {
           }
           // List 1010: the rows of one merge test share one Kill. A CI run has one Kill and no recipient.
           const mergeRef = '1'.repeat(64), ciRef = '2'.repeat(64);
+          // List 636: a kept place has the same Kill. It has no PID.
+          const keptRef = '5'.repeat(64);
+          // The failed step of the run is not its job. The Kill names the job.
+          const keptStep = 'unit-board kept place: test all';
+          const keptMessage = `nate killed your kept place "test all" from the Builds page at ${killTime}.`;
           const mergeWarning = 'This stops the whole merge test.', ciWarning = 'This cancels the whole CI run.';
           const openSharedRows = async () => {
             const aws = readings.kill_running.walk.find(row => row.scaler_run);
@@ -2547,11 +2553,15 @@ try {
                 message:`${killMessage('merge test', 3100001)} The merge stays stopped. To run it again: land_queue.py resume-group c-1`},
               [ciRef]:{handle:'4'.repeat(64), pid:3100004, started_by:'GitHub CI on hana-linux-2', recipient_name:'',
                 step:'CI run', warning:ciWarning, message:killMessage('CI run', 3100004)},
+              [keptRef]:{handle:'6'.repeat(64), pid:null, started_by:'unit-board, a unit director',
+                recipient_name:'unit-board', step:keptStep, message:keptMessage},
             };
             killResults = [];
             retainedKillResults = [];
             killPost = killPostReply = undefined;
-            servedReading = {...base, psi:{some:0,full:0}, pressure:'none', waiters:[], held_places:[], outside_queue:[],
+            servedReading = {...base, psi:{some:0,full:0}, pressure:'none', waiters:[], outside_queue:[],
+              held_places:[{kind:'held', key:'kept-fixture', kill_ref:keptRef, unit:'unit-board', position:1,
+                job:'test all', failed_step:'mend', verify:'lint', step:'mend', kept_until:'22:37 PST', targets:['natedev']}],
               staff_names:{...base.staff_names, ...readings.kill_running.staff_names, ...readings.remote_verify_kill.staff_names},
               walk:[
                 {...local, key:'merge-local', name:'unit-board test affected', title:{unit:'unit-board',step:'test affected'},
@@ -2564,15 +2574,16 @@ try {
           };
           if (killSharedShot) {
             const paths = [];
-            for (const [key, name, warning] of [['merge-aws', 'kill-merge-test-dark.png', mergeWarning],
-              ['ci-run', 'kill-ci-run-dark.png', ciWarning]]) {
+            for (const [key, name, warning] of [['row:merge-aws', 'kill-merge-test-dark.png', mergeWarning],
+              ['row:ci-run', 'kill-ci-run-dark.png', ciWarning],
+              ['held:kept-fixture', 'kill-kept-place-dark.png', 'The place ends at once. The next run gets a new place.']]) {
               await openSharedRows();
               const shown = await evaluate(`(() => {
                 document.querySelector('.legend-box').open = false;
                 for (const section of document.querySelectorAll('#leftovers, #swap, #report-charts')) section.hidden = true;
                 document.body.style.paddingBottom = '520px';
                 document.querySelector('#walk-title').scrollIntoView({block:'start'});
-                document.querySelector('tr[data-tip="row:${key}"] .kill-run').click();
+                document.querySelector('tr[data-tip="${key}"] .kill-run').click();
                 const dialog = document.querySelector('#kill-dialog');
                 const boxes = ['#walk-title', '#walk', '#kill-dialog'].map(part => document.querySelector(part).getBoundingClientRect());
                 const left = Math.max(0, Math.min(...boxes.map(box => box.left)) - 8);
@@ -2907,6 +2918,62 @@ try {
             killPostReply(mergeStopping);
             await evaluate('window.killReplies[0]');
             assert.deepEqual(await evaluate(mergeStates), bothStopping, 'The saved record must show on both rows.');
+            const keptControl = "document.querySelector('tr[data-tip=\"held:kept-fixture\"] .kill-run')";
+            assert.deepEqual(await evaluate(`(() => {
+              const control = ${keptControl};
+              showKillTip(control);
+              const tip = [...document.querySelectorAll('#kill-tip:not([hidden]) > *')].map(part => part.textContent);
+              control.click();
+              const dialog = document.querySelector('#kill-dialog[open]');
+              const shown = element => element.getClientRects().length > 0;
+              return {label:control.getAttribute('aria-label'), tip, heading:dialog.querySelector('h2').textContent,
+                labels:[...dialog.querySelectorAll('dt')].filter(shown).map(label => label.textContent),
+                values:[...dialog.querySelectorAll('dd')].filter(shown).map(value => value.textContent),
+                warning:dialog.querySelector('#kill-warning').innerText.trim(),
+                message:dialog.querySelector('#kill-message').textContent,
+                submit:dialog.querySelector('#kill-submit').textContent};
+            })()`), {label:'Kill this kept place', tip:['Kill this kept place'], heading:'Kill this kept place?',
+              labels:['Kept place','Kept until'], values:['unit-board · test all','22:37 PST'],
+              warning:'The place ends at once. The next run gets a new place. This message goes to unit-board:',
+              message:keptMessage, submit:'Kill the kept place'});
+            killPost = killPostReply = undefined;
+            const keptState = "document.querySelector('tr[data-tip=\"held:kept-fixture\"] .kill-state')?.textContent";
+            assert.equal(await evaluate(`(() => {
+              document.querySelector('#kill-words').value = 'Start a new test.';
+              document.querySelector('#kill-submit').click();
+              return ${keptState};
+            })()`), 'Stopping');
+            assert.deepEqual(await nextKillPost(), {reference:keptRef,token:killToken,handle:sharedOffers[keptRef].handle,
+              words:'Start a new test.',kill_number:'0'});
+            const keptKilled = {...killedResult,reference:keptRef,step:keptStep,pid:null,
+              recipient_role:'unit director',recipient_name:'unit-board'};
+            killResults = [keptKilled];
+            killPostReply(keptKilled);
+            await evaluate('window.killReplies[1]');
+            const keptText = `Killed by you at ${killTime} · unit director unit-board informed`;
+            assert.equal(await evaluate(keptState), keptText);
+            servedReading = {...servedReading, held_places:[]};
+            assert.deepEqual(await evaluate(`(async () => {
+              window.render = renderReading;
+              await pageRefresh.refresh(true);
+              await refreshKill();
+              return [document.querySelectorAll('#walk tr.held').length, document.querySelector('#kill-results').textContent];
+            })()`), [0, `${keptStep} · ${keptText}`], 'The row goes away and the strip shows no PID.');
+            killResults = [{...keptKilled, stop:'Kept place already gone', delivery:''}];
+            assert.equal(await evaluate(`(async () => {
+              await refreshKill();
+              return document.querySelector('#kill-results').textContent;
+            })()`), `${keptStep} · Kept place already gone`);
+            await openSharedRows();
+            const noAnswer = 'Not stopped: The build queue service did not answer.';
+            killResults = [{...keptKilled, stop:'Stop unconfirmed', delivery:'', kill_number:1,
+              reason:'The build queue service did not answer.'}];
+            assert.deepEqual(await evaluate(`(async () => {
+              await refreshKill();
+              return [${keptState}, Boolean(${keptControl}), document.querySelector('#kill-results').textContent];
+            })()`), [noAnswer, true, ''], 'The kept row says that the place stays, and offers Kill again.');
+            await openSharedRows();
+            assert.deepEqual(await sharedDialog('kill-fixture'), normalView, 'A run after a kept place shows its own lines.');
             console.log(JSON.stringify({pass:true,proof:'Kill control'}));
           }
           break browserProof;

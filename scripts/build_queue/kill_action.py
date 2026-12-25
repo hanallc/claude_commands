@@ -44,6 +44,7 @@ from scripts.lint import memory_admit
 from scripts.mac_test import claim_state
 from scripts.message import send_budget, session_send
 from scripts.production import land_runs, staff
+from scripts.production.development_roles import base_kind
 
 
 PATH = "/console/build-kill"
@@ -54,6 +55,8 @@ BUILD_STEPS = CARGO_BUILD_VERBS | {"cargo", "cargo-nextest", "fmt"}
 # These programs own the stop of the commands below them.
 OWN_STOP_PROGRAMS = frozenset({"validate_ci.sh", "ci_cargo_front.py", "gate.py"})
 QUEUE_PLACE = "queue_place.py"
+# The queue record of an ended kept place needs words. These stand in when the user types none.
+KEPT_PLACE_WORDS = "Kill on the Builds page"
 
 
 @dataclass(frozen=True)
@@ -143,8 +146,34 @@ class CiRunCandidate:
         return sha256(json.dumps(("ci-run", run.repository, run.run_id, run.attempt)).encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class KeptPlaceCandidate:
+    """The place that the queue keeps for the next run of a unit. No process holds it."""
+
+    kept_id: str
+    unit: str
+    job: str
+
+    @property
+    def step(self) -> str:
+        return f"{self.unit} kept place{f': {self.job}' if self.job else ''}"
+
+    @property
+    def reference(self) -> str:
+        return sha256(json.dumps(("kept-place", self.kept_id)).encode()).hexdigest()
+
+
+def kept_candidate(place: admission_records.HeldPlace, names: StepNames) -> KeptPlaceCandidate:
+    return KeptPlaceCandidate(admission_records.kept_id(place), place.unit, names.shown(place.job))
+
+
 type AnyKillCandidate = (KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate
-                         | MergeTestCandidate | CiRunCandidate)
+                         | MergeTestCandidate | CiRunCandidate | KeptPlaceCandidate)
+
+
+def candidate_pid(run: AnyKillCandidate) -> int | None:
+    """The PID that names the row, or None for a kept place."""
+    return None if isinstance(run, KeptPlaceCandidate) else run.row_pid
 
 
 @dataclass(frozen=True)
@@ -337,6 +366,23 @@ class CiKillTarget:
 
 
 @dataclass(frozen=True)
+class KeptPlaceEnd:
+    """The build queue service ends the kept place."""
+
+
+@dataclass(frozen=True)
+class KeptPlaceKillTarget:
+    """A kept place with no recipient sends no message."""
+
+    candidate: KeptPlaceCandidate
+    route: KeptPlaceEnd
+    recipient: staff.StaffId = staff.StaffId("")
+    starter: str = ""
+    recipient_name: str = ""
+    recipient_role: str = ""
+
+
+@dataclass(frozen=True)
 class CiRunMissing:
     """A CI row that records no GitHub run, and no running job at GitHub is known to own it."""
 
@@ -449,7 +495,7 @@ def checked_process(pid: int, start: str) -> Generator[int]:
 
 
 type AnyKillTarget = (KillTarget | OutsideKillTarget | GateKillTarget | TreeKillTarget | ProcessTarget
-                      | MergeTestKillTarget | CiKillTarget)
+                      | MergeTestKillTarget | CiKillTarget | KeptPlaceKillTarget)
 # These runs own more than the row that the user clicks.
 type SharedKillTarget = MergeTestKillTarget | CiKillTarget
 
@@ -1325,6 +1371,33 @@ def live_ci_targets(reads: LiveReads) -> dict[str, CiKillTarget]:
     return result
 
 
+def kept_place_caller(place: admission_records.HeldPlace, members: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """The caller of the failed run, or the unit of a worker that started it. Without one, the one member with the name of the unit.
+
+    A worker can finish while the place stays, so a worker never gets the message.
+    """
+    if place.session_id and (caller := session_caller(members, place.session_id)) is not None:
+        unit = members.parent_of(caller) if base_kind(caller.kind) == "worker" else caller
+        if unit is not None:
+            return unit
+    named = [row for row in members.rows if row.name == place.unit and base_kind(row.kind) != "worker"]
+    return named[0] if len(named) == 1 else None
+
+
+def live_kept_targets(reads: LiveReads) -> dict[str, KeptPlaceKillTarget]:
+    """Offer one Kill for each kept place in the queue."""
+    if store.host_name() != "natedev" or not (places := reads.view.held_places):
+        return {}
+    names = read_step_names()
+    result: dict[str, KeptPlaceKillTarget] = {}
+    for place in places:
+        run = kept_candidate(place, names)
+        caller = kept_place_caller(place, reads.members)
+        result[run.reference] = (KeptPlaceKillTarget(run, KeptPlaceEnd()) if caller is None
+                                 else KeptPlaceKillTarget(run, KeptPlaceEnd(), *notice_recipient(reads.members, caller)))
+    return result
+
+
 def live_gate_targets(reads: LiveReads) -> dict[str, GateKillTarget | ProcessTarget]:
     machine = store.host_name()
     if machine != "natedev":
@@ -1420,6 +1493,7 @@ class StopState(StrEnum):
     STOPPED = "Stopped"
     UNCONFIRMED = "Stop unconfirmed"
     ALREADY_ENDED = "Run already ended"
+    PLACE_GONE = "Kept place already gone"
 
 
 class DeliveryState(StrEnum):
@@ -1434,7 +1508,8 @@ class DeliveryState(StrEnum):
 class KillOffer(TypedDict):
     handle: str
     kill_number: int
-    pid: int
+    # None for a kept place, which has no process.
+    pid: int | None
     started_by: str
     recipient_name: str
     step: str
@@ -1447,8 +1522,8 @@ class KillResult(TypedDict):
     reference: str
     kill_number: NotRequired[int]
     step: str
-    pid: int
-    stop: Literal[StopState.STOPPING, StopState.STOPPED, StopState.UNCONFIRMED, StopState.ALREADY_ENDED]
+    pid: int | None
+    stop: Literal[StopState.STOPPING, StopState.STOPPED, StopState.UNCONFIRMED, StopState.ALREADY_ENDED, StopState.PLACE_GONE]
     delivery: Literal[DeliveryState.PENDING, DeliveryState.SENT, DeliveryState.QUEUED, DeliveryState.FAILED, DeliveryState.OFF]
     time: str
     recipient_name: str
@@ -1507,12 +1582,12 @@ class FinishedStop:
 @dataclass(frozen=True)
 class SavedKillAction:
     id: str
-    run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate | MergeTestCandidate | CiRunCandidate
+    run: KillCandidate | VerifiedVerifyCall | OutsideKillCandidate | GateRunCandidate | MergeTestCandidate | CiRunCandidate | KeptPlaceCandidate
     result: KillResult
     recipient: staff.StaffId
     message: str
     stage: StopRequested | OutsidePausePending | GateStopSent | ProcessStopPending | ProcessStopAccepted | AwaitingRemoteEnd | SendingNotice | FinishedStop
-    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild | RowProcess | MergeTestRun | GitHubCancel
+    route: DetachedCommand | OutsideCommandTree | OutsideProcessTree | GateChild | RowProcess | MergeTestRun | GitHubCancel | KeptPlaceEnd
     remote_claims: tuple[placement.ProviderClaimReference, ...] = ()
 
 
@@ -1549,6 +1624,9 @@ def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
 
 
 def notification(run: AnyKillCandidate, at: datetime) -> str:
+    if isinstance(run, KeptPlaceCandidate):
+        job = f' "{run.job}"' if run.job else ""
+        return f"nate killed your kept place{job} from the Builds page at {at:%H:%M %Z}."
     text = f'{detached_runs.BUILDS_STOP_REASON_PREFIX}{run.step}" (pid {run.row_pid}) from the Builds page at {at:%H:%M %Z}.'
     if isinstance(run, MergeTestCandidate):
         text += f" The merge stays stopped. To run it again: land_queue.py resume-group {run.held_id}"
@@ -1617,7 +1695,7 @@ def request_stop(action: SavedKillAction) -> bool:
             return False
         if state.stop_committed:
             return True
-        if isinstance(run, (GateRunCandidate, MergeTestCandidate, CiRunCandidate)):
+        if isinstance(run, (GateRunCandidate, MergeTestCandidate, CiRunCandidate, KeptPlaceCandidate)):
             return False
         if isinstance(run, OutsideKillCandidate):
             return outside_stop_route(run, action.recipient) == route
@@ -1666,6 +1744,10 @@ class CachedKillOffer:
     target: AnyKillTarget
     expires_at: float
 
+    def usable(self, now: float) -> bool:
+        """The queue service checks the id of a kept place, so its offer stays usable until the server stops."""
+        return isinstance(self.target, KeptPlaceKillTarget) or self.expires_at > now
+
 
 class KillActions:
     """Persist each stop, recover its notice, and publish recent results."""
@@ -1694,7 +1776,8 @@ class KillActions:
 
     def handle(self, target: AnyKillTarget, kill_number: int = 0) -> str:
         # Each row of a CI run can offer its one Kill, so the process of the row is not part of the offer.
-        row = ((0, "") if isinstance(target, CiKillTarget)
+        # A kept place has no process.
+        row = ((0, "") if isinstance(target, (CiKillTarget, KeptPlaceKillTarget))
                else (target.candidate.row_pid, target.candidate.row_start))
         data = repr((target.candidate.reference, *row,
                      target.route, target.recipient, kill_number,
@@ -1795,7 +1878,7 @@ class KillActions:
         # The sources share one read of each input; one failed source leaves the other rows their Kill.
         reads = LiveReads()
         sources: tuple[Callable[[LiveReads], Mapping[str, AnyKillTarget]], ...] = (
-            live_targets, live_gate_targets, live_merge_targets, live_ci_targets,
+            live_targets, live_gate_targets, live_merge_targets, live_ci_targets, live_kept_targets,
             *(() if self._outside_targets is None else (self._outside_targets,)))
         for source in sources:
             try:
@@ -1813,7 +1896,7 @@ class KillActions:
                 if isinstance(action.stage, FinishedStop) and action.stage.finished_at <= cutoff:
                     del self._actions[reference]
             actions = dict(self._actions)
-            self._offers = {reference: offer for reference, offer in self._offers.items() if offer.expires_at > now}
+            self._offers = {reference: offer for reference, offer in self._offers.items() if offer.usable(now)}
         for reference in listed or ():
             try:
                 actions[reference] = self._read(reference)
@@ -1830,7 +1913,7 @@ class KillActions:
                 continue
             number = action.result.get("kill_number", 0) if action is not None else 0
             offers[reference] = {"handle": self.handle(target, number), "kill_number": number,
-                                 "pid": target.candidate.row_pid, "started_by": target.starter,
+                                 "pid": candidate_pid(target.candidate), "started_by": target.starter,
                                  "recipient_name": target.recipient_name, "step": target.candidate.step,
                                  "message": notification(target.candidate, now_in_zone)}
             if isinstance(target, (MergeTestKillTarget, CiKillTarget)):
@@ -1870,6 +1953,8 @@ class KillActions:
                 action = self._advance_detached(action, route, recover_orphan=recover_orphan)
             elif isinstance(route, MergeTestRun):
                 action = self._advance_merge_test(action, route)
+            elif isinstance(route, KeptPlaceEnd):
+                action = self._advance_kept_place(action)
         if isinstance(action.stage, SendingNotice):
             if isinstance(action.route, DetachedCommand):
                 self._acknowledge_notice(action.route.record, action.run.reference, action.id)
@@ -1898,7 +1983,11 @@ class KillActions:
         return action
 
     def _advance_process(self, action: SavedKillAction, route: RowProcess) -> SavedKillAction:
-        pid, start = action.run.row_pid, action.run.row_start
+        run = action.run
+        if not isinstance(run, (GateRunCandidate, OutsideKillCandidate)):
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
+                                         "reason": "The saved stop names a different run."})
+        pid, start = run.row_pid, run.row_start
         send = isinstance(action.stage, StopRequested)
         if send:
             action = replace(action, stage=ProcessStopPending())
@@ -1965,6 +2054,32 @@ class KillActions:
         action = replace(action, stage=ProcessStopAccepted("cancel", time.time() + limit))
         self._save(action)
         return action
+
+    def _advance_kept_place(self, action: SavedKillAction) -> SavedKillAction:
+        """End the place in the queue service. Each repeat has the same request ID, so the service ends it once."""
+        run = action.run
+        if not isinstance(run, KeptPlaceCandidate):
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
+                                         "reason": "The saved stop names a different run."})
+        words = action.message.partition("\n")[2].strip() or KEPT_PLACE_WORDS
+        try:
+            limit = conf.read_or_repository("build_queue").number("move_timeout_seconds")
+            try:
+                reply = admission_client.end_kept_place(action.id, run.kept_id, "nate", words, limit)
+            except (OSError, ValueError):
+                # The service can end the place and lose its answer. The same request ID gets the first answer.
+                reply = admission_client.end_kept_place(action.id, run.kept_id, "nate", words, limit)
+        except (OSError, ValueError) as error:
+            print(f"review-links build kill {run.reference}: {error}", file=sys.stderr)
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED,
+                                         "reason": "The build queue service did not answer."})
+        if isinstance(reply, admission_wire.Refused):
+            if reply.reason == admission_wire.KEPT_PLACE_GONE_REASON:
+                return self._finish(action, {**action.result, "stop": StopState.PLACE_GONE})
+            return self._finish(action, {**action.result, "stop": StopState.UNCONFIRMED, "reason": reply.reason})
+        if not action.recipient:
+            return self._finish(action, {**action.result, "stop": StopState.STOPPED, "delivery": DeliveryState.OFF})
+        return self._local_ended(action)
 
     def _advance_merge_test(self, action: SavedKillAction, route: MergeTestRun) -> SavedKillAction:
         """Stop the slice of the whole merge run with the stop that a Merge first order uses.
@@ -2207,7 +2322,7 @@ class KillActions:
             return NoStopRoute()
         with self._lock:
             offered = self._offers.get(reference)
-        if (offered is not None and offered.expires_at > time.time()
+        if (offered is not None and offered.usable(time.time())
                 and hmac.compare_digest(self.handle(offered.target, kill_number), handle)):
             target = offered.target
         elif stored:
@@ -2261,7 +2376,7 @@ class KillActions:
             at = datetime.now(user_zone())
             message = notification(run, at)
             result: KillResult = {"reference": reference, "kill_number": current_number + 1, "step": run.step,
-                                  "pid": run.row_pid,
+                                  "pid": candidate_pid(run),
                                   "stop": StopState.STOPPING, "delivery": DeliveryState.PENDING,
                                   "time": at.strftime("%H:%M %Z"), "recipient_name": target.recipient_name,
                                   "recipient_role": target.recipient_role}

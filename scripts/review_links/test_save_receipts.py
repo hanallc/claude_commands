@@ -622,6 +622,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                                                "test, worker", "test", "worker")
         actions = kill_action.KillActions(root, lambda _: {run.reference: target})
         with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_kept_targets", return_value={}),
               patch.object(kill_action, "live_merge_targets", return_value={}),
               patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={}),

@@ -464,8 +464,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .queue-title > :first-child { overflow: hidden; text-overflow: ellipsis; }
 .queue-title > :last-child { flex: none; white-space: pre; }
 .walk-table tr:is(.wait, .held) { color: var(--ink-2); }
-/* A row that keeps the place of a failed run is dim. */
-.wrow.held, .walk-table tr.held { opacity: 0.45; }
+/* A row that keeps the place of a failed run is dim. Its Kill and the result of the Kill are not (List 636). */
+.wrow.held, .walk-table tr.held > :not(.kill) { opacity: 0.45; }
 .walk-table { --column-gap: 12px; --machine-icon-gap: 10px; min-width: 0; width: max-content; max-width: 100%; }
 .walk-table table, :root.layout-measuring .walk-table table { width: max-content; max-width: 100%; margin: 0; table-layout: auto; font-size: 0.88rem; }
 .walk-table thead tr { height: 30px; }
@@ -1076,10 +1076,10 @@ __BUILDS_PAGE_DIALOGS__
   <form id="kill-form">
     <h2 id="kill-heading">Kill this run?</h2>
     <dl>
-      <dt>Run</dt><dd id="kill-name"></dd>
+      <dt id="kill-name-label">Run</dt><dd id="kill-name"></dd>
       <dt id="kill-pid-label">Pid</dt><dd id="kill-pid"></dd>
       <dt id="kill-progress-label">Progress</dt><dd id="kill-progress"></dd>
-      <dt>Started by</dt><dd id="kill-starter"></dd>
+      <dt id="kill-starter-label">Started by</dt><dd id="kill-starter"></dd>
     </dl>
     <p id="kill-warning"><span id="kill-effect"></span> <span id="kill-notice">This message goes to <span id="kill-recipient"></span>:</span></p>
     <p id="kill-message"></p>
@@ -4655,6 +4655,9 @@ const COPIED_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.
 const killTip = Object.assign(document.createElement("dl"), {id: "kill-tip", hidden: true});
 killTip.setAttribute("role", "tooltip");
 let killTipHide = 0;
+// A kept place is no run: it has no PID, no progress and no lost work.
+const killsKeptPlace = element => element.closest("tr").classList.contains("held");
+const killTitle = element => `Kill this ${killsKeptPlace(element) ? "kept place" : "run"}`;
 function killTipPid(control) {
   const cell = control.closest("td"), offer = killInfo?.offers[cell?.dataset.killRef];
   // Rows that share one Kill keep their own PID.
@@ -4664,7 +4667,7 @@ function showKillTip(control) {
   clearTimeout(killTipHide);
   if (control.getAttribute("aria-expanded") === "true") return hideKillTip();
   const pid = killTipPid(control);
-  killTip.innerHTML = `<dt class="title">Kill this run</dt>` + (pid ? `<dt>PID</dt><dd><span>${esc(pid)}</span>` +
+  killTip.innerHTML = `<dt class="title">${killTitle(control)}</dt>` + (pid ? `<dt>PID</dt><dd><span>${esc(pid)}</span>` +
     `<button type="button" class="copy-pid" aria-label="Copy PID" title="Copy PID">${COPY_ICON}</button></dd>` : "");
   if (!killTip.isConnected) document.body.append(killTip);
   killTip.hidden = false;
@@ -4747,7 +4750,8 @@ function killView(row, item, outside) {
   if (status.stop === "Stop unconfirmed") {
     const reason = status.reason || status.stop;
     if (offer && reason === unavailable) return {text: "Last Kill refused", button: true, title: ""};
-    return {text: outside ? `Not stopped: ${reason}` : reason, button: Boolean(offer), title: ""};
+    // Only a kept place has no PID. Its reason names the service, so the text says first that no end is known.
+    return {text: outside || status.pid === null ? `Not stopped: ${reason}` : reason, button: Boolean(offer), title: ""};
   }
   if (status.stop !== "Stopped") return {text: status.stop, button: false, title: ""};
   if (!status.recipient_name) return {text: `Killed by you at ${status.time}`, button: false, title: ""};
@@ -4780,13 +4784,13 @@ function showKillResults(refit = false) {
       const control = document.createElement("button");
       control.className = "kill-run";
       control.type = "button";
-      control.setAttribute("aria-label", "Kill this run");
+      control.setAttribute("aria-label", killTitle(cell));
       control.setAttribute("aria-haspopup", "dialog");
       control.setAttribute("aria-expanded", String(reference === killConfirmation?.reference && killRowTip(cell) === killConfirmation.rowTip));
       control.innerHTML = KILL_ICON;
       cell.append(control);
     }
-    cell.title = view.title;
+    cell.title = view.title && killsKeptPlace(cell) ? "Kill is not available for this kept place yet" : view.title;
   }
   const strip = $("kill-results");
   const outside = new Set(killInfo?.outside);
@@ -4795,7 +4799,7 @@ function showKillResults(refit = false) {
     const details = row.status ?? row.offer;
     const view = killView(row, killItems.get(reference), outside.has(reference));
     if (!view.text) return [];
-    return [details ? `${details.step} (pid ${details.pid}) · ${view.text}` : view.text];
+    return [details ? `${details.step}${details.pid ? ` (pid ${details.pid})` : ""} · ${view.text}` : view.text];
   }).join("\n");
   if (strip && strip.textContent !== text) strip.textContent = text;
   if (refit || before) fitLabels(before);
@@ -4870,20 +4874,30 @@ document.addEventListener("click", event => {
   const rowTip = killRowTip(control);
   const running = latest?.walk.find(row => row.kill_ref === reference && `row:${row.key}` === rowTip);
   const outside = latest?.outside_queue?.find(row => row.kill_ref === reference);
-  if (!offer || (!running && !outside) || killConfirmation) return;
-  const unit = running ? queueRowLabels(running).unit : outside.unit;
+  const kept = latest?.held_places?.find(row => row.kill_ref === reference);
+  if (!offer || (!running && !outside && !kept) || killConfirmation) return;
+  const unit = running ? queueRowLabels(running).unit : (outside ?? kept).unit;
+  const step = kept ? kept.job : offer.step;
   const unitLabel = unit ? `<strong>${unitName(unit)}</strong>` : "";
-  $("kill-name").innerHTML = [unitLabel, offer.step ? esc(offer.step) : ""].filter(Boolean).join(" · ");
+  $("kill-name").innerHTML = [unitLabel, step ? esc(step) : ""].filter(Boolean).join(" · ");
   const notify = Boolean(offer.recipient_name);
   $("kill-pid").textContent = notify ? `${offer.pid} and its child processes` : String(offer.pid);
   for (const element of [$("kill-notice"), $("kill-message"), $("kill-words"), document.querySelector('label[for="kill-words"]')]) {
     element.hidden = !notify;
   }
-  $("kill-effect").textContent = offer.warning ?? "The run stops at once and its work is lost.";
+  $("kill-heading").textContent = `${killTitle(control)}?`;
+  $("kill-name-label").textContent = kept ? "Kept place" : "Run";
+  $("kill-submit").textContent = `Kill the ${kept ? "kept place" : "run"}`;
+  $("kill-effect").textContent = offer.warning ?? (kept ? "The place ends at once. The next run gets a new place."
+    : "The run stops at once and its work is lost.");
   // The PID and the progress of one row do not describe a Kill that stops more rows.
-  for (const id of ["kill-pid-label", "kill-pid", "kill-progress-label", "kill-progress"]) $(id).hidden = Boolean(offer.warning);
-  $("kill-progress-label").textContent = running ? "Progress" : "Age";
-  if (running) {
+  for (const id of ["kill-pid-label", "kill-pid"]) $(id).hidden = Boolean(offer.warning || kept);
+  for (const id of ["kill-progress-label", "kill-progress"]) $(id).hidden = Boolean(offer.warning);
+  for (const id of ["kill-starter-label", "kill-starter"]) $(id).hidden = Boolean(kept);
+  $("kill-progress-label").textContent = running ? "Progress" : kept ? "Kept until" : "Age";
+  if (kept) {
+    $("kill-progress").textContent = kept.kept_until;
+  } else if (running) {
     const duration = running.started_at ? ago(running.started_at, latest.read_at) : "";
     const done = doneText(running);
     $("kill-progress").textContent = done !== "—"
@@ -5191,9 +5205,9 @@ function renderWalk(d) {
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
       const target = waitingTargetCell(w.targets, w.off_targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
-      // List 595: a kept place offers nate one action, a New item about it.
+      // A kept place offers nate a New item about it (List 595) and a Kill that ends it (List 636).
       cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w),
-        "", "—", {grip:grip({...w, name:heldRowName(w)})});
+        w.kill_ref, "—", {grip:grip({...w, name:heldRowName(w)})});
       // nate named this row (List 2696): the Step cell names the failed job once; the label says what happened.
       const labels = {unit, name: "", nameSuffix: ": place kept", failureNote: !w.failed_step ? "" : w.failed_step === w.step ? "its last run failed" : `its last run failed in ${w.failed_step}`};
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${rowLabel(labels, approvedMoveNote(w.approved_move))}</div>`);
@@ -6016,6 +6030,7 @@ async function tick(supersede=false,current=()=>true) {
         }
       }
       if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
+          || d.held_places?.some(row => row.kill_ref)
           || killInfo?.results.length || killItems.size)) void refreshKill();
       const lv=level(d);
       $("pill").className=`pill ${lv}`;

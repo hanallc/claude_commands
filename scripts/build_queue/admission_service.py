@@ -5058,7 +5058,7 @@ class AdmissionServer:
             return self._mutation_reply(key, wire.Refused("an actor and words are required; the kept place stays"))
         held = next((place for place in self.held_places if records.kept_id(place) == request.kept_id), None)
         if held is None:
-            return self._mutation_reply(key, wire.Refused("the kept place is gone"))
+            return self._mutation_reply(key, wire.Refused(status_wire.KEPT_PLACE_GONE_REASON))
         return self._remove_kept_place(key, held, actor, words)
 
     def _remove_kept_place(self, key: str, held: records.HeldPlace, actor: str, words: str) -> list[wire.Reply]:

@@ -109,13 +109,19 @@ def read_data(memory: bytes, report: bytes) -> Reading:
         raise ValueError("memory.json needs a finite read_at")
     offers: dict[str, object] = {}
     outside: list[str] = []
-    for key in ("walk", "outside_queue"):
+    for key in ("walk", "held_places", "outside_queue"):
         for row in cast(list[dict[str, object]], data.get(key, [])):
             ref = row.get("kill_ref")
             if isinstance(ref, str) and ref:
-                offers[ref] = dict(handle=ref, pid=row.get("pid"), started_by=row.get("unit", ""),
-                                   recipient_name="", step=row.get("command" if key == "outside_queue" else "name", ""),
-                                   message="Preview only")
+                unit = row.get("unit", "")
+                if key == "held_places":
+                    from scripts.build_queue.kill_action import KeptPlaceCandidate
+
+                    step = KeptPlaceCandidate("", str(unit), str(row.get("job", ""))).step
+                else:
+                    step = row.get("name" if key == "walk" else "command", "")
+                offers[ref] = dict(handle=ref, pid=row.get("pid"), started_by=unit,
+                                   recipient_name="", step=step, message="Preview only")
                 if key == "outside_queue":
                     outside.append(ref)
     kill = dict(token="preview", listed=list(offers), offers=offers, outside=outside, results=[], refresh_seconds=60)

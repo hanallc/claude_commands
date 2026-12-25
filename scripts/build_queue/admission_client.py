@@ -1838,22 +1838,32 @@ def width(reservation: str, width: int) -> wire.Ok | wire.Refused:
     return _mutation(wire.WidthRequest(request_id(), reservation, width))
 
 
-def move_queue(request: wire.QueueMoveRequest | wire.QueueUndoRequest, timeout: float
-               ) -> wire.QueueMoved | wire.QueueMoveConflict | wire.Refused:
-    """Submit one console move with a bounded response time."""
+def _console_reply(request: wire.QueueMoveRequest | wire.QueueUndoRequest | wire.KeptPlaceEndRequest,
+                   timeout: float) -> wire.Reply:
+    """Submit one console request with a bounded response time."""
     deadline = CLOCK.monotonic() + timeout
     with _connect(timeout) as connection:
         connection.sendall(wire.encode_request(request).encode())
-        reply = wire.parse_reply(_line(connection, bytearray(), deadline), request)
+        return wire.parse_reply(_line(connection, bytearray(), deadline), request)
+
+
+def move_queue(request: wire.QueueMoveRequest | wire.QueueUndoRequest, timeout: float
+               ) -> wire.QueueMoved | wire.QueueMoveConflict | wire.Refused:
+    reply = _console_reply(request, timeout)
     if isinstance(reply, (wire.QueueMoved, wire.QueueMoveConflict, wire.Refused)):
         return reply
     raise CheckerFailure("invalid queue move answer")
 
 
-def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refused:
-    """End one kept place; the service records the actor and the words (List 1010)."""
-    return cast(wire.Ok | wire.Refused, _call(wire.KeptPlaceEndRequest(uuid.uuid4().hex, kept_id, actor, words),
-                                              lambda waiting: None))
+def end_kept_place(request_id: str, kept_id: str, actor: str, words: str, timeout: float) -> wire.Ok | wire.Refused:
+    """End one kept place; the service records the actor and the words (List 1010).
+
+    A repeat with the same request ID gets the first answer.
+    """
+    reply = _console_reply(wire.KeptPlaceEndRequest(request_id, kept_id, actor, words), timeout)
+    if isinstance(reply, (wire.Ok, wire.Refused)):
+        return reply
+    raise CheckerFailure("invalid kept place answer")
 
 
 def withdraw_run(run: wire.RunIdentity, unit: str) -> wire.Ok | wire.Refused:

@@ -796,6 +796,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(serve.ReviewLinksHandler, "build_kill_allowed", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_kept_targets", return_value={}),
               patch.object(kill_action, "live_gate_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideTreeEmpty()) as stop,
               patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.QUEUED)):
@@ -3287,6 +3288,7 @@ const choose=async(group,target,when)=>{
               patch.object(serve, "builds_operator", return_value=False) as operator,
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_kept_targets", return_value={}),
               patch.object(kill_action, "live_merge_targets", return_value={}),
               patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideTreeEmpty()),
@@ -3392,6 +3394,13 @@ const choose=async(group,target,when)=>{
                              (200, "", {"result": result}))
             self.assertEqual(stop.call_count, 2)
 
+    def test_build_kill_lists_the_kept_place_rows_of_the_reading(self) -> None:
+        """List 636: the page server offers Kill for a kept place row, and it is no row outside the queue."""
+        queued, outside, kept = "a" * 64, "b" * 64, "c" * 64
+        self.publish_kill_rows(queued, outside=(outside,), kept=(kept,))
+        self.assertEqual(serve.listed_kill_rows(),
+                         serve.ListedKillRows(frozenset((queued, outside, kept)), frozenset((outside,))))
+
     def test_build_kill_keeps_a_settled_result_when_the_recent_results_expire(self) -> None:
         self.check_listed_kill_after_expiry(read_before_expiry=True)
 
@@ -3412,6 +3421,7 @@ const choose=async(group,target,when)=>{
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_kept_targets", return_value={}),
               patch.object(kill_action, "live_merge_targets", return_value={}),
               patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(fcntl, "flock", wraps=fcntl.flock) as lock,

@@ -166,6 +166,13 @@ class ConsoleShotTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertEqual((before.read_at, after.report), (123, b'{"value":12}'))
 
+    def test_the_preview_kill_of_a_kept_place_names_its_unit_and_job(self) -> None:
+        place = {"kill_ref": "a" * 64, "unit": "report", "job": "test all", "failed_step": "mend"}
+        memory = json.dumps({"read_at": 123, "held_places": [place]}).encode()
+        kill = cast(dict[str, dict[str, dict[str, object]]], json.loads(console_shot.read_data(memory, b"{}").kill))
+        offer = kill["offers"]["a" * 64]
+        self.assertEqual((offer["step"], offer["pid"]), ("report kept place: test all", None))
+
     def test_each_page_uses_the_shared_code_of_its_own_commit(self) -> None:
         launcher = self.repo / "scripts/lib/py"
         launcher.parent.mkdir()

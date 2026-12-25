@@ -1130,7 +1130,8 @@ A move can change the position of a kept place or a waiting step (List 835).
 The next run with the same key takes the kept place and inherits its pin and move note.
 The refusal for the kept place ends at this transfer.
 A `KeptPlaceEndRequest` from the service account ends one kept place by its queue id (List 1010).
-`admission_client.end_kept_place(kept_id, actor, words)` sends it; the Builds page Kill uses it.
+The Builds page Kill sends it through `admission_client.end_kept_place(request_id, kept_id, actor, words, timeout)`.
+The request id is the id of the saved Kill action, so a repeated request gets the first answer again.
 The request needs an actor and words. The `held_place_ended` line in `queue_times.jsonl` adds `killed_by` and `words`.
 A kept place that is already gone gives `Refused`.
 The service supplies the full waiting order for moves, including waiters without a display name.
@@ -1138,7 +1139,7 @@ The Builds page uses that order to number the preview and the confirmed move.
 The Builds page shows the unit in its role color in the row label.
 The Machine cell uses the same dim target icons as a waiting row.
 The deadline cell shows `until HH:MM` in the user's time zone.
-The row has no reorder control or memory bar.
+The row has a move handle and the Kill control (List 636). It has no memory bar.
 The hover shows the failed run, step, failure time, and deadline.
 The hover includes the time zone in the failure time and deadline.
 The hover shows the match rule for the saved job.
@@ -3105,6 +3106,7 @@ If the route changes before the fresh request sends a signal, the earlier refusa
 The Running row shows **Last Kill refused** when it has a fresh offer.
 If the server saved **Stopped**, it resumes only pending delivery.
 The server retains a verified handle for two `page_refresh_seconds` intervals.
+It retains the handle of a kept place until the server stops, because the build queue service checks the queue ID of the place.
 If the live row disappears, the retained handle can report an already ended run.
 The Tests outside the queue table offers **Kill this run** for local commands with a verified starter and stop path.
 A row with no known starter also offers Kill. Kill then sends one TERM to the PID of the row after a check of its start time, and it sends no message.
@@ -3153,6 +3155,23 @@ A Mac row of a placed run offers Kill. A CI row and a merge test row use the sha
 The server checks the PID, the start time and the owner on the Mac over SSH, then sends one TERM to that process.
 The row shows **Stopping** until the process ends. After `program_stop_seconds` with a live process, it shows the reason and offers Kill again.
 A Mac row keeps no message, because it has no registered starter.
+Each kept place row offers **Kill this kept place** (List 636).
+A kept place has no process, so the confirmation shows no PID and no starter. It shows the unit, the job and the end time of the kept place.
+The job comes from the same source as the job in the notice, so it can differ from the failed step in the row.
+The Undo text and the result strip name the unit and the job, for example `queue kept place: test all`.
+The row is dim, but its Kill cell is not.
+At the end of the Undo time, the server asks the build queue service to end the place, with `nate` as the actor.
+The words of the request are the words that the operator typed. Without typed words, they are `Kill on the Builds page`.
+The server waits at most `build_queue.move_timeout_seconds` for the answer.
+Without an answer, it sends the same request ID one more time with the same limit.
+The service then repeats its first answer, so a lost answer does not hide the end of the place.
+The page shows **Killed by you at <time>** when the place ended, and the row leaves the table at the next feed reading.
+A place that ended before the request shows **Kept place already gone**, also when the offer is old. The server sends no notice.
+After a console restart, a press for a place that is gone gets HTTP 409, because the server has no offer for it.
+When the service gives no answer to both requests, the page shows **Not stopped** with the reason, and the row offers Kill again.
+After a restart, the server repeats the same request id for an unfinished action.
+The notice goes to the staff row of the failed run's session. When that row is a worker, the notice goes to the unit of the worker. Without such a row, it goes to the one staff row with the name of the unit that is not a worker.
+Without exactly one such row, the place ends and the server sends no message.
 A merge test and a GitHub CI run each have one Kill that all their rows share (List 1010).
 The confirmation then shows `KillOffer.warning` and hides the PID and the progress of the row.
 The warning is **This stops the whole merge test.** or **This cancels the whole CI run.**

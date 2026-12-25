@@ -3142,7 +3142,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             return self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
                              origin=f"http://127.0.0.1:{self.port}")
 
-    def publish_kill_rows(self, *references: str, outside: tuple[str, ...] = ()) -> None:
+    def publish_kill_rows(self, *references: str, outside: tuple[str, ...] = (), kept: tuple[str, ...] = ()) -> None:
         folder = self.root / "builds"
         folder.mkdir(exist_ok=True)
         configuration = conf.path("review_links").parent / "memory_feed.conf"
@@ -3150,6 +3150,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             _ = write_config_fixture(configuration, f"output_folder={folder}\n")
         _ = (folder / memory_files.DATA_NAME).write_text(json.dumps({
             "walk": [{"kill_ref": reference} for reference in references],
+            "held_places": [{"kill_ref": reference} for reference in kept],
             "outside_queue": [{"kill_ref": reference} for reference in outside]}))
 
     def check_listed_kill_after_expiry(self, *, read_before_expiry: bool) -> None:
@@ -3169,6 +3170,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_kept_targets", return_value={}),
               patch.object(kill_action, "live_merge_targets", return_value={}),
               patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(time, "time", return_value=1000) as clock):

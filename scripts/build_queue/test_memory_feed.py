@@ -2014,7 +2014,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         waiting = reading.view.waiting
         reading = replace(reading, view=replace(reading.view, waiting=(replace(waiting[0], took_place="failed"), *waiting[1:])))
         failed_at = datetime(2026, 11, 24, 6, 7, tzinfo=UTC).timestamp()
-        kept = admission_records.HeldPlace("queue", "fixture", "lint", 85, failed_at, failed_at + 1800,
+        kept = admission_records.HeldPlace("queue", "fixture", "test-all", 85, failed_at, failed_at + 1800,
             "4242-99", ("natedev", "mac"), 1, "failed", failed_step="lint", position=2)
         reading = replace(reading, held_places=(kept,))
         publish_fixture_view(self.root / "buildlog" / "admission", reading, failed_at)
@@ -2022,6 +2022,14 @@ process.stdout.write($("leftover-rows").innerHTML);
             page = memory_feed.reading()
         row, = page["held_places"]
         self.assertEqual((row["unit"], row["position"], row["targets"]), ("queue", 2, ("natedev", "mac")))
+        # List 636: the row has the Kill reference of the place that the server offers.
+        with (mock.patch.object(store, "host_name", return_value="natedev"),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              mock.patch.object(admission_client, "view", return_value=reading)):
+            (offered, target), = kill_action.live_kept_targets(kill_action.LiveReads()).items()
+        self.assertEqual(row["kill_ref"], offered)
+        # The dialog names the job as the notice does. The failed step is a different one.
+        self.assertEqual((row["job"], target.candidate.job), ("test all", "test all"))
         self.assertEqual((row["failed_step"], row["failed_at"], row["kept_until"]), ("lint", "22:07 PST", "22:37 PST"))
         self.assertEqual([row.get("place") for row in page["waiters"]], [1, 3, 4, 5])
         self.assertEqual(page["waiters"][0].get("order_note"), "Took the place of its failed run.")

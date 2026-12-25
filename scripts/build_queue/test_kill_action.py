@@ -24,9 +24,9 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import IO, Literal, cast, override
+from typing import IO, ClassVar, Literal, cast, override
 import unittest
-from unittest.mock import ANY, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 from urllib.parse import parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
@@ -111,6 +111,7 @@ queue_place.exec_bash_wait(['cargo', 'build'], {{
 read_gate_targets = kill_action.live_gate_targets
 read_merge_targets = kill_action.live_merge_targets
 read_ci_targets = kill_action.live_ci_targets
+read_kept_targets = kill_action.live_kept_targets
 
 CI_STARTED = 1_700_000_100.0
 CI_RUN = records.GitHubRun("fixture/repo", 7, 2)
@@ -195,6 +196,7 @@ class KillActionTests(unittest.TestCase):
         # These sources read the live queue, the live Mac reading and the live merge runs.
         _ = self.enterContext(patch.object(kill_action, "live_merge_targets", return_value={}))
         _ = self.enterContext(patch.object(kill_action, "live_ci_targets", return_value={}))
+        _ = self.enterContext(patch.object(kill_action, "live_kept_targets", return_value={}))
 
     def assert_queued_result(self, path: Path) -> None:
         record = worker_lifecycle.read_json_object(path)
@@ -3394,6 +3396,166 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         """Do one recovery pass, as the server does while a stop is not finished."""
         actions._recover((reference,))  # pyright: ignore[reportPrivateUsage]
         return actions._read(reference).result  # pyright: ignore[reportPrivateUsage]
+
+    def kept_target(self, *callers: staff.StaffRow, session: str = "session") -> kill_action.KeptPlaceKillTarget:
+        """The Kill target of one kept place in a private queue view."""
+        place = records.HeldPlace("report", "fixture", "test-all", 85, 90, 1890, "4242-99", ("natedev",), 1, "failed",
+                                  move_id="a" * 32, session_id=session)
+        view = replace(captured_reading(), held_places=(place,))
+        with (patch.object(store, "host_name", return_value="natedev"),
+              patch.object(admission_client, "view", return_value=view),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(callers))):
+            target, = read_kept_targets(kill_action.LiveReads()).values()
+        return target
+
+    @contextmanager
+    def kept_kill(self, target: kill_action.KeptPlaceKillTarget, *replies: admission_wire.Ok | admission_wire.Refused | BaseException,
+                  ) -> Generator[tuple[kill_action.KillActions, MagicMock, MagicMock]]:
+        """Offer the Kill of one kept place. The replies stand for the build queue service."""
+        with (tempfile.TemporaryDirectory(dir=self.root) as folder,
+              patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_kept_targets", return_value={target.candidate.reference: target}),
+              patch.object(admission_client, "end_kept_place", side_effect=replies) as end,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver,
+              redirect_stderr(StringIO())):
+            yield kill_action.KillActions(Path(folder)), end, deliver
+
+    KEPT_CALLER: ClassVar[staff.StaffRow] = staff.StaffRow(
+        staff.StaffId("unit"), "unit", "report", staff.StaffRoot(), current_session=staff.StaffId("session"))
+
+    def test_a_kept_place_kill_ends_the_place_and_tells_its_unit(self) -> None:
+        target = self.kept_target(self.KEPT_CALLER)
+        reference = target.candidate.reference
+        for words, recorded in (("Start a new test.", "Start a new test."), ("", "Kill on the Builds page")):
+            with self.subTest(words=words), self.kept_kill(target, admission_wire.Ok()) as (actions, end, deliver):
+                offer = actions.options(15)[0][reference]
+                self.assertEqual((offer["pid"], offer["step"], offer["recipient_name"]), (None, "report kept place: test all", "report"))
+                self.assertRegex(offer["message"],
+                                 r'^nate killed your kept place "test all" from the Builds page at \d\d:\d\d \S+\.$')
+                result = actions.stop(reference, offer["handle"], words)
+                assert not isinstance(result, kill_action.NoStopRoute)
+                self.assertEqual((result["stop"], result["delivery"], result["pid"]),
+                                 (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT, None))
+                saved = actions._read(reference)  # pyright: ignore[reportPrivateUsage]
+                end.assert_called_once_with(saved.id, "a" * 32, "nate", recorded, ANY)
+                deliver.assert_called_once()
+                self.assertEqual(saved.message.partition("\n")[2], words)
+                # A second press of the same offer ends nothing and sends nothing.
+                self.assertIsInstance(actions.stop(reference, offer["handle"], words), kill_action.NoStopRoute)
+                self.assertNotIn(reference, actions.options(15)[0])
+                end.assert_called_once()
+                deliver.assert_called_once()
+
+    def test_a_kept_place_that_is_gone_gives_a_plain_result(self) -> None:
+        target = self.kept_target(self.KEPT_CALLER)
+        reference = target.candidate.reference
+        gone = admission_wire.Refused(admission_wire.KEPT_PLACE_GONE_REASON)
+        with self.kept_kill(target, gone) as (actions, _end, deliver):
+            offer = actions.options(15)[0][reference]
+            # The place left the queue after the offer.
+            with patch.object(kill_action, "live_kept_targets", return_value={}):
+                result = actions.stop(reference, offer["handle"], "")
+            assert not isinstance(result, kill_action.NoStopRoute)
+            self.assertEqual((result["stop"], result.get("reason")), ("Kept place already gone", None))
+            deliver.assert_not_called()
+
+    def test_an_old_offer_of_a_kept_place_still_sends_the_request(self) -> None:
+        target = self.kept_target(self.KEPT_CALLER)
+        reference = target.candidate.reference
+        gone = admission_wire.Refused(admission_wire.KEPT_PLACE_GONE_REASON)
+        with self.kept_kill(target, gone) as (actions, end, deliver):
+            offer = actions.options(15)[0][reference]
+            with (patch.object(kill_action, "live_kept_targets", return_value={}),
+                  patch.object(time, "time", return_value=time.time() + 3600)):
+                self.assertNotIn(reference, actions.options(15)[0])
+                self.assertIsInstance(actions.stop(reference, "0" * 64, ""), kill_action.NoStopRoute)
+                end.assert_not_called()
+                result = actions.stop(reference, offer["handle"], "")
+                assert not isinstance(result, kill_action.NoStopRoute)
+                self.assertEqual(result["stop"], "Kept place already gone")
+                # The strip shows the result, although no row lists the place.
+                self.assertEqual([shown["stop"] for shown in actions.options(15, frozenset())[1]], ["Kept place already gone"])
+            end.assert_called_once()
+            deliver.assert_not_called()
+
+    def test_a_restart_without_an_offer_refuses_a_place_that_is_gone(self) -> None:
+        target = self.kept_target(self.KEPT_CALLER)
+        reference = target.candidate.reference
+        with self.kept_kill(target) as (actions, end, _deliver):
+            offer = actions.options(15)[0][reference]
+            restarted = kill_action.KillActions(actions._folder.parent)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(restarted.handle(target), offer["handle"])
+            with patch.object(kill_action, "live_kept_targets", return_value={}):
+                self.assertIsInstance(restarted.stop(reference, offer["handle"], "", stored=True), kill_action.NoStopRoute)
+            end.assert_not_called()
+
+    def test_a_lost_answer_of_the_service_is_asked_for_once_more(self) -> None:
+        target = self.kept_target(self.KEPT_CALLER)
+        reference = target.candidate.reference
+        for lost in (TimeoutError("no answer"), admission_client.CheckerFailure("invalid")):
+            # The first request ended the place. The second has the same request ID, so the service repeats its answer.
+            with (self.subTest(lost=type(lost).__name__),
+                  self.kept_kill(target, lost, admission_wire.Ok()) as (actions, end, deliver)):
+                result = self.press_kill(actions, reference)
+                self.assertEqual((result["stop"], result["delivery"]),
+                                 (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
+                first, second = end.call_args_list
+                self.assertEqual(first, second)
+                deliver.assert_called_once()
+
+    def test_a_kept_place_kill_without_the_service_can_be_pressed_again(self) -> None:
+        target = self.kept_target(self.KEPT_CALLER)
+        reference = target.candidate.reference
+        for failure in (TimeoutError("no answer"), ConnectionRefusedError("refused"), admission_client.CheckerFailure("invalid")):
+            with (self.subTest(failure=type(failure).__name__),
+                  self.kept_kill(target, failure, failure, admission_wire.Ok()) as (actions, end, deliver)):
+                self.assert_unconfirmed(actions, self.press_kill(actions, reference), "The build queue service did not answer.")
+                deliver.assert_not_called()
+                self.assertEqual(self.press_kill(actions, reference)["stop"], kill_action.StopState.STOPPED)
+                self.assertEqual(end.call_count, 3)
+                deliver.assert_called_once()
+
+    def test_a_server_restart_during_a_kept_place_kill_repeats_the_same_request(self) -> None:
+        target = self.kept_target(self.KEPT_CALLER)
+        reference = target.candidate.reference
+        with self.kept_kill(target, KeyboardInterrupt(), admission_wire.Ok()) as (actions, end, deliver):
+            with self.assertRaises(KeyboardInterrupt):
+                _ = self.press_kill(actions, reference)
+            self.assertEqual(self.poll_kill(actions, reference)["stop"], kill_action.StopState.STOPPED)
+            first, second = end.call_args_list
+            self.assertEqual(first, second)
+            deliver.assert_called_once()
+
+    def test_a_kept_place_names_its_unit_and_never_guesses_a_recipient(self) -> None:
+        unit = replace(self.KEPT_CALLER, current_session=staff.StaffId("new-session"))
+        other = replace(unit, id=staff.StaffId("other"), current_session=staff.StaffId("other-session"))
+        self.assertEqual(self.kept_target(unit).recipient, "unit")
+        self.assertEqual(self.kept_target(unit, session="").recipient, "unit")
+        for callers in ((), (unit, other)):
+            with self.subTest(callers=len(callers)):
+                target = self.kept_target(*callers)
+                self.assertEqual(target.recipient, "")
+                with self.kept_kill(target, admission_wire.Ok()) as (actions, _end, deliver):
+                    result = self.press_kill(actions, target.candidate.reference)
+                    self.assertEqual((result["stop"], result["delivery"]),
+                                     (kill_action.StopState.STOPPED, kill_action.DeliveryState.OFF))
+                    deliver.assert_not_called()
+
+    def test_the_kept_place_of_a_worker_run_tells_the_unit_of_the_worker(self) -> None:
+        unit = replace(self.KEPT_CALLER, current_session=staff.StaffId("unit-session"))
+        worker = staff.StaffRow(staff.StaffId("impl3"), "worker", "impl3", staff.ReportsTo(unit.id),
+                                current_session=staff.StaffId("session"))
+        target = self.kept_target(unit, worker)
+        self.assertEqual((target.recipient, target.recipient_name), ("unit", "report"))
+        # A worker with no unit never gets the message.
+        alone = replace(worker, parent=staff.StaffRoot())
+        self.assertEqual(self.kept_target(alone).recipient, "")
+        self.assertEqual(self.kept_target(alone, unit).recipient, "unit")
+
+    def test_a_kept_place_with_no_recorded_job_has_no_empty_name(self) -> None:
+        place = kill_action.KeptPlaceCandidate("a" * 32, "report", "")
+        self.assertEqual(place.step, "report kept place")
+        self.assertRegex(kill_action.notification(place, datetime.now(timezone.utc)), r"^nate killed your kept place from the")
 
     def test_a_ci_row_needs_a_runner_a_github_run_and_a_start_time(self) -> None:
         local = LiveBuildRun(40, "123", CI_STARTED)

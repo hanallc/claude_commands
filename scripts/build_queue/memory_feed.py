@@ -2710,6 +2710,9 @@ class HeldPlaceRow(TypedDict):
 
     kind: Literal["held"]
     key: str
+    kill_ref: str
+    # The job that the place is kept for, as the Kill notice names it. The failed step can differ.
+    job: str
     unit: UnitCell
     since: float
     position: int
@@ -2742,8 +2745,10 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
     job_name = "" if verify or not place.job else names.shown(place.job)
     failed_step = job_name if place.failed_step in GATE_STEPS else place.failed_step
     step = build_row_step(failed_step, "", "", "", names, what=job_name) if failed_step else ""
+    kill = kill_action.kept_candidate(place, names)
     row: HeldPlaceRow = {
-        "kind": "held", "key": place.failed_run, "unit": StaffUnitName(unit) if unit else "", "since": place.since,
+        "kind": "held", "key": place.failed_run, "kill_ref": kill.reference, "job": kill.job,
+        "unit": StaffUnitName(unit) if unit else "", "since": place.since,
         "position": place.position, "targets": place.machines, "failed_run": place.failed_run,
         "failed_step": public_queue_text(failed_step), "ended": place.ended, "match_rule": match_rule,
         "verify": verify, "step": step if isinstance(step, QueueRowName) else "",

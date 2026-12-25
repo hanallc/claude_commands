@@ -6799,6 +6799,7 @@ Review cards keep their direct replies.
 A request that starts or discards a page picture is not a save, so the page gets its error at once.
 A queue refusal returns HTTP 400. A stale move returns HTTP 409.
 Kill checks the original handle against the current run before it stops the process.
+For a kept place, Kill checks the handle against its offer, and the build queue service checks the queue ID of the place before it ends the place.
 
 The server scans for interrupted New item messages at startup.
 After that, the retry timer gets a marker only when its claim fails.

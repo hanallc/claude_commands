@@ -1,9 +1,11 @@
 """Rules 13 and 20: a new run takes the place of the waiting runs it replaces or of its failed run (List 590)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import json
 import os
+import socket
 from typing import cast
 import unittest
 from unittest import mock
@@ -18,6 +20,7 @@ from scripts.build_targets.exempt_test_support import EXEMPT_LINE, EXEMPT_NAME, 
 from scripts.build_queue.placement_test_support import (PlacementFixture, adopt_assignment, assignment_for,
     consume_permission, local_candidate, placement_request, publish_candidate)
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test import eligibility, offload
 from scripts.mac_test.claim_state import WholeMacScope
 from scripts.lint import memory_admit as gate
@@ -586,6 +589,34 @@ class FailedFirstStepTests(unittest.TestCase):
             later = unit_request(fixture, new_run)
             wait_in_line(fixture, later)
             self.assertEqual(run_since(fixture, new_run), later.since)
+
+    def test_the_console_client_ends_a_kept_place_once_and_waits_a_bounded_time(self) -> None:
+        with AdmissionFixture() as fixture, ThreadPoolExecutor(1) as pool:
+            place_rules(fixture)
+            _ = failed_run(fixture)
+            kept, = held(fixture)
+
+            def answer(request_id: str) -> wire.Ok | wire.Refused:
+                caller, service_end = socket.socketpair()
+                with caller, service_end, mock.patch.object(admission_client, "_connect", return_value=caller):
+                    reply = pool.submit(admission_client.end_kept_place, request_id, records.kept_id(kept),
+                                        "nate", "Kill on the Builds page", TEST_HANG_GUARD_SECS)
+                    service_end.settimeout(TEST_HANG_GUARD_SECS)
+                    with service_end.makefile("rb") as lines:
+                        request = status_wire.parse_request(lines.readline())
+                    sent, = fixture.server.handle_request(request)
+                    service_end.sendall(wire.encode_reply(sent).encode())
+                    return reply.result(TEST_HANG_GUARD_SECS)
+
+            self.assertEqual(answer("kill-1"), wire.Ok())
+            self.assertFalse(held(fixture))
+            # A repeat of the same request gets the first answer.
+            self.assertEqual(answer("kill-1"), wire.Ok())
+            self.assertEqual(answer("kill-2"), wire.Refused(status_wire.KEPT_PLACE_GONE_REASON))
+            caller, silent = socket.socketpair()
+            with caller, silent, mock.patch.object(admission_client, "_connect", return_value=caller):
+                self.assertRaises(TimeoutError, admission_client.end_kept_place, "kill-3", records.kept_id(kept),
+                                  "nate", "words", 0.01)
 
     def test_a_hold_tool_that_ends_a_first_step_keeps_the_place(self) -> None:
         with AdmissionFixture() as fixture:
