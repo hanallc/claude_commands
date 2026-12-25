@@ -464,7 +464,7 @@ class MachinePermissionRequest(CallerCode):
 
 @dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602).
+    """verify.sh asks which machine a producer pinned the caller's run to (List 2602).
 
     `run` is the verify run that asks; a run that was in line at the grant gets no pin (L3152).
     """
@@ -683,7 +683,7 @@ class MachinePermissionGranted:
 
 @dataclass(frozen=True)
 class MachinePin:
-    """The machine a producer pinned the caller's next run to; empty when no permission waits (List 2602)."""
+    """The machine a producer pinned the caller's run to; empty when the run holds no permission and can take none (List 2602)."""
     machine: str
     producer: str = ""
     words: str = ""

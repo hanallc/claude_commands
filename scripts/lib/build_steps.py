@@ -134,6 +134,9 @@ QUEUE_STEP_DISPLAY = {"run": "cargo run", "test-modules": "test named", "pre-mer
                       HAND_MADE.step: "hand made"}
 GATE_SCRIPTS = frozenset({"gate.py"})
 GATE_STEPS = frozenset({"gate", "test-affected"})
+# These steps compile or format and run no program, or they record their test start (nextest).
+# A memory chart can name each part of their run.
+MEMORY_CHART_STEPS = CARGO_BUILD_VERBS - {"run", "r", "test", "t", "bench", "miri"} | {"fmt"}
 # A known AWS fault prevented a verdict. Request placement after settlement.
 GATE_MACHINE_FAILURE_STATUS = 75
 # The assigned target started no tests. A claim failure can allow the queue to place the gate again.

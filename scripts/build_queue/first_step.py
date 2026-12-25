@@ -126,7 +126,7 @@ class FirstStepAdmission:
             os.environ['BUILDLOG_FIRST_STEP_ASSIGNMENT'] = str(self.assignment_file)
             os.environ['BUILDLOG_FIRST_STEP_SINCE'] = str(self.queue_position.since)
             os.environ['BUILDLOG_FIRST_STEP_ROUTE'] = '\t'.join((destination.provider, destination.target,
-                destination.host, str(destination.slot), grant.assignment.episode, grant.assignment.attempt))
+                destination.host, grant.assignment.episode, grant.assignment.attempt))
             return
         self.grant = HandedOff()
 
@@ -277,8 +277,8 @@ class HeldVerifyStep:
                        'BUILDLOG_FIRST_STEP_ASSIGNMENT': str(self.assignment_file),
                        'BUILDLOG_FIRST_STEP_SINCE': str(self.position.since),
                        'BUILDLOG_FIRST_STEP_ROUTE': '\t'.join((destination.provider, destination.target,
-                                                               destination.host, str(destination.slot),
-                                                               grant.assignment.episode, grant.assignment.attempt))}
+                                                               destination.host, grant.assignment.episode,
+                                                               grant.assignment.attempt))}
         if isinstance(grant, wire.LocalPlacementGranted):
             shell_grant = self.assignment_file.with_name('grant.sh')
             client.write_local_shell_grant(shell_grant, grant, self.request.constraints.command, 0)

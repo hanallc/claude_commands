@@ -1,5 +1,6 @@
 """The Builds page's files: its source, its published folder and its data file. The Disks page reads them too.
 
+Each run with a program memory trace has its chart in its own file in the chart folder.
 The feed calculates the data file only while a browser reads it. Each read marks the folder.
 """
 from __future__ import annotations
@@ -14,6 +15,7 @@ from scripts.lib.release_waiter import local_release_waiter
 PAGE_NAME = "memory_live.html"
 DATA_NAME = "memory.json"
 VIEWED_NAME = "viewed"
+CHART_FOLDER = "program_memory"
 PAGE_SOURCE = Path(__file__).with_name(PAGE_NAME)
 
 

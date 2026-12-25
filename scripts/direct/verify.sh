@@ -5078,7 +5078,7 @@ placement_once() {
             placement_failed "$status"
             return "$status"
         fi
-        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
+        IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST \
             PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$route"
         VERIFY_REPLACE_ARGS=()
         local metadata

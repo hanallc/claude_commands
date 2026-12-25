@@ -2991,7 +2991,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             output.on_event("done")
             output.held = False
         destination = answer.assignment.destination
-        print("\t".join((destination.provider, destination.target, destination.host, str(destination.slot),
+        print("\t".join((destination.provider, destination.target, destination.host,
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
     except OutageHandOff as outage:
@@ -3093,7 +3093,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
     _ = subcommands.add_parser(
-        "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
+        "machine-pin", help="print the machine a producer pinned this caller's run to, then the producer and reason")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
