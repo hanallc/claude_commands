@@ -66,6 +66,7 @@ class ExchangeAnswer:
 @dataclass(frozen=True)
 class QuestionRecord:
     identity: str
+    slot_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,9 +112,7 @@ class ExchangeBinding:
     def slot_id(self) -> str:
         if isinstance(self.question, QuestionSlot):
             return self.question.identity
-        if isinstance(self.question, QuestionEvent):
-            return self.question.slot_id
-        return ""
+        return self.question.slot_id
 
 
 class UnboundExchange(StrEnum):
@@ -214,8 +213,10 @@ def _store_binding(binding: ExchangeBinding) -> dict[str, dict[str, str | int]]:
                 question["slot_id"] = slot_id
         case QuestionSlot(identity):
             question = {"kind": "slot", "id": identity}
-        case QuestionRecord(identity):
+        case QuestionRecord(identity, slot_id):
             question = {"kind": "record", "id": identity}
+            if slot_id:
+                question["slot_id"] = slot_id
     match binding.reply:
         case TaggedReply(tag):
             reply: dict[str, str | int] = {"kind": "tag", "tag": tag}
@@ -232,8 +233,15 @@ def _fields(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
+def _value(row: dict[str, object], key: str) -> object:
+    """Read a stored value. A missing key is damage, so it gives the same error type as a wrong value."""
+    if key not in row:
+        raise ValueError(f"missing exchange field {key}")
+    return row[key]
+
+
 def _position(fields: dict[str, object]) -> int:
-    value = fields["position"]
+    value = _value(fields, "position")
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError("invalid exchange event position")
     return value
@@ -241,7 +249,7 @@ def _position(fields: dict[str, object]) -> int:
 
 def _read_binding(value: object) -> tuple[ExchangeBinding, str]:
     fields = _fields(value)
-    question, reply = _fields(fields["question"]), _fields(fields["reply"])
+    question, reply = _fields(_value(fields, "question")), _fields(_value(fields, "reply"))
     match _field(question, "kind"):
         case "event":
             position = _position(question)
@@ -252,7 +260,7 @@ def _read_binding(value: object) -> tuple[ExchangeBinding, str]:
         case "slot":
             origin = QuestionSlot(_nonempty_field(question, "id"))
         case "record":
-            origin = QuestionRecord(_nonempty_field(question, "id"))
+            origin = QuestionRecord(_nonempty_field(question, "id"), _nonempty_field(question, "slot_id") if "slot_id" in question else "")
         case _:
             raise ValueError("invalid exchange question origin")
     match _field(reply, "kind"):
@@ -300,7 +308,7 @@ def encode(exchanges: tuple[FiledExchange, ...]) -> str:
 
 
 def _field(row: dict[str, object], key: str) -> str:
-    value = row[key]
+    value = _value(row, key)
     if not isinstance(value, str):
         raise ValueError(f"invalid exchange field {key}")
     return value
@@ -327,7 +335,7 @@ def decode(raw: str) -> tuple[FiledExchange, ...]:
         if not key or not identity or (key, identity) in seen:
             raise ValueError("invalid or repeated exchange identity")
         seen.add((key, identity))
-        answer = row["answer"]
+        answer = _value(row, "answer")
         if isinstance(answer, dict):
             fields = cast(dict[str, object], answer)
             answer = ExchangeAnswer(_field(fields, "text"), _read_time(_field(fields, "time")),
@@ -337,7 +345,7 @@ def decode(raw: str) -> tuple[FiledExchange, ...]:
         else:
             raise ValueError("invalid filed answer")
         asker = _field(row, "asker")
-        answerer = row["answerer"]
+        answerer = _value(row, "answerer")
         if isinstance(answerer, dict):
             answerer = RecordedAnswerer(_field(cast(dict[str, object], answerer), "name"))
         elif isinstance(answerer, str):
@@ -407,6 +415,11 @@ class Conversation:
     messages: tuple[Message, ...]
     cancelled: frozenset[str] = frozenset()
 
+    def cancel_closed(self, exchanges: Iterable[FiledExchange]) -> Conversation:
+        closed = frozenset(exchange_message_id(row) for row in exchanges if row.answer is QuestionWithoutAnswer.CLOSED)
+        changed = replace(self, cancelled=self.cancelled | closed)
+        return replace(changed, turn=changed.next_turn(end=self.turn is ConversationTurn.CLOSED))
+
     def membership(self) -> ConversationMembership:
         if self.turn is ConversationTurn.CLOSED:
             return ConversationMembership.CLOSED
@@ -418,6 +431,12 @@ class Conversation:
     def replies(self) -> dict[str, Message]:
         return {message.reply_to: message for message in self.messages
                 if message.action in (ConversationAction.ANSWER, ConversationAction.REPLY)}
+
+    def waiting(self) -> tuple[Message, ...]:
+        """Return each question that names a recipient and has no reply and no cancel."""
+        ended = self.replies().keys() | self.cancelled
+        return tuple(message for message in self.messages if message.action is ConversationAction.ASK
+                     and message.recipient is not None and message.id not in ended)
 
     def next_turn(self, *, end: bool = False, reopen: bool = False) -> StaffId | ConversationTurn:
         """The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it."""
@@ -463,8 +482,8 @@ def decode_conversation(raw: str) -> Conversation | None:
     if not raw:
         return None
     data = _fields(cast(object, json.loads(raw)))
-    rows: object = data["messages"]
-    if data["version"] != 1 or not isinstance(rows, list):
+    rows = _value(data, "messages")
+    if _value(data, "version") != 1 or not isinstance(rows, list):
         raise ValueError("Invalid List conversation.")
     messages: list[Message] = []
     ids: set[str] = set()
@@ -479,9 +498,9 @@ def decode_conversation(raw: str) -> Conversation | None:
         ids.add(identity)
         requests.add(request)
         sender_value = _nonempty_field(row, "sender")
-        sender = (RecordedAnswerer(sender_value) if row["recorded_sender"] is True
+        sender = (RecordedAnswerer(sender_value) if _value(row, "recorded_sender") is True
                   else Nate.USER if sender_value == Nate.USER else StaffId(sender_value))
-        delivery = row["intent"]
+        delivery = _value(row, "intent")
         match delivery:
             case [str(recipient), str(key)] if recipient and key:
                 intent = SendIntent(StaffId(recipient), key)

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import TypedDict, cast
 
-from scripts.accounts.status_note import StatusNote
+from scripts.accounts.status_note import StatusNote, UsageAlertRule, UsageFailure
 from scripts.alerts import active as alert_state, registry, switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.user_zone import shown_time
@@ -28,12 +28,14 @@ class _EntryDocument(TypedDict):
     last_alert: str
     ended: str
     clean: int
+    first_failed_attempt: str
 
 
 @dataclass(frozen=True)
 class Fault:
     key: str
     note: str
+    usage_failure: UsageFailure = UsageAlertRule.HOLD_ONLY
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class Entry:
     last_alert: datetime | None = None
     ended: datetime | None = None
     clean: int = 0
+    first_failed_attempt: UsageFailure = UsageAlertRule.HOLD_ONLY
 
 
 @dataclass(frozen=True)
@@ -97,7 +100,8 @@ def faults(notes: Iterable[str], hand_steps: Iterable[str], *, mac_off: bool) ->
             continue
         if mac_off and _names_mac(key):
             continue
-        _ = found.setdefault(key, Fault(key, note.removeprefix("* ")))
+        failure = note.usage_failure if isinstance(note, StatusNote) else UsageAlertRule.HOLD_ONLY
+        _ = found.setdefault(key, Fault(key, note.removeprefix("* "), failure))
     return tuple(found.values())
 
 
@@ -134,9 +138,11 @@ def _read_state(path: Path) -> SavedFaults:
                 and isinstance(ended, str) and isinstance(clean, int)):
             continue
         try:
+            attempt = fields.get("first_failed_attempt")
+            failed = datetime.fromisoformat(attempt) if isinstance(attempt, str) and attempt else UsageAlertRule.HOLD_ONLY
             entries[key] = Entry(datetime.fromisoformat(first), datetime.fromisoformat(last), count, note,
                                  datetime.fromisoformat(last_alert) if last_alert else None,
-                                 datetime.fromisoformat(ended) if ended else None, clean)
+                                 datetime.fromisoformat(ended) if ended else None, clean, failed)
         except ValueError:
             continue
     return SavedFaults(checked, entries)
@@ -146,7 +152,9 @@ def _write_state(path: Path, checked: datetime, entries: dict[str, Entry]) -> No
     faults_document = {key: _EntryDocument(first=entry.first.isoformat(), last=entry.last.isoformat(),
                                            count=entry.count, note=entry.note,
                                            last_alert=entry.last_alert.isoformat() if entry.last_alert else "",
-                                           ended=entry.ended.isoformat() if entry.ended else "", clean=entry.clean)
+                                           ended=entry.ended.isoformat() if entry.ended else "", clean=entry.clean,
+                                           first_failed_attempt=entry.first_failed_attempt.isoformat()
+                                           if isinstance(entry.first_failed_attempt, datetime) else "")
                        for key, entry in sorted(entries.items())}
     document = {"checked": checked.isoformat(), "faults": faults_document}
     atomic_file.write_text_atomic(path, json.dumps(document, indent=1, sort_keys=True) + "\n")
@@ -160,14 +168,13 @@ def title(fault: Fault) -> str:
     return f"Accounts page: {words.rstrip(':')} on {machine(fault.key)}"
 
 
-def _fault_line(key: str, entry: Entry, zone: tzinfo) -> str:
+def _fault_line(key: str, entry: Entry, first: str) -> str:
     reads = "1 read" if entry.count == 1 else f"{entry.count} reads"
-    first = shown_time(entry.first, zone, labeled=True)
     return f"Accounts fault on {machine(key)} since {first}, {reads}: {entry.note}"
 
 
 def _notice(key: str, entry: Entry, repeat: timedelta, zone: tzinfo) -> str:
-    line = _fault_line(key, entry, zone)
+    line = _fault_line(key, entry, shown_time(entry.first, zone, labeled=True))
     interval = registry.shown_value(registry.Unit.MINUTES, repeat.total_seconds() / 60)
     cadence = f"Alert 75 (Accounts fault). It repeats every {interval} while the fault stays."
     if entry.last_alert is not None:
@@ -177,7 +184,7 @@ def _notice(key: str, entry: Entry, repeat: timedelta, zone: tzinfo) -> str:
     return "\n".join((line, lookup + " If one is open, add this read to it.", FIRST_ACTION, cadence))
 
 
-def _sync_active(entries: dict[str, Entry], close_after: int, zone: tzinfo, *, enabled: bool) -> None:
+def _sync_active(entries: dict[str, Entry], close_after: int, *, enabled: bool) -> None:
     sent = [(key, entry) for key, entry in entries.items() if entry.last_alert is not None]
     if not enabled or not sent:
         alert_state.clear(ACCOUNT_FAULT_ALERT)
@@ -186,7 +193,7 @@ def _sync_active(entries: dict[str, Entry], close_after: int, zone: tzinfo, *, e
         happened=f"{len(sent)} Accounts fault{'s' if len(sent) != 1 else ''}",
         since=min(entry.first.timestamp() for _, entry in sent),
         action="Find the open List item for each fault. " + FIRST_ACTION,
-        notice="\n".join(_fault_line(key, entry, zone) for key, entry in sent),
+        notice="\n".join(_fault_line(key, entry, alert_state.time_mark(entry.first.timestamp())) for key, entry in sent),
         sent_to="account-faults duty", clears=f"{close_after} clean reads."))
 
 
@@ -214,9 +221,19 @@ def watch(found: Iterable[Fault], now: datetime, send: Callable[[str], None], *,
         steps = {_cause(fault_key(step)) for step in hand_steps}
         for key in dict.fromkeys((*saved, *current)):
             prior, fault = saved.get(key), current.get(key)
+            confirmed = True
             if fault is not None:
-                entry = (Entry(now, now, 1, fault.note) if prior is None else
-                         Entry(prior.first, now, prior.count + 1, fault.note, prior.last_alert))
+                first_attempt = prior.first_failed_attempt if prior else UsageAlertRule.HOLD_ONLY
+                failure = fault.usage_failure
+                if isinstance(failure, datetime):
+                    if not isinstance(first_attempt, datetime):
+                        first_attempt = failure
+                    confirmed = failure > first_attempt
+                elif failure is UsageAlertRule.READ_IN_PROGRESS:
+                    confirmed = False
+                entry = (Entry(now, now, 1, fault.note, first_failed_attempt=first_attempt) if prior is None else
+                         Entry(prior.first, now, prior.count + 1, fault.note, prior.last_alert,
+                               first_failed_attempt=first_attempt))
             elif prior is None or prior.last_alert is None:
                 continue
             elif _cause(key) in steps:
@@ -233,12 +250,12 @@ def watch(found: Iterable[Fault], now: datetime, send: Callable[[str], None], *,
                 entries[key] = replace(prior, ended=ended, clean=clean)
                 continue
             if (enabled and now - entry.first >= hold
-                    and (entry.last_alert is None or now - entry.last_alert >= repeat)
+                    and (confirmed if entry.last_alert is None else now - entry.last_alert >= repeat)
                     and deliver(_notice(key, entry, repeat, zone))):
                 entry = replace(entry, last_alert=now)
             entries[key] = entry
         _write_state(path, now, entries)
-        _sync_active(entries, close_after, zone, enabled=enabled)
+        _sync_active(entries, close_after, enabled=enabled)
     return lines
 
 

@@ -127,11 +127,12 @@ tested = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeou
         validation_push = merge_checkpoint.run_validation_push
 
         def move_gate_before_publish(command: list[str], checkout: Path, log: Path, environment: dict[str, str],
-                                     *, pass_fds: tuple[int, ...] = ()) -> str:
+                                     *, pass_fds: tuple[int, ...] = (),
+                                     wait: merge_checkpoint.ValidationWait = merge_checkpoint.wait_complete) -> str:
             if "--publish-only" in command:
                 self.assertEqual(checkout, self.gate_checkout)
                 _ = self.git("commit", "--allow-empty", "-m", "Operator commit during validation", cwd=checkout)
-            return validation_push(command, checkout, log, environment, pass_fds=pass_fds)
+            return validation_push(command, checkout, log, environment, pass_fds=pass_fds, wait=wait)
 
         with mock.patch.object(merge_checkpoint, "run_validation_push", side_effect=move_gate_before_publish):
             result = self.run_checkpoint(self.checkpoint())
@@ -239,7 +240,8 @@ with (state / "validation-locks").open("a") as output:
             production = member.parent.id
         self.assertRegex(review.read_text(encoding="utf-8").splitlines()[-1],
                          rf"^\| C8 \| The grid fades gently \| \d{{4}}-\d\d-\d\d \d\d:\d\d · {merged} \| not yet \| Run `hana` in a natedev terminal\. You see: The grid lines fade out farther away \| {production} \| {producer} \| 012345abcdef \| L1 \|$")
-        self.assertIn("change review: ok — 1 row(s) added", result.process.stdout)
+        self.assertIn("changes: ok — 1 change(s) added to their items before main moved", result.process.stdout)
+        self.assertIn("change review: ok — 0 row(s) added", result.process.stdout)
         self.assertNotIn("change review: drift", result.process.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "")
     def test_a_production_without_a_list_writes_no_rows(self) -> None:
@@ -476,7 +478,7 @@ with (state / "refreshed-test-locks").open("a") as output:
         self.assertIn("known flake crate-a", self.log.read_text(encoding="utf-8"))
         self.assertIn("known flake crate-b", self.log.read_text(encoding="utf-8"))
         self.assertEqual(self.events("verify.sh"), [
-            ["test", "crate-a", "+", "test", "crate-b"], ["test", "crate-b"],
+            ["test", "crate-a,crate-b"],
             ["test", "crate-a"], ["test", "crate-b"],
         ])
     def test_known_flaky_tests_rerun_alone_and_an_unlisted_failure_stays_red(self) -> None:
@@ -486,7 +488,7 @@ with (state / "refreshed-test-locks").open("a") as output:
         rows = "".join(f"        FAIL [  12.202s] ({count}/1067) cargo-tile::unit_tests {test}\n"
                        for count, test in ((1012, reader), (1013, locale)))
         # nextest prints each failure again after its Summary line.
-        _ = (self.state / "fail-rows").write_text(rows + "     Summary [ 80.1s] 1067 tests run\n" + rows)
+        _ = (self.state / "fail-rows").write_text(rows + "     Summary [ 80.100s] 1067 tests run: 1065 passed, 2 failed, 0 skipped\n" + rows)
         sha = self.checkpoint()
         self.known_flaky_tests = f"`{reader}`"
         self.production_doc(merge_tests_line="- **Merge tests:** `verify.sh test cargo-tile`")

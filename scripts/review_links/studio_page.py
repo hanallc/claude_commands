@@ -154,10 +154,10 @@ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .list-top-meta small{color:var(--ink-3);font-size:12px}
 .list-top-flag{width:14px;height:14px;fill:currentColor;flex:none}
 .list-top-mark{display:inline-flex;vertical-align:-2px;margin-right:4px;color:var(--warning)}
-/* List 1103: the view switch at the right end of the Live status row (Dec 1), so the frozen top stays short.
-   The Org chart view hides the List, its tabs and its filters. */
-.studio-view{display:inline-flex;justify-self:end;padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
-.studio-view button{height:26px;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
+/* List 1239: the view switch has equal columns and a height of 32 px. */
+.studio-view{display:inline-grid;grid-auto-flow:column;grid-auto-columns:1fr;justify-self:end;
+padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.studio-view button{height:26px;min-height:0;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
 color:var(--ink-2)}
 .studio-view button[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink,var(--ink));font-weight:600}
 /* Use the full page as the sticky header's containing block in the Org chart. */
@@ -259,6 +259,7 @@ border-radius:5px;background:none;color:var(--ink-3);cursor:grab;touch-action:no
 .org-item .list-state{flex:none;height:20px;padding:0 8px;font-size:11.5px}
 .org-end{display:flex;gap:6px;min-width:124px}
 .org-eta{font-size:13px;font-variant-numeric:tabular-nums;color:var(--ink-2);white-space:nowrap}
+.org-when{white-space:normal;overflow-wrap:anywhere;max-width:clamp(18rem,45vw,42rem)}
 .org-end button{display:inline-flex;align-items:center;height:28px;margin:0;padding:0 10px;border:1px solid var(--line);
 border-radius:7px;background:transparent;font-size:13px;font-weight:500;line-height:1;color:var(--ink-2);white-space:nowrap}
 .org-end button:hover{background:var(--hover);color:var(--ink)}
@@ -290,7 +291,7 @@ box-shadow:0 8px 16px rgb(0 0 0/.42),0 1px 3px rgb(0 0 0/.4);cursor:grabbing;poi
 }
 </style>'''
 
-VIEWS = (("list", "List"), ("org-chart", "Org chart"))
+VIEWS = (("list", "List"), ("org-chart", "Org"))
 VIEW_KEY = "studio-view"
 # The Studio path reads the chart with ?org-chart=1 and the open queue with &person=<staff id>.
 CHART_QUERY = "org-chart"
@@ -298,7 +299,7 @@ PERSON_QUERY = "person"
 
 
 def view_switch() -> str:
-    """The List and Org chart buttons. The saved view applies before the List shows, so the page does not flash."""
+    """Render the List and Org buttons. Apply the saved view before the List appears."""
     buttons = ''.join(f'<button type="button" data-studio-view-button="{view}" aria-pressed="{str(view == "list").lower()}">'
                       + f'{label}</button>' for view, label in VIEWS)
     return ('<div class="studio-view" role="group" aria-label="View" data-studio-view>' + buttons + '</div>'
@@ -338,14 +339,16 @@ document.addEventListener('pointerover',event=>{
 });
 '''
 
-ORG_SCRIPT = PICTURE_SCRIPT + pause_actions.SCRIPT + f'''
+
+def org_script(heading: str) -> str:
+    return PICTURE_SCRIPT + pause_actions.SCRIPT + f'''
 /* List 1103: the org chart view and the queue of one person. */
 const orgSwitch=document.querySelector('[data-studio-view]');
 const orgView=document.querySelector('[data-org-view]');
 if(orgSwitch && orgView){{
  let orgPerson='';
  try{{orgPerson=localStorage.getItem('studio-org-person') || '';}}catch(_){{}}
- let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='',orgPausing=0,chartFailure='',pauseTurn=Promise.resolve();
+ let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='',orgPausing=0,chartFailure='';
  const orgShown=()=>document.body.dataset.studioActiveView==='org-chart';
  const orgSeconds=()=>Number(content.dataset.refreshSeconds) || 30;
  function showStudioView(view){{
@@ -418,8 +421,11 @@ if(orgSwitch && orgView){{
   if(queue && !orgView.querySelector('.org-queue')) orgView.append(queue);
   chartFailure='The queue could not be read. Try again.';showChartError();
  }}
+ function movableRows(list){{
+  return Array.from(list.querySelectorAll('[data-org-grip]'),grip=>grip.closest('[data-org-row]'));
+ }}
  function orgPlaces(list){{
-  list.querySelectorAll('.org-place').forEach((place,index)=>{{place.textContent=String(index+1);}});
+  movableRows(list).forEach((row,index)=>{{row.querySelector('.org-place').textContent=String(index+1);}});
  }}
  function orgCounts(){{
   for(const part of orgView.querySelectorAll('[data-org-part]')){{
@@ -442,39 +448,53 @@ if(orgSwitch && orgView){{
   control.setAttribute('aria-checked',String(running));
   control.closest('[data-staff-id]').toggleAttribute('data-paused',!running);
  }}
- // A switch changes at the press. The server runs one command at a time, so the page sends them in order.
+ // The outbox stores each command at the press.
  // A failed command puts its switch back and shows the reason.
- function changePause(button){{
-  if(button.disabled || button.hasAttribute('data-pause-pending')) return;
+ const pauseChoices=new Map();
+ async function changePause(button){{
+  if(button.disabled) return;
+  const target=button.dataset.pauseMember;
   const active=button.getAttribute('aria-checked')==='true';
-  setRunning(button,!active);
-  button.setAttribute('data-pause-pending','');
+  const choice=pauseChoices.get(target) ?? {{running:active,press:0}};
+  pauseChoices.set(target,choice);
+  const press=++choice.press;
+  for(const control of orgView.querySelectorAll('[data-pause-member]')){{
+   if(control.dataset.pauseMember===target) setRunning(control,!active);
+  }}
   orgPausing++;chartFailure='';showChartError();
-  const job=pauseTurn.then(()=>runPause(button,active));
-  pauseTurn=job.catch(()=>{{}});
- }}
- async function runPause(button,active){{
   const verb=active?'pause':'resume', action=active?'Pausing':'Resuming';
   const progress=button.closest('.org-col').querySelector('[data-pause-progress]');
   const bar=progress.querySelector('progress'),status=progress.querySelector('[role=status]');
   const name=button.closest('[data-staff-id]').querySelector('.org-name').textContent;
   bar.removeAttribute('value');status.textContent=action+' '+name+"'s tree";progress.hidden=false;
   try{{
-   await pauseAction({{verb,target:button.dataset.pauseMember}},result=>{{
+   await pauseAction({{verb,target}},result=>{{
     for(const control of orgView.querySelectorAll('[data-pause-member]')){{
      const running=result.members?.[control.dataset.pauseMember];
-     if(typeof running!=='boolean' || (control!==button && control.hasAttribute('data-pause-pending'))) continue;
+     if(typeof running!=='boolean') continue;
+     const pending=pauseChoices.get(control.dataset.pauseMember);
+     if(pending){{
+      pending.running=running;
+      if(pending!==choice || press!==choice.press) continue;
+     }}
      setRunning(control,running);
     }}
-    if(!result.progress) return;
+    if(press!==choice.press || !result.progress) return;
     const {{name,done,total}}=result.progress;
     bar.max=Math.max(1,total);bar.value=done;
     status.textContent=action+' '+name+"'s tree: "+done+' of '+total;
    }});
-  }}catch(error){{setRunning(button,active);chartFailure=error.message;}}
-  finally{{
-   button.removeAttribute('data-pause-pending');
-   progress.hidden=true;orgPausing--;showChartError();
+   choice.running=!active;
+  }}catch(error){{
+   if(press===choice.press){{
+    for(const control of orgView.querySelectorAll('[data-pause-member]')){{
+     if(control.dataset.pauseMember===target) setRunning(control,choice.running);
+    }}
+    chartFailure=error.message;
+   }}
+  }}finally{{
+   if(press===choice.press){{pauseChoices.delete(target);progress.hidden=true;}}
+   orgPausing--;showChartError();
    if(!orgPausing) void loadOrgChart();
   }}
  }}
@@ -492,7 +512,7 @@ if(orgSwitch && orgView){{
   const part=document.createElement('section');
   part.className='org-part';part.dataset.orgPart=state;
   const header=document.createElement('header'),title=document.createElement('h3'),count=document.createElement('span');
-  title.textContent=state;count.className='org-n';
+  title.textContent={heading};count.className='org-n';
   header.append(title,count);
   if(state==='Working'){{
    const eta=document.createElement('span');eta.className='org-eta-head';eta.textContent='ETA';header.append(eta);
@@ -504,12 +524,17 @@ if(orgSwitch && orgView){{
   if(later) later.before(part); else orgView.querySelector('.org-queue').append(part);
   return [list,part];
  }}
- const ORG_PARTS=['Working','Queued','New'];
+ const ORG_PARTS=['Working','Queued','Scheduled','New'];
  // A queue button moves its row at the press. A failed save puts the row back.
  function moveByAction(row,action){{
   const back=orgPlace(row);
   const [list,made]=orgPart(action==='queue-start' ? 'Working' : 'Queued');
-  if(action==='queue-top') list.prepend(row); else list.append(row);
+  if(action==='queue-start') list.append(row);
+  else if(action==='queue-top') list.prepend(row);
+  else{{
+   const last=movableRows(list).at(-1);
+   if(last) last.after(row); else list.prepend(row);
+  }}
   row.setAttribute('data-org-moved','');
   orgPlaces(list);orgCounts();
   return ()=>{{
@@ -534,7 +559,7 @@ if(orgSwitch && orgView){{
  }});
  orgView.addEventListener('click',event=>{{
   const pause=event.target.closest('[data-pause-member]');
-  if(pause){{changePause(pause);return;}}
+  if(pause){{void changePause(pause);return;}}
   const person=event.target.closest('[data-org-person]');
   if(person){{void openOrgPerson(person.getAttribute('aria-expanded')==='true' ? '' : person.dataset.orgPerson);return;}}
   if(event.target.closest('[data-org-fold]')){{void openOrgPerson('');return;}}
@@ -548,8 +573,12 @@ if(orgSwitch && orgView){{
   // An item number opens the item in the List view.
   if(event.target.closest('.org-num[href]')) showStudioView('list');
  }});
+ function adjacentQueued(row,direction){{
+  const rows=movableRows(row.parentElement);
+  return rows[rows.indexOf(row)+direction];
+ }}
  function moveQueued(row,restore){{
-  const after=row.nextElementSibling;
+  const after=adjacentQueued(row,1);
   orgPlaces(row.parentElement);
   void saveQueue(row,'queue-move',after?.dataset.orgRow || '',restore);
  }}
@@ -558,7 +587,7 @@ if(orgSwitch && orgView){{
   if(!grip || !['ArrowUp','ArrowDown'].includes(event.key)) return;
   event.preventDefault();
   const row=grip.closest('[data-org-row]');
-  const other=event.key==='ArrowUp' ? row.previousElementSibling : row.nextElementSibling;
+  const other=adjacentQueued(row,event.key==='ArrowUp' ? -1 : 1);
   if(!other) return;
   const restore=orgPlace(row);
   if(event.key==='ArrowUp') other.before(row); else other.after(row);
@@ -576,15 +605,15 @@ if(orgSwitch && orgView){{
   row.classList.add('org-held');
   Object.assign(row.style,{{left:box.left+'px',width:box.width+'px',top:box.top+'px'}});
   grip.setPointerCapture(event.pointerId);
-  orgDrag={{row,slot,grip,next:row.nextElementSibling,restore,offset:event.clientY-box.top}};
+  orgDrag={{row,slot,grip,next:adjacentQueued(row,1),restore,offset:event.clientY-box.top}};
  }});
  orgView.addEventListener('pointermove',event=>{{
   if(!orgDrag) return;
   const {{row,slot,offset}}=orgDrag;
   row.style.top=(event.clientY-offset)+'px';
-  const rows=[...slot.parentElement.children].filter(node=>node!==row && node!==slot);
+  const rows=movableRows(slot.parentElement).filter(node=>node!==row);
   const below=rows.find(node=>{{const box=node.getBoundingClientRect();return event.clientY<box.top+box.height/2;}});
-  if(below) below.before(slot); else slot.parentElement.append(slot);
+  if(below) below.before(slot); else rows.at(-1)?.after(slot);
  }});
  function dropQueued(save){{
   const {{row,slot,grip,next,restore}}=orgDrag;
@@ -592,7 +621,7 @@ if(orgSwitch && orgView){{
   row.classList.remove('org-held');row.removeAttribute('style');
   slot.replaceWith(row);
   grip.focus();
-  if(save && row.nextElementSibling!==next) moveQueued(row,restore);
+  if(save && adjacentQueued(row,1)!==next) moveQueued(row,restore);
   else restore();
  }}
  orgView.addEventListener('pointerup',()=>{{if(orgDrag) dropQueued(true);}});
@@ -600,6 +629,7 @@ if(orgSwitch && orgView){{
  if(orgShown()) showStudioView('org-chart');
 }}
 '''
+
 
 def avatar(relative: str) -> bytes:
     """Read one picture below the avatar root. Raise FileNotFoundError for any other path."""

@@ -810,6 +810,7 @@ print("placement image", flush=True)
                 "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFIER_STATE_DIR": str(root / "notifier"),
                 "ROSTER_RUN_ROOT": str(root / "runs"), "HERDR_PROC": str(root / "proc"),
                 "XDG_STATE_HOME": str(root / "state"),
+                "DEVTOOLS_TEST_LIVE_STATE": os.environ["DEVTOOLS_TEST_LIVE_STATE"],
                 **config_environment(root / "config")}
             direct_config = root / "config/direct.conf"
             _ = direct_config.write_text(direct_config.read_text())
@@ -1295,7 +1296,7 @@ print("placement image", flush=True)
         from scripts.build_queue import placement
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker, PlacementFixture, publish_candidate
         from scripts.direct.runner_result import UsableRunnerResult, read_result
-        from scripts.mac_test import eligibility, offload
+        from scripts.mac_test import eligibility, offload, offload_folder_record
 
         with mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker), PlacementFixture() as fixture:
             _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True, timeout=10)
@@ -1350,7 +1351,7 @@ print("placement image", flush=True)
                     controller.attempt_evidence.provider = kept
                     controller.pending = offload.PendingStartOperation()
                     config = eligibility.read_config(settings)
-                    with mock.patch.object(offload, "check_taken_over_claim", return_value=offload.LeftoversEnded()):
+                    with mock.patch.object(offload, "check_taken_over_claim", return_value=offload_folder_record.LeftoversEnded()):
                         result = offload.cleanup_taken_over_claim(controller, config, runner,
                             offload.TakenOverMacClaim(assignment.destination.host),
                             eligibility.UNKNOWN_REPOSITORY, time.monotonic())
@@ -1487,6 +1488,31 @@ print("placement image", flush=True)
             waiter = records.WaitingStep(request.owner.pid, "", "", "check", str(fixture.root),
                 request.since, GIB, records.NeedsMemory(), route=submitted.route)
             self.assertEqual(routes.line(waiter), "Mac: no, full gate runs on natedev")
+
+    def test_a_start_spacing_reply_tells_the_shell_to_ask_again_soon(self) -> None:
+        from scripts.build_queue import placement
+
+        with AdmissionFixture() as fixture:
+            fixture.server.host_probe = lambda key: placement.FreshHostEvidence(
+                key, fixture.clock.now(), "", placement.AllowedHost())
+            request = fixture.request(step="check")
+            arguments = ["place-step", "--once", "--wait-events", "--needs", "linux-only",
+                "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
+                "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
+                "--", "cargo", "check"]
+            for spaced in (True, False):
+                with self.subTest(spaced=spaced), fixture.serving(), \
+                     mock.patch.object(step_estimator, "step_estimate",
+                        return_value=step_estimator.StepEstimate(request.profile, step_estimator.ReusableEstimate())), \
+                     redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+                    with fixture.loop_turn():
+                        fixture.free(64 * GIB if spaced else 0)
+                        fixture.server.spacing = (records.NextStartAt(fixture.clock.now() + 1000) if spaced
+                                                  else records.ReadyToStart())
+                    _ = fixture.run_pass()
+                    self.assertEqual(client.main(arguments), 78, errors.getvalue())
+                    self.assertEqual("passing" in output.getvalue().splitlines(), spaced,
+                                     output.getvalue() + errors.getvalue())
 
     def test_mac_only_build_offers_the_mac(self) -> None:
         from scripts.build_queue import placement
@@ -1653,8 +1679,12 @@ print("placement image", flush=True)
 
         with AdmissionFixture() as fixture:
             original = fixture.request()
-            for marked, kind in (("1", placement.MERGE_TEST_RUN), ("", placement.STANDARD_RUN)):
-                with self.subTest(marked=marked), mock.patch.dict(os.environ, {placement.MERGE_TEST_RUN_ENV: marked}):
+            order = placement.MergeFirst("merge this first", "work")
+            for marked, first, kind in (("1", {}, placement.MERGE_TEST_RUN), ("", {}, placement.STANDARD_RUN),
+                                        ("1", order.environment(), placement.MergeTestRun(order)),
+                                        ("", order.environment(), placement.STANDARD_RUN)):
+                with (self.subTest(marked=marked, first=first),
+                      mock.patch.dict(os.environ, {placement.MERGE_TEST_RUN_ENV: marked, **first})):
                     request = client.step_request(list(original.argv), original.cwd, original.owner,
                         original.since, original.sidecar, original.episode, original.profile)
                     self.assertEqual(request.identity.run_kind, kind)
@@ -1755,27 +1785,6 @@ print("placement image", flush=True)
         _ = fixture.enter_context(mock.patch.object(client, "DefaultSelector", side_effect=partial(
             PrivateSocketSelector, fixture, before_read=answer_requests)))
         return [peer for _endpoint, peer in pairs], received, dial
-
-    def test_priority_commands_from_any_session_send_the_actor(self) -> None:
-        for claude, codex, actor in (("ordinary-session", "codex-session", "ordinary-session"),
-                                      ("", "codex-session", "codex-session"), ("", "", "user")):
-            for argv in (("priority-set", "unit"), ("priority-clear",)):
-                with self.subTest(actor=actor, argv=argv), \
-                     mock.patch.dict(os.environ), \
-                     mock.patch.object(client, "_mutation", return_value=wire.Ok()) as mutation, \
-                     redirect_stdout(io.StringIO()):
-                    for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
-                        _ = os.environ.pop(key, None)
-                    if claude:
-                        os.environ["CLAUDE_CODE_SESSION_ID"] = claude
-                    if codex:
-                        os.environ["CODEX_THREAD_ID"] = codex
-                    self.assertEqual(client.main(list(argv)), 0)
-                    mutation.assert_called_once()
-                    request = cast(wire.PrioritySetRequest | wire.PriorityClearRequest,
-                                   mutation.call_args.args[0])
-                    self.assertIsInstance(request, (wire.PrioritySetRequest, wire.PriorityClearRequest))
-                    self.assertEqual(request.actor, actor)
 
     def test_unusable_config_exits_with_checker_failure_and_names_the_key(self) -> None:
         with AdmissionFixture() as fixture:
@@ -2292,9 +2301,6 @@ print("placement image", flush=True)
         mutations: dict[str, Callable[[], object]] = {
             "release": lambda: client.release("stem", 137, records.read_memory_config()),
             "width": lambda: client.width("stem", 3),
-            "priority-set": lambda: client.priority_set("unit", "urgent", "director"),
-            "priority-clear": lambda: client.priority_clear("director"),
-            "priority-clear-unit": lambda: client.priority_clear("director", "demo"),
             "token-wait": lambda: client.token_wait("stem", records.read_memory_config())}
         for kind in ("admit", "launch", *mutations):
             with self.subTest(kind=kind), AdmissionFixture() as fixture:
@@ -2644,15 +2650,26 @@ print("placement image", flush=True)
                     "build queue unreachable for 5 s; step stopped; cargo token given back"), 1)
                 self.doCleanups()
 
-    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str) -> tuple[int, str, str]:
+    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str, read_history: bool = False,
+                            queued: bool = False) -> tuple[int, str, str]:
         request = fixture.request()
+        if queued:
+            _ = (fixture.root / "assignment.json.queued").write_text(
+                wire.encode_record(client.QueuedPlacementEpisode(request.episode)))
+
+        def estimate(*_args: object, **_options: object) -> step_estimator.StepEstimate:
+            if read_history:
+                _ = client.build_history_generation()
+            return step_estimator.StepEstimate(request.profile, step_estimator.ReusableEstimate())
+
         arguments = ["place-step", "--once", "--wait-events", "--no-retry", *outage,
             "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
             "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
             "--", "cargo", "check"]
         transport = self.use_transport(fixture, *(Exchange(connect_error=FileNotFoundError()) for _ in range(3)))
-        with mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
-                 request.profile, step_estimator.ReusableEstimate())), \
+        # The program sets _no_retry for its whole life. The patch puts it back for the next test.
+        with mock.patch.object(step_estimator, "step_estimate", side_effect=estimate), \
+             mock.patch.object(client, "_no_retry", None), \
              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
             code = client.main(arguments)
         self.assertEqual(transport.attempts, [0])
@@ -2683,6 +2700,23 @@ print("placement image", flush=True)
             self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
             self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
             self.assertGreater(float(output.strip().split("\t")[3]), float(late))
+
+    def test_a_no_retry_placement_gives_an_outage_of_the_build_history_call_to_the_shell(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            code, output, errors = self.no_retry_place_step(fixture, read_history=True)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.split("\t")[0], "outage")
+            self.assertEqual(fixture.clock.monotonic(), 0)
+
+    def test_a_no_retry_placement_gives_an_outage_of_the_token_report_to_the_shell(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            # A queued step reports its token before it asks for a placement.
+            code, output, errors = self.no_retry_place_step(fixture, queued=True)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.split("\t")[0], "outage")
+            self.assertEqual(fixture.clock.monotonic(), 0)
 
     def test_a_no_retry_placement_past_the_unreachable_limit_stops(self) -> None:
         with AdmissionFixture() as fixture:
@@ -5153,8 +5187,7 @@ print("placement image", flush=True)
 
     def test_mutations_resend_the_same_request_id_after_transport_closes(self) -> None:
         mutations: tuple[Callable[[], object], ...] = (
-            lambda: client.release("stem", 137, records.read_memory_config()), lambda: client.width("stem", 3),
-            lambda: client.priority_set("unit", "urgent", "director"))
+            lambda: client.release("stem", 137, records.read_memory_config()), lambda: client.width("stem", 3))
         for mutation in mutations:
             with self.subTest(mutation=mutation), AdmissionFixture() as fixture:
                 transport = self.use_transport(fixture, Exchange(b""), Exchange(reply_bytes(wire.Ok())))

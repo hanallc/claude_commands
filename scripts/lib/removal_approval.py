@@ -32,6 +32,9 @@ INITIAL_UID_MAP = ["0", "0", "4294967295"]
 
 class RemovalKind(Enum):
     BUILD_OUTPUT = "build-output"
+    IDLE_WORKTREE_OUTPUT = "idle-worktree-output"
+    CARGO_BERTH_OUTPUT = "cargo-berth-output"
+    RETIRED_UNIT_BUILD = "retired-unit-build"
     FINISHED_WORKTREE = "finished-worktree"
     IDLE_COPY = "idle-copy"
     SESSION = "session"
@@ -39,7 +42,6 @@ class RemovalKind(Enum):
     MAC = "mac"
     OUTSIDE = "outside"
     RETIRED_UNIT_RUN = "retired-unit-run"
-    ENDED_PHASE_DATA = "ended-phase-data"
     ENDED_WORK_FOLDER = "ended-work-folder"
     SCRATCH = "scratch"
     DATACLASS_CODE = "dataclass-code"
@@ -52,16 +54,19 @@ class RemovalKind(Enum):
 
 KIND_WORDS = {
     RemovalKind.BUILD_OUTPUT: "old build output on the build disk",
-    RemovalKind.FINISHED_WORKTREE: "finished worktrees",
+    RemovalKind.IDLE_WORKTREE_OUTPUT: "unused build output of open worktrees",
+    RemovalKind.CARGO_BERTH_OUTPUT: "build output with test repositories of cargo-berth",
+    RemovalKind.RETIRED_UNIT_BUILD: "build folders of retired units, with a hidden copy of commits that are not on main",
+    RemovalKind.FINISHED_WORKTREE:
+        "finished worktrees: the checkout, the build folder, the local branch and the branch on origin",
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",
     RemovalKind.OLD_UNIT: "old build parts",
     RemovalKind.MAC: "the Mac",
     RemovalKind.OUTSIDE: "folders outside the model",
     RemovalKind.RETIRED_UNIT_RUN: "retired unit runs",
-    RemovalKind.ENDED_PHASE_DATA: "ended phase data",
     RemovalKind.ENDED_WORK_FOLDER: "folders of ended work",
-    RemovalKind.SCRATCH: "idle agent scratch folders",
+    RemovalKind.SCRATCH: "scratch folders of ended sessions",
     RemovalKind.DATACLASS_CODE: "expired dataclass code cache files",
 }
 

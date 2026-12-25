@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Ask gpt-6-astra to review one document.
 
-Usage: astra_review.py [--run-directory <dir> --phase <id>] <document> [focus...]
+Usage: astra_review.py [--paths <file>] [--run-directory <dir> --phase <id>] <document> [focus...]
 
-The review uses the workers account with read-only access and xhigh reasoning.
+The review uses the workers account with xhigh reasoning.
 A managed review publishes its worker before it submits the prompt.
 The hook saves a managed reply under /tmp/claude/astra/.
 Use --read <reply> --run-directory <run> after the hook reports completion.
@@ -55,7 +55,9 @@ def accounts_command() -> list[str]:
     return [str(SCRIPTS / "lib" / "py"), str(SCRIPTS / "accounts" / "accounts.py")]
 
 
-def review_prompt(document: Path, focus: str) -> str:
+def review_prompt(document: Path, focus: str, plan_paths: tuple[str, ...] = ()) -> str:
+    access = ("Do not build or run tests. Write only these files with the plan tools: " + ", ".join(plan_paths) + "."
+              if plan_paths else "Only read. Do not build, run tests, or change, create or delete any file.")
     asked = f"\nThe caller asks you to focus on: {focus}\n" if focus else ""
     return f"""You are reviewing one document for the person or agent who asked: {document}
 {asked}
@@ -71,7 +73,7 @@ Review it for:
 
 Judge correctness first, then simplicity, then speed, then polish.
 
-Only read. Do not build, run tests, or change, create or delete any file.
+{access}
 
 Your final message is the review. Start with a short verdict paragraph. Then list findings, most
 important first. Each finding names where it is (the section heading, or a file path with a line
@@ -79,10 +81,11 @@ number), what is wrong or missing, why it matters, and the change you would make
 
 
 def review_assignment_prompt(folder: Path, document: Path, focus: str,
-                             work: astra_work.PhaseWork | astra_work.StandaloneWork) -> str:
+                             work: astra_work.PhaseWork | astra_work.StandaloneWork,
+                             plan_paths: tuple[str, ...] = ()) -> str:
     assignment = astra_work.AstraWork("astra-reviewer", str(folder), str(document),
                                      datetime.now(timezone.utc).isoformat(), str(folder / "review.md"), work)
-    return astra_work.header_line(assignment) + "\n" + review_prompt(document, focus)
+    return astra_work.header_line(assignment) + "\n" + review_prompt(document, focus, plan_paths)
 
 
 def workers_label() -> str | subprocess.CompletedProcess[str]:
@@ -177,16 +180,18 @@ def fresh_review_route(caller: staff.StaffRow | ReviewCaller | ReviewCallerReadF
 
 
 def fresh_review(folder: Path, prompt: str, cwd: Path, caller: staff.StaffRow,
-                 *, documents: tuple[Path, ...] = ()) -> int:
-    """Start the explicit read-only Astra profile and report its receipt folder."""
+                 *, documents: tuple[Path, ...] = (), plan_paths: tuple[str, ...] = ()) -> int:
+    """Start the explicit Astra profile and report its receipt folder."""
     from scripts.production import document_job
 
-    revisions = tuple(astra_work.job_input_revision(cwd, folder, str(document)) for document in documents)
-    brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(cwd), prompt, revisions, ())
+    inputs = dict.fromkeys((*map(str, documents), *plan_paths))
+    revisions = tuple(astra_work.job_input_revision(cwd, folder, name) for name in inputs)
+    brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(cwd), prompt, revisions, plan_paths)
     identity = astra_work.document_job_id(caller.id, str(folder))
-    _ = staff.reserve_document_job_host(caller, identity, brief.digest, remote.local_machine())
+    profile = document_job.configured_job_profile(brief, caller, explicit_astra=True)
+    _ = staff.reserve_document_job_host(caller, identity, brief.digest, remote.local_machine(), plan_paths=plan_paths)
     print(f"Review run {folder}", flush=True)
-    job = document_job.open_document_job(folder, brief, caller, explicit_astra=True)
+    job = document_job.open_document_job(folder, brief, caller, explicit_astra=True, selected_profile=profile)
     if isinstance(job.outcome, astra_work.DocumentJobOutcome):
         return document_job.outcome_exit_code(job.outcome.status)
     return worker.DispatchSubmission.SUBMITTED
@@ -311,18 +316,19 @@ def main(arguments: list[str]) -> int:
         except (OSError, ValueError, SystemExit) as error:
             print(f"astra_review: {error}", file=sys.stderr)
             return 1
-    usage = "usage: astra_review.py [--run-directory <dir> --phase <id>] <document> [focus...]"
+    usage = "usage: astra_review.py [--paths <file>] [--run-directory <dir> --phase <id>] <document> [focus...]"
     if not arguments or arguments[0] in ("-h", "--help"):
         print(usage, file=sys.stderr)
         return 2
     options: dict[str, str] = {}
     while arguments and arguments[0].startswith("--"):
         option = arguments[0]
-        if option not in ("--run-directory", "--phase") or option in options or len(arguments) < 2:
+        if option not in ("--run-directory", "--phase", "--paths") or option in options or len(arguments) < 2:
             print(f"astra_review: {usage}", file=sys.stderr)
             return 2
         options[option] = arguments[1]
         arguments = arguments[2:]
+    paths_file = options.pop("--paths", None)
     if not arguments or (options and (set(options) != {"--run-directory", "--phase"} or not all(options.values()))):
         print(f"astra_review: supply --run-directory and --phase together; {usage}", file=sys.stderr)
         return 2
@@ -340,14 +346,23 @@ def main(arguments: list[str]) -> int:
         return 2
     focus = " ".join(arguments[1:]).strip()
     caller = read_review_caller() if os.environ.get("HERDR_PANE_ID") else ReviewCaller.UNREAD
-    if (route := fresh_review_route(caller)) is not None:
+    route = fresh_review_route(caller)
+    if paths_file is not None and (route is None or base_kind(route.kind) != "producer"):
+        print("astra_review: only a producer can supply --paths.", file=sys.stderr)
+        return 2
+    if route is not None:
         try:
             root = unit_runs.ASTRA_RUN_ROOT.resolve()
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             folder = Path(mkdtemp(prefix="consultation-", dir=root))
             checkout = Path.cwd().resolve() if document.is_relative_to(Path.cwd().resolve()) else document.parent
-            prompt = review_assignment_prompt(folder, document, focus, work)
-            result = fresh_review(folder, prompt, checkout, route, documents=(document,))
+            plans: tuple[str, ...] = ()
+            if base_kind(route.kind) == "producer":
+                lines = Path(paths_file).expanduser().read_text(encoding="utf-8").splitlines() if paths_file is not None else []
+                extra = (str(astra_work.job_path(checkout, line.strip())) for line in lines if line.strip())
+                plans = tuple(dict.fromkeys((str(folder / "review.md"), *extra)))
+            prompt = review_assignment_prompt(folder, document, focus, work, plans)
+            result = fresh_review(folder, prompt, checkout, route, documents=(document,), plan_paths=plans)
             return 0 if result is worker.DispatchSubmission.SUBMITTED else result
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             print(f"astra_review: {error}", file=sys.stderr)

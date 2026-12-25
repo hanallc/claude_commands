@@ -77,6 +77,7 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
         print(f"{name}: the old conversation stopped; read it with: "
               + f"~/.claude/scripts/lib/py ~/.claude/scripts/agents/catch_up.py {row.current_session}")
         for old in old_panes:
+            client.wait_for_shell_after_stop(old)
             if not client.close_retained_pane(old):
                 raise ValueError(f"{name}: the old pane {old} did not close")
     row = staff.transfer_producer(row.id, native, home, folder,
@@ -87,7 +88,7 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
     with ExitStack() as publication:
         if bound_profile and configuration is not None:
             request = replace(pane_record.producer_launch_request(row, native, folder.path, home.path, settings, configuration),
-                              live_transfer=True)
+                              profile_check=pane_launch.ProducerProfileCheck.LIVE_TRANSFER)
             publication.enter_context(pane_launch.producer_publication_configuration(configuration))
         publication.enter_context(pane_launch.producer_launch_request(request))
         pane_record.write(client.session, entry)

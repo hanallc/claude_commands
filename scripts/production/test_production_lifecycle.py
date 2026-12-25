@@ -34,7 +34,7 @@ from scripts.production import investigation
 from scripts.production import merge_checkpoint, production_lifecycle, promotion as publication
 from scripts.production import showrunners, worker as worker_command
 from scripts.herdr import herdr, worker_panes
-from scripts.agents import shutdown, stop_resume
+from scripts.agents import stop_resume, unit_retirement
 from scripts.production import showrunner_tree
 from scripts.production.fake_unit_host import HostedUnit
 
@@ -184,7 +184,7 @@ class LifecycleTests(LifecycleFixture):
                 member = record.by_id(holder.id)
                 assert member is not None
                 with self.assertRaises(staff.StaffRefused) as refusal:
-                    _ = staff.hand_over_retirement_duties(record, member, None)
+                    _ = staff.hand_over_retirement_duties(record, member)
                 before = self.doc.read_bytes(), self.staff.staff_file.read_bytes(), self.calls()
                 with mock.patch.object(showrunners, "tell_others") as tell:
                     result = self.run_lifecycle("wrap", "--no-ci")
@@ -533,7 +533,7 @@ class LifecycleTests(LifecycleFixture):
 
             self.assertEqual(production_lifecycle.capture_release("example").told, (parent.id, child_id))
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{current}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{parent.id}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; its recorded parent is retained for history.")
         self.assertEqual(json.loads(saved.read_text()), {
@@ -835,6 +835,17 @@ class LifecycleTests(LifecycleFixture):
             self.assertTrue(result.stdout.strip().endswith(
                 "this showrunner has no admission receipt. New productions require Merge checkout."), result.stdout)
         self.assertFalse(receipt.exists())
+
+    def test_open_reports_an_outside_plan_without_committing_it(self) -> None:
+        _ = self.git("switch", "-c", "production")
+        plan = self.root / "outside.md"
+        self.write(plan, "# Outside plan\n")
+        self.write(self.alpha / ".unit.toml", f'plan = "{plan}"\nresponsibilities = []\n')
+        result = self.run_lifecycle("open")
+        self.assert_step(result, "ok")
+        self.assertEqual(sum(str(plan) in line for line in result.stdout.splitlines()), 1, result.stdout)
+        self.assertEqual(self.git("show", "--pretty=format:", "--name-only", "HEAD"),
+                         "docs/plans/example-production.md")
 
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:
         _ = self.git("rm", "--cached", "docs/plans/alpha.md")
@@ -1405,7 +1416,7 @@ esac
 
                     def before_deletion(production: Production, unit: production_lifecycle.UnitRow,
                                         branch: production_lifecycle.RetirementBranch,
-                                        origin: shutdown.RetirementOrigin) -> None:
+                                        origin: unit_retirement.RetirementOrigin) -> None:
                         if branch.name == "alpha-branch":
                             if change == "before lookup":
                                 _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
@@ -1535,8 +1546,13 @@ esac
         self.running()
         alpha, _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
         ref = "refs/heads/alpha-branch"
-        advanced = self.git("commit-tree", "main^{tree}", "-p", alpha, "-m", "Unmerged origin work", cwd=self.origin)
-        _ = self.git("update-ref", ref, advanced, alpha, cwd=self.origin)
+        writer = self.promotion_checkout("main-writer")
+        _ = self.git("switch", "alpha-branch", cwd=writer)
+        self.write(writer / "extra.txt", "Only the unit has this work.\n")
+        _ = self.git("add", "extra.txt", cwd=writer)
+        _ = self.git("commit", "-m", "Unmerged origin work", cwd=writer)
+        advanced = self.git("rev-parse", "HEAD", cwd=writer)
+        _ = self.git("push", "origin", ref, cwd=writer)
         _ = self.git("tag", "new-origin-tag", advanced, cwd=self.origin)
         _ = self.git("tag", "local-tag", alpha)
         _ = self.git("update-ref", "refs/remotes/origin/old-unit", alpha)
@@ -1551,9 +1567,9 @@ esac
         refs = self.git("show-ref")
         production = read_production("example", staff.snapshot())
         row = unit_membership("example", "alpha")
-        unit = shutdown.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
+        unit = unit_retirement.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
         settings = conf.read("production")
-        with mock.patch.object(shutdown, "retirement_git", wraps=shutdown.retirement_git) as commands:
+        with mock.patch.object(unit_retirement, "retirement_git", wraps=unit_retirement.retirement_git) as commands:
             state = production_lifecycle.retirement_branch_state(unit, settings, protect_origin=True)
         self.assertIs(state.state, production_lifecycle.BranchMergeState.UNMERGED)
         self.assertIn("origin/alpha-branch has work absent", state.reason)
@@ -1561,6 +1577,47 @@ esac
                                  "--no-prune-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
                                  "--no-auto-gc", "-q", "--", str(self.origin), advanced, settings=settings)
         self.assertEqual(self.git("cat-file", "-t", advanced), "commit")
+        integration = self.git("rev-parse", "production")
+        proof = production_lifecycle.WrapBranchProof(integration)
+        held = production_lifecycle.retirement_branch_state(unit, settings, protect_origin=True, wrap_proof=proof)
+        self.assertIs(held.state, production_lifecycle.BranchMergeState.UNMERGED)
+        self.assertEqual(held.reason, f"alpha-branch: work has not reached production (origin): {advanced}")
+        self.assertTrue(self.alpha.is_dir())
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), advanced)
+        published = self.git("commit-tree", f"{advanced}^{{tree}}", "-p", advanced, "-m", "Publish alpha", cwd=self.origin)
+        _ = self.git("update-ref", "refs/heads/main", published, cwd=self.origin)
+        for check in (proof, None):
+            with self.subTest(wrap_proof=check):
+                state = production_lifecycle.retirement_branch_state(unit, settings, protect_origin=True, wrap_proof=check)
+                self.assertIs(state.state, production_lifecycle.BranchMergeState.MERGED, state.reason)
+        main_unit = replace(unit, production=replace(production, merge_branch="main"))
+        with self.subTest(target="local main behind origin"):
+            local_main = production_lifecycle.WrapBranchProof(self.git("rev-parse", "refs/heads/main"))
+            state = production_lifecycle.retirement_branch_state(main_unit, settings, wrap_proof=local_main)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.MERGED, state.reason)
+        _ = self.git("switch", "--detach", alpha, cwd=writer)
+        _ = self.git("cherry-pick", "-x", advanced, cwd=writer)
+        picked = self.git("rev-parse", "HEAD", cwd=writer)
+        with self.subTest(target="main is the merge branch and changed the file after the cherry-pick"):
+            self.write(writer / "extra.txt", "Later work on main.\n")
+            _ = self.git("commit", "-am", "Update the published file", cwd=writer)
+            _ = self.git("push", "--force", str(self.origin), "HEAD:refs/heads/main", cwd=writer)
+            state = production_lifecycle.retirement_branch_state(main_unit, settings)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.MERGED, state.reason)
+        with self.subTest(target="main reverted the cherry-pick"):
+            _ = self.git("switch", "--detach", picked, cwd=writer)
+            _ = self.git("revert", "--no-edit", "HEAD", cwd=writer)
+            _ = self.git("push", "--force", str(self.origin), "HEAD:refs/heads/main", cwd=writer)
+            state = production_lifecycle.retirement_branch_state(unit, settings)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.UNMERGED, state.reason)
+        with self.subTest(target="unreadable main"):
+            _ = self.git("tag", "-a", "not-main", "-m", "Invalid head", alpha, cwd=self.origin)
+            tag = self.git("rev-parse", "refs/tags/not-main", cwd=self.origin)
+            self.write(self.origin / "refs/heads/main", tag + "\n")
+            state = production_lifecycle.retirement_branch_state(unit, settings)
+            self.assertIs(state.state, production_lifecycle.BranchMergeState.UNMERGED, state.reason)
+            self.assertIn("unmerged commits on alpha-branch", state.reason)
+            self.assertIn(f"{tag} is not a readable commit", state.reason)
         self.assertEqual(self.git("show-ref"), refs)
         self.assertEqual(fetch_head.read_bytes(), original)
 
@@ -1572,7 +1629,7 @@ esac
         self.write(self.origin / "refs/heads/main", tag + "\n")
         production = read_production("example", staff.snapshot())
         row = unit_membership("example", "alpha")
-        unit = shutdown.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
+        unit = unit_retirement.RetiringUnit(production, "alpha", self.alpha, "alpha-branch", row)
 
         state = production_lifecycle.retirement_branch_state(
             unit, conf.read("production"), protect_origin=True, wrap_proof=production_lifecycle.WrapBranchProof())
@@ -1615,6 +1672,13 @@ esac
 
     def test_wrap_releases_reservation_from_unit_worktree_through_python_wrapper(self) -> None:
         self.merged_units()
+        berth = self.root / "bin/cargo-berth"
+        receipt = json.dumps({"verb": "release", "status": "integrated", "reservations": ["alpha-reservation"],
+                              "payload": {"kind": "release", "data": {"reservation_id": "alpha-reservation",
+                                          "status": "released", "disposition": {"kind": "integrated"}}}})
+        self.write(berth, berth.read_text().replace('if [ "$1" = board ]; then',
+                   f"""if [ "$1" = release ]; then echo '{receipt}'; fi
+    if [ "$1" = board ]; then"""))
         scopes = [{"kind": "file", "path": "alpha.txt"}]
         alpha = {"reservation_id": "alpha-reservation", "target": "refs/heads/production",
                  "holder": {"worktree_root": str(self.alpha), "branch": "alpha-branch"},
@@ -1649,16 +1713,18 @@ esac
             "output_contract_version": 1, "verb": "board", "status": "ledger_unreadable",
             "message": "journal is unreadable", "payload": {"kind": "no_facts"}}))
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (journal is unreadable)", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (journal is unreadable)", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_reports_an_empty_board_and_releases_nothing(self) -> None:
         self.merged_units()
         self.write(self.state / "reservations.json", "")
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (cargo-berth returned no board (exit 4))", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (cargo-berth returned no board (exit 4))", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_reports_a_malformed_board_and_releases_nothing(self) -> None:
@@ -1666,8 +1732,9 @@ esac
         self.write(self.state / "reservations.json", "{not-json")
         self.write(self.state / "board-exit", "0")
         result = self.run_lifecycle("wrap", "--no-ci")
-        self.assert_step(result, "ok")
-        self.assertIn("retire: skipped — board unavailable (", result.stdout)
+        self.assert_step(result, "failed")
+        self.assertEqual(self.git("branch", "--show-current", cwd=self.alpha), "alpha-branch")
+        self.assertIn("retire: failed — board unavailable (", result.stdout)
         self.assertNotIn("cargo-berth release", self.calls())
 
     def test_wrap_an_unconfigured_repository_releases_nothing_without_a_skip(self) -> None:
@@ -2111,7 +2178,7 @@ esac
         self.assertRegex(result.stdout, r"(?m)^tree: ok — retained parent top; retained children kid; told top; "
                          + r"kid is not running: tell it when it starts$")
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{showrunners.owner_for('top').current_session}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{showrunners.owner_for('top').id}")
         self.assertEqual(sent[sent.index("--text") + 1], "example wrapped; its recorded parent is retained for history.")
         self.assertIn("wrapped", self.doc.read_text())
 
@@ -2234,6 +2301,17 @@ esac
             self.assertEqual((stopped.exception.step, stopped.exception.state), ("children", "held"))
             self.assertTrue(str(stopped.exception).startswith(reason), str(stopped.exception))
 
+    def test_wrap_holds_while_a_child_showrunner_runs_on_codex(self) -> None:
+        self.showrunner("kid")
+        _ = self.reports_to("kid", "example")
+        _ = staff.set_home(self.owner_id("kid"), staff.SessionHome(self.root / ".codex2"))
+        membership = staff.snapshot()
+        with (mock.patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (200,))),
+              self.assertRaisesRegex(production_lifecycle.LifecycleStop, "kid still reports to example")):
+            production_lifecycle.refuse_running_children("example", membership)
+        with mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()):
+            production_lifecycle.refuse_running_children("example", membership)
+
     def test_wrap_detaches_and_tells_a_style_child_without_retiring_its_work(self) -> None:
         self.merged_units()
         style = self.root / "checkout-style"
@@ -2268,7 +2346,7 @@ esac
         self.assertIsInstance(runner.doc, staff.WrappedDoc)
         self.assertIn("retained children kid", result.stdout)
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"session:{child.current_session}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"staff:{child.id}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; kid keeps its recorded parent for history.")
         for path, content in preserved.items():

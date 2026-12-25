@@ -475,7 +475,13 @@ def observe(plan: Plan, action: Run | GateToRun, result: GateResult | MergeConfl
         raise ValueError("The result does not match the next run.")
     gate = result if isinstance(result, GateResult) else None
     if isinstance(action, GateToRun):
-        if gate is None or (gate.commit, gate.tree, gate.selected) != (action.commit, action.tree, action.selected):
+        if gate is None or (gate.commit, gate.tree) != (action.commit, action.tree):
+            raise ValueError("The result must match the authorized gate.")
+        # A failed group can stop early. Keep only the commands that ran, in authorized order.
+        if gate.selected != action.selected and not (
+            any(isinstance(result, Failed) for result in gate.results.values())
+            and gate.selected == tuple(command for command in action.selected if command in gate.results)
+        ):
             raise ValueError("The result must match the authorized gate.")
     elif gate is not None and gate.commit and gate.tree:
         checked = prepare_gate(plan, run, gate.commit, gate.tree, gate.selected)
@@ -533,6 +539,8 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
 
     unmerged names the commits of pending rows that do not merge on the new base by themselves. Each such row
     goes back at once, before any gate runs (List 2467: a main check has no rows, so it finds no conflict).
+    When no run was red and the rows were green together, or wait for their whole run, they run whole on the new
+    base. They split only after a red run (List 5961).
     """
     if base_commit is None:
         base_commit = plan.base_commit if main_commit == plan.main_commit else main_commit
@@ -544,6 +552,15 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
         return replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None, action=None,
                        pinned_rows=pinned_rows, recheck_tree=None)
     pending = tuple(row for row in plan.rows if row in _pending(plan))
+    # A plan that held with only green gates found no gate for its scope: the rows run whole, or their gate counts.
+    whole = (plan.stage is _Stage.WHOLE or plan.hold is Hold.HELD
+             or isinstance(plan.action, Publish) and _pending(plan) <= set(plan.action.rows))
+    if whole and all(observation.gate.green for observation in plan.gates):
+        return _advance(replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None,
+                                pinned_rows=pinned_rows, stage=_Stage.WHOLE, parts=(), candidates=(), implied=(),
+                                remaining=(), search=Search(runs_used=plan.search.runs_used),
+                                action=None, recheck_tree=None, sequential=False, level=(), carry=(), joint=None,
+                                confirms=()))
     moved = (base, main_commit) != (plan.base_commit, plan.main_commit)
     if moved:
         # The split parts stay, so a main that moves often cannot hold a row in the group for ever (group 7, Dec 11).
@@ -561,6 +578,17 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
                             action=None, recheck_tree=None, sequential=False, level=(), carry=(), joint=None,
                             confirms=()))
 
+
+
+def tested_whole(plan: Plan, run: Run) -> tuple[str, str] | None:
+    """The base and the tested tip of the last whole test of the rows of run, when it was green on another base."""
+    if plan.stage is not _Stage.WHOLE:
+        return None
+    last = next((observation for observation in reversed(plan.gates)
+                 if observation.run.rows == run.rows and observation.gate.selected), None)
+    if last is None or not last.gate.green or last.run.base_commit == run.base_commit:
+        return None
+    return last.run.base_commit, last.gate.commit
 
 
 def resume_search(plan: Plan, base_commit: str, main_commit: str) -> Plan:
@@ -586,6 +614,7 @@ class _History:
         self.commands: dict[tuple[str, CommandId], list[LedgerEntry]] = {}
         self.gates: dict[tuple[str, tuple[str, ...], frozenset[str]], _Observation] = {}
         self.complete: dict[tuple[str, tuple[str, ...], frozenset[str]], _Observation] = {}
+        self.green: dict[tuple[str, tuple[str, ...]], list[_Observation]] = {}
         self.by_selection: dict[tuple[str, frozenset[CommandId]], GateResult] = {}
         self.executed_runs = frozenset(entry.run_id for entry in plan.ledger)
         self.conflicts = {(conflict.base_commit, conflict.row_commits): conflict for conflict in plan.conflicts}
@@ -603,6 +632,8 @@ class _History:
                 self.complete[key] = observation
                 if self.executed(observation):
                     self.by_selection[gate.tree, frozenset(gate.selected)] = gate
+                    if gate.green:
+                        self.green.setdefault((run.base_commit, run.rows), []).append(observation)
             self.retried.update((gate.tree, command, name) for command, name in gate.retried)
             if observation.run_id not in unusable:
                 self.confirmed.update((gate.tree, command, name) for command, name in gate.confirmed)
@@ -611,6 +642,11 @@ class _History:
             self.counts[key] = self.counts.get(key, 0) + 1
             if entry.run_id not in unusable:
                 self.commands.setdefault(key, []).append(entry)
+
+    def verdict(self, base: str, rows: tuple[str, ...], scope: frozenset[str]) -> _Observation | None:
+        """The complete gate of the scope, else the last executed green gate whose scope holds the whole scope."""
+        return self.complete.get((base, rows, scope)) or next(
+            (observation for observation in reversed(self.green.get((base, rows), [])) if observation.scope >= scope), None)
 
     def attempts(self, tree: str, command: CommandId) -> int:
         return self.counts.get((tree, command), 0)
@@ -650,19 +686,23 @@ def _run(plan: Plan, purpose: Purpose, rows: tuple[str, ...], *, on_main: bool =
 
 
 def _gate(plan: Plan, history: _History, run: Run, *, confirm: bool = False) -> _Observation | MergeConflict | Run | None:
-    """Reuse the gate of the same ordered rows, base and selected scope."""
+    """Reuse the gate of the same ordered rows and base for the selected scope.
+
+    A group whose first gate has no verdict waits for that gate. A gate of another scope does not stop a new run.
+    """
     if _closed_rows(plan).intersection(run.rows):
         return None
     if (conflict := history.conflicts.get(_key(plan, run))) is not None:
         return conflict
     group_gate = (len(plan.rows) > 1 and bool(plan.gates)
                   and Run(Purpose.BISECT, run.base_commit, run.rows) == plan.gates[0].run)
-    if observation := history.complete.get((run.base_commit, run.rows, plan.scope)):
+    if observation := history.verdict(run.base_commit, run.rows, plan.scope):
         gate = observation.gate
         if gate.green or group_gate or not confirm or not history.can_retry(gate):
             return observation
     latest = history.gates.get((run.base_commit, run.rows, plan.scope))
-    if group_gate or (latest is not None and not history.can_retry(latest.gate)):
+    if latest is not None and (group_gate and not plan.gates[0].gate.complete
+                               or not history.can_retry(latest.gate)):
         return None
     return run
 
@@ -693,9 +733,12 @@ def _row_decision(plan: Plan, history: _History, row: str, run: Run,
     if not isinstance(gate, _Observation) or row not in run.rows or any(
             other != row and other not in merged for other in run.rows):
         return None
-    main = history.complete.get((plan.main_commit, (), plan.scope))
+    main = history.verdict(plan.main_commit, (), plan.scope)
+    main_trees = {obs.gate.tree for obs in plan.gates
+                  if obs.run.base_commit == plan.main_commit and not obs.run.rows}
     evidence = frozenset((command, name) for command, name in _stable(history, gate.gate)
-                         if main is None or command not in main.gate.selected or history.passed(main.gate.tree, command))
+                         if (main is not None and main.gate.green)
+                         or any(history.passed(tree, command) for tree in main_trees))
     if not evidence:
         return None
     return RowResult(row, Outcome.SENT_BACK, frozenset(name for _, name in evidence), evidence=evidence)
@@ -1014,7 +1057,7 @@ def _red_row(plan: Plan, history: _History, pending: frozenset[str]) -> Plan | N
         run = _run(plan, Purpose.BISECT, rows)
         if len(rows) != 1 or run.rows != rows:
             continue
-        observation = history.complete.get((run.base_commit, run.rows, plan.scope))
+        observation = history.verdict(run.base_commit, run.rows, plan.scope)
         if observation is None or observation.gate.green or not history.executed(observation):
             continue
         gate = _gate(plan, history, run, confirm=True)
@@ -1040,19 +1083,19 @@ def _green_part(plan: Plan, history: _History, pending: frozenset[str]) -> Plan 
         if not rows:
             continue
         run = _run(plan, Purpose.BISECT, rows)
-        observation = history.complete.get((run.base_commit, run.rows, plan.scope))
+        observation = history.verdict(run.base_commit, run.rows, plan.scope)
         if observation is None or not observation.gate.green or not history.executed(observation):
             continue
         head = tuple(row for row in plan.parts[0] if row in pending)
-        if index and len(head) == 1 and _run(plan, Purpose.BISECT, head).rows == head and history.complete.get(
-                (plan.base_commit, head, plan.scope)) is not None:
+        if index and len(head) == 1 and _run(plan, Purpose.BISECT, head).rows == head and history.verdict(
+                plan.base_commit, head, plan.scope) is not None:
             # A red row alone is decided on this tip first, so its two runs see the same tree.
             return None
         parts: list[tuple[str, ...]] = []
         for other in plan.parts:
             other_rows = tuple(row for row in other if row in pending)
             other_run = _run(plan, Purpose.BISECT, other_rows)
-            other_gate = history.complete.get((plan.base_commit, other_rows, plan.scope))
+            other_gate = history.verdict(plan.base_commit, other_rows, plan.scope)
             if (other is not part and len(other_rows) > 1 and other_run.rows == other_rows and other_gate is not None
                     and not other_gate.gate.green and history.executed(other_gate)):
                 parts.extend(_split(other_rows))
@@ -1067,7 +1110,7 @@ def _events(plan: Plan, history: _History) -> tuple[EventResult, ...]:
     merged = {decision.row for decision in plan.decided if decision.outcome is Outcome.MERGED}
     returned = {decision.row: decision.evidence for decision in plan.decided if decision.outcome is Outcome.SENT_BACK}
     entries = {(entry.run_id, entry.command): entry for entry in plan.ledger}
-    main = history.complete.get((plan.main_commit, (), plan.scope)) if plan.hold is Hold.MAIN_RED else None
+    main = history.verdict(plan.main_commit, (), plan.scope) if plan.hold is Hold.MAIN_RED else None
     reused_main = main.gate if main is not None and not history.executed(main) else None
     for entry in plan.ledger:
         if not isinstance(entry.result, Failed):
@@ -1392,7 +1435,7 @@ def from_json(value: Mapping[str, object]) -> Plan:
     )
     if isinstance(action, Publish):
         history = _History(plan)
-        evidence = history.complete.get((plan.base_commit, action.rows, plan.scope))
+        evidence = history.verdict(plan.base_commit, action.rows, plan.scope)
         if (evidence is None or evidence.gate.commit != action.commit or not evidence.gate.green
                 or not history.executed(evidence)):
             return _advance(replace(plan, action=None))

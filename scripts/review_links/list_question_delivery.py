@@ -8,7 +8,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from scripts.production import list_records
+from scripts.production import list_records, workflow
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import delivery_state, list_destination, list_exchange, the_list, staff, update_registration
 from scripts.review_links import change_page, list_draft, page_question, question_record
@@ -47,7 +47,7 @@ def question_visibility(keeper: staff.StaffId, item: list_records.ListItem,
 def _require_question_receiver(shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute,
                                receiver: the_list.ListQuestionReceiver) -> None:
     if shown is not the_list.ListQuestionRoute.CURRENT and shown != receiver.signature:
-        raise question_record.AnswerRefused("The question recipient changed. Check it again before sending.")
+        raise the_list.ActionChanged("The question recipient changed. Check it again before sending.")
 
 
 def _prepared_question_receiver(path: Path, request: list_records.PageRequest, routing: the_list.ListQuestionRouting
@@ -58,7 +58,7 @@ def _prepared_question_receiver(path: Path, request: list_records.PageRequest, r
         return the_list.ListQuestionRoute.CURRENT
     prepared = saved.get("request")
     if prepared != the_list.request_fields(request):
-        raise list_records.ListError("this request already has a different action or words")
+        raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
     recipient = question_record.read_recipient(saved)
     if recipient is question_record.DefaultQuestionRecipient.PAGE:
         raise list_records.ListError("the prepared question has no recipient")
@@ -69,15 +69,21 @@ def _prepared_question_receiver(path: Path, request: list_records.PageRequest, r
 
 def ask_question(
     keeper: staff.StaffId, identity: str, request: list_records.PageRequest, status: change_page.DeliveryStatus, *,
+    route: the_list.OrdinaryQuestion | the_list.QuestionBack = the_list.OrdinaryQuestion.ASK,
     shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
     seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate | the_list.ReadCurrentUpdate = the_list.ReadCurrentUpdate.CURRENT,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Check the shown recipient and save the question before delivery."""
-    if request.action != "question" or not request.words.strip() or len(request.words) > 10000:
+    if request.action != "question" or not request.words.strip():
         raise question_record.AnswerRefused("Enter a question first.")
     request = replace(request, words=request.words.strip())
     from scripts.review_links.answer_sources import conversation_source, linked_conversation_question
 
+    # Keep the route with the request, as for work questions.
+    prefix = f"{the_list.QUESTION_BACK_PREFIX}{route.question_id}/" if isinstance(route, the_list.QuestionBack) else ""
+    back = bool(prefix)
+    if back:
+        request = replace(request, request=prefix + request.request)
     observed = list_records.load(keeper, identity)
     members = staff.snapshot()
     legacy_source = (linked_conversation_question(observed, members)
@@ -90,13 +96,13 @@ def ask_question(
         repeat = saved_question(item, request.request)
         if repeat is not None:
             if repeat.words != request.words:
-                raise list_records.ListError("this request already has a different action or words")
-            return claim_saved_question(keeper, item, repeat, status)
+                raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
+            return claim_saved_question(keeper, item, repeat, status, retry=back)
         previous = the_list.previous_page_request(item, request)
         if item.state == list_records.ItemState.CLOSED:
             if isinstance(previous, list_records.QuestionRequestReceipt):
                 return change_page.NoMessageDelivery()
-            raise question_record.AnswerRefused("This item is Closed.")
+            raise the_list.ActionChanged("This item is Closed.")
         request_key = json.dumps([str(store.path(item.id).resolve()), list_records.request_id(request.request)]).encode()
         preparation = status.root / (".review-link-list-ask-" + hashlib.sha256(request_key).hexdigest())
         if isinstance(previous, list_records.QuestionRequestReceipt):
@@ -107,7 +113,7 @@ def ask_question(
             recipient = question.recipient_id(keeper)
             saved = list_question_target(keeper, item, recipient).saved(question)
             view = change_page.question_delivery_view(status, saved)
-            if view.state is delivery_state.QuestionSendState.FAILED:
+            if not back and view.state is delivery_state.QuestionSendState.FAILED:
                 return change_page.NoMessageDelivery()
             delivery = _claim_question(the_list.ListQuestionStore(keeper, request, ask_recipient=recipient),
                                        item, question.words, recipient, status)
@@ -115,30 +121,44 @@ def ask_question(
                 preparation.unlink()
             return delivery
         routing = the_list.ListQuestionRouting(staff.snapshot())
-        prepared = _prepared_question_receiver(preparation, request, routing)
-        signed_followup = (shown is not the_list.ListQuestionRoute.CURRENT
+        prepared = (the_list.ListQuestionRoute.CURRENT if back else
+                    _prepared_question_receiver(preparation, request, routing))
+        signed_followup = (not back and shown is not the_list.ListQuestionRoute.CURRENT
                            and isinstance(item.question_kind, list_records.QuestionItemKind)
                            and shown == routing.item_followup_receiver(keeper, item).signature)
-        current = routing.ask_receiver(keeper, item, list_records.unread_answer_ids(item), shown_linked_answer=signed_followup)
+        current = routing.ask_receiver(keeper, item, list_records.unread_answer_ids(item),
+                                       shown_linked_answer=signed_followup, route=route)
         followup = current.followup
         if followup:
             if seen is not the_list.ReadCurrentUpdate.CURRENT and the_list.unread_update(item) != seen:
-                raise question_record.AnswerRefused("The question changed. Check it again before sending.")
+                raise the_list.ActionChanged("The question changed. Check it again before sending.")
         receiver = current if prepared is the_list.ListQuestionRoute.CURRENT else replace(prepared, followup=followup)
         if followup and receiver.identity != current.identity:
-            raise question_record.AnswerRefused("The question recipient changed. Check it again before sending.")
-        _require_question_receiver(shown, receiver)
+            raise the_list.ActionChanged("The question recipient changed. Check it again before sending.")
+        if not back:
+            _require_question_receiver(shown, receiver)
         # A retry of the same signed form can carry a new transport suffix.
         if (base := request.request.rpartition(".")[0]) and (original := saved_question(item, base)) is not None:
-            if original.words == request.words and original.recipient == receiver.identity:
+            if original.words == request.words and (back or original.recipient == receiver.identity):
                 if any(question.question_id == original.local_question and question.answer is None
                        for question in item.questions):
-                    return claim_saved_question(keeper, item, original, status)
+                    return claim_saved_question(keeper, item, original, status, retry=back)
         if (item.question_kind is not list_records.NoQuestionItem.ORDINARY
-                and item.state is not list_records.ItemState.WORKING and not followup):
-            raise list_records.ListError("Ask the question while the item is Working.")
+                and not followup and (item.state is not list_records.ItemState.WORKING
+                                      or the_list.working_question_to_nate(keeper, item))):
+            working = workflow.read().word(list_records.ItemState.WORKING)
+            raise the_list.ActionChanged(f"Ask the question while the item is {working}.")
         for pending in item.questions:
-            if pending.answer is None and pending.words == request.words and pending.recipient_id(keeper) == receiver.identity:
+            if pending.answer is not None or pending.words != request.words:
+                continue
+            if back and item.conversation is not None:
+                for message in item.conversation.messages:
+                    if message.local_question == pending.question_id and message.request.startswith(prefix):
+                        the_list.ListQuestionStore(keeper, request, ask_recipient=pending.recipient_id(keeper)).save_request(
+                            item, request, pending)
+                        return claim_saved_question(keeper, item, message, status, retry=True)
+                continue
+            if pending.recipient_id(keeper) == receiver.identity:
                 prior = list_question_target(keeper, item, receiver.identity).saved(pending)
                 view = change_page.question_delivery_view(status, prior)
                 attempt = view.attempt
@@ -170,7 +190,7 @@ def ask_question(
                         receiver.recipient, question_record.KeeperForUnavailableProducer) else None),
                     locked_store=locked, source=source.exchanges if source is not None else None)
             except OSError:
-                if prepared is the_list.ListQuestionRoute.CURRENT:
+                if not back and prepared is the_list.ListQuestionRoute.CURRENT:
                     record = {"request": the_list.request_fields(request), "receiver_name": receiver.name,
                               **question_record.recipient_fields(receiver.recipient)}
                     write_text_atomic(preparation, json.dumps(record) + "\n", new_file_mode=0o600)
@@ -186,7 +206,7 @@ def ask_question(
                               and question.recipient_id(keeper) == receiver.identity), None)
         if open_question is not None:
             questions.save_request(item, request, open_question)
-        elif prepared is the_list.ListQuestionRoute.CURRENT:
+        elif not back and prepared is the_list.ListQuestionRoute.CURRENT:
             record = {"request": the_list.request_fields(request), "receiver_name": receiver.name,
                       **question_record.recipient_fields(receiver.recipient)}
             write_text_atomic(preparation, json.dumps(record) + "\n", new_file_mode=0o600)
@@ -199,6 +219,11 @@ def ask_question(
 
 def work_questions(item: list_records.ListItem, key: str) -> tuple[question_record.Question, ...]:
     return list_exchange.work_questions(item.questions, item.conversation, key)
+
+
+def work_request(key: str, attempt: str) -> str:
+    """Name the question of one press on this card."""
+    return list_exchange.work_prefix(key) + (hashlib.sha256(attempt.encode()).hexdigest() if attempt else secrets.token_hex(16))
 
 
 def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.StaffId,
@@ -217,9 +242,8 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
         with the_list.lock_work_questions(keeper, identity, guarded) as locked:
             item = list_records.load(keeper, identity)
             if item.state is list_records.ItemState.CLOSED:
-                raise question_record.AnswerRefused("This List item is closed.")
-            prefix = list_exchange.work_prefix(key)
-            request = prefix + (hashlib.sha256(attempt.encode()).hexdigest() if attempt else secrets.token_hex(16))
+                raise the_list.ActionChanged("This List item is closed.")
+            request = work_request(key, attempt)
             prior = saved_question(item, request)
             questions = work_questions(item, key)
             repeated = next((question for question in questions if question.answer is None
@@ -238,7 +262,7 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
             else:
                 supersedes = frozenset(q.question_id for q in questions if replace_wait and q.answer is None)
                 if not supersedes <= guarded:
-                    raise question_record.AnswerRefused("The open question changed. Check the item again.")
+                    raise the_list.ActionChanged("The open question changed. Check the item again.")
                 saved = the_list.save_message(
                     keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
                     words=words, request=request, recipient=recipient,
@@ -247,7 +271,9 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
                 if saved is None:
                     raise question_record.AnswerRefused("The List cannot verify the earlier conversation.")
                 item, message = saved.item, saved.message
-    except (list_records.ListError, FileNotFoundError) as error:
+    except the_list.ActionChanged:
+        raise
+    except list_records.ListError as error:
         raise question_record.AnswerRefused(str(error)) from error
     return claim_saved_question(keeper, item, message, status, retry=retry)
 
@@ -277,7 +303,15 @@ def claim_saved_question(
         previous = view.attempt
         if isinstance(previous, delivery_state.QuestionAttempt):
             if not saved.matches(previous):
-                return change_page.NoMessageDelivery()
+                # A stop can split the List save from the send marker. Never retry an uncertain send.
+                moved = replace(previous, recipient_id=saved.recipient, revision=previous.revision + 1)
+                if (not message.request.startswith(the_list.QUESTION_BACK_PREFIX) or previous.earlier_unconfirmed
+                        or previous.state not in (delivery_state.QuestionSendState.CLAIMED, delivery_state.QuestionSendState.FAILED)
+                        or not saved.matches(moved)):
+                    return change_page.NoMessageDelivery()
+                change_page.advance_question_attempt(path, previous, moved)
+                previous = moved
+                view = change_page.question_delivery_view(status, saved)
             if isinstance(view, change_page.QuestionSendPermitted):
                 if view.state is not delivery_state.QuestionSendState.FAILED:
                     return change_page.ready_and_claim_question(status, path, previous, saved)

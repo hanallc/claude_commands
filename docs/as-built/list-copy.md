@@ -1,0 +1,198 @@
+# Sealed copy of the List
+
+A sealed copy gives each run a private view of the List stores. Nothing from the copy goes back.
+Use it to check List operations without a change to the real List and without a real message.
+The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`.
+
+## The copy
+
+`box.fresh_copy(settings)` makes the copy and removes it at the end of the block.
+Each `store.<name>` row selects a file or folder.
+The run copies private stores into `root`. The folder `work` holds the outbox and the results.
+For each store in `shared_copy.stores`, the run makes empty write and work folders in `layers`.
+The box mounts these folders over a read-only copy of that store.
+Only programs in the box see the full view of a shared store.
+The run removes the layers before it releases the base.
+
+### The shared base
+
+The tool keeps bases in the private folder `shared_copy.folder` on the system disk.
+Each base has a folder `base-<hex>` and a file `base-<hex>.lock` beside it.
+The file records the copy start time and the store names, paths and patterns.
+Each run holds a shared lock on this file until it removes its layers.
+
+A run holds `bases.lock` exclusively while it selects or copies a base.
+It selects the newest base that another run holds with the same stores and patterns.
+`shared_copy.max_age_minutes` limits the age of a base when a run selects it.
+The run records, Git data and pictures can be older than the List by up to this limit.
+If no base qualifies, the run makes a record, takes the shared lock and copies the stores.
+`run`, `prove` and `validate` accept `--new-base` to copy the stores again.
+Use `--new-base` only for the last sealed proof before a live stop.
+
+At the end, the run takes `bases.lock` exclusively again.
+It tries to change its shared lock to an exclusive lock without a wait.
+Only the last holder can do this. It removes its own base folder and then its lock file.
+A new run waits until removal ends. A failed copy removes its own unfinished base before another run can start.
+
+A stop signal ends the run through its normal exit. The run removes its copy and releases its base.
+A stop that comes during the removal takes effect after the removal ends.
+A stop through the run record gives the run `stop_grace_seconds` from `shutdown.conf`.
+A longer removal is killed. It leaves a part of the base or of the copy.
+A killed program can leave a base without a holder.
+The tool reports the path and size of each such base. It never uses or removes that base.
+A person decides whether to remove it.
+The tool reports the path of an unreadable record and skips that base.
+
+Each base uses about 2.2 GB. Allow space for these bases.
+
+- One base for new runs.
+- One for each older base that a run still holds.
+- One for each run with `--new-base`.
+- Each base, or part of a base, that a killed or slow stopped program left.
+
+### Staff and checkouts
+
+The copy reads its private staff file once. It includes each local showrunner's live document at its real path.
+Paused and exited showrunners count. The copy skips producer folders and documents on other machines.
+It skips documents that another store holds. A missing document or a nested store stops the copy.
+The proof checks the real document paths for the marker of the run.
+The copy leaves out each credential and the reply key. The server of the copy makes its own key.
+Each `checkout.<name>` row names one main Git checkout.
+Before the box starts, `production_merge_git` reads the **Merge checkout** field and the real Git branch.
+The box creates each empty main checkout and adds each distinct merge worktree once on its branch.
+The copy stops if a worktree has no row for its main checkout.
+
+## The box
+
+`SealedCopy.command` gives the `bwrap` command for one program.
+
+- The box shows each store at its real path, so the List programs run without a change.
+- Only the copy folder is writable. The programs, the config and the system are read only.
+- The box has no network, no socket and no process of the real system. It has a cleared environment.
+- The real home is not in the box. A path with no store does not exist.
+
+## Sends and models
+
+The box puts a stand-in at the place of each program that sends something.
+
+| Program | Stand-in |
+| --- | --- |
+| `scripts/message/send.py`, `scripts/notify/pushover.py` | Writes the request to the outbox and answers that it is sent. |
+| `claude`, `codex` | Answers a text check with no failure. Refuses to start a session. |
+| `tailscale` | Gives the address of the box. |
+
+An import of `send.py` or `pushover.py` gets the real module. A send from that module fails, because the box has no network.
+`inside.answer_sends("failed 3")` makes the next sends fail. An empty text lets them succeed.
+`inside.outbox()` reads the requests.
+
+## Roles, server and browser
+
+`inside.proof_roles()` returns two `ScriptedRole` objects from the copied staff file.
+The first role is the active List producer that `page.list.owner` names. The producer needs a session.
+The second role is the active unit with the lowest staff ID that meets all these conditions.
+
+- The unit has a session.
+- The unit has no pause or exit request.
+- The copy contains the production document of the parent showrunner.
+
+The proof stops before the first operation if either role is unavailable.
+Each role runs the agent tools with its own session and no model.
+
+`inside.PageServer` runs the real page server. It can stop and start again.
+After each restart, the cutover gives the servers and both pages one shared limit of `cutover_start_seconds`.
+The proof also uses this value for the start of its server. That start has its own limit, so the proof can pass with a slower server than the live cutover.
+The page server sends a pending message again only when it starts. A proof of a retry stops and starts the server.
+`inside.box_browser` opens a headless browser that reaches only the box.
+The copy gets one library file, `library_address` in `config/list_copy.conf`, before the box starts. The browser answers that address from the file. The Workflows page loads no library.
+
+`list_copy.py run -- <program>` runs one program on a fresh copy and gives its output and exit code. Use the paths in the box.
+
+## The proof of the seal
+
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --report <folder>`.
+It makes a fresh copy and prints one line for each check. Exit 0 means that each check passed.
+The proof checks that the server retries a failed send without a restart.
+It compares the recipient and the full message with the first failed send.
+The folder gets `report.json`, the outbox, the server log and the pictures.
+
+1. The proof commits the marker in hanadocs and reads it with `git log`.
+   It publishes a picture with the marker and reads the picture and its record.
+   The scripted roles and the browser do each List operation with the marker.
+2. The escape checks try each way out of the box: the program files, a real socket, an ssh link, the scheduled job, the real server and the internet. Each one must fail.
+3. Each writable place of the box must be a folder of the copy.
+   For each writable overlay, the proof checks `upperdir` in the mount options. A missing write path fails the check.
+4. A search of the real stores, the send and alert records and the real server log must not find the marker.
+
+A failed check of parts 2 to 4 is a leak. Stop each use of the copy until the cause is repaired.
+Run the proof again after a change to `scripts/list_copy/` or to the stores of the List.
+
+## Validate the List
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py validate --report <folder>`.
+2. Read `<folder>/report.json`.
+3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>`.
+
+Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
+It uses a fresh sealed copy and the actions in `validation_list.py`.
+Question allocation checks each production folder.
+It adds one producer and two units to the staff of the copy.
+It uses each type that the List command offers.
+Each name gives the table and row. A third part names an extra action for that row.
+The roles change owners, marks, links and states. They deliver and close items while other items wait for them.
+The List starts the followers. Each study includes the report path in the proof words.
+The report keeps the original proof and gives the path that the List reads from it in `study_report_link`.
+The browser moves a row with the queue grip. It files a Question for the producer.
+The producer uses the reply command from Studio. The browser presses Mark read on the answer.
+The browser also presses Not fixed, Works and Close.
+The run keeps the model switch off. A row that needs the switch has its plan step as a missing row.
+
+The report gives the Git revision, operation count, failures and each missing part.
+The summary counts each missing row once under `row`.
+An expected refusal records the exact tool error in `refusal`.
+A different error, an unexpected success or a record change during a refusal fails the operation.
+Each action records four parts.
+
+1. The changed fields of each List record, including queues and the next number
+2. The new outbox lines
+3. All test items of each role, with `in_queue` for queue membership and `place` for position
+4. The visible state, marks, step and action buttons on each affected item page
+
+The report uses the fault generation to identify Review alerts for faults that the copy already had.
+It keeps those alerts in `background` unless they name a test item. The comparison uses the outbox lines of the operations.
+The report uses names for test items and roles. Other items keep their numbers.
+The driver compares file stamps before and after each operation. It reads only changed files for the comparison.
+The report keeps only changed rows in the handoff index.
+It names each Question number, draft, exchange and reply proof. Equal identifiers keep the same name.
+The Studio capture includes unrelated List rows and live times. The report keeps the capture structure and records whether each table has rows.
+A projection repeats the item, so the report gives its name and a change marker.
+A failed notice can follow a successful save. The driver finds the new item in the store in either case.
+A read failure names its part. The other parts and later operations continue.
+
+The driver requests a current Studio render before it opens a tab.
+The browser uses the open card for the next press. It reads the saved item in a new tab because a press can close the card.
+In `config/list_copy.conf`, `validation.operation_seconds` limits each operation. The full run uses `validation.limit_seconds`.
+If the run reaches the limit, the report keeps the completed operations.
+It starts a new browser after a page failure.
+It waits for the current card and the saved log entry before it reads the badges.
+The report uses the fixed names in `workflow.conf`. It keeps other visible action labels as `shown: <word>`.
+For a button press, it records the immediate and later results even if the press fails.
+The driver replaces each report in one step after it writes the complete file.
+
+The report uses the validation clock.
+It gives the operation name for a time that the operation sets.
+It names each request ID and review delivery key by the operation that first used it.
+It numbers additional IDs and keys in that operation.
+It gives planned times in seconds from the start.
+A missing feature has the value `not built` and the plan step that supplies it.
+Validation returns 1 for an operation failure. A missing feature alone does not fail the run.
+The comparison ignores the revision. It prints each changed operation and part and returns 1 for a difference.
+
+### Validation clock
+
+Only the validation command adds `stand_ins/clock` to `PYTHONPATH`.
+Python loads `usercustomize.py` at startup.
+The run starts at noon UTC on January 1, 2030. Each operation starts one hour after the previous start.
+The driver replaces `/sealed/work/clock-offset` with the difference in seconds from the system clock.
+Each Python process uses that offset for `time.time()` and `datetime.now()`.
+Firefox applies the same offset to each new document before its page scripts run.
+Monotonic time stays unchanged for time limits.

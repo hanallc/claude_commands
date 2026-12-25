@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
+
+# A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
+CHECK_TIMEOUT_SECONDS = 90
 
 
 class BoardSection(TypedDict):
@@ -83,25 +87,35 @@ class Reservation:
     protected_tip: str = ""
     merge_extent: MergeExtent = MergeEmpty()
     source_kind: str = "explicit"
+    # The time of the last claim, widen, renewal or plain release, in ns since the epoch; None when the board states
+    # none or a wrong one. A cargo-berth can omit the time of a kept or an abandoned release.
+    last_activity_ns: int | None = None
+
+    def covers(self, path: str | Path) -> bool:
+        """Whether a scope has this path, in every stage; a released reservation blocks nothing and still covers it."""
+        return _blocks(self.scopes, path)
 
     def blocks(self, path: str | Path) -> bool:
         return self.edit_blocking_status == "blocking" and _blocks(self.scopes, path)
 
-    def blocks_foreign(self, path: str | Path) -> bool:
-        """Use cargo-berth's Reservation::protection_in_worktree for a foreign holder."""
+    def foreign_scopes(self) -> tuple[str, ...]:
+        """The scopes that this holder blocks in another worktree, as cargo-berth's Reservation::protection_in_worktree."""
         if self.edit_blocking_status != "blocking":
-            return False
+            return ()
         if self.source_kind == "plan_shrink" and self.lifecycle == "active":
-            return _blocks(self.scopes, path)
+            return self.scopes
         extent = self.merge_extent
         # MergeExtent::protection uses the last evidence when observation fails.
         if isinstance(extent, MergeUnavailable):
             extent = extent.retained_evidence
         if isinstance(extent, MergeProtected):
-            return _blocks(extent.scopes, path)
+            return extent.scopes
         if isinstance(extent, MergeNotDerived):
-            return _blocks(extent.protection, path)
-        return False
+            return extent.protection
+        return ()
+
+    def blocks_foreign(self, path: str | Path) -> bool:
+        return _blocks(self.foreign_scopes(), path)
 
     def names_file(self, path: str | Path) -> bool:
         """Whether a blocking file scope names this exact path; a tree scope does not."""
@@ -234,6 +248,18 @@ def _merge_extent(value: object) -> MergeExtent:
     return _live_merge_extent(fields)
 
 
+def _last_activity_ns(value: object) -> int | None:
+    if not isinstance(value, dict):
+        return None
+    stated = cast(dict[str, object], value).get("last_activity_at")
+    if not isinstance(stated, str):
+        return None
+    try:
+        return (datetime.fromisoformat(stated) - datetime.fromtimestamp(0, UTC)) // timedelta(microseconds=1) * 1000
+    except (ValueError, TypeError, OverflowError):  # Not a time, or a time with no zone. The rest of the reservation is still correct.
+        return None
+
+
 def _reservation(value: dict[str, object]) -> Reservation:
     holder = _object(value["holder"])
     branch = holder["branch"]
@@ -260,6 +286,7 @@ def _reservation(value: dict[str, object]) -> Reservation:
         _string(value["reservation_id"]), _string(target), Path(_string(holder["worktree_root"])),
         _string(branch), _scopes(value["scopes"], declared=True), _string(lifecycle), status, protected_tip,
         merge_extent=_merge_extent(value["merge_extent"]), source_kind=_string(_object(value["source"])["kind"]),
+        last_activity_ns=_last_activity_ns(value.get("freshness")),
     )
 
 
@@ -320,6 +347,7 @@ def read_board(repo: Path) -> Board | BoardUnavailable:
     try:
         result = subprocess.run(
             ["cargo-berth", "board", "--json"], cwd=repo, capture_output=True, text=True, check=False,
+            timeout=CHECK_TIMEOUT_SECONDS,
         )
         if not result.stdout.strip():
             return BoardUnavailable(result.stderr.strip() or f"cargo-berth returned no board (exit {result.returncode})")
@@ -327,5 +355,5 @@ def read_board(repo: Path) -> Board | BoardUnavailable:
         return _parse_board(value)
     except LedgerMissing as error:
         return BoardUnavailable(str(error), ledger_missing=True)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
         return BoardUnavailable(str(error))

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.alerts import switch
 from scripts.lib import conf, file_lock
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import session_send
 from scripts.production import duty_alert, record_store, staff, unrouted_alert
 from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.review_links import review_items, review_save_bug as faults
@@ -215,7 +216,7 @@ class SaveFaultTests(unittest.TestCase):
     def test_a_keyed_send_takes_a_skip_as_an_earlier_accepted_copy(self) -> None:
         skipped = subprocess.CompletedProcess(["send"], 0, "SKIPPED: key already sent\n", "")
         run = Mock(return_value=skipped)
-        with patch.object(unrouted_alert, "subprocess", Mock(run=run)):
+        with patch.object(session_send, "subprocess", Mock(run=run)):
             REAL_SEND("staff:x", "review_save_bug", "text", key="review-save-fault:Review:g:0")
             with self.assertRaises(RuntimeError):
                 REAL_SEND("staff:x", "review_save_bug", "text")
@@ -406,6 +407,14 @@ class SaveFaultTests(unittest.TestCase):
                          + "Stage: read. Error: Read error.\nTime: Jun 03, 2026, 08:02 EDT\n"
                          + "Check the failed operation on the page.\n\nThe load fails again. Do not make a second List item.")
 
+    def test_the_alert_names_the_question_and_the_action(self) -> None:
+        key = "question/01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a/L936.md"
+        _ = faults.save_failed(faults.SavePage.REVIEW, key, "offline", "a", action="answer", now=NOW)
+        self.assertIn(f"Page: Review. Card: {key}. Action: answer.", self.alert(0))
+        _ = faults.save_failed(faults.SavePage.STUDIO, "question/a b/L1.md", "gone", "b", action="Answer <b>", now=NOW)
+        self.assertIn("Card: unavailable.", self.alert(1))
+        self.assertNotIn("Action:", self.alert(1))
+
     def test_save_succeeds_during_the_return_alert(self) -> None:
         _ = self.report_failure("offline", "a")
         faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
@@ -470,7 +479,7 @@ class SaveFaultTests(unittest.TestCase):
         completed = subprocess.CompletedProcess(["send"], 0, "SENT: fixture\n", "")
         run = Mock(return_value=completed)
         with (patch.object(unrouted_alert, "send_message", REAL_SEND),
-              patch.object(unrouted_alert, "subprocess", Mock(run=run))):
+              patch.object(session_send, "subprocess", Mock(run=run))):
             _ = self.report_failure(report, "scan")
             _ = self.report_failure("Delivery failed: " + fake, "delivery", 10)
             faults.file_source_failure("https://user:" + fake + "@host", "Git stderr " + fake, now=NOW)
@@ -478,7 +487,7 @@ class SaveFaultTests(unittest.TestCase):
         self.assertEqual(run.call_count, 4)
         for call in run.call_args_list:
             command = cast(list[str], call.args[0])
-            message = command[command.index("--text") + 1]
+            message = cast(str, call.kwargs["input"])
             self.assertNotIn(fake, message)
             self.assertNotIn(fake, " ".join(command))
         self.assertIn("settings.toml:19: test-token", str(run.call_args_list[0]))

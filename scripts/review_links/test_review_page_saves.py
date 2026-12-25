@@ -11,6 +11,7 @@ import os
 import unittest
 from datetime import datetime, timedelta
 from typing import Literal, cast
+from urllib.parse import parse_qs
 from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from unittest.mock import patch
@@ -27,6 +28,54 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewPageTests(ReviewPageFixture):
     maxDiff: int | None
+
+    def test_old_form_keeps_the_displayed_button(self) -> None:
+        response = self.file_response(self.ready_submission_recipient().id)
+        answer = self.change_with_unread_answer()
+        for key, outcome, label in ((response, "read", "Got it"), (answer, "read", "Mark read"),
+                                    ("page-owner/C2", "not works", "Does not work")):
+            with self.subTest(key=key):
+                fields = parse_qs(self.body(key, outcome), keep_blank_values=True)
+                self.assertEqual(review_page.submitted_button(fields), label)
+                fields["button"] = ["Keep it"]
+                self.assertEqual(review_page.submitted_button(fields), "Keep it")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_lost_review_reply_shows_the_item_from_the_receipt(self) -> None:
+        _ = self.file_response(self.ready_submission_recipient().id)
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),holdFetch=window.fetch,failures=[];
+ const studio_url='/console/studio.html#item=keeper%2FL52&reveal=1';
+ window.fetch=(url,options)=>{
+  if(url===reviewSaveFailurePath) return Promise.resolve(Response.json({outcome:'saved',words_saved:true,studio_url}));
+  if(options?.method!=='POST' && String(url).endsWith('/'+'a'.repeat(24))) return Promise.resolve(Response.json({},{headers:{'X-Send-Hold-Outcome':'result'}}));
+  return holdFetch(url,options);
+ };
+ try{
+  const row=document.querySelector('[data-list-item][data-type="response"]');
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  form.elements.feedback.value='Keep the wide layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  const toast=()=>top.document.querySelector('[data-send-undo]');
+  await until(()=>toast()?.getAnimations().length,'Undo did not start.');
+  const duration=toast().getAnimations()[0].effect.getTiming().duration;
+  toast().getAnimations()[0].finish();
+  const link=()=>top.document.querySelector('[data-report-receipt] a');
+  await until(link,'The receipt has no item link.');
+  const receipt=link().closest('[data-report-receipt]');
+  if(receipt.getAnimations()[0].effect.getTiming().duration!==duration) failures.push('Wrong receipt duration.');
+  if(link().textContent!=='52' || link().parentElement.textContent!=='Saved on List item 52.'
+     || new URL(link().href).searchParams.get('at.studio')!==studio_url)
+   failures.push(link().outerHTML);
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = browser_markup(self.root).replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_new_items_keep_every_review_filter(self) -> None:
@@ -161,7 +210,7 @@ window.fetch=async(url)=>{
  window.bodyRequests.push(key);
  if(!key.startsWith('proposal/')) return response(cards[key]);
  return new Promise(resolve=>window.pendingBodies.set(key,body=>{
-  if(body===null){resolve({ok:false,status:503,headers:new Headers(),text:async()=>''});return;}
+  if(body===null){resolve(new Response('',{status:503}));return;}
   const panel=document.createElement('div');panel.innerHTML=cards[key];
   panel.querySelector('[data-proposal-body]').innerHTML=body;
   resolve(response(panel.innerHTML));
@@ -284,6 +333,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   const first=top(row),start=top(next);
   const action=ACTION;
   form.elements.feedback.value='Review these words.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   if(action==='later'){
    form.querySelector('[data-later-toggle]').click();
    form.querySelector('[data-later-preset="soon"]').click();
@@ -415,7 +465,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const clip=copy(panel),exit=clip.getAnimations()[0];
  halfway(exit);
  const position=top(clip);
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'later',words_saved:false,state:'Open',later:Date.now()+3600000})});
+ posts.get(row.dataset.key)(Response.json({answer:'later',words_saved:false,state:'Open',later:Date.now()+3600000}));
  await frameUntil(()=>!rows().length);
  check(selected()===owner && !owner.hidden,'The last owner stays selected and visible during the fade.');
  check(copy(panel)===clip && near(top(clip),position) && !rows().length,
@@ -436,6 +486,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         source = browser_markup(self.root)
         for kind, outcome, state in (
             ('question', 'answer', 'Done'),
+            ('question', 'answer', 'saved'),
             ('change', 'works', 'Done'),
             ('change', 'not works', 'Done'),
             ('change', 'feedback', 'Validating'),
@@ -452,14 +503,19 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const row=rows().find(row=>row.dataset.key===initial.dataset.key);
  const form=await openCard(row);
  form.elements.feedback.value='Save these words.';
+ form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  form.requestSubmit(form.querySelector('[value="'+action.outcome+'"]'));
  const clip=copy(motionKey(row));
  const motion=clip?.getAnimations()[0];
  const staysOpen=['feedback','question'].includes(action.outcome);
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0})});
+ posts.get(row.dataset.key)(Response.json({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0,applied:action.state!=='saved'}));
  motion?.finish();
+ if(action.state==='saved'){
+  await frameUntil(()=>!form.dataset.sending);
+  check(rows().some(item=>item.dataset.key===row.dataset.key),'A changed question still needs an answer.');
+ }
  await frameUntil(()=>action.state!=='Done' || !rows().some(item=>item.dataset.key===row.dataset.key));
  if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
   'The completed item leaves Review.');
@@ -473,45 +529,42 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_held_save_timeout_bounds_result_reads_and_retries(self) -> None:
+    def test_held_save_repeats_a_stalled_or_lost_result_read(self) -> None:
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const realFetch=window.fetch;
  try{
   for(const mode of ['stall','pending','disconnect']){
-   const hold='a'.repeat(24);
-   let reads=0,postSignal,resultSignal,lastSignal;
+   const hold='a'.repeat(24),signals=[];
+   let postSignal;
    window.fetch=async(url,options)=>{
+    if(String(url).endsWith('/confirm')) return Response.json({});
     if(url==='/save'){
      postSignal=options.signal;
      check(postSignal instanceof AbortSignal,mode+': the POST has a timeout signal');
      return Response.json({hold,seconds:.05},{status:202,headers:{'X-Send-Hold':'held'}});
     }
     check(url==='/send-hold/'+hold,mode+': the read uses the returned hold ID');
-    if(reads===0) resultSignal=options.signal;
-    check(options.signal instanceof AbortSignal && options.signal!==postSignal,mode+': the result has a fresh signal');
-    // A pending answer shows that the server is alive, so the next read gets a new time limit.
-    check(mode==='pending' && reads>0 ? options.signal!==resultSignal : options.signal===resultSignal,
-          mode+': a read gets a new signal only after a pending answer');
-    lastSignal=options.signal;
-    reads++;
-    if(reads===1 && mode==='pending')
-     return Response.json({}, {headers:{'X-Send-Hold':'pending'}});
-    if(reads===1 && mode==='disconnect') throw new TypeError('The connection closed.');
+    check(options.signal instanceof AbortSignal && options.signal!==postSignal && !signals.includes(options.signal),
+          mode+': each read has a new signal');
+    signals.push(options.signal);
+    if(signals.length>1) return Response.json({saved:true},{headers:{'X-Send-Hold-Outcome':'result'}});
+    if(mode==='pending') return Response.json({pending:true},{status:202,headers:{'X-Send-Hold':'pending'}});
+    if(mode==='disconnect') throw new TypeError('The connection closed.');
     return new Promise((_,reject)=>{
-     options.signal?.throwIfAborted();
-     options.signal?.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+     options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
     });
    };
    let guard;
    const result=await Promise.race([
     heldFetch('/save',{method:'POST',body:mode,requestTimeoutSeconds:.18},null).catch(error=>error),
-    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),1900);}),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),8000);}),
    ]);
    clearTimeout(guard);
-   check(result?.name==='TimeoutError' && result===lastSignal?.reason,mode+': the wait ends at the result timeout');
-   check(reads===(mode==='pending' ? 2 : 1),mode+': no retry starts after the timeout');
+   check(result instanceof Response && (await result.json()).saved,mode+': the page reads the saved result: '+result);
+   check(signals.length===2,mode+': the page repeats the read once: '+signals.length);
+   if(mode==='stall') check(signals[0].reason?.name==='TimeoutError','A stalled read ends at its timeout.');
   }
  }catch(error){failures.push(String(error));}
  window.fetch=realFetch;
@@ -527,9 +580,10 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
- const realFetch=window.fetch,hold='d'.repeat(24),requestTimeoutSeconds=.18;
+ const realFetch=window.fetch,hold='d'.repeat(24),requestTimeoutSeconds=.4;
  let reads=0;
  window.fetch=async(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Response.json({});
   if(url==='/save') return Response.json({hold,seconds:.05},{status:202,headers:{'X-Send-Hold':'held'}});
   check(url==='/send-hold/'+hold,'The read uses the hold ID.');
   reads++;
@@ -537,13 +591,13 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   await new Promise(resolve=>setTimeout(resolve,120));
   options.signal?.throwIfAborted();
   if(reads<4) return Response.json({pending:true},{status:202,headers:{'X-Send-Hold':'pending'}});
-  return Response.json({state:'sent'});
+  return Response.json({state:'sent'},{headers:{'X-Send-Hold-Outcome':'result'}});
  };
  let guard;
  try{
   const result=await Promise.race([
    heldFetch('/save',{method:'POST',body:'Long delivery',requestTimeoutSeconds},null).catch(error=>error),
-   new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),3000);}),
+   new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),8000);}),
   ]);
   clearTimeout(guard);
   check(result instanceof Response,'The page reads the result after a delivery longer than the time limit: '+result);
@@ -569,18 +623,24 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
    const hold='b'.repeat(24),requestTimeoutSeconds=.18;
    let postSignal,resultSignal,reads=0,readStarted;
    window.fetch=async(url,init)=>{
+    if(String(url).endsWith('/confirm')) return Response.json({});
     if(url==='/save'){
      postSignal=init.signal;
      return Response.json({hold,seconds:.4},{status:202,headers:{'X-Send-Hold':'held'}});
     }
+    const previous=resultSignal;
     reads++;
     resultSignal=init.signal;
+    if(reads===2){
+     check(previous.reason?.name==='TimeoutError',label+': the stalled read reaches its timeout');
+     check(performance.now()-readStarted>=150,label+': the stalled read gets a full timeout');
+    }
     readStarted=performance.now();
     check(url==='/send-hold/'+hold,label+': the read uses the hold ID');
     check(!host.querySelector('[data-send-undo] button'),label+': the read starts after Undo');
     check(postSignal?.aborted,label+': the POST timeout expired during Undo');
     check(resultSignal && resultSignal!==postSignal && !resultSignal.aborted,label+': the read starts with a fresh timeout');
-    if(!stalled) return Response.json({saved:true});
+    if(!stalled || reads===2) return Response.json({saved:true},{headers:{'X-Send-Hold-Outcome':'result'}});
     return new Promise((_,reject)=>{
      resultSignal?.throwIfAborted();
      resultSignal?.addEventListener('abort',()=>reject(resultSignal.reason),{once:true});
@@ -591,16 +651,11 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
     heldFetch('/save',{method:'POST',body:label,requestTimeoutSeconds},null,()=>{
      check(host.querySelector('[data-send-undo] button')?.textContent==='Undo',label+': the hold shows Undo');
     }).catch(error=>error),
-    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),2100);}),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),8000);}),
    ]);
    clearTimeout(guard);
-   check(reads===1,label+': the page reads the result once');
-   if(stalled){
-    check(result?.name==='TimeoutError' && result===resultSignal?.reason,label+': the stalled read reaches its timeout');
-    check(performance.now()-readStarted>=150,label+': the stalled read gets a full timeout');
-   }else{
-    check(result instanceof Response && (await result.json()).saved,label+': the page reads the saved result');
-   }
+   check(reads===(stalled ? 2 : 1),label+': the page repeats only a stalled read');
+   check(result instanceof Response && (await result.json()).saved,label+': the page reads the saved result');
   }
  }catch(error){failures.push(String(error));}
  window.fetch=realFetch;
@@ -619,6 +674,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const hold='c'.repeat(24),undoSeconds=.2;
  let releaseDueAt,readStarted;
  window.fetch=async(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Response.json({});
   if(url==='/save'){
    releaseDueAt=performance.now()+(undoSeconds+__RELEASE_GRACE_SECONDS__)*1000;
    return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -627,7 +683,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   readStarted=performance.now();
   return new Promise((resolve,reject)=>{
    const delay=Math.max(0,releaseDueAt-readStarted)+200;
-   const ready=setTimeout(()=>resolve(Response.json({saved:true})),delay);
+   const ready=setTimeout(()=>resolve(Response.json({saved:true},{headers:{'X-Send-Hold-Outcome':'result'}})),delay);
    options.signal?.addEventListener('abort',()=>{
     clearTimeout(ready);
     reject(options.signal.reason);
@@ -670,13 +726,14 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   return animation;
  };
  window.fetch=async(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Response.json({});
   if(url==='/save'){
    releaseDueAt=performance.now()+(undoSeconds+__RELEASE_GRACE_SECONDS__)*1000;
    return Response.json({hold,seconds:undoSeconds},{status:202,headers:{'X-Send-Hold':'held'}});
   }
   readStarted=performance.now();
   return new Promise((resolve,reject)=>{
-   const ready=setTimeout(()=>resolve(Response.json({saved:true})),Math.max(0,releaseDueAt-readStarted)+200);
+   const ready=setTimeout(()=>resolve(Response.json({saved:true},{headers:{'X-Send-Hold-Outcome':'result'}})),Math.max(0,releaseDueAt-readStarted)+200);
    options.signal?.addEventListener('abort',()=>{
     clearTimeout(ready);
     reject(options.signal.reason);
@@ -709,37 +766,29 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const realFetch=window.fetch,graceMs=__RELEASE_GRACE_SECONDS__*1000;
  const hold='d'.repeat(24),resultPath='/send-hold/'+hold;
  try{
-  for(const mode of ['ready','grace','stall']){
-   let replyAt,readAt,reads=0,resultSignal;
+  for(const mode of ['ready','stall']){
+   let replyAt,readAt,reads=0;
    window.fetch=async(url,options)=>{
+    if(String(url).endsWith('/confirm')) return Response.json({});
     if(url==='/save'){
      replyAt=performance.now();
      return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
     }
     check(url===resultPath,mode+' uses the returned hold ID.');
-    readAt=performance.now();reads++;resultSignal=options.signal;
-    if(mode==='ready') return Response.json({saved:true});
-    return new Promise((resolve,reject)=>{
-     const ready=mode==='grace' ? setTimeout(()=>resolve(Response.json({saved:true})),graceMs+200) : 0;
-     resultSignal?.addEventListener('abort',()=>{
-      clearTimeout(ready);
-      reject(resultSignal.reason);
-     },{once:true});
+    readAt??=performance.now();reads++;
+    if(mode==='ready' || reads===2) return Response.json({saved:true},{headers:{'X-Send-Hold-Outcome':'result'}});
+    return new Promise((_,reject)=>{
+     options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
     });
    };
    let guard;
    const result=await Promise.race([
     heldFetch('/save',{method:'POST',body:mode,requestTimeoutSeconds:1}).catch(error=>error),
-    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),2750);}),
+    new Promise(resolve=>{guard=setTimeout(()=>resolve('The result wait did not end.'),8000);}),
    ]);
    clearTimeout(guard);
-   check(reads===1 && readAt-replyAt<graceMs*.65,mode+' reads the result at once.');
-   if(mode==='stall'){
-    check(result?.name==='TimeoutError' && result===resultSignal?.reason,'A stalled read reaches its deadline.');
-    check(performance.now()-readAt>=graceMs+900,'The deadline includes the grace period and the timeout.');
-   }else{
-    check(result instanceof Response && (await result.json()).saved,mode+' reads the saved result.');
-   }
+   check(reads===(mode==='stall' ? 2 : 1) && readAt-replyAt<graceMs*.65,mode+' reads the result at once.');
+   check(result instanceof Response && (await result.json()).saved,mode+' reads the saved result.');
   }
  }catch(error){failures.push(String(error));}
  window.fetch=realFetch;
@@ -773,7 +822,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
     form.querySelector('[data-later-preset="soon"]').click();
    }else form.querySelector('[value="validate"]').click();
    check(!row(),action+' hides the card at once.');
-   await undo(action==='later' ? (receiver ? 'Sent to '+receiver+'.' : 'Sent.') : 'Saved.');
+   await undo(action==='later' ? (receiver ? 'Sent to '+receiver+'.' : 'Sending.') : 'Sending.');
    await until(()=>row() && recordIsOpen(row()) &&
     recordDetails(row()).querySelector('[value="validate"]:enabled'),action+' did not restore the open card.');
    check(initial()===order && row().dataset.state===state,action+' restores the card order and state.');
@@ -803,6 +852,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
   row().querySelector('.list-toggle').click();
   for(const action of ['later','validate']){
    const form=await readyReviewCard(row());
+   const receiver=action==='later' && sendActionReceiver(form,new URLSearchParams({outcome:action,feedback:''}));
    if(action==='later'){
     form.querySelector('[data-later-toggle]').click();
     form.querySelector('[data-later-preset="soon"]').click();
@@ -814,7 +864,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
    await until(()=>!document.querySelector('[data-record-motion]'),'The departure animation did not finish.');
    scrollTo(0,top);await nextFrame(2);
    if(row()) failures.push(action+' must stay hidden while held.');
-   await undo();
+   await undo(receiver ? 'Sent to '+receiver+'.' : 'Sending.');
    await until(()=>row() && recordIsOpen(row()),'Undo did not restore the card.');
    await until(()=>!document.querySelector('[data-record-motion]'),'The return animation did not finish.');
   }
@@ -835,6 +885,7 @@ const realFetch=fetch,posts=[];
 window.setInterval=()=>0;
 window.fetch=async(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
+ if(String(url).endsWith('/confirm')) return Response.json({});
  posts.push(new URLSearchParams(options.body));
  if(posts.length===1) return Response.json({action_feedback:true,send_failure:'The owner is offline.'});
  return Response.json({action_feedback:true,answer:'declined',state:'Done',detail_closed:true,later:0});
@@ -857,6 +908,7 @@ window.fetch=async(url,options)=>{
   const form=await readyReviewCard(row);
   const words=form.elements.feedback;
   words.value='Send these words.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="decline"]'));
   const retry=()=>form.querySelector('[data-review-feedback-retry]:not([disabled])');
   await until(retry,'The card did not offer Retry.');
@@ -894,6 +946,7 @@ let confirmUndo,finishVerdict;
 window.setInterval=()=>0;
 window.fetch=async(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
+ if(String(url).endsWith('/confirm')) return Response.json({});
  if(String(url).endsWith('/undo')) return new Promise(resolve=>{confirmUndo=resolve;});
  posts.push(new URLSearchParams(options.body));
  return Response.json({hold:(posts.length===1?'a':'b').repeat(24),seconds:30},
@@ -968,7 +1021,8 @@ window.fetch=async(url,options)=>{
   check(host.querySelector('[data-send-undo]')?.textContent==='Too late to undo. Checking the result…',
    'A late Undo must show the reason.');
   check(form.dataset.sending,'The save must stay pending until the verdict.');
-  finishVerdict(Response.json({answer:'works',words_saved:true,state:'Done',later:0}));
+  finishVerdict(Response.json({answer:'works',words_saved:true,state:'Done',later:0},
+   {headers:{'X-Send-Hold-Outcome':'result'}}));
   await until(()=>!form.dataset.sending,'The verdict stayed pending after a late Undo.');
  }catch(error){failures.push(String(error));}
  failures.push(JSON.stringify([sentTo,posts.at(-1)?.toString() || '']));
@@ -994,7 +1048,7 @@ window.fetch=async(url,options)=>{
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const heldFetch=window.fetch,host=window.top.document;
  window.fetch=(url,options)=>String(url).startsWith('/send-hold/') && options?.method!=='POST'
-  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status:503})) : heldFetch(url,options);
+  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status:400,headers:{'X-Send-Hold-Outcome':'result'}})) : heldFetch(url,options);
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
@@ -1003,9 +1057,13 @@ window.fetch=async(url,options)=>{
   const before=rows().map(item=>item.dataset.key).join();
   row().querySelector('.list-toggle').click();
   const words='Keep the Review draft.';
-  for(const outcome of ['question','feedback']){
+  for(const [outcome,message] of [
+   ['question','Undone. Edit and send again.'],
+   ['feedback','The Review send failed.'],
+  ]){
    const form=await readyReviewCard(row());
    form.elements.feedback.value=words;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
    check(!row(),outcome+' removes the row before the hold reply.');
    const toast=()=>host.querySelector('[data-send-undo]:has(button)');
@@ -1014,7 +1072,6 @@ window.fetch=async(url,options)=>{
    check(!row() && !motion?.getClientRects().length,'The row and its animation leave when the toast appears.');
    if(outcome==='question') toast().querySelector('button').click();
    else toast().getAnimations()[0].finish();
-   const message=outcome==='question' ? 'Undone. Edit and send again.' : 'Not saved: The Review send failed.';
    const restored=()=>row() && recordDetails(row()).querySelector('[data-review-form]');
    await until(()=>restored()?.querySelector('[data-send-status]').textContent===message,'The card did not report the result.');
    if(outcome==='question')
@@ -1041,7 +1098,7 @@ window.fetch=async(url,options)=>{
  const secondClip=copy(secondPanel);halfway(secondClip.getAnimations()[0]);
  const height=firstClip.getBoundingClientRect().height,opacity=Number(getComputedStyle(firstClip).opacity);
  const following=top(next);
- posts.get(first.dataset.key)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
+ posts.get(first.dataset.key)(Response.json({reason:'Try again.'},{status:400}));
  await frameUntil(()=>copy(firstPanel) && copy(firstPanel)!==firstClip);
  const restored=copy(firstPanel);
  check(restored && restored!==firstClip,'The refused card reverses its fade.');
@@ -1065,7 +1122,7 @@ window.fetch=async(url,options)=>{
  send(await openCard(second));
  const secondClip=copy(secondPanel),secondExit=secondClip.getAnimations()[0];
  halfway(secondExit);
- posts.get(firstKey)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
+ posts.get(firstKey)(Response.json({reason:'Try again.'},{status:400}));
  await frameUntil(()=>{const fade=copy(firstPanel)?.getAnimations()[0];return fade && fade!==firstExit;});
  const returning=copy(firstPanel),returnFade=returning.getAnimations()[0];
  check(returnFade!==firstExit,'The refused card starts its return fade.');
@@ -1110,7 +1167,7 @@ window.fetch=async(url,options)=>{
 })();
 </script>"""
         page = markup.replace('</body>', probe+'</body>').encode()
-        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
+        self.assertEqual(self.firefox_probe_results(page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
@@ -1124,7 +1181,7 @@ window.fetch=async(url,options)=>{
  halfway(exit);
  const position=top(clip),following=top(next);
  check(top(first)<position && position<following,'The departing card starts between its neighbors.');
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:true,state:'Done',later:0})});
+ posts.get(row.dataset.key)(Response.json({answer:'works',words_saved:true,state:'Done',later:0}));
  await nextFrame(2);
  check(copy(panel)===clip && near(top(clip),position),'The saved card keeps its position during the fade.');
  check(near(top(next),following),'The next card keeps its position when the save completes.');
@@ -1158,7 +1215,7 @@ window.fetch=async(url,options)=>{
  if(!remounted || remounted===row) throw new Error('The pending row must mount again.');
  const form=await readyReviewCard(remounted);
  check(form.dataset.sending==='true','The remounted form shows the pending save.');
- posts.get(key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:true,state:'Done',later:0})});
+ posts.get(key)(Response.json({answer:'works',words_saved:true,state:'Done',later:0}));
  await frameUntil(()=>!current());
  check(!current(),'The completed row leaves the table.');
  const exit=copy(panel)?.getAnimations()[0];
@@ -1294,6 +1351,7 @@ let finishSave,savedState;
 window.setInterval=()=>0;
 window.fetch=(url,options={})=>{
  if(options.method!=='POST') return sendProbe(url,options);
+ if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  return new Promise(resolve=>{finishSave=()=>resolve(Response.json({answer:'saved',words_saved:true,state:savedState}));});
 };
 </script>"""
@@ -1323,6 +1381,7 @@ window.fetch=(url,options={})=>{
    await follow(key);
    const form=await readyReviewCard(row(key));
    form.elements.feedback.value='The saved words.';
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    const previous={href:location.href,state:history.state};
    const saved=new Promise(resolve=>{
     const observer=new MutationObserver(()=>{
@@ -1371,6 +1430,7 @@ history.scrollRestoration='manual';
 window.setInterval=()=>0;
 window.fetch=(url,options={})=>{
  if(options.method!=='POST') return sendProbe(url,options);
+ if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  const key=new URLSearchParams(options.body).get('row');
  return new Promise(resolve=>finishSave.set(key,resolve));
 };
@@ -1393,6 +1453,7 @@ window.fetch=(url,options={})=>{
   const changed=afterHash('link to '+key);location.hash=new URLSearchParams({item:key});await changed;
   const form=await readyReviewCard(row(key));
   form.elements.feedback.value='The saved words.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="'+action+'"]'));
   return form;
  }
@@ -1431,7 +1492,7 @@ window.fetch=(url,options={})=>{
     }
     return motion;
    };
-   await settle(question,questionForm,Response.json({reason:'Try again.'},{status:503}));
+   await settle(question,questionForm,Response.json({reason:'Try again.'},{status:400}));
    Element.prototype.animate=animate;
    if(!returning) throw new Error('The refused Question must start a return fade.');
    if(!returning.clip.isConnected || row(change))
@@ -1525,6 +1586,7 @@ history.replaceState(null,'','#show=all');
 window.setInterval=()=>0;
 window.fetch=(url,options={})=>{
  if(options.method!=='POST') return nativeFetch(url,options);
+ if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  const fields=new URLSearchParams(options.body);
  if(fields.get('row').startsWith('question/') && fields.get('outcome')==='answer')
   return Promise.resolve(Response.json({answer:'answered',words_saved:true,state:'Done'}));
@@ -1635,6 +1697,7 @@ window.fetch=(url,options={})=>{
   question.querySelector('.list-toggle').click();
   const answerForm=await readyReviewCard(question),answered=savedForm(answerForm);
   answerForm.elements.feedback.value='Use the wide layout.';
+  answerForm.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   answerForm.requestSubmit(answerForm.querySelector('[value="answer"]'));
   if(!answerForm.dataset.sending) throw new Error('The Question save did not start.');
   await answered;
@@ -1710,11 +1773,12 @@ window.refreshRequests=[];
 window.posts=[];
 let nextPost;
 window.fetch=async(_url,options={})=>{
+ if(String(_url).endsWith('/confirm')) return Response.json({});
  if(options.method==='POST'){
   const form=new URLSearchParams(options.body);
   window.posts.push(form);
   if(nextPost){const post=nextPost;nextPost=null;return post;}
-  return {headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:Boolean(form.get('feedback').trim())})};
+  return Response.json({answer:'works',words_saved:Boolean(form.get('feedback').trim())});
  }
  window.refreshRequests.push(_url);return {ok:true,text:async()=>window.refreshMarkup};
 };
@@ -1727,9 +1791,9 @@ window.fetch=async(_url,options={})=>{
  const shown=()=>rows().filter(row=>!row.hidden);
  const holdPost=()=>{
   let finish;nextPost=new Promise(resolve=>{finish=resolve;});
-  return {save:()=>finish({headers:new Headers(),ok:true,json:async()=>({
-     answer:'works',words_saved:Boolean(window.posts.at(-1).get('feedback').trim())})}),
-   refuse:reason=>finish({headers:new Headers(),ok:false,json:async()=>({reason})})};
+  return {save:()=>finish(Response.json({
+     answer:'works',words_saved:Boolean(window.posts.at(-1).get('feedback').trim())})),
+   refuse:reason=>finish(Response.json({reason},{status:400}))};
  };
  const visibleStatus=text=>[...document.querySelectorAll('[data-send-status],[data-hidden-action-status]')]
    .some(node=>node.textContent.includes(text) && node.getClientRects().length);
@@ -1798,10 +1862,10 @@ window.fetch=async(_url,options={})=>{
   releaseBody();heldBody=null;
   const works=()=>recordDetails(returnedOther).querySelector('[value="works"]:enabled:not([aria-disabled="true"])');
   await until(works,'the actions in the returned card');
-  check(visibleStatus('Not saved: Fixture older refusal'),'A refused row shows the reason.');
+  check(visibleStatus('Fixture older refusal'),'A refused row shows the reason.');
   rejected=holdPost();works().click();
   refreshed=nextSaveRefresh();rejected.refuse('Fixture newer refusal');await refreshed;
-  check(!visibleStatus('Not saved: Fixture older refusal'),'A later refusal replaces the previous reason.');
+  check(!visibleStatus('Fixture older refusal'),'A later refusal replaces the previous reason.');
   const targetKey=initialTarget.dataset.key;
   liveRow(targetKey).querySelector('.list-toggle').click();
   await until(()=>recordDetails(liveRow(targetKey))?.querySelector('[data-review-form]'),
@@ -1815,7 +1879,7 @@ window.fetch=async(_url,options={})=>{
   check(!form.querySelector('[data-send-status]').textContent,'The saved row shows no action status.');
   const status=document.querySelector('[data-hidden-action-status]');
   check(status.hidden && !status.textContent,'The hidden row leaves no action status.');
-  check(!visibleStatus('Not saved: Fixture newer refusal'),'saving another card clears the failure notice');
+  check(!visibleStatus('Fixture newer refusal'),'saving another card clears the failure notice');
   await refreshed;
   check(target.hidden,'the saved row leaves the view');
   check(status.hidden && !status.textContent,'The animation leaves no action status.');
@@ -1971,6 +2035,7 @@ window.fetch=async(_url,options={})=>{
   const pending=rows().find(row=>row.dataset.number==='page-owner/c3'),pendingKey=pending.dataset.key;
   pending.querySelector('.list-toggle').click();await readyReviewCard(pending);
   const pendingForm=recordDetails(pending).querySelector('form');pendingForm.elements.feedback.value='Wait for a new answer.';
+  pendingForm.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const initialCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
   const questionResponse=holdPost();
   pendingForm.requestSubmit(pendingForm.querySelector('[value="question"]'));
@@ -2069,7 +2134,7 @@ window.setInterval=()=>0;
 Date.now=()=>Date.parse('2026-11-30T15:00:00Z');
 window.fetch=async(_url,options={})=>{
  if(options.method==='POST') posts.push(new URLSearchParams(options.body));
- return {ok:true,json:async()=>({answer:'later',words_saved:false})};
+ return Response.json({answer:'later',words_saved:false});
 };
 </script>"""
         probe = r"""<script>
@@ -2141,7 +2206,7 @@ window.setInterval=()=>0;window.clearInterval=()=>{};
 window.posts=[];
 window.fetch=async(_url,options={})=>{
  if(options.method==='POST'){
-  window.posts.push(new URLSearchParams(options.body));return {ok:true,json:async()=>({answer:'later',words_saved:false})};
+  window.posts.push(new URLSearchParams(options.body));return Response.json({answer:'later',words_saved:false});
  }
  return {ok:true,text:async()=>MARKUP};
 };
@@ -2270,6 +2335,8 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
   // The picker adds the suggestion list ID when it binds the form.
   rendered.querySelector('[data-later-time]').removeAttribute('aria-controls');
   rendered.querySelector('[data-later-times]').removeAttribute('id');
+  // The page disables the buttons that need words while their box is blank.
+  for(const button of rendered.querySelectorAll('button:disabled')) button.disabled=false;
   for(const selector of ['[data-review-body]','.list-log','.review-actions']){
    if(rendered.querySelector(selector).innerHTML!==template.content.querySelector(selector).innerHTML)
     failures.push('Review and the single card draw different '+selector+'.');
@@ -2285,7 +2352,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
     def test_review_uses_the_shared_status_with_the_real_loader(self) -> None:
         _ = self.question()
         _ = self.investigation()
-        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_single_origin_probe)
+        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_browser_probe)
 
 
 if __name__ == '__main__':

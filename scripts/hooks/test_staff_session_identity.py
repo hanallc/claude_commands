@@ -77,6 +77,68 @@ class StaffSessionIdentityTests(StaffTestCase):
               mock.patch.object(staff, "runtime_id", return_value=self.fixture.new_id)):
             _ = staff_session_identity.handle(self.fixture.payload, self.fixture.environment)
 
+    def follow_thread(self, *, live_only: bool = True, payload: dict[str, object] | None = None,
+                      mark: str = "", launch: dict[str, object] | None = None,
+                      arguments: dict[int, list[str]] | None = None,
+                      owner: staff.RecordedOwnership | None = None) -> staff.StaffRow:
+        """Start a new Codex thread in the unit's pane. Return the unit row after it."""
+        unit = self.fixture.unit
+        document = cast(dict[str, list[dict[str, object]]], json.loads(self.staff_file.read_text()))
+        saved = next(row for row in document["rows"] if row["id"] == unit.id)
+        _ = saved.pop("owner_fence", None)
+        saved.update((owner or staff.RecordedOwnership(1, "codex", remote.local_machine())).to_json())
+        self.write_json(self.staff_file, document)
+        self.write_json(self.fixture.panes, {"w1:p1": {
+            **self.fixture.launch, "staff_id": unit.id, **(launch or {})}})
+        environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p1",
+                       **({"STAFF_ID": mark} if mark else {})}
+        processes = arguments or {os.getpid(): ["codex", "--no-daemon"]}
+
+        def process_arguments(pid: int) -> list[str]:
+            return processes.get(pid, ["sh"])
+
+        with (mock.patch.object(os, "getppid", return_value=next(iter(processes))),
+              mock.patch.object(pane_record, "process_parent", return_value=os.getpid()),
+              mock.patch.object(pane_record, "process_arguments", side_effect=process_arguments)):
+            staff_session_identity.follow_codex_thread(
+                {**self.fixture.payload, **(payload or {})}, environment, live_only=live_only)
+        row = staff.local_snapshot().by_id(unit.id)
+        assert row is not None
+        return row
+
+    def test_a_new_codex_thread_moves_the_row_of_the_launch_in_its_pane(self) -> None:
+        self.assertEqual(self.follow_thread(mark=self.fixture.unit.id).current_session, self.fixture.new_id)
+
+    def test_a_new_codex_thread_changes_nothing_during_a_program_change_or_for_a_claude_member(self) -> None:
+        unit, host = self.fixture.unit, remote.local_machine()
+        for name, owner in (("program change to Codex", staff.RecordedOwnership(3, "claude", host, fenced=True)),
+                            ("program change from Codex", staff.RecordedOwnership(3, "codex", host, fenced=True)),
+                            ("Claude member", staff.RecordedOwnership(3, "claude", host))):
+            with self.subTest(case=name), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(self.follow_thread(owner=owner), replace(unit, ownership=owner))
+                self.assertEqual(errors.getvalue(), "")
+
+    def test_a_codex_thread_without_the_launch_proof_changes_no_row(self) -> None:
+        unit, pid = self.fixture.unit, os.getpid()
+        codex_unit = replace(unit, ownership=staff.RecordedOwnership(1, "codex", remote.local_machine()))
+        cases: tuple[tuple[str, dict[str, object], str, dict[str, object], dict[int, list[str]]], ...] = (
+            ("resume", {"source": "resume"}, "", {}, {}),
+            ("subagent", {"agent_id": "child"}, "", {}, {}),
+            ("other process", {}, "", {"pid": pid + 1}, {}),
+            ("reused pid", {}, "", {"proc_start": "1"}, {}),
+            ("ended launch", {}, "", {"ended": True}, {}),
+            ("no Codex process", {}, "", {}, {pid: ["claude"]}),
+            ("nested Codex", {}, "", {}, {pid + 1: ["codex", "exec"], pid: ["codex", "--no-daemon"]}),
+            ("thread of another member", {"session_id": self.fixture.sibling.current_session}, "", {}, {}),
+        )
+        for name, payload, mark, launch, arguments in cases:
+            with self.subTest(case=name):
+                self.assertEqual(self.follow_thread(payload=payload, mark=mark, launch=launch, arguments=arguments),
+                                 codex_unit)
+        with self.subTest(case="STAFF_ID of another member"), self.assertRaisesRegex(staff.StaffRefused, "STAFF_ID"):
+            _ = self.follow_thread(mark=self.fixture.sibling.id)
+        self.assertEqual(staff.local_snapshot().by_id(unit.id), codex_unit)
+
     def record_start(self) -> None:
         hook = Path(staff_session_identity.__file__).with_name("session-start-pane-record.py")
         namespace = runpy.run_path(str(hook))
@@ -92,15 +154,18 @@ class StaffSessionIdentityTests(StaffTestCase):
               mock.patch.object(staff, "runtime_id", return_value=self.fixture.new_id)):
             record_start()
 
-    def copy_registry(self, row: staff.StaffRow) -> Path:
+    def copy_registry(self, row: staff.StaffRow, *, mock_panes: bool = True) -> Path:
         pane = self.fixture.environment["HERDR_PANE_ID"]
         self.write_json(self.fixture.panes, {pane: {**self.fixture.launch, "staff_id": row.id}})
         pid = os.getpid()
         proof = ClaudeForegroundSocket("agents", pane, pid)
         _ = self.enterContext(proof.installed(self.root / "copy-processes"))
         _ = self.enterContext(mock.patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"))
-        _ = self.enterContext(mock.patch.object(herdr.Herdr, "panes", return_value=[
-            {"pane_id": pane, "session_id": row.current_session, "workspace_id": "w1"}]))
+        if mock_panes:
+            _ = self.enterContext(mock.patch.object(herdr.Herdr, "panes", return_value=[
+                {"pane_id": pane, "session_id": row.current_session, "workspace_id": "w1"}]))
+            _ = self.enterContext(mock.patch.object(herdr.Herdr, "pane_row", return_value={
+                "pane_id": pane, "session_id": self.fixture.new_id}))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "retitle_row"))
         return self.session_record(self.fixture.new_id, row.name).rename(sessions.sessions_dir() / f"{pid}.json")
 
@@ -116,21 +181,71 @@ class StaffSessionIdentityTests(StaffTestCase):
 
     def test_copy_repairs_the_former_pane_id_without_a_staff_write(self) -> None:
         row = self.copied_unit()
-        with (mock.patch.object(staff, "update_current_session") as update,
+        with (mock.patch("time.time_ns", return_value=123456789),
+              mock.patch.object(staff, "update_current_session") as update,
               mock.patch.object(herdr.Herdr, "run") as report,
               mock.patch.object(herdr.Herdr, "retitle_row") as retitle):
             self.assertIs(staff_session_identity.rebind_copy(row), row)
         update.assert_not_called()
         report.assert_called_once_with("pane", "report-agent-session", "w1:p1", "--source", "herdr:claude",
-                                       "--agent", "claude", "--agent-session-id", row.current_session)
+                                       "--agent", "claude", "--agent-session-id", row.current_session,
+                                       "--seq", "123456789", "--session-start-source", "resume")
         retitle.assert_called_once_with(row.id)
 
-    def test_copy_leaves_current_and_unrelated_pane_ids_alone(self) -> None:
+    def test_copy_repairs_a_stale_pane_when_history_only_names_the_current_session(self) -> None:
+        row = replace(self.fixture.unit, current_session=staff.native_id(self.fixture.new_id))
+        self.record_copy(self.copy_registry(row), row.current_session)
+        with (mock.patch.object(staff, "update_current_session") as update,
+              mock.patch.object(herdr.Herdr, "run") as report,
+              mock.patch.object(herdr.Herdr, "retitle_row") as retitle):
+            self.assertIs(staff_session_identity.rebind_copy(
+                row, reports={"w1:p1": self.fixture.unit.current_session}), row)
+        update.assert_not_called()
+        report.assert_called_once()
+        retitle.assert_called_once_with(row.id)
+
+    def test_copy_reads_the_updated_pane_in_an_observation_snapshot(self) -> None:
+        previous = self.fixture.unit
+        self.record_copy(self.copy_registry(previous, mock_panes=False), previous.current_session)
+        row = replace(previous, current_session=staff.native_id(self.fixture.new_id))
+        session_id = previous.current_session
+
+        def run(*arguments: str) -> str:
+            nonlocal session_id
+            if arguments == ("pane", "list"):
+                return json.dumps({"result": {"panes": [
+                    {"pane_id": "w1:p1", "workspace_id": "w1", "session_id": session_id}]}})
+            self.assertEqual(arguments[:3], ("pane", "report-agent-session", "w1:p1"))
+            session_id = staff.native_id(arguments[arguments.index("--agent-session-id") + 1])
+            return ""
+
+        with (mock.patch.dict(os.environ, {"HERDR_BIN": "fixture-herdr"}),
+              mock.patch.object(herdr.Herdr, "run", side_effect=run),
+              mock.patch.object(herdr.Herdr, "retitle_row") as retitle,
+              redirect_stderr(io.StringIO()) as errors, herdr.observation_snapshot()):
+            self.assertIs(staff_session_identity.rebind_copy(row), row)
+        self.assertEqual(errors.getvalue(), "")
+        retitle.assert_called_once_with(row.id)
+
+    def test_copy_reports_a_silent_failure_once(self) -> None:
+        row = self.copied_unit()
+        with (mock.patch.object(herdr.Herdr, "run", return_value=""),
+              mock.patch.object(herdr.Herdr, "pane_row", return_value={
+                  "session_id": self.fixture.unit.current_session}) as read,
+              mock.patch.object(herdr.Herdr, "retitle_row") as retitle,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertIs(staff_session_identity.rebind_copy(row), row)
+        read.assert_called_once_with("w1:p1")
+        self.assertEqual(errors.getvalue().splitlines(), [
+            f"{row.name}: Herdr copy repair failed: w1:p1 did not report the current session ID"])
+        retitle.assert_not_called()
+
+    def test_copy_leaves_current_and_missing_pane_ids_alone(self) -> None:
         row = self.copied_unit()
         with (mock.patch.object(staff, "update_current_session") as update,
               mock.patch.object(herdr.Herdr, "run") as report,
               mock.patch.object(herdr.Herdr, "retitle_row") as retitle):
-            for value in (row.current_session, self.fixture.sibling.current_session, None):
+            for value in (row.current_session, None):
                 self.assertIs(staff_session_identity.rebind_copy(row, reports={"w1:p1": value}), row)
         update.assert_not_called()
         report.assert_not_called()
@@ -174,7 +289,8 @@ class StaffSessionIdentityTests(StaffTestCase):
             self.assertTrue(herdr_upkeep._already_running(row))  # pyright: ignore[reportPrivateUsage]
             self.assertEqual(staff.by_id(row.id), replace(row, current_session=staff.native_id(self.fixture.new_id)))
             report.assert_called_once_with("pane", "report-agent-session", "w1:p1", "--source", "herdr:claude",
-                                           "--agent", "claude", "--agent-session-id", self.fixture.new_id)
+                                           "--agent", "claude", "--agent-session-id", self.fixture.new_id,
+                                           "--seq", mock.ANY, "--session-start-source", "resume")
 
     def test_resume_checks_the_copied_session_instead_of_starting_the_old_one(self) -> None:
         row = self.fixture.worker
@@ -359,6 +475,9 @@ enter to confirm · esc to exit"""
         self.assertEqual((self.staff_file.read_bytes(), self.fixture.panes.read_bytes()), before)
 
     def test_clear_releases_the_old_hold_even_if_its_marker_cannot_be_written(self) -> None:
+        from scripts.message.test_review_hold import held_release_inbox
+
+        _ = self.enterContext(held_release_inbox(self.root))
         owner = self.fixture.worker.id
         previous = staff.native_id(fixture_runtime_id("clear-without-hold-marker"))
         _ = staff.update_current_session(owner, previous)
@@ -370,8 +489,20 @@ enter to confirm · esc to exit"""
               mock.patch("sys.argv", ["adhoc_items.py", "67"])):
             adhoc_items.main()
 
+        from scripts.lib.atomic_file import write_text_atomic
+
+        start = cast(Callable[[list[str]], None], getattr(review_hold, "_start_release"))
+        release = mock.Mock()
+
+        def record_release(command: list[str]) -> None:
+            if "--unread" in command:
+                with mock.patch.object(review_hold, "write_text_atomic", write_text_atomic):
+                    start(command)
+            else:
+                release(command)
+
         with (mock.patch.object(review_hold, "write_text_atomic", side_effect=PermissionError("marker denied")),
-              mock.patch.object(review_hold, "_start_release") as release,
+              mock.patch.object(review_hold, "_start_release", record_release),
               redirect_stderr(io.StringIO()) as errors):
             self.record_start()
 

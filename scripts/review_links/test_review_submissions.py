@@ -28,7 +28,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.production.question_test_support import legacy_question_store
-from scripts.production import list_destination
+from scripts.production import list_destination, list_records, list_settings, new_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
@@ -592,6 +592,32 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(len(investigation.records(OWNER)), 4)
         self.assertEqual(len(investigation.records(PRODUCER)), 1)
 
+    def test_late_pictures_preserve_the_filing_identity_and_inline_receipts(self) -> None:
+        source = submissions.save_pasted_image("image/png", PNG)
+        for index, kind in enumerate(submissions.SubmissionKind, 1):
+            with self.subTest(kind=kind):
+                draft = replace(request(kind), request_id=f"r6-{index:032x}")
+                first = submissions.submit(draft)
+                scoped = new_item_dialog.read_submission_key(first.key)
+                folder = submissions.image_folder(first)
+                prefix = image_store.DRAFT_PREFIX + "000000000002"
+                for suffix in ("", "-0123456789abcdef"):
+                    draft_folder = folder / (prefix + suffix)
+                    draft_folder.mkdir(parents=True)
+                    _ = (draft_folder / "image.png").write_bytes(b"partial")
+                for number in (2, 1, 2):
+                    submissions.attach_picture(scoped, number, source)
+                self.assertEqual(list(folder.glob(prefix + "*")), [])
+                again = submissions.submit(draft)
+                self.assertNotIsInstance(again, submissions.EditedSubmission)
+                self.assertEqual((again.key, again.payload_hash), (first.key, first.payload_hash))
+                self.assertEqual([int(image.id, 16) for image in again.details.images], [1, 2])
+                self.assertIsInstance(again.attachments, submissions.VerifiedAttachments)
+                inline = replace(draft, request_id=f"r6-{index + 100:032x}", images=(IMAGE,))
+                old = submissions.submit(inline)
+                self.assertEqual(submissions.submit(inline), old)
+                self.assertIsInstance(submissions.submit(replace(inline, images=())), submissions.EditedSubmission)
+
     def test_evidence_and_image_survive_each_native_store_round_trip(self) -> None:
         for kind in submissions.SubmissionKind:
             with self.subTest(kind=kind):
@@ -805,7 +831,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                         answered, = self.questions()
                         self.assertNotIn("followup", answered.item)
                         self.assertEqual(answered.item.get("followups"), [
-                            {"followup": request().words, "reply": "An answer"}])
+                            {"followup": request().words, "reply": "An answer", "replied_at": answered.item.get("answered_at")}])
                     case submissions.SubmissionKind.PROPOSAL:
                         issue, = self.proposals()
                         self.assertEqual(proposal_issue.review_log(issue)[-1].words, "Answer: An answer")
@@ -869,6 +895,23 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (0, 0))
 
     @legacy_question_store()
+    def test_retiring_keeper_cannot_unfreeze_a_question(self) -> None:
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={PRODUCER}\n")
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        before = saved.path.read_bytes()
+        question = update_registration.read_question_record(saved.path)
+        question.item["waiting_why"] = "Review the page."
+        list_settings.write_routes(list_records.folder(PRODUCER), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        retiring = replace(self.members, pending_retire=(PRODUCER,))
+        with patch.object(staff, "snapshot", return_value=retiring):
+            with self.assertRaisesRegex(update_registration.RegistrationFailure, "read only"):
+                update_registration.write_question_record(question)
+            with patch.object(staff, "list_keeper_id", side_effect=staff.ListKeeperUnset("Unknown folder.")):
+                with self.assertRaises(conf.Unusable):
+                    update_registration.write_question_record(question)
+        self.assertEqual(saved.path.read_bytes(), before)
+
+    @legacy_question_store()
     def test_move_uses_the_legacy_question_and_investigation_owners(self) -> None:
         scope = read_production(OWNER, self.members)
         title = "Which check passed?"
@@ -885,6 +928,17 @@ class ReviewSubmissionTests(unittest.TestCase):
         note = question.path.read_text().replace(f"production_id: {OWNER}\n", "")
         legacy_key = json.dumps({"request_key": key})[1:-1]
         _ = question.path.write_text(note.replace("registration: {", f"registration: {{{legacy_key}, ", 1))
+
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={PRODUCER}\n")
+        folder = list_records.folder(PRODUCER)
+        list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        run = reply_proofs.ProofMoveRun(dry_run=False, configured_vaults=lambda: ())
+        self.assertEqual(update_registration.move_reply_proof(question.path, run=run, legacy_owner=OWNER), 0)
+        found = update_registration.keyed_question(scope, self.identities, key)
+        assert found is not None
+        self.assertEqual(found.path, question.path)
+        self.assertIn("request_key", question.path.read_text())
+        list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.SOURCE})
 
         report = submissions.submit(request(submissions.SubmissionKind.INVESTIGATION))
         token = self.put_proof_in_old_note(report)
@@ -2168,13 +2222,14 @@ class ReviewSubmissionTests(unittest.TestCase):
         occupied: list[Path] = []
 
         def file(folder: Path, owner: staff.StaffId, title: str, words: str, reason: str,
-                 details: submissions.ReviewSubmission, *, before_write: Callable[[str, Path], None]) -> Issue:
+                 details: submissions.ReviewSubmission, *, route: new_records.ListFilingRoute | None,
+                 before_write: Callable[[str, Path], None]) -> Issue:
             def sync_answer(identity: str, path: Path) -> None:
                 before_write(identity, path)
                 if not occupied:
                     occupied.append(path)
                     _ = first.path.rename(path)
-            return file_proposal(folder, owner, title, words, reason, details, before_write=sync_answer)
+            return file_proposal(folder, owner, title, words, reason, details, route=route, before_write=sync_answer)
 
         payload = replace(request(kind, "second"), words="Second proposal")
         with patch.object(proposal_issue, "file_review_proposal", side_effect=file):
@@ -3583,19 +3638,19 @@ class PageOwnerReasonTests(unittest.TestCase):
             self.assertTrue(all("label" not in choice for choice in choices if choice["id"] != owner.id))
 
     def test_reason_names_the_showrunner_of_a_unit_owner(self) -> None:
-        route = self.route("aws_machines", self.aws.id, self.members)
-        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because aws owns the Aws Machines page"
+        route = self.route("aws", self.aws.id, self.members)
+        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because aws owns the Aws page"
                                                      + " and builds is its showrunner!)"))
         worker = staff.StaffRow(staff.StaffId("worker-staff"), "worker", "fixer", staff.ReportsTo(self.aws.id),
                                 current_session=staff.StaffId("worker-session"))
-        route = self.route("aws_machines", worker.id, replace(self.members, rows=(*self.members.rows, worker)))
-        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because fixer owns the Aws Machines page"
+        route = self.route("aws", worker.id, replace(self.members, rows=(*self.members.rows, worker)))
+        self.assertEqual((route.row, route.reason), (self.builds, "(why builds? because fixer owns the Aws page"
                                                      + " and builds is the nearest showrunner above it!)"))
 
     def test_reason_names_the_owner_that_is_not_available_and_the_parent_that_takes_the_item(self) -> None:
         retired = replace(self.members, pending_retire=(self.builds.id,))
         expected = "(why natedev? because builds is not available and natedev is the nearest available showrunner above it!)"
-        for page, owner in (("builds", self.builds), ("aws_machines", self.aws)):
+        for page, owner in (("builds", self.builds), ("aws", self.aws)):
             with self.subTest(page=page):
                 route = self.route(page, owner.id, retired)
                 self.assertEqual((route.row, route.reason), (self.natedev, expected))
@@ -3619,7 +3674,7 @@ class PageOwnerReasonTests(unittest.TestCase):
     def test_reason_names_the_default_owner_when_a_unit_owner_has_no_showrunner(self) -> None:
         orphan = replace(self.aws, parent=staff.StaffRoot())
         members = staff.StaffSnapshot((self.natedev, self.sdlc, self.builds, orphan, self.morty))
-        route = self.route("aws_machines", orphan.id, members)
+        route = self.route("aws", orphan.id, members)
         self.assertEqual((route.row, route.reason),
                          (self.sdlc, "(why sdlc? because aws has no showrunner and sdlc is the default owner!)"))
 

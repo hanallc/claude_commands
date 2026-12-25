@@ -24,8 +24,15 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - `verbose`: brief and gate each phase; bounded `auto` controls temporarily remove
   the per-phase stops without removing the briefings.
 - Free text amends or narrows the selected work.
+- A plan with `### Item` headings is sequenced. Each phase represents one List item. Use the item number as the phase ID.
+  The List holds its state and selects the next item. See “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
 - `single` and `verbose` are mutually exclusive.
 
+
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format` to identify the owner's work source.
+If it prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip every instruction to use `NEXT_ITEMS_PATH` or `NEXT_ITEMS_PENDING`, including handoffs and commits.
+Apply the same rule to late showrunner answers.
 
 After restart, compaction, move, or rename, apply <RestartTakeover/> before new dispatches.
 
@@ -157,7 +164,10 @@ Restore reads the role and active pass from the recorder, then reruns the saved 
 It reads the transcript before input and never submits the same dispatch twice.
 An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
 An idle worker's next assign opens its conversation on the current role account.
-A closed worker with no active dispatch has nothing to move. A worker that changes family opens a new pane.
+A closed worker with no active dispatch has nothing to move.
+`agents set-model workers MODEL EFFORT --member <worker>` changes a running worker between Claude and Codex.
+The worker keeps its staff ID, its pane and its open pass. The new session gets the saved task again.
+A worker with no open pass changes its program at its next assign.
 An unknown worker supplies no stopped proof. Inspect its named pane.
 Unrelated proved moves can continue.
 A completed restore or move rerun prints `unchanged` and exits 0 without a restart notice.
@@ -176,7 +186,7 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
   In the home worktree, create only the branch that <PushCheckpoint/> pushes.
   Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
-  Exceptions: <FastTrack/>, <NoWorkerMode/>, and agreed doc-only/trivial post-review fixes.
+  Exceptions: <FastTrack/>, the Hana limit of <NoWorkerMode/>, and agreed doc-only/trivial post-review fixes.
 - `single` never commits. Loop and verbose modes create one
   <CheckpointCommit/> and one <ShrinkCommit/> per completed phase, plus the one
   <FinalGateCommit/> that closes verification and the one <AsBuiltCommit/> that
@@ -204,7 +214,7 @@ That self-on mode lasts through the current phase; try a normal assign at the ne
 A broadcast-on mode keeps its longer lifetime if both triggers occur.
 The no-capacity broadcast also stops every Codex worker and ends each of their open passes as canceled.
 A stop report names your stopped workers, your canceled passes, and each worker that is not proved stopped.
-Send no assign while this mode is on.
+Send no assign while this mode is on. Subagents do the work of the workers, except in the Hana repository.
 Read `~/.claude/docs/direct/no_worker_mode.md` in full when this mode turns on.
 </NoWorkerMode>
 
@@ -221,10 +231,10 @@ Apply it throughout the run when your staff row has a parent showrunner. It chan
 - it runs independent phases in parallel, mapped at plan start and at each
   <PhaseEnd/> (item 3);
 - it adds a landing rule to the repair rounds in <FixDispatch/>;
-- it sends design choices, Pending decisions about how something is built and
-  add-ons to the showrunner, whose answer settles them (item 2). Only an
-  action that cannot be undone, or a choice only the user knows the answer
-  to, still reaches the user.
+- it sends design choices and Pending decisions about implementation to the showrunner (item 2).
+  Before the move, the showrunner also decides add-ons.
+  After the move, use “Found work” for add-ons.
+  Other questions reach the user only for irreversible actions or choices only the user can make.
 </ProductionUnit>
 
 <TurnEndGate>
@@ -270,11 +280,15 @@ The closed list:
   Put the exact command in backticks in an answer that asks Nate to run it.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
+  Put reads for different questions in separate commands.
   Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   It opens the root cause case and sends no push: the user gets nothing while work continues.
   If you have no showrunner and a refusal stops work, file the For you question.
   For a Go, have the item's producer open the ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+  As the owner, open a choice with
+  `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
   The ask waits in the Studio. Send no push for it.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one
@@ -325,8 +339,8 @@ under that directory. This avoids half-applied durable-state writes.
   `sitecustomize.py` refuses a second direct test in the same command or session.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Put saved run output (traces, captures, logs) in `${PHASE_DIR}/bulk/`.
-  Keep the output under a few GB. The sweep lists it when the phase ends.
-  To keep the output, write a reason in `bulk/KEEP`.
+  Keep the output under a few GB. The sweep lists the whole work folder some days after its work ends.
+  To keep the whole folder, write a reason in `bulk/KEEP`.
   Keep prompts, replies and small notes beside `bulk/`. Use the run's `tmp/` for TMPDIR.
   Build trial merges in your own worktree as usual.
   Ask natedev for room before a run that
@@ -358,7 +372,8 @@ worker, per <WritePromptContract/> item 3. A live run keeps the worker's
 launcher attached, so the dispatch finishes only when the worker is done.
 Records are in `${SESSION_DIR}/detached_runs/`, each log beside its record.
 For Python test runs, pass `--kind python-tests` before `--`.
-To limit memory for the detached command, use this scope form.
+Background commands have an 8 GiB limit (`command.memory_max_gib`) that `systemd-run` can only reduce, so use `/build:hand_made` for more memory.
+Use this scope form for a smaller limit.
 
 ```sh
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
@@ -387,14 +402,13 @@ only to complete a report.
   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>` with its record in
   `${SESSION_DIR}/detached_runs/` (the `.json` beside its log) or its bare run id. It checks the
   supervisor and the command identity, so a reused pid is never hit, and stops
-  the command's process group. The supervisor delivers the stopped result.
+  the command's process group. The pass stays open.
+  The worker receives the STOPPED result and the reason as its next message.
+  The sender restores a parked worker for delivery.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
   detaches through `detached_runs.py` and handles TERM to stop its step.
-- For a run in the memory queue, cancel its owning run as above. The queue
-  drops dead callers on its next read. It has no separate cancel command;
-  `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet; report any run you
-  cannot cancel.
+- Change the tests of a waiting run with `--replace <run id>` on `copies.py run` or `verify.sh`.
+- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run id>`.
 </WorkerRuns>
 
 <WorkerLaunchFailure>
@@ -610,9 +624,12 @@ With an open run, the script prints the folder of that run. It also
 records the open run in the director's staff row.
 Run `end_session.sh` through <RunSummary/> or single-mode completion for every exit.
 
-When the plan header carries a `> **Issues:**` line, mark each issue it names
-as being built:
-`~/.claude/scripts/lib/py ~/.claude/scripts/production/proposal_issue.py start <issue>`.
+Read each path on the plan’s `> **Issues:**` line.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/proposal_issue.py start <issue>` for each path.
+The command sets the active stage for ordinary issues and proposals on the `source` route.
+For a proposal on the `moved` route, use the original path or the List path.
+The command reports the current List state and keeps it unchanged.
+
 </PrepareSession>
 
 <ComposeWorkOrder>
@@ -715,14 +732,14 @@ In loop and verbose, apply it at <PhaseEnd/>'s point. In `single`, use
 <ConsiderNextItems>
 Read `~/.claude/commands/unit/add_ons.md` in full and apply it at
 <PhaseEnd/>'s point in loop or verbose; in `single`, use <ExecutionSteps/>
-step 9. Phased plans only; the unit director performs the assessment and never
-launches another agent for it. It writes `apply`
-corrections, accumulates every add-on in `${NEXT_ITEMS_PENDING}`, and asks
-nothing. Never work from memory of an earlier read — `Class` obedience and the
-single-line reporting rule are what drift.
+step 9. The unit director performs the assessment without another agent.
+- After the move, handle each candidate under “Found work” for either plan format.
+- Before the move, assess phased plans only. Write `apply` corrections and collect each add-on in `${NEXT_ITEMS_PENDING}`.
+  Ask nothing during this assessment. Follow the `Class` and single-line reporting rules on each read.
 </ConsiderNextItems>
 
 <ReviewPendingAddOns>
+Skip this step after the owner moves.
 Defined in `~/.claude/commands/unit/add_ons.md`; read it in full before
 each run. It walks accumulated add-ons through `/adhoc_review` with
 `current / next / drop`, only at an interactive point and only when
@@ -818,9 +835,45 @@ answer from the completed report and preserve the gate.
 </VerbosePostPhaseGate>
 
 <NextPhase>
-At <PhaseEnd/>'s next boundary, choose the next phase or close the plan.
-If no todo phase remains, run <FinalGate/>, <RunAsBuilt/>, the final <PeriodicCI/>
-point and <CICleanup/>, then <RunSummary/>.
+Use the headings of the current plan to select its steps.
+`plan_tool.py format` identifies the owner's work source only.
+
+A plan with `### Phase` headings keeps all phased plan steps, even if the owner moves to the List.
+At the next <PhaseEnd/> boundary, choose the next todo phase.
+When no todo phase remains, complete the plan in this order.
+
+1. Run <FinalGate/>.
+2. Run <RunAsBuilt/>.
+3. Run the final <PeriodicCI/> point.
+4. Run <CICleanup/>.
+5. Run <RunSummary/>.
+
+After the summary, a moved owner uses steps 1 to 4 below.
+A plan with `### Item` headings is sequenced. Its end does not trigger <FinalGate/> or end the run.
+For a sequenced plan or a moved owner without a current plan, use these steps.
+The session start shows the queue rows. Never start work from a saved copy.
+
+1. Read `the_list.py queue --owner <staff id>` before each start.
+   Read it again after any of these messages.
+   - “Item <n> can start: <title>”
+   - “Start L<n>: <title>”
+   - “You are the producer of item <n>: <title>”
+   - “New Task List item <n>. You are the assignee.”
+2. Continue the first row with `continue` that has work for you.
+   Skip rows with the step `merging` or `proving`.
+3. Otherwise, run `the_list.py take L<n>` for the first row with `take`.
+   Start the item only if the command prints `L<n> Working`.
+   After `not taken`, read the queue again.
+   If the same row still shows `take`, report the row and the printed text to the showrunner.
+   Do not repeat that take. For a different result, use the new rows from step 2.
+   If no row offers `take`, use the first design action.
+   - For `take-design`, run `the_list.py design-take --id L<n> --run <design run>`.
+   - For `continue-design`, continue the design of that item.
+4. If no row has an action for you, report that no work is ready.
+   End the turn with a wait per <WaitRecord/>.
+
+The tools record Writing, Reviewing, Testing, Merging and Proving. Never type a step.
+See “Unit work queue” in `docs/as-built/showrunner-automation.md`.
 
 For `next N`, decrement after completion and clear at zero. For `through X`,
 clear after X. In verbose mode outside an active window, use <PhaseEnd/>'s

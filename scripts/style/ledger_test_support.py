@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts.agents import remote
 from scripts.berth import work_name
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 
 import io
 import json
@@ -17,15 +18,15 @@ import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, override
 from unittest import mock
-from scripts.style import rules
+from scripts.style import _rule_request, rules
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style import style_config, style_finding, style_ledger
+from scripts.style import style_config, style_finding, style_ledger, style_reader
 from scripts.style.approved_renames import AppliedCheck
 from scripts.style import style_rules
 from scripts.style.style_reader_test_support import python_reader
@@ -36,6 +37,68 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 
 if TYPE_CHECKING:
     from scripts.style import declarations
+
+
+def run_import_check(repo: Path, *action: str) -> subprocess.CompletedProcess[str]:
+    """Run one fixture command in a fresh process and report each late repository import."""
+    # The test modules already import dependencies such as the list writer.
+    script = r"""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.style import style_config, style_ledger
+
+# The fixture shifts numeric settings. The installed reader uses protocol 1.
+patch.object(style_config, "reader_protocol", return_value=1).start()
+before = set()
+def observe(action):
+    def start(*args, **kwargs):
+        if not before:
+            before.update(sys.modules)
+        return action(*args, **kwargs)
+    return start
+
+def issue_command(*args):
+    command = list(args)
+    if args[0] == "create":
+        command.extend(["--template", str(Path.home() / "issue.yaml")])
+    with patch.object(issue, "calling_showrunner", return_value="parent"):
+        if issue.main(command):
+            raise AssertionError(command)
+
+if sys.argv[1] in ("next-phase", "gate"):
+    from scripts.style import style_plan as plan
+    from scripts.lib import berth_board
+    catalog = Path.home().parent / "class-catalog/rust"
+    classes = plan.mechanical_classes
+    entries = classes.load(classes.CLASSES, frozenset(path.stem for path in catalog.glob("*.md")))
+    action = "next_phase" if sys.argv[1] == "next-phase" else "gate"
+    with (patch.object(classes, "classes", return_value=entries),
+          patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+          patch.object(plan.style_proposals, "renumber"),
+          patch.object(plan, action, observe(getattr(plan, action)))):
+        result = plan.main(sys.argv[1:])
+else:
+    with patch.object(style_ledger, "open_ledger", observe(style_ledger.open_ledger)):
+        if sys.argv[1] == "held":
+            result = style_ledger.main()
+        else:
+            from scripts.style import style_proposals as proposals
+            issue = proposals.proposal_issue
+            with (patch.object(proposals, "proposal_command", issue_command), patch.object(proposals, "renumber"),
+                  patch.object(issue, "_file_list_report", wraps=issue._file_list_report) as report):
+                result = proposals.main(sys.argv[1:])
+                if sys.argv[1] == "file" and not issue.moved():
+                    report.assert_called_once()
+if not before:
+    raise AssertionError("The command did not reach the observed action")
+added = sorted(name for name in set(sys.modules) - before if name.startswith("scripts."))
+if added:
+    raise AssertionError("Late imports\n" + "\n".join(added))
+sys.exit(result)
+"""
+    return subprocess.run([sys.executable, "-c", script, *action, "--repo", str(repo)],
+                          cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=False)
 
 
 def merged_not_built(result: style_ledger.TicketMergeResult) -> tuple[style_ledger.FindingNotBuilt, ...]:
@@ -283,11 +346,243 @@ def seeded_ledger_init(seed: Path) -> Callable[..., None]:
     return init
 
 
-class LedgerTestCase(unittest.TestCase):
+def python_coverage_fact(line: str) -> bool:
+    """Only Python coverage reads the stored cells, their dependencies, ancestry witnesses and scope comparisons."""
+    return (line.startswith(('INSERT INTO "refill_cells" ', 'INSERT INTO "refill_cell_ancestors" ',
+                             """INSERT INTO "refill_dependencies" VALUES('refill_cells',"""))
+            or (line.startswith('INSERT INTO "refill_inputs" ') and line.split(",", 2)[1] == "'scope_comparison'"))
+
+
+def has_ticket_extension() -> bool:
+    binary = os.environ.get("STYLE_READER_BINARY")
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    return bool(binary and Path(binary).resolve().with_name("libcargo_style_ticket" + suffix).is_file())
+
+
+TICKET_OPERATIONS = frozenset({
+    "decide-build-inputs", "decide-finding-anchor", "decide-checkpoint", "decide-coverage", "decide-finding-indices",
+    "decide-finding-list", "decide-finding-marks", "decide-handoff", "decide-history",
+    "build-change", "decide-reservation-plan", "decide-reservation-finish",
+    "decide-plan", "decide-proof-rows", "decide-shared", "decide-withdrawal", "handoff",
+})
+
+
+def _ticket_actions(sql: str) -> set[str]:
+    match = re.search(r"style_ticket_write\(\s*'([^']+)'\s*,\s*(.*)", sql, re.DOTALL)
+    if not match:
+        raise AssertionError(f"Cannot read ticket SQL {sql[:120]}")
+    action, value = match.groups()
+    if action not in TICKET_OPERATIONS:
+        return {action}
+    if value.startswith("json_array(json_object('reservation'"):
+        return {f"{action}/reservation"}
+    payload = cast(object, json.loads(value[1:value.rindex("'")].replace("''", "'")))
+    if action == "build-change":
+        change = style_reader.json_object(payload)
+        effects = style_reader.json_list(change["effects"]) if "effects" in change else [change["effect"]]
+        return {f"{action}/{next(iter(style_reader.json_object(effect)))}" for effect in effects}
+    if action == "decide-reservation-plan":
+        payload = style_reader.json_object(style_reader.json_list(payload)[0])["change"]
+    elif action == "decide-reservation-finish":
+        payload = style_reader.json_list(payload)[2]
+    elif action == "handoff":
+        payload = style_reader.json_object(payload)["change"]
+    elif action != "decide-plan":
+        values = style_reader.json_list(payload)
+        payload = values[1 if action in ("decide-history", "decide-withdrawal") else 0]
+    if isinstance(payload, str):
+        operation = payload
+    else:
+        row = style_reader.json_object(payload)
+        if action == "decide-proof-rows":
+            operation = str(row["operation"])
+            if operation == "build":
+                operation += "/" + next(iter(style_reader.json_object(row["decision"])))
+        elif action == "decide-finding-anchor":
+            operation = str(row["read"])
+        elif action == "decide-handoff" and "plan" in row:
+            plan = row["plan"]
+            operation = "plan/" + (plan if isinstance(plan, str) else next(iter(style_reader.json_object(plan))))
+        else:
+            operation = next(iter(row))
+    return {f"{action}/{operation}"}
+
+
+@contextmanager
+def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Generator[None]:
+    """Trace new writers and both memory writers even when a prior test filled the cache."""
+    from scripts.style import style_next_adapter
+
+    connections: set[sqlite3.Connection] = set()
+    initialize = style_reader.TicketWriter.__init__
+
+    def trace(sql: str) -> None:
+        observe(sql)
+        if sql.lstrip().startswith("SELECT style_ticket_write("):
+            statements.append(sql)
+
+    def attach(connection: sqlite3.Connection) -> None:
+        if connection not in connections:
+            connection.set_trace_callback(trace)
+            connections.add(connection)
+
+    def load(writer: style_reader.TicketWriter, connection: sqlite3.Connection, *, migrate: bool = False) -> None:
+        attach(connection)
+        initialize(writer, connection, migrate=migrate)
+
+    def cached(module: object, name: str) -> Callable[[], style_reader.TicketWriter]:
+        factory = cast(Callable[[], style_reader.TicketWriter], getattr(module, name))
+
+        def get() -> style_reader.TicketWriter:
+            writer = factory()
+            attach(writer.connection)
+            return writer
+        return get
+
+    with (mock.patch.object(style_reader.TicketWriter, "__init__", load),
+          mock.patch.object(style_ledger, "_inventory_writer", cached(style_ledger, "_inventory_writer")),
+          mock.patch.object(style_next_adapter, "_selection_writer", cached(style_next_adapter, "_selection_writer"))):
+        try:
+            yield
+        finally:
+            for db in connections:
+                try:
+                    db.set_trace_callback(None)
+                except sqlite3.ProgrammingError:
+                    # The operation closed its own connection.
+                    continue
+
+
+@contextmanager
+def _writes_after_each_read(database: Path) -> Generator[None]:
+    """Let another session write after each read of the Rust writer. A write lock of the writer keeps it out."""
+    writes = 0
+
+    def after[**P, T](read: Callable[P, T]) -> Callable[P, T]:
+        def run(*args: P.args, **options: P.kwargs) -> T:
+            nonlocal writes
+            result = read(*args, **options)
+            with closing(sqlite3.connect(database, timeout=0)) as peer:
+                try:
+                    with peer:
+                        _ = peer.execute("UPDATE ledger_revision SET revision=revision+1")
+                    writes += 1
+                except sqlite3.OperationalError as error:
+                    if str(error) != "database is locked":
+                        raise
+            return result
+        return run
+
+    decide = cast(Callable[..., object], getattr(style_ledger, "_decision"))
+    with (mock.patch.object(style_ledger, "_decision", after(decide)),
+          mock.patch.object(_rule_request, "read", after(_rule_request.read))):
+        yield
+    if not writes:
+        raise AssertionError("The other session did not write")
+
+
+@dataclass(frozen=True)
+class _Refusal:
+    message: str
+
+
+class WriterComparisonCase(unittest.TestCase):
     root: Path = Path()
-
     repo: Path = Path()
+    ticket_sql: list[str] | None = None
+    other_writer: bool = False
 
+    refusal_errors: ClassVar[tuple[type[Exception], ...]] = (style_ledger.LedgerError,)
+
+    def refusal(self, operation: Callable[[], object]) -> str:
+        with self.assertRaises(self.refusal_errors) as error:
+            _ = operation()
+        return str(error.exception)
+
+    def observe_ticket_sql(self, sql: str) -> None:
+        if self.ticket_sql is not None:
+            self.ticket_sql.append(sql)
+
+    def ledger_contents(self, ledger: style_ledger.Ledger) -> tuple[str, ...]:
+        """Each saved row. The revision counts the writes of another session too, so it is absent beside one."""
+        with closing(sqlite3.connect(ledger.database)) as connection:
+            return tuple(line for line in connection.iterdump()
+                         if not (self.other_writer and line.startswith('INSERT INTO "ledger_revision"')))
+
+    def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
+                               exercise: Callable[[style_ledger.Ledger], object], *, coverage: bool = False,
+                               proves: tuple[str, ...] = (), read_only: bool = False, other_writer: bool = False,
+                               resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
+        """Compare each result and each saved row. Keep the exact write order separate from the named proofs.
+
+        With other_writer, the Rust writer runs once more, and another session writes after each read without the write lock.
+
+        Run test_ticket_writer_* and test_style_ledger_*_comparisons.py with unittest. The inventory checks live action names.
+        """
+        if not has_ticket_extension():
+            self.skipTest("requires the ticket extension beside the reader")
+        write = style_reader.TicketWriter.write
+        recorded_at = datetime.now(timezone.utc).isoformat()
+
+        def run(source: style_config.ReaderSource, database: Path, expected: tuple[str, ...],
+                operation: Callable[[style_ledger.Ledger], object], names: tuple[str, ...]) -> tuple[object, list[str]]:
+            statements: list[str] = []
+            with (mock.patch.object(style_config, "ticket_source", return_value=source),
+                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+                  mock.patch.object(style_ledger, "_now", return_value=recorded_at),
+                  mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
+                  _ticket_trace(statements, self.observe_ticket_sql),
+                  closing(style_ledger.Ledger(self.repo, database)) as ledger,
+                  _writes_after_each_read(database) if self.other_writer else nullcontext()):
+                before = ledger.revision()
+                statements.clear()
+                try:
+                    result = operation(ledger)
+                except style_ledger.LedgerError as error:
+                    result = _Refusal(str(error))
+                called = {action for sql in statements for action in _ticket_actions(sql)}
+                rust = source is style_config.ReaderSource.RUST
+                if rust:
+                    self.assertTrue(called, "Rust called no ticket action")
+                    self.assertTrue(names or expected, "Name the actions under comparison")
+                    self.assertFalse(set(names) - called, f"Missing ticket actions {sorted(set(names) - called)}")
+                else:
+                    self.assertFalse(called, f"Python called ticket actions {sorted(called)}")
+                if read_only:
+                    self.assertIsNotNone(result, "A read-only comparison needs a result")
+                    if not self.other_writer:
+                        self.assertEqual(ledger.revision(), before)
+                else:
+                    self.assertNotEqual(ledger.revision(), before)
+                self.assertEqual(tuple(cast(str, call.args[1]) for call in writer.call_args_list),
+                                 expected if rust else ())
+                rows = sorted(line for line in self.ledger_contents(ledger)
+                              if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
+                              and not (coverage and python_coverage_fact(line)))
+                return result, rows
+
+        sources = (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST)
+        outcomes: list[list[tuple[object, list[str]]]] = []
+
+        def compare(first: style_config.ReaderSource, second: style_config.ReaderSource | None, name: str) -> None:
+            database = self.root / f"{name}.sqlite"
+            with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+                original.backup(copy)
+            outcome = [run(first, database, actions, exercise, proves)]
+            if resume and second:
+                outcome.append(run(second, database, *resume, ()))
+            outcomes.append(outcome)
+            self.assertEqual(outcomes[0], outcome, name)
+
+        for second in sources if resume else (None,):
+            for first in sources:
+                compare(first, second, f"{first.value}-{second.value}" if second else first.value)
+        if other_writer:
+            with mock.patch.object(self, "other_writer", True):
+                compare(style_config.ReaderSource.RUST, style_config.ReaderSource.RUST if resume else None, "rust-beside-writer")
+
+
+class LedgerTestCase(WriterComparisonCase):
     rule_dir: Path = Path()
 
     initial_tip: str = ""
@@ -308,6 +603,8 @@ class LedgerTestCase(unittest.TestCase):
         super().setUpClass()
         # Use the Python reader by default for the class.
         _ = cls.enterClassContext(python_reader())
+        # A busy disk can hold each sync for seconds, and no fixture must survive a power failure.
+        _ = cls.enterClassContext(fast_fixture_storage())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         config = cls.template_repo.parent / "config"
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
@@ -320,6 +617,7 @@ class LedgerTestCase(unittest.TestCase):
         for sample in (cls.template_repo / ".git/hooks").glob("*.sample"):
             sample.unlink()  # Git never runs a sample hook, and each test copies fewer files.
         _ = fixture.git("config", "maintenance.auto", "false")
+        _ = fixture.git("config", "core.fsync", "none")
         _ = fixture.git("config", "user.name", "Ledger tests")
         _ = fixture.git("config", "user.email", "ledger-tests@example.invalid")
         fixture.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\nresolver = "2"\n')
@@ -342,8 +640,8 @@ class LedgerTestCase(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.repo = self.root / "sample"
+        self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo: Path = self.root / "sample"
         self.rule_dir = self.root / "nate_style" / "rust"
         _ = shutil.copytree(self.template_repo, self.repo, symlinks=True, copy_function=_copy_fixture_file)
         self.rule_dir.mkdir(parents=True)
@@ -363,6 +661,12 @@ class LedgerTestCase(unittest.TestCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        # The reader inherits the rule folder at startup. Close it before this test removes the folder.
+        lifetime = self.enterContext(ExitStack())
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_lifetime", lifetime))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_reader", None))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_binary", None))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_requirements", ""))
         _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:

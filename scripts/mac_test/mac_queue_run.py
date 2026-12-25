@@ -55,8 +55,9 @@ def admission_command() -> list[str]:
 def parse_placement(output: str) -> MacPlacement:
     for line in reversed(output.splitlines()):
         fields = line.split("\t")
-        if len(fields) == 6:
-            return MacPlacement(fields[2], fields[4], fields[5])
+        # An older queue client prints one more field before the episode.
+        if len(fields) in (5, 6):
+            return MacPlacement(fields[2], fields[-2], fields[-1])
     raise ValueError("the queue returned no placement")
 
 
@@ -298,7 +299,7 @@ def blocking_run(
     """Check the Mac block for every run kind: shot, install, probe and run."""
     paths = claim_state.state_paths()
     try:
-        block = mac_test.blocking_claim_block(paths, owner)
+        block = mac_test.blocking_claim_block(paths, owner, claim_state.local_lineage(os.getpid()))
     except (OSError, claim_state.StateReadError):
         if args.is_mac_run:
             return mac_test.unreadable_claim(paths.block)

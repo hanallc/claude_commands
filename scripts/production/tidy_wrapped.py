@@ -9,6 +9,7 @@ try:
 except FileNotFoundError:
     pass
 
+import json
 import os
 import re
 import shutil
@@ -21,7 +22,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from scripts.production import list_destination
+from scripts.list_stop.admission import admitted
+from scripts.production import list_destination, list_records
 from scripts.lib import atomic_file  # noqa: E402
 from scripts.production import investigation, log_backup, record_store, showrunners, staff, unit_lookup  # noqa: E402
 from scripts.build_queue import admission_records  # noqa: E402
@@ -36,6 +38,9 @@ if TYPE_CHECKING:
 
 STATE_DIR = Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
+
+
+_OWNER = "--owner"
 
 
 class TidyRefused(Exception):
@@ -305,9 +310,48 @@ def recover_review_moves(root: Path) -> None:
             print(f"Review move {journal}: {error}", file=sys.stderr)
 
 
-def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ...], document: Path,
+def transfer_list_questions(source: staff.StaffId, target: staff.StaffId) -> None:
+    """Keep the old link until the new owner can find the item after a restart."""
+    from scripts.production import the_list, update_registration as questions
+
+    for path in tuple(questions.list_question_paths(source)):
+        record = questions.read_question_record(path)
+        if record.owner not in (source, target) or "review_submission" not in record.item:
+            continue
+        old = questions.question_link(replace(record, owner=source))
+        new = questions.question_link(replace(record, owner=target))
+        staged = new.with_name(".wrap-" + new.name)
+        if record.owner == source:
+            if not questions.pending_review_reply(record):
+                if staged.exists() and staged.read_bytes() == old.read_bytes():
+                    staged.unlink()
+                    atomic_file.sync_folder(staged.parent)
+                continue
+            # The reader selects the owner in the item. Stage its path before the owner changes.
+            atomic_file.write_text_atomic(staged, old.read_text(), new_file_mode=0o600)
+            store = list_records.question_store(path)
+            with store.locked():
+                # The wrap holds both owner locks. Read the owner again under the List lock.
+                identity = "L" + path.stem[1:]
+                fields, body = store.read(identity)
+                metadata = questions.read_question_metadata(identity, fields["question_registration"])
+                if metadata.owner != source:
+                    raise list_records.ListError(f"{identity}: the question owner changed.")
+                fields["question_registration"] = json.dumps(metadata._replace(owner=target), ensure_ascii=False)
+                store.record_list_publication()
+                store.write(identity, fields, body)
+                the_list.publish_list_replacements((path,))
+        if staged.exists():
+            _ = staged.replace(new)
+            atomic_file.sync_folder(new.parent)
+        if new.read_bytes() == old.read_bytes():
+            old.unlink()
+            atomic_file.sync_folder(old.parent)
+
+
+def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ...], document: Path | None,
                            identities: QuestionStaff) -> None:
-    """Move the open user filings before closing records or clearing state."""
+    """Move the open user filings before closing records or clearing state. A document of the Mac is None on natedev."""
     from scripts.production import update_registration as questions
     from scripts.review_links import review_submissions
 
@@ -330,17 +374,19 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ..
                 moves.append(ReviewRecordMove.plan(path, investigation.folder(target.id) / f"{item.id}.md",
                                                    source, target.id, item.id, new_item_dialog.SubmissionKind(item.kind.value),
                                                    item.submission))
-            records = (questions.question_records_for_document(document, identities, strict=True) if source == owner.id
-                       else questions.question_records_for_owner(source, statuses=("open",), strict=True))
+            transfer_list_questions(source, target.id)
+            records = (questions.question_records_for_document(document, identities, strict=True)
+                       if source == owner.id and document is not None else
+                       questions.question_records_for_owner(source, statuses=("open",), strict=True))
             for record in records:
-                if not questions.pending_review_reply(record):
+                if questions.list_question_path(record.path) or not questions.pending_review_reply(record):
                     continue
                 folder = questions.question_folder(target.doc.path, identities)
                 if not isinstance(folder, questions.QuestionFolder):
                     raise TidyRefused(f"{target.name}: no Question store")
                 details = new_item_dialog.read_submission(record.item.get("review_submission"))
                 identity = record.item.get("review_id", "")
-                if re.fullmatch(r"Q[1-9][0-9]*", identity) is None:
+                if new_item_dialog.QuestionId.parse(identity) is None:
                     raise TidyRefused(f"{record.path}: the sent Question has no stored ID")
                 moves.append(ReviewRecordMove.plan(record.path, questions.review_question_path(folder, details.request_id),
                                                    source, target.id, identity, new_item_dialog.SubmissionKind.QUESTION, details))
@@ -382,7 +428,7 @@ def apply_review_moves(moves: list[ReviewRecordMove], parent_doc: Path, identiti
 
 def tidy(production_name: str, document: Path | None = None, *, identities: QuestionStaff | None = None) -> list[Path]:
     """Close the production's questions and delete its state files."""
-    from scripts.production.update_registration import QuestionFolder, QuestionStaff, RegistrationFailure, close_questions, question_folder
+    from scripts.production.update_registration import QuestionFolder, QuestionStaff, close_questions, question_folder
 
     identities = identities if identities is not None else QuestionStaff.read()
     row = identities.owner(document) if document is not None else showrunners.owner_for(production_name, identities.record)
@@ -391,17 +437,19 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
     except OSError as error:
         raise TidyRefused(f"cannot preserve legacy LOG backups: {error}") from error
     paths = owned_paths(row)
-    units: set[staff.StaffId] = set()
-    if document is not None:
-        units.update(unit.id for unit in identities.record.find(kind="unit", parent=row.id))
-        # The saved branch records also name units that wrap already removed.
-        units.update(identity for path in wrap_unit_records(row.id).glob("*.json")
-                     if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
-        try:
-            keep_open_review_items(row, tuple(sorted(units)), document, identities)
-        except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
-            raise TidyRefused(str(error)) from error
-    if document is not None and can_hold_questions(document):
+    if document is None:
+        return _remove_state(row, set(), paths, identities)
+    units = {unit.id for unit in identities.record.find(kind="unit", parent=row.id)}
+    # The saved branch records also name units that wrap already removed.
+    units.update(identity for path in wrap_unit_records(row.id).glob("*.json")
+                 if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
+    if not staff.is_owner():
+        # natedev goes first. After a failure the state here still names the units for the next run.
+        if staff.record_command(__file__, [_OWNER, row.id, *sorted(units)], main):
+            raise TidyRefused(f"{staff.OWNER_MACHINE} did not close the records of this production")
+        return _remove_state(row, units, paths, identities)
+    _keep_open(row, units, document, identities)
+    if can_hold_questions(document):
         try:
             folder = question_folder(document, identities)
             if isinstance(folder, QuestionFolder):
@@ -411,6 +459,37 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
                     paths = (*paths[:-1], *(path for path in directory.iterdir() if path != folder.path))
         except staff.StaffRefused as error:
             raise TidyRefused(str(error)) from error
+    return _remove_state(row, units, paths, identities)
+
+
+def _keep_open(row: staff.StaffRow, units: set[staff.StaffId], document: Path | None, identities: QuestionStaff) -> None:
+    from scripts.production.update_registration import RegistrationFailure
+
+    try:
+        keep_open_review_items(row, tuple(sorted(units)), document, identities)
+    except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
+        raise TidyRefused(str(error)) from error
+
+
+def tidy_for_mac(owner: staff.StaffId, units: set[staff.StaffId]) -> list[Path]:
+    """Move the open filings and delete the state of a wrapped production whose document is on the Mac."""
+    from scripts.production.update_registration import QuestionStaff
+
+    identities = QuestionStaff.read()
+    row = identities.record.by_id(owner)
+    if row is None or not isinstance(row.doc, staff.WrappedDoc):
+        raise TidyRefused(f"{owner}: not wrapped")
+    try:
+        log_backup.preserve_legacy_logs(STATE_DIR, row.id)
+    except OSError as error:
+        raise TidyRefused(f"cannot preserve legacy LOG backups: {error}") from error
+    _keep_open(row, units, None, identities)
+    return _remove_state(row, units, owned_paths(row), identities)
+
+
+def _remove_state(row: staff.StaffRow, units: set[staff.StaffId], paths: tuple[Path, ...],
+                  identities: QuestionStaff) -> list[Path]:
+    """Delete the copies and the state files of this machine."""
     owners = {row.id, *units}
     try:
         for owner in sorted(owners):
@@ -420,6 +499,7 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
     roots = {root for kind in record_store.RecordKind
              for root in record_store.staff_store_folders(kind, members=identities.record)}
     protected = roots.union(record_store.archive_folders(roots))
+    protected.update(STATE_DIR / owner / "unallocated-list" for owner in owners)
     removed: list[Path] = []
 
     def clean(path: Path) -> None:
@@ -456,12 +536,20 @@ def wrapped_owner(doc: Path, record: staff.StaffSnapshot) -> staff.StaffRow:
     return owner
 
 
+@admitted
 def main(argv: list[str]) -> int:
     if not argv:
         print("usage: tidy_wrapped.py <production doc>...", file=sys.stderr)
         return 2
     from scripts.production.update_registration import QuestionStaff, RegistrationFailure
 
+    if argv[0] == _OWNER:
+        try:
+            _ = tidy_for_mac(staff.StaffId(argv[1]), set(map(staff.StaffId, argv[2:])))
+            return 0
+        except (TidyRefused, RegistrationFailure, staff.StaffRefused, staff.StaffUnreadable, OSError, ValueError) as error:
+            print(f"kept: {error}", file=sys.stderr)
+            return 1
     identities: QuestionStaff | None = None
     failed = False
     for name in argv:
@@ -482,4 +570,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    # A document of the Mac is read here. tidy() then sends the record writes to natedev.
+    local = any(Path(name).is_file() for name in sys.argv[1:])
+    raise SystemExit(main(sys.argv[1:]) if local else staff.record_command(__file__, sys.argv[1:], main))

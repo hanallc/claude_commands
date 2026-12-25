@@ -107,10 +107,11 @@ doc is written, close each issue:
 ~/.claude/scripts/lib/py ~/.claude/scripts/production/proposal_issue.py close <issue> --as-built <doc>
 ```
 
-`<doc>` is the as-built doc's repo-relative path, e.g.
-`docs/hana/as-built/<file>.md`; under `amend`, the doc the work was folded
-into. The issues live in the hanadocs vault, outside this worktree, so
-<AsBuiltCommit/> never sees them.
+Use the repository path of the as-built document for `<doc>`.
+For `amend`, use the document that includes the work.
+On `source`, the command closes the issue in the vault.
+On `moved`, either the old path or the List path closes the List item.
+The old file stays read-only. Keep both records outside <AsBuiltCommit/>.
 
 Correcting an as-built doc under `docs/as-built/` that contradicts the code is
 always allowed in this pass, in any unit's doc, without asking the user, the
@@ -133,7 +134,8 @@ this and reports the doc edits as uncommitted.
    other file it deleted or relocated. A changed
    source file means something other than this step touched the tree: leave
    everything uncommitted, report it, and do not commit.
-3. Stage those paths and commit exactly once:
+3. For a plan outside the repository, exclude the plan and its `-next.md` file from staging.
+   Stage the remaining paths and commit exactly once:
 
    ```
    docs(<plan-slug>): as-built

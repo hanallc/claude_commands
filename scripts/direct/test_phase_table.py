@@ -22,12 +22,14 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib import unit_runs
 from scripts.direct import phase_table
+from scripts.herdr import herdr
 from scripts.message import sessions
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import fake_showrunner, fake_unit_host, session_staff, showrunners, staff
+from scripts.production.production_doc import Refusal
 from scripts.production.staff_test_support import (
     isolated_staff_file, production_membership, showrunner_relationship, recorded_showrunner, recorded_unit, unit_membership,
     use_test_tree,
@@ -428,7 +430,7 @@ class PhaseTableTests(unittest.TestCase):
         pid = self.live_unit_pid
         fake_unit_host.place_process(self.environment(), pid, "w1:p1")
         self.live_record_number += 1
-        socket_path = Path(self.enterContext(short_socket_directory())) / f"live-{self.live_record_number}.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / f"live-{self.live_record_number}.sock"
         held = socket.socket(socket.AF_UNIX)
         held.bind(str(socket_path))
         self.addCleanup(held.close)
@@ -2811,6 +2813,22 @@ class PhaseTableTests(unittest.TestCase):
             history_before,
         )
 
+    def test_refresh_reads_a_codex_showrunner_from_its_thread(self) -> None:
+        self.write_production_plan(register_showrunner=False)
+        owner = staff.set_home(showrunner_relationship("show").id, staff.SessionHome(self.root / ".codex2"))
+        note = self.vault_root / "show" / "table.md"
+        with patch.dict(os.environ, self.environment()), patch.object(herdr, "codex_conversations") as conversations:
+            conversations.return_value = herdr.CodexConversations({}, ())
+            with self.assertRaisesRegex(Refusal, "the showrunner of show is not running"):
+                phase_table.refresh(self.session_dir)
+            for observed in (herdr.CodexConversations({owner.current_session: (456,)}, ()),
+                             herdr.CodexConversations({}, ("fixture process is unknown",))):
+                with self.subTest(observed=observed):
+                    conversations.return_value = observed
+                    phase_table.refresh(self.session_dir)
+                    self.assertTrue(note.is_file())
+                    note.unlink()
+
     def test_refresh_writes_the_test_units_note_under_its_staff_name(self) -> None:
         self.write_production_plan()
         unit = use_test_tree(unit_membership("show", "table"))
@@ -2822,6 +2840,20 @@ class PhaseTableTests(unittest.TestCase):
         text = note.read_text(encoding="utf-8")
         self.assertIn(f"unit: {unit.id}\n", text)
         self.assertIn(f"\n# {unit.name}\n", text)
+
+    def test_refresh_finds_the_unit_by_its_outside_plan(self) -> None:
+        self.plan = self.root / "outside.md"
+        self.write_plan(plan_text("# Delivery plan", "### Phase 1 — Outside work  · status: todo"))
+        self.write_state(None)
+        document = self.write_production()
+        _ = recorded_unit("show", "table", self.working_dir, document, plan=str(self.plan))
+        self.write_showrunner()
+        self.mark_unit("table")
+        result = self.run_refresh()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Outside work", (self.vault_root / "show" / "table.md").read_text())
+        _ = recorded_unit("show", "second", self.root / "second", document, plan=str(self.plan))
+        self.assertIsInstance(phase_table.plan_member(self.plan.resolve()), session_staff.NoSuchMember)
 
     def test_refresh_with_no_open_phase_writes_done_count_and_body_heading(self) -> None:
         self.write_production_plan()

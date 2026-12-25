@@ -186,7 +186,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
   4. The folder has no `KEEP` file and no `bulk/KEEP` file.
   5. Git work in the folder is saved (the check that the sweep has today).
 - A folder with an unreadable record or an item that the List cannot find stays, and the sweep reports it. A folder with no `work.json` is outside this kind.
-- Add one `RemovalKind`, `ended-work-folder`, with its proof rule, beside `ended-phase-data`. `first-run`, `prove` and `approve` then work for it. It covers all kinds of work.
+- Add one `RemovalKind`, `ended-work-folder`, with its proof rule. It replaces `ended-phase-data`. `first-run`, `prove` and `approve` then work for it. It covers all kinds of work.
 - The sweep finds each work folder in both trees by its `work.json`. The bulk rule of `tmp_sweep.py` uses `unit_runs` and `phase_paths` for both trees. `session_sweep.py` needs no change: it judges only session folders.
 - A run with a worker that has no recorded end keeps all its work folders.
 - A retired run stays one row, so its work folders get no row of their own.
@@ -307,6 +307,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 **Spec:**
 - `move_to_unit_folder.py <staff id or unit name>` moves one unit. It refuses when the unit has an open pass, a running worker or a running command, and it names each open pass.
 - It refuses while a style ticket waits for a step that uses a saved folder of the run. So the style ledger does not change. No ticket waits now.
+- It refuses when a repository outside a moved folder uses the Git objects of that folder, and it names the repository. The check is `scratch.borrower_reason`.
 - A file claim does not stop the move. The claim record holds no path, and it moves with its work folder.
 - It moves the open work folders to their work names and the unit files to `unit/` in the owner's session folder. It changes the recorder state, the links of the workers' pass states and the staff run field. The history file keeps its path.
 - It writes `work.json` in each moved folder that has none.

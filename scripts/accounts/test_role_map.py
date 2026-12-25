@@ -25,7 +25,7 @@ from scripts.lib.groups_file_test_support import checked_groups_file, fixture_gr
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, moves, next_moves, refusal_watch, role_map, worker_names
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusal_watch, role_map, worker_names
 from scripts.accounts.nix_env_fake import fake_nix_loader, imports_with_nix_loader
 from scripts.agents import member_account
 from scripts.agents.test_support import write_machine_config
@@ -120,7 +120,6 @@ class RoleMapTests(unittest.TestCase):
         saved = path.read_bytes()
         cases = (
             ("claude2", "codex3", "the live units group uses this account"),
-            ("claude3", "codex1", "the live workers group uses this account"),
             ("claude4", "codex3", "a live member pin uses this account"),
         )
         with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
@@ -135,6 +134,13 @@ class RoleMapTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(reason, error)
                 self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(role_map.read_role_map().workers, "codex1")
+            for codex in ("codex1", "codex3"):  # The Codex test account can be the live workers account.
+                for action in ("preview", "submit"):
+                    code, _, error = self.cli("test-accounts", action, "claude3", codex)
+                    self.assertEqual((code, error), (0, ""))
+                routes = role_map.read_role_map()
+                self.assertEqual((routes.workers, routes.test), ("codex1", role_map.TestAccounts("claude3", codex)))
             selections: tuple[tuple[role_map.Role, str], ...] = (("units", "claude3"), ("workers", "codex3"))
             now = datetime.now(timezone.utc)
             for group, label in selections:
@@ -665,7 +671,9 @@ class RoleMapTests(unittest.TestCase):
               patch.object(refusal_watch, "datetime", RoleMapReadTime),
               patch.object(accounts, "account_identity", side_effect=identity),
               patch.object(agent_accounts, "claude_live", side_effect=AssertionError("unexpected live usage read")),
-              patch.object(refusal_watch, "_notify_blocked_head", return_value=False),
+              patch.object(refusal_watch, "notify_blocked_next_move", return_value=False),
+              patch.object(move_faults, "receiver", return_value=""),
+              patch.object(move_faults, "send", return_value=False),
               patch.object(accounts, "prepared_account", side_effect=AssertionError("blocked target was prepared"))):
             with patch.object(Path, "mkdir", new=stop_after_selection):
                 with self.assertRaises(Killed):
@@ -810,7 +818,7 @@ class RoleMapTests(unittest.TestCase):
                 unit_id: {"claude": claude_pin}, worker_id: {"codex": codex_pin},
             })
 
-            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
+            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_member=True)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
             self.assertEqual(member_account.resume_account("claude", unit), claude)
 
@@ -818,9 +826,9 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual(member_account.resume_account("claude", unit), claude)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
 
-            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_pin=True)
+            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_member=True)
             with self.assertRaisesRegex(ValueError, "the codex test account is codex9"):
-                _ = moves.pin_member(worker_id, "workers", "codex1", test_pin=True)
+                _ = moves.pin_member(worker_id, "workers", "codex1", test_member=True)
             self.assertEqual(member_account.resume_account("codex", worker), codex)
             self.assertEqual(member_account.resume_account("claude", worker), claude)
             document = cast(dict[str, object], json.loads(groups.read_text()))

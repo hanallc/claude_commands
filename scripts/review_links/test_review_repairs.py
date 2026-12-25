@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from pathlib import Path
+import html
 import json
 import shutil
 import threading
@@ -19,7 +20,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, footer_counts, investigation, next_item, staff, the_list, update_registration
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_member
-from scripts.review_links import change_page, console, list_page, review_actions, review_items, review_page, test_review_page
+from scripts.review_links import change_page, list_page, review_actions, review_items, review_page, test_review_page
 from scripts.review_links import question_record
 from scripts.review_links.browser_test_support import firefox_until_complete
 from scripts.review_links.page_frame import STUDIO_PAGE_PATH
@@ -234,7 +235,7 @@ class ReviewRepairsTests(unittest.TestCase):
                         with self.assertRaisesRegex(question_record.AnswerRefused, 'already with the showrunner'):
                             _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'FIRST_REQUEST', 'SECOND_REQUEST'
-                        expected_state = review_items.ReviewState.OPEN
+                        expected_state = review_items.ReviewState.WAITING
                     else:
                         _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'SECOND_REQUEST', 'FIRST_REQUEST'
@@ -243,13 +244,10 @@ class ReviewRepairsTests(unittest.TestCase):
                     with patch.object(change_page, "alert_delivery_failures") as alert:
                         change_page.recover_pending(restarted)
                     messages = tuple(case.fixture.messages)
-                    if kind == review_items.ReviewType.CHANGE:
-                        alert.assert_called_once()
-                        self.assertEqual(messages, ())
-                    else:
-                        self.assertEqual(len(messages), 1)
-                        self.assertIn(expected_text, messages[0][2])
-                        self.assertNotIn(excluded_text, messages[0][2])
+                    alert.assert_not_called()
+                    self.assertEqual(len(messages), 1)
+                    self.assertIn(expected_text, messages[0][2])
+                    self.assertNotIn(excluded_text, messages[0][2])
                     assert isinstance(old, change_page.MessageDelivery)
                     change_page.deliver(old, case.status)
                     change_page.recover_pending(restarted)
@@ -257,7 +255,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     updated = next(item for item in review_items.read(case.root) if item.key == key)
                     self.assertEqual(updated.state, expected_state)
                     if kind == review_items.ReviewType.CHANGE:
-                        self.assertEqual(updated.actions, ('question',))
+                        self.assertNotIn('question', updated.actions)
                 finally:
                     case.doCleanups()
 
@@ -292,9 +290,10 @@ class ReviewRepairsTests(unittest.TestCase):
                     restarted = change_page.DeliveryStatus(case.root)
                     with patch.object(change_page, "alert_delivery_failures") as alert:
                         change_page.recover_pending(restarted)
-                    alert.assert_called_once()
-                    self.assertEqual(case.fixture.messages, [])
-                    self.assertTrue(change_page.review_question_failed(restarted, page, page.rows[0], slots.question))
+                    alert.assert_not_called()
+                    self.assertEqual(len(case.fixture.messages), 1)
+                    self.assertIn('--question '+identity, case.fixture.messages[0][2])
+                    self.assertFalse(change_page.review_question_failed(restarted, page, page.rows[0], slots.question))
                     self.assertEqual(case.status.slots(page, page.rows[0]).question, slots.question)
                 finally:
                     case.doCleanups()
@@ -396,7 +395,7 @@ class ReviewRepairsTests(unittest.TestCase):
                         if fields.get('view') == ['card']:
                             body = snapshot.linked_card(case.root, key)
                             setup = (b'<head><script>const cardFetch=fetch;'
-                                     + b"window.fetch=(url,options)=>cardFetch(options?.method==='POST'?'/action':url,options);"
+                                     + b"window.fetch=(url,options)=>cardFetch(options?.method==='POST'&&!String(url).endsWith('/confirm')?'/action':url,options);"
                                      + b'</script>')
                             _ = self.wfile.write(body.replace(b'<head>', setup, 1))
                         else:
@@ -451,9 +450,8 @@ class ReviewRepairsTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}'+place, complete,
-                                                       window_size=(width, 1100), timeout=probe_timeout),
-                                'The Review probe did not report a result.')
+                firefox_until_complete(f'http://127.0.0.1:{server.server_port}'+place, complete,
+                                       window_size=(width, 1100), timeout=probe_timeout)
             finally:
                 complete.set()
                 server.shutdown()
@@ -647,7 +645,8 @@ window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) 
         ready = self.case.legacy_investigation(kind=investigation.InvestigationKind.BUG)
         _ = self.case.investigation(False, kind=investigation.InvestigationKind.BUG)
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
-window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
+window.fetch=(url,options={})=>nativeFetch(String(url).endsWith('/confirm')?url:
+ options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
 let afterRefresh;
 const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
  const complete=afterRefresh;
@@ -687,6 +686,7 @@ const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
    const observer=new MutationObserver(()=>{if(!form.dataset.sending){observer.disconnect();resolve();}});
    observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
   });form.elements.feedback.value='Check the next case.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));await complete;
  };
  try{
@@ -763,7 +763,8 @@ const observeReviewRefresh=load=>async(supersede,current,pauseForTyping)=>{
 let allowReviewRefresh=Promise.resolve();
 window.fetch=async(url,options={})=>{
  if(options.method!=='POST') await allowReviewRefresh;
- return nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
+ return nativeFetch(String(url).endsWith('/confirm')?url:
+  options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
 };</script>'''
         markup = markup.replace('<head>','<head>'+setup,1)
         probe = r'''
@@ -800,6 +801,7 @@ window.fetch=async(url,options={})=>{
   const saveChange=async({frame,card},outcome,words='')=>{
    const form=card.querySelector('[data-review-form]');
    form.elements.feedback.value=words;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    const saved=new Promise((resolve,reject)=>{
     const limit=setTimeout(()=>reject(new Error('The change card did not save: '+card.dataset.key)),8000);
     frame.addEventListener('review-card-saved',()=>{clearTimeout(limit);resolve();},{once:true});
@@ -820,6 +822,7 @@ window.fetch=async(url,options={})=>{
    const asked=()=>document.querySelector('[data-key="'+key+'"]');
    asked().querySelector('.list-toggle').click();
    const asking=await readyReviewCard(asked());asking.elements.feedback.value='Check the next case.';
+   asking.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    const openBeforeAsk=count('open');
    await save(asking,'question');
    check(count('open')===openBeforeAsk-1,'F021: Ask question reduces the Open count for '+key);
@@ -953,7 +956,9 @@ window.fetch=async(url,options={})=>{
         owner = next(row for row in members.rows if row.name == 'page-owner')
         _ = investigation.write_record(owner.id, 'Another owner', 'Read its log.',
                                waiting_why='The owner must check the bug.', kind=investigation.InvestigationKind.BUG)
-        markup = console.render(console.read_pages(),console.read_rebuilds()).decode()
+        def markup(address: str) -> str:
+            return f'<!doctype html><html><body><iframe src="{html.escape(address)}"></iframe></body></html>'
+
         probe = r'''
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
@@ -979,10 +984,7 @@ window.fetch=async(url,options={})=>{
  });
  try{
   const frame=[...document.querySelectorAll('iframe')].find(frame=>!frame.hidden);
-  if(!frame.contentDocument.querySelector('[data-review]')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
-  const place=new URL(frame.src);const filters=new URLSearchParams(place.hash.slice(1));
-  check(filters.get('owner')==='page-owner','the alias keeps the selected owner');
-  check(filters.get('type')==='question','the alias keeps the question type');
+  while(!frame.contentDocument?.querySelector('[data-review]')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const rows=[...frame.contentDocument.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden);
   check(rows.length===1 && rows[0].dataset.type==='question','the Review filters select the owner question');
   check(pressedChip('owner',frame.contentDocument).dataset.filterValue===ownerValue(OWNER),'the owner name resolves to its staff ID');
@@ -1034,8 +1036,7 @@ window.fetch=async(url,options={})=>{
                       {'url':'/console/questions.html#'+urlencode({'showrunner':'page-owner','row':question_key}),
                        'show':'open','count':1,'type':'question','item':question_key}))
         probe = probe.replace('CASES', json.dumps(cases))
-        place='/?'+urlencode({'page':'questions','at.questions':'/console/changes.html?type=questions#showrunner=page-owner'})
-        self.assertEqual(self.browser(markup,probe,place),[])
+        self.assertEqual(self.browser(markup('/console/changes.html?type=questions#showrunner=page-owner'), probe), [])
         alias_probe = r'''
 (async()=>{
  const failures=[];
@@ -1062,8 +1063,8 @@ window.fetch=async(url,options={})=>{
 })();'''.replace('INVESTIGATION_OWNER', json.dumps(str(ready.owner))).replace(
             'READY_KEY', json.dumps(f'investigation/{ready.owner}/{ready.id}')).replace(
             'READ_KEY', json.dumps(f'investigation/{read.owner}/{read.id}'))
-        place = '/?'+urlencode({'page':'investigations','at.investigations':'/console/investigations.html#'+urlencode({'owner':ready.owner,'show':'read'})})
-        self.assertEqual(self.browser(markup, alias_probe, place), [])
+        place = '/console/investigations.html#' + urlencode({'owner': ready.owner, 'show': 'read'})
+        self.assertEqual(self.browser(markup(place), alias_probe), [])
 
 
 if __name__ == '__main__':

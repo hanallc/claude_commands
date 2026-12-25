@@ -5,13 +5,16 @@ import html
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import urlencode
+from typing import NamedTuple
+from urllib.parse import SplitResult, urlencode, urlsplit
 
 from scripts.lib import conf
-from scripts.production import record_store, staff, list_records
+from scripts.production.list_destination import ListDestination
+from scripts.production import item_changes, record_store, staff, list_records
 from scripts.review_links import page_frame
 
 _TAG_END = r"""(?:[^>"']|"[^"]*"|'[^']*')*>"""
@@ -116,10 +119,91 @@ class ItemLinkTarget:
         return studio_dialog_link(href, label, title=self.title, style=style, review_overlay=True)
 
 
+def row_target(row: list_records.ScannedListRow) -> ItemLinkTarget:
+    item = row.item
+    return ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
+
+
+def change_link(key: str) -> str:
+    """Return the item that holds a moved change. A change on no item has no address here."""
+    if item_changes.moved():
+        index = item_changes.index()
+        if identity := index.holders.get(key):
+            return row_target(index.items[identity]).studio_url()
+    return ""
+
+
 type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 # Give the href that filters the List by a tag, or None when no item has that tag.
 type TagLinkLookup = Callable[[str], str | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
+
+
+def select_old_item[Row: list_records.ScannedListRow](keys: frozenset[str], candidates: Iterable[Row]) -> Row:
+    """Select one item for all the saved names of the same source."""
+    def rank(row: Row) -> tuple[bool, bool, datetime, int]:
+        item = row.item
+        opened = item.opened if isinstance(item.opened, datetime) else datetime.min.replace(tzinfo=UTC)
+        return item.state is not list_records.ItemState.CLOSED, not keys.isdisjoint(item.reviews), opened, item.number
+
+    return max(candidates, key=rank)
+
+
+@item_changes.session
+def old_item_targets(rows: Iterable[list_records.ScannedListRow],
+                     aliases: Iterable[tuple[str, str]] = (),
+                     destinations: Iterable[tuple[str, ListDestination]] = (),
+                     ) -> dict[str, list_records.ScannedListRow]:
+    """Index stored keys once. Resolve each connected group of aliases once."""
+    candidates: dict[str, list[list_records.ScannedListRow]] = {}
+    neighbors: dict[str, set[str]] = {}
+    by_destination: dict[ListDestination, list[str]] = {}
+    def connect(left: str, right: str) -> None:
+        if left and right and left != right:
+            neighbors.setdefault(left, set()).add(right)
+            neighbors.setdefault(right, set()).add(left)
+
+    for left, right in aliases:
+        connect(left, right)
+    for key, destination in destinations:
+        by_destination.setdefault(destination, []).append(key)
+    for row in rows:
+        item = row.item
+        for key in item.reviews:
+            candidates.setdefault(key, []).append(row)
+        if by_destination:
+            for key in by_destination.get(row.destination, ()):
+                candidates.setdefault(key, []).append(row)
+        if isinstance(question := item.native_question, list_records.NativeQuestionItem):
+            candidates.setdefault(question.source_key, []).append(row)
+        for report in list_records.item_reports(item):
+            candidates.setdefault(report.evidence_key, []).append(row)
+            if (report.kind is list_records.ReportKind.CHANGE and report.evidence_key in item.record_details
+                    and item_changes.moved()):
+                if report.submission_scope:
+                    candidates.setdefault(report.submission_scope, []).append(row)
+            else:
+                connect(report.evidence_key, report.submission_scope)
+            connect(report.evidence_key, report.original_evidence_key)
+
+    result: dict[str, list_records.ScannedListRow] = {}
+    for key, matches in candidates.items():
+        if key in result or not key:
+            continue
+        if key not in neighbors and len(matches) == 1:
+            result[key] = matches[0]
+            continue
+        group = {key}
+        pending = [key]
+        while pending:
+            for alias in neighbors.get(pending.pop(), ()):
+                if alias not in group:
+                    group.add(alias)
+                    pending.append(alias)
+        selected = select_old_item(frozenset(group), (row for name in group for row in candidates.get(name, ())))
+        for name in group:
+            result[name] = selected
+    return result
 
 
 def item_link_targets(rows: Iterable[list_records.ScannedListRow], members: staff.StaffSnapshot, *,
@@ -297,6 +381,10 @@ def reference_tags(markup: str) -> Iterator[str]:
         yield reference.tag
 
 
+# A link with this attribute opens only the question box of its item.
+ASK_LINK = " data-list-ask"
+
+
 def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:
     """Render a link that opens a Studio item in a dialog."""
     hook = 'data-review-item-link=""' if review_overlay else 'data-list-linked-card'
@@ -336,3 +424,67 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation,
         end = reference.end
     parts.append(markup[end:])
     return "".join(parts)
+
+
+# The characters before the first scheme letter can belong to the previous URL.
+ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
+BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
+
+
+class ItemUrlMatch(NamedTuple):
+    start: int
+    text: str
+    address: SplitResult
+
+
+def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
+    if "://" not in text:
+        return
+    boundaries = ITEM_URL_BOUNDARY.finditer(text)
+    boundary = next(boundaries, None)
+    closers = code_closing_offsets(text) if "`" in text else iter(())
+    closer = next(closers, None)
+    while boundary is not None:
+        piece, boundary = boundary, next(boundaries, None)
+        scheme = piece["scheme"]
+        if scheme is None or scheme.lower() not in ("http", "https"):
+            continue
+        start, end = piece.start("scheme"), len(text)
+        if boundary is not None:
+            end = boundary.start("scheme" if boundary["scheme"] is not None else 0)
+        while closer is not None and closer < start:
+            closer = next(closers, None)
+        if closer is not None:
+            end = min(end, closer)
+        candidate = text[start:end]
+        url = candidate.rstrip(".,):!?;]*'")
+        if "[" in url and "]" not in url:
+            host = BRACKETED_URL_HOST.match(candidate)
+            if host:
+                url = host[0]
+        try:
+            address = urlsplit(url)
+        except ValueError:
+            continue
+        if address.hostname:
+            yield ItemUrlMatch(start, url, address)
+
+
+# A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
+# A bare path has two or more parts, so a command such as /new_item stays searchable.
+# A cut title can end inside an open quote.
+PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)[^\n]*?"
+                                     + r"\.(?i:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
+                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
+
+
+def report_link(words: str) -> str:
+    """Read the first web address or a pasted file path."""
+    address = next(iter(http_item_url_matches(words)), None)
+    if address:
+        return address.text
+    path = PASTED_PATH.search(words)
+    if not path:
+        return ""
+    return path[0].strip("\"'`").rstrip(".,):;").replace(r"\ ", " ")

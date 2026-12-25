@@ -1,6 +1,10 @@
 """Check test source for access to live machine state."""
 
 from __future__ import annotations
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 import argparse
 import ast
@@ -15,6 +19,8 @@ import posixpath
 import re
 import shlex
 from typing import final
+
+from scripts.lib.ast_walk import child_nodes, walk_nodes
 
 
 class Access(Enum):
@@ -146,6 +152,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     KeptPlace("scripts/lib/test_container.py", "test_gate_parent_through_bwrap", Access.SERVICE,
               "Check the AWS gate fixture’s user manager before the test starts a private scope.", Effect.READ,
               'manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],'),
+    KeptPlace("scripts/lib/test_mac_wake.py", "test_the_watcher_lives_after_its_starting_service_ends", Access.SERVICE,
+              "Start the fixture watcher from a oneshot service that ends; both units use the temporary queue and end.",
+              Effect.PRIVATE_WRITE, "service = subprocess.run("),
     *kept_sites("scripts/notify/test_pushover.py", Access.PROCESS, Effect.READ,
                 "Expect the runner's parent PID that cancel names as its default source.", (
         ("test_cancel_posts_cancel_by_tag_with_the_token_and_logs",
@@ -463,10 +472,19 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/production/test_merge_checkpoint.py", Access.PROCESS, Effect.READ,
                 "Read the process files of the gate and holder PIDs that the fixture caller reports.", (
-        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+        ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertFalse(Path(f"/proc/{held_text}").exists())'),
-        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+        ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
+    )),
+    *kept_sites("scripts/production/test_old_numbers_end.py", Access.CONFIG, Effect.PRIVATE_WRITE,
+                "Write the producer map in the configuration folder of the investigation fixture.", (
+        ("test_investigations", '_ = conf.path("producer_map").write_text('),
+    )),
+    *kept_sites("scripts/production/test_old_numbers_end.py", Access.STATE, Effect.READ,
+                "Read the number folder in the state folder that the page fixture or the style fixture made.", (
+        ("test_proposals",
+         'self.assertEqual(list((record_store.state_root() / "record-ids").glob("proposal.*")), [])'),
     )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,
                 "Read the state of the grandchild that the fixture sender records.", (
@@ -478,6 +496,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_test_chrome_writes_no_shared_memory_file_to_dev_shm",
          'for entry in Path("/proc").iterdir():'),
     )),
+    KeptPlace("scripts/review_links/test_console_shot.py", "test_term_stops_the_scope_and_removes_the_private_folder",
+              Access.SERVICE, "Read only the uniquely named scope that this test started.", Effect.READ,
+              'status = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True)'),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
         ("test_command_leftover_limit_names_and_stops_a_live_orphan",
@@ -836,7 +857,7 @@ class TestSource:
         if isinstance(node, ast.Attribute):
             calls = self.calls_in(node.value)
         else:
-            calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
+            calls = tuple(call for child in child_nodes(node) for call in self.calls_in(child))
         if isinstance(node, ast.Call):
             target = self.target(node.func)
             last = target.rpartition(".")[2]
@@ -1230,14 +1251,14 @@ class TestCaseScan:
             function = self.methods.get(name)
             if (function is not None and not node.args and not node.keywords
                     and isinstance(last := function.body[-1], ast.Return) and isinstance(last.value, ast.Dict)):
-                statements = tuple(ast.walk(function))
+                statements = walk_nodes(function)
                 returns = [item.value for item in statements if isinstance(item, ast.Return)]
                 if len(returns) == 1 and isinstance(mapping := returns[0], ast.Dict):
                     local_names = {item.id for item in statements
                                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)}
                     local_names.update(item.arg for item in statements if isinstance(item, ast.arg) and item.arg != "self")
                     values = [
-                        value if not any(isinstance(part, ast.Name) and part.id in local_names for part in ast.walk(value))
+                        value if not any(isinstance(part, ast.Name) and part.id in local_names for part in walk_nodes(value))
                         else ast.Constant(None)
                         for value in mapping.values
                     ]

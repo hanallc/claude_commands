@@ -7,13 +7,15 @@ except FileNotFoundError:
     pass
 
 import argparse
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
+import math
 import os
 from pathlib import Path
+import select
 import signal
 import shlex
 import subprocess
@@ -93,6 +95,25 @@ class UnmeasuredProbe:
 
 class QueuePlaceRefused(Exception):
     """The program cannot acquire or keep its queue place."""
+
+
+def refused_status(error: Exception) -> int:
+    """Print why the program did not start, and give the exit status."""
+    if admission_client.replacement_refused(str(error)):
+        # The client printed the service's refusal of the --replace run ids.
+        return 2
+    print(f"queue place: {error}", file=sys.stderr)
+    return 1
+
+
+class ProgramStillRuns(Exception):
+    """The program did not end after SIGKILL.
+
+    The end of a place prints it and keeps the program's status. The queue then counts the scope as unowned memory.
+    """
+
+
+StopTiming = admission_records.MemoryConfig | wire.RunnerExecutionTiming
 
 
 def no_hold_wait() -> None:
@@ -237,7 +258,7 @@ def cleanup_queue_place_folders() -> None:
             pass
 
 
-def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming) -> None:
+def cleanup_program_starts(configuration: StopTiming) -> None:
     """Stop recorded programs whose exact holders have ended."""
     directory = program_starts()
     if not directory.exists():
@@ -253,45 +274,93 @@ def cleanup_program_starts(configuration: admission_records.MemoryConfig | wire.
             continue
         if admission_records.process_start_time(record.holder.pid) == record.holder.start_time:
             continue
-        deadline = time.monotonic() + configuration.program_stop_seconds
-        if record.scope:
-            stop_scope(Path(record.scope), deadline, configuration.program_sample_seconds)
-        else:
-            start = admission_records.process_start_time(record.program.pid)
-            if start is None or start == record.program.start_time:
-                tree = ProgramTree(record.program.pid)
-                tree.observed[record.program.pid] = record.program.start_time
-                while members := tree.live_members(set()):
-                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-                    for pid, identity in members.items():
-                        try:
-                            if admission_records.process_start_time(pid) == identity:
-                                os.kill(pid, number)
-                        except ProcessLookupError:
-                            pass
-                    time.sleep(configuration.program_sample_seconds)
-        path.unlink(missing_ok=True)
+        try:
+            if record.scope:
+                stop_scope(Path(record.scope), configuration)
+            else:
+                start = admission_records.process_start_time(record.program.pid)
+                if start is None or start == record.program.start_time:
+                    tree = ProgramTree(record.program.pid)
+                    tree.observed[record.program.pid] = record.program.start_time
+                    stop_members(lambda: tree.live_members(set()), signal_tree, configuration)
+            path.unlink(missing_ok=True)
+        except ProgramStillRuns as error:
+            # The record stays, so the next start tries again.
+            print(f"queue place: {error}", file=sys.stderr)
 
 
-def stop_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
+def stop_members[Members: Collection[int]](live: Callable[[], Members],
+                                          send: Callable[[Members, signal.Signals], None], timing: StopTiming) -> None:
+    """Send SIGTERM until program_stop_seconds, then SIGKILL for the same time, until no member is live."""
+    kill_at = time.monotonic() + timing.program_stop_seconds
+    refuse_at = math.inf
+    while members := live():
+        now = time.monotonic()
+        if now < kill_at:
+            send(members, signal.SIGTERM)
+            time.sleep(min(timing.program_sample_seconds, max(0, kill_at - time.monotonic())))
+            continue
+        if now >= refuse_at:
+            raise ProgramStillRuns(f"processes {sorted(members)} still run {timing.program_stop_seconds:g} s after SIGKILL")
+        send(members, signal.SIGKILL)
+        refuse_at = min(refuse_at, now + timing.program_stop_seconds)
+        time.sleep(timing.program_sample_seconds)
+
+
+def signal_processes(pids: Collection[int], number: signal.Signals) -> None:
+    for pid in pids:
+        with suppress(ProcessLookupError):
+            os.kill(pid, number)
+
+
+def signal_tree(members: Mapping[int, str], number: signal.Signals) -> None:
+    """Signal each member that still has its observed start time."""
+    signal_processes([pid for pid, start in members.items() if admission_records.process_start_time(pid) == start],
+                     number)
+
+
+def stop_scope(scope: Path, timing: StopTiming) -> None:
     """Stop scope members until the scope is empty."""
-    while members := memory_admit.scope_members(scope):
-        number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-        killed_scope = False
+    def send(members: set[int], number: signal.Signals) -> None:
         if number == signal.SIGKILL:
-            try:
+            with suppress(FileNotFoundError):
                 _ = (scope / "cgroup.kill").write_text("1\n")
-                killed_scope = True
-            except FileNotFoundError:
-                pass
-        if not killed_scope:
-            for pid in members:
-                try:
-                    os.kill(pid, number)
-                except ProcessLookupError:
-                    pass
-        time.sleep(min(sample_seconds, max(0, deadline - time.monotonic()))
-                   if number == signal.SIGTERM else sample_seconds)
+                return
+        signal_processes(members, number)
+
+    stop_members(lambda: memory_admit.scope_members(scope), send, timing)
+
+
+def stop_scoped_program(sidecar: Path, leader: Callable[[], set[int]], timing: StopTiming) -> None:
+    """Stop the scope of the program, or its leader when the leader has not published a scope."""
+    if not sidecar.read_text().strip():
+        # The leader publishes its scope before it starts the program.
+        stop_members(leader, signal_processes, timing)
+    if scope := sidecar.read_text().strip():
+        stop_scope(Path(scope), timing)
+
+
+def wait_for_leader(leader: Callable[[], set[int]], timing: StopTiming) -> None:
+    """Reap the leader. It can leave its scope before its exit completes."""
+    for pid in leader():
+        descriptor = os.pidfd_open(pid)
+        try:
+            exited = select.poll()
+            exited.register(descriptor, select.POLLIN)
+            if not exited.poll(math.ceil(timing.program_stop_seconds * 1000)):
+                raise ProgramStillRuns(f"process {pid} still runs outside its stopped scope")
+        finally:
+            os.close(descriptor)
+        _ = leader()
+
+
+def running_child(child: int) -> set[int]:
+    """Name the child of this process while it runs, and reap it after its end."""
+    try:
+        ended, _ = os.waitpid(child, os.WNOHANG)
+    except ChildProcessError:
+        return set()  # Bash has the status of a program that it saw end.
+    return set() if ended else {child}
 
 
 def program_members(tree: ProgramTree, sidecar: Path) -> dict[int, str]:
@@ -315,7 +384,7 @@ class QueuePlace:
     status: int = 1
     program: ProgramNotStarted | StartedProgram = field(default_factory=ProgramNotStarted, init=False)
     on_started: Callable[[], None] = no_hold_wait
-    configuration: admission_records.MemoryConfig | wire.RunnerExecutionTiming = field(kw_only=True, repr=False)
+    configuration: StopTiming = field(kw_only=True, repr=False)
     purpose: ProgramPurpose = field(default=ProgramPurpose.BATCH, kw_only=True)
     arguments: tuple[str, ...] = field(default=(), kw_only=True)
     reservation: HeldReservation | UnreservedProgram = field(default_factory=UnreservedProgram, kw_only=True)
@@ -393,6 +462,7 @@ class QueuePlace:
         state = {"record": str(record), "sidecar": str(self.sidecar), "peak_file": str(self.path.with_suffix(".max")),
                  "wave_file": str(self.path.with_suffix(".wave")),
                  "sample_seconds": str(self.configuration.program_sample_seconds),
+                 "stop_seconds": str(math.ceil(self.configuration.program_stop_seconds)),
                  "wave_seconds": str(int(self.configuration.peak_wave_seconds))}
         lines = [f"command=({shlex.join(program)})", *(f"{key}={shlex.quote(text)}" for key, text in state.items())]
         _ = (folder / SHELL_WAIT_STATE).write_text("\n".join(lines) + "\n")
@@ -459,9 +529,16 @@ class QueuePlace:
             self.program = StartedProgram(process, stopped, sampler, tracking, record)
             if isinstance(sampler, threading.Thread):
                 cancellation.start_masked_thread(sampler)
+            stop_at = math.inf
             while not record.exists():
                 if process.poll() is not None and not record.exists():
                     raise QueuePlaceRefused("the program exited before it published its ownership")
+                if stop_at == math.inf and cancellation.stop_is_pending():
+                    stop_at = time.monotonic() + self.configuration.program_stop_seconds
+                if time.monotonic() >= stop_at:
+                    # The blocked signal can end this holder when the block ends, so stop the program first.
+                    self.finish(failed=True)
+                    raise QueuePlaceRefused("a stop came before the program published its ownership")
                 time.sleep(self.configuration.program_sample_seconds)
             self.on_started()
         return process
@@ -506,37 +583,33 @@ class QueuePlace:
                 reap_exited_children()
             return status
 
+        def leader() -> set[int]:
+            return {process.pid} if poll_program() is None else set()
+
         try:
             completed = poll_program()
-            config = self.configuration
-            deadline = time.monotonic() + config.program_stop_seconds
-            if isinstance(program.tracking, ScopedProgram):
-                stop_scope(Path(self.sidecar.read_text().strip()), deadline, config.program_sample_seconds)
-            else:
-                members = program_members(program.tracking, self.sidecar)
-                while members:
-                    number = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
-                    for pid, start in members.items():
-                        try:
-                            if admission_records.process_start_time(pid) == start:
-                                os.kill(pid, number)
-                        except ProcessLookupError:
-                            pass
-                    _ = poll_program()
-                    time.sleep(min(config.program_sample_seconds,
-                                   max(0, deadline - time.monotonic())) if number == signal.SIGTERM
-                               else config.program_sample_seconds)
-                    members = program_members(program.tracking, self.sidecar)
-            _ = process.wait()
-            if self.purpose == ProgramPurpose.RUNNER:
-                reap_exited_children()
             if completed is not None and not failed:
                 self.status = completed
+            config = self.configuration
+            if isinstance(tracking := program.tracking, ScopedProgram):
+                stop_scoped_program(self.sidecar, leader, config)
+            else:
+                def live() -> dict[int, str]:
+                    _ = poll_program()
+                    return program_members(tracking, self.sidecar)
+
+                stop_members(live, signal_tree, config)
+            wait_for_leader(leader, config)
+            if self.purpose == ProgramPurpose.RUNNER:
+                reap_exited_children()
             program.record.unlink(missing_ok=True)
+        except ProgramStillRuns as error:
+            # The status and a stop in flight stay. The record stays, so a later start tries again.
+            print(f"queue place: {error}", file=sys.stderr)
         finally:
             program.stopped.set()
             if isinstance(program.sampler, threading.Thread) and program.sampler.ident is not None:
-                program.sampler.join()
+                program.sampler.join(self.configuration.program_stop_seconds)
 
 
 @dataclass(frozen=True)
@@ -628,8 +701,8 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
             output.placement_notices(answer, placement_events=False)
             output.finished(left=isinstance(answer, wire.Assignment))
             return answer
-    except admission_client.RunReplaced:
-        # The newer run holds this place now, so this run has no placement left to cancel.
+    except (admission_client.RunReplaced, admission_client.ReplacementRefused):
+        # The newer run holds this place now, or this run never entered the line: no placement is left to cancel.
         raise
     except BaseException:
         _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner,
@@ -641,8 +714,10 @@ def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
 
 
 # List 2710: a caller waits for its placement with no Python process alive between checks.
-# wait.sh runs "queue_place.py place-once" at each check, and a status other than 0 ends its wait.
+# At each check, wait.sh sources queue_place_step.sh, which runs "queue_place.py place-once" when a new ask can help.
+# A status other than 0 ends the wait.
 WAIT_SCRIPT = Path(__file__).resolve().parents[1] / "lib/wait.sh"
+PLACE_STEP_SCRIPT = Path(__file__).resolve().with_name("queue_place_step.sh")
 PLACE_ONCE_PLACED = 10
 PLACE_ONCE_LEFT = 75
 PLACE_ONCE_REFUSED = 2
@@ -692,9 +767,16 @@ def placement_wait_command(files: PlaceOnceFiles, request: wire.PlacementRequest
     atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
     for path in (files.notice, files.outage, files.stopped, files.refusal):
         path.unlink(missing_ok=True)
+    config = admission_records.read_memory_config()
+    # The service keeps this line only for an episode with a safe file name.
+    line_file = (str(store.root() / "admission/episodes" / request.episode)
+                 if store.EPISODE_FILE_NAME.fullmatch(request.episode) else "")
+    # As in verify.sh, half of the refresh time keeps the client known to the service.
+    step = ["source", str(PLACE_STEP_SCRIPT), line_file, str(files.outage),
+            str(config.policy.timing.estimate_refresh_seconds // 2)]
     place = [sys.executable, str(Path(__file__).resolve()), "place-once", *files.words(), "--cancel-reason", cancel_reason]
-    return ["bash", str(WAIT_SCRIPT), "--interval", f"{admission_records.read_memory_config().waiting_pass_seconds:g}",
-            "--step", shlex.join([*place, *(["--team-hint"] if team_hint else [])]),
+    return ["bash", str(WAIT_SCRIPT), "--interval", f"{config.waiting_pass_seconds:g}",
+            "--step", shlex.join([*step, *place, *(["--team-hint"] if team_hint else [])]),
             "--on-stop", shlex.join([*place, "--stop"]), "--finish", finish]
 
 
@@ -707,13 +789,22 @@ def read_placement_end(files: PlaceOnceFiles, wait_end: str) -> PlacementEnd:
     return admission_client.LeftQueue()
 
 
-def _placement_expired(answer: wire.PlacementWait) -> bool:
+def _placement_expired(request: wire.PlacementRequest, answer: wire.PlacementWait) -> bool:
+    """True when only a new estimate moves the request on.
+
+    Behind the head, the reply does not name an estimate that is older than the build history. The episode line
+    then stays "waiting", and each check would ask again.
+    """
     if not isinstance(answer.wait, wire.Wait):
         return False
     cause = answer.wait.reason
     if isinstance(cause, admission_records.HeadAdmissionStatus):
         cause = cause.cause
-    return isinstance(cause, admission_records.EstimateExpired)
+    if isinstance(cause, admission_records.EstimateExpired):
+        return True
+    profile = request.profile
+    return (isinstance(profile, admission_records.StepProfile) and profile.step == "build"
+            and profile.build_history_generation != admission_client.build_history_generation())
 
 
 def _cancel_once(request: wire.PlacementRequest, reason: str) -> None:
@@ -721,6 +812,17 @@ def _cancel_once(request: wire.PlacementRequest, reason: str) -> None:
         _ = admission_client.cancel_placement(wire.CancelPlacement(uuid.uuid4().hex, request.episode, request.owner, reason))
     except wire.AdmissionUnavailable as error:
         print(f"placement cancel failed: {error.reason}", file=sys.stderr, flush=True)
+
+
+def _ask_once(files: PlaceOnceFiles, request: wire.PlacementRequest) -> PlacementEnd | wire.PlacementWait:
+    """Send the request, and send it again with a new estimate while only that moves it on."""
+    answer = admission_client.acquire_placement(request)
+    while (isinstance(answer, wire.PlacementWait) and isinstance(request.local, wire.LocalAdmissionContext)
+           and _placement_expired(request, answer)):
+        request = refreshed_placement(request, request.local)
+        atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
+        answer = admission_client.acquire_placement(request)
+    return answer
 
 
 def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = False, stop: bool = False) -> int:
@@ -747,12 +849,7 @@ def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = F
     since, noticed = (float(outage[0]), float(outage[1])) if len(outage) == 2 else (None, None)
     try:
         with admission_client.outage_hand_off(since, noticed), output.placement_wait():
-            answer = admission_client.acquire_placement(request)
-            while (isinstance(answer, wire.PlacementWait) and _placement_expired(answer)
-                   and isinstance(request.local, wire.LocalAdmissionContext)):
-                request = refreshed_placement(request, request.local)
-                atomic_file.write_text_atomic(files.request, wire.encode_request(request), new_file_mode=0o600)
-                answer = admission_client.acquire_placement(request)
+            answer = admission_client.or_left_queue(lambda: _ask_once(files, request))
             files.outage.unlink(missing_ok=True)
             if isinstance(answer, wire.PlacementWait):
                 output.placement_notices(answer, placement_events=False)
@@ -775,9 +872,9 @@ def place_once(files: PlaceOnceFiles, cancel_reason: str, *, team_hint: bool = F
     except admission_client.OutageHandOff as handed:
         atomic_file.write_text_atomic(files.outage, f"{handed.since:.6f} {handed.noticed:.6f}\n", new_file_mode=0o600)
         return 0
-    except admission_client.RunReplaced as replaced:
-        # The newer run holds this place now, so this run has no placement left to cancel.
-        _ = files.refusal.write_text(f"{replaced}\n")
+    except (admission_client.RunReplaced, admission_client.ReplacementRefused) as ended:
+        # The newer run holds this place now, or this run never entered the line: no placement is left to cancel.
+        _ = files.refusal.write_text(f"{ended}\n")
         return PLACE_ONCE_REFUSED
     except (wire.AdmissionUnavailable, OSError, ValueError) as error:
         _cancel_once(request, cancel_reason)
@@ -1139,7 +1236,7 @@ WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:sta
 
 
 def withdraw(argv: list[str]) -> int:
-    """Remove one waiting run of the caller's unit from the line (List 590)."""
+    """Remove a waiting run or a kept place of the caller's unit."""
     run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
     if isinstance(run, wire.NoRun):
         print(WITHDRAW_USAGE, file=sys.stderr)
@@ -1186,15 +1283,14 @@ def shell_wait_end(argv: Sequence[str]) -> int:
                  (line.partition("=") for line in (folder / SHELL_WAIT_STATE).read_text().splitlines())
                  if key in ("record", "sidecar")}
         with cancellation.defer_cleanup_signals():
-            scope = Path(state["sidecar"]).read_text().strip()
-            if scope:
-                stop_scope(Path(scope), time.monotonic() + config.program_stop_seconds, config.program_sample_seconds)
-            if child:
-                try:
-                    _ = os.waitpid(child, 0)
-                except ChildProcessError:
-                    pass  # Bash has the status of a program that it saw end.
+            def leader() -> set[int]:
+                return running_child(child) if child else set()
+
+            stop_scoped_program(Path(state["sidecar"]), leader, config)
+            wait_for_leader(leader, config)
             Path(state["record"]).unlink(missing_ok=True)
+    except ProgramStillRuns as error:
+        print(f"queue place: {error}", file=sys.stderr)
     except (OSError, ValueError, KeyError, IndexError, conf.Unusable) as error:
         print(f"queue place: {error}", file=sys.stderr)
         status = 1
@@ -1280,7 +1376,7 @@ def shell_route(argv: Sequence[str]) -> bool:
 def wait_for_grant_in_shell(argv: Sequence[str], repo: Path, pass_fds: Sequence[int]) -> None:
     """Replace this process with wait.sh until the queue grants the place of argv (List 2710 phase 5).
 
-    wait.sh runs place-once at each check, so no Python process stays during the wait. At the end it runs
+    wait.sh runs place-once when a new ask can help, so no Python process stays during the wait. At the end it runs
     queue_place.py --place-resume, which starts the program as wait_in_shell does. Return with nothing sent
     when the shell wait cannot run; the caller then waits in Python.
     """
@@ -1352,8 +1448,7 @@ def resume_after_grant(argv: Sequence[str]) -> int:
             raise QueuePlaceRefused("left the admission queue")
         return _run_local_grant(folder, program, end, pass_fds)
     except QueuePlaceRefused as error:
-        print(f"queue place: {error}", file=sys.stderr)
-        return 1
+        return refused_status(error)
     finally:
         # A program that runs in Bash never comes back here (exec), and its shell end removes the folder.
         _ = build_folders.remove_build_folder(folder)
@@ -1418,8 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
             place.wait_in_shell(argv, pass_fds)
             return place.popen(argv, pass_fds=pass_fds).wait()
     except (QueuePlaceRefused, OSError, ValueError) as error:
-        print(f"queue place: {error}", file=sys.stderr)
-        return 1
+        return refused_status(error)
 
 
 if __name__ == "__main__":

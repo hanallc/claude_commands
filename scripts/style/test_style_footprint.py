@@ -17,6 +17,7 @@ from typing import final, override
 
 from scripts.style import style_footprint
 
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.style.style_reader_test_support import python_reader
 
 
@@ -37,6 +38,7 @@ class StyleFootprintTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(fast_fixture_storage())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
@@ -46,6 +48,7 @@ class StyleFootprintTests(unittest.TestCase):
         _ = fixture.git("config", "user.name", "Footprint tests")
         _ = fixture.git("config", "user.email", "footprint@example.invalid")
         _ = fixture.git("config", "commit.gpgsign", "false")
+        _ = fixture.git("config", "core.fsync", "none")
         fixture.write("Cargo.toml", '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n')
 
     @override

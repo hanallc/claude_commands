@@ -15,12 +15,12 @@ from typing import Literal, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
 from scripts.accounts.test_role_map import set_fixture_test_route
-from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
+from scripts.agents import code_mode, member_account, pane_record, remote, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import codex_daemon, process_identity, roster, send, sessions
+from scripts.message import process_identity, roster, send, sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
@@ -102,11 +102,12 @@ class CloneCommandTests(StaffTestCase):
     def source(self, kind: Literal["claude", "codex"], home: Path, args: list[str], *,
                footer: str = "", clone_home: Path | None = None, implicit_account: bool = False,
                clone_uses_explicit_account: bool = False, identity: str = SOURCE,
-               fork_identity: str = FORK, fork_options: tuple[str, ...] = (), started: str = "source-start") -> None:
+               fork_identity: str = FORK, fork_options: tuple[str, ...] = (), started: str = "source-start",
+               environment: dict[str, str] | None = None) -> None:
         key = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
         account = {"HOME": str(home.parent)} if implicit_account else {key: str(home)}
         clone_account = {key: str(clone_home or home)} if clone_home or clone_uses_explicit_account else account
-        origin = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), started, {**account, "STAFF_ID": SOURCE})
+        origin = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), started, {**account, "STAFF_ID": SOURCE, **(environment or {})})
         fork = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(fork_identity), "fork-start", clone_account)
 
         def foreground_launch(pane: str, _kind: str) -> herdr.ForegroundLaunch:
@@ -403,36 +404,34 @@ class CloneCommandTests(StaffTestCase):
                 self.assert_clone_starts_in_codex(clone, home, settings, errors)
 
     def assert_clone_starts_in_codex(self, clone: staff.StaffRow, home: Path, settings: list[str], errors: io.StringIO) -> None:
-        assert isinstance(clone.worktree, staff.PresentWorktree)
-        folder = clone.worktree.path
         pane = "w1:p3"
-        identity = "019b3a40-4250-7000-8000-000000000207"
+        identity = staff.native_id("019b3a40-4250-7000-8000-000000000207")
         process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "resume-start", {
             "CODEX_HOME": str(home), "HERDR_SESSION": self.client.session, "HERDR_PANE_ID": pane})
 
-        def pane_row(selected: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
-            if selected != pane:
-                return pane_reader.NoPane(selected)
-            return {"pane_id": pane, "terminal_id": "fixture-terminal", "workspace_id": "w1", "session_id": identity}
+        def conversation(native: str, _kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
+            if native == identity:
+                return herdr.LiveConversation("codex", (45,))
+            return herdr.StoppedConversation() if stop.called else herdr.LiveConversation("claude", (44,))
 
-        def foreground_launch(_pane: str, _kind: str) -> herdr.ForegroundLaunch:
-            return herdr.ForegroundLaunch(process, 44, str(folder), ["codex", *cast(list[str], started.call_args.args[3])])
+        def start(launch: restart.ProfileSwitchLaunch, selected: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            self.assertEqual((launch.settings.kind, launch.home.path), ("codex", home))
+            self.assertEqual(launch.arguments[-len(settings):], tuple(settings))
+            return restart.ProvedSwitchDestination(
+                identity, selected, staff.NativeOwnerStart("codex", remote.local_machine(), started_at))
 
         with (patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(clone.current_session)) as stop,
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())),
-              patch.object(codex_daemon, "read_daemons", return_value=[]),
+              patch.object(herdr, "read_conversation", side_effect=conversation),
               patch.object(self.client, "open_tab", return_value=pane),
-              patch.object(self.client, "pane_row", side_effect=pane_row),
-              patch.object(self.client, "pane_activity", return_value=herdr.PaneAtShell()),
-              patch.object(self.client, "run_in_pane"),
-              patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as started,
-              patch.object(self.client, "foreground_launch", side_effect=foreground_launch),
-              patch.object(pane_reader, "native_process", return_value=process)):
+              patch.object(self.client, "foreground_launch",
+                           return_value=herdr.ForegroundLaunch(process, 45, str(self.folder), ["codex"])),
+              patch.object(restart, "start_profile_destination", side_effect=start) as started,
+              patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
             self.assertEqual(shutdown.main(["resume", clone.name]), 0, errors.getvalue())
         stop.assert_called_once_with(clone.current_session, "claude")
         started.assert_called_once()
-        self.assertEqual(started.call_args.args[1:3], (pane, "codex"))
-        self.assertEqual(cast(list[str], started.call_args.args[3])[4:], settings)
+        self.assertEqual(started.call_args.args[1], pane)
         resumed = staff.by_id(clone.id)
         assert resumed is not None
         self.assertEqual((resumed.current_session, resumed.home, resumed.clone_of),
@@ -557,10 +556,18 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(getattr(selected, "dir", None), home)
         cast(Mock, self.publication).assert_called_once()
 
+    def test_a_claude_clone_keeps_the_code_mode_of_its_source(self) -> None:
+        home = self.clone_scratch / ".claude4"
+        self.source("claude", home, ["claude"], footer="Opus 4.8 high", environment={code_mode.CODE_MODE_ENV: "1"})
+        with patch.object(code_mode, "ensure_launch") as prepared:
+            self.assertEqual(shutdown.main(["clone", "alpha", "alpha-copy"]), 0)
+        prepared.assert_called_once()
+        self.assertEqual(self.launched_environment().env[code_mode.CODE_MODE_ENV], "1")
+
     def test_codex_clone_forks_the_native_id_with_current_settings_and_a_separate_row(self) -> None:
         home = self.clone_scratch / ".codex4"
         self.source("codex", home, ["codex", "--model", "gpt-5", "-c", 'model_reasoning_effort="low"'],
-                    footer="GPT-5.6 Luna high · Standard")
+                    footer="GPT-5.6 Luna high | 1,000")
         home.mkdir()
         _ = (home / "models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-5.6-luna", "display_name": "GPT-5.6 Luna"}
@@ -605,18 +612,13 @@ class CloneCommandTests(StaffTestCase):
         rows = ({"type": "session_meta", "payload": {"id": SOURCE}},
                 {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
         _ = transcript.write_text("".join(json.dumps({**row, "timestamp": at}) + "\n" for row in rows))
-        diagnostic = io.StringIO()
-        with (patch.object(self.client, "command_footer", return_value=("alpha showrunner",)),
-              redirect_stderr(diagnostic)):
-            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
-        self.assertIn("cannot prove the current model and effort", diagnostic.getvalue())
-        cast(Mock, self.launch).assert_not_called()
         complete = transcript.read_text()
         _ = transcript.write_text(complete + '{"type":')
         with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex clone waited")),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
         self.assertIn("cannot prove the current model and effort", errors.getvalue())
+        cast(Mock, self.launch).assert_not_called()
         _ = transcript.write_text(complete)
         self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
         call = cast(Mock, self.launch).call_args

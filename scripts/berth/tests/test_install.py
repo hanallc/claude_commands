@@ -8,15 +8,23 @@ except FileNotFoundError:
     pass
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from typing import override
 
+from scripts.lib import session_folder
+from scripts.lib.checkout_test_support import (copy_test_runner, direct_test_fixture_environment,
+                                               without_user_test_manager)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
-INSTALL_SCRIPT = Path(__file__).resolve().parents[1] / "install/install.sh"
+SOURCE = Path(__file__).resolve().parents[3]
+INSTALL_SCRIPT = SOURCE / "scripts/berth/install/install.sh"
+CHECK_FILES = ("scripts/berth/install/install.sh", "scripts/berth/tests/check_installed_hooks.py",
+               "scripts/berth/tests/installed_front_end.py", "scripts/lib/berth_release.py")
 CHECK_CLASS = "scripts.berth.tests.check_installed_hooks.HookWrapperTests"
 FAKE_CARGO = """#!/usr/bin/env bash
 mkdir -p "$CARGO_TARGET_DIR/release"
@@ -52,15 +60,35 @@ class InstallCheckTests(unittest.TestCase):
         self.temporary_directory.cleanup()
 
     def test_the_real_check_loads_runs_last_and_fails_the_install_without_an_engine(self) -> None:
-        # The empty home has no installed engine, so the real check loads its module and then stops.
+        self.assert_the_check_runs_last(INSTALL_SCRIPT, {**os.environ, "TMPDIR": str(self.root)})
+
+    def test_the_check_runs_from_the_temporary_folder_of_a_detached_run(self) -> None:
+        # The installed checkout has no build output, so its tests use the temporary folder of the caller.
+        checkout = self.root / "checkout"
+        copy_test_runner(checkout)
+        for relative in CHECK_FILES:
+            destination = checkout / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copy2(SOURCE / relative, destination)
+        session = self.root / "session"
+        detached = session / "unit/t/0123456789ab/tmp"
+        detached.mkdir(parents=True)
+        environment = without_user_test_manager(self.root, direct_test_fixture_environment(self.root))
+        # The check is a separate direct test, so it needs a different caller from this test.
+        self.assert_the_check_runs_last(checkout / "scripts/berth/install/install.sh", {
+            **environment, "TMPDIR": str(detached), session_folder.ROOT_ENV: str(session),
+            "CODEX_THREAD_ID": str(uuid.uuid4())})
+        self.assertEqual(list(detached.iterdir()), [])
+
+    def assert_the_check_runs_last(self, install_script: Path, environment: dict[str, str]) -> None:
+        """Install with an empty home: the real check loads its module, finds no engine there and stops."""
         environment = {
-            **os.environ,
+            **environment,
             "HOME": str(self.home),
             "CARGO_HOME": str(self.cargo_home),
             "PATH": os.pathsep.join([str(self.root / "bin"), str(self.cargo_home / "bin"), os.environ["PATH"]]),
-            "TMPDIR": str(self.root),
         }
-        result = subprocess.run(["bash", str(INSTALL_SCRIPT), str(self.repository)], env=environment,
+        result = subprocess.run(["bash", str(install_script), str(self.repository)], env=environment,
                                 capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
         self.assertEqual(result.returncode, 1, result.stderr)

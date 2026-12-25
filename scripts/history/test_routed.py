@@ -48,10 +48,10 @@ class RoutedHistoryTests(unittest.TestCase):
              "fix_attempts": 2, "astra_approach": "Replace the owner", "timestamp_epoch": at},
         ]
 
-    def report(self, *arguments: str, format_name: str = "json") -> str:
+    def report(self, *arguments: str, format_name: str = "json", command: str = "routed") -> str:
         environment = {**os.environ, "SKILL_HISTORY_STATE_ROOT": str(self.root), "USER_ZONE": "UTC"}
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), "routed", "--format", format_name, *arguments],
+            [sys.executable, str(SCRIPT), command, "--format", format_name, *arguments],
             capture_output=True, text=True, check=False, env=environment, timeout=TEST_HANG_GUARD_SECS,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -60,6 +60,20 @@ class RoutedHistoryTests(unittest.TestCase):
     def rows(self, *arguments: str) -> list[dict[str, object]]:
         report = cast(dict[str, object], json.loads(self.report(*arguments)))
         return cast(list[dict[str, object]], report["rows"])
+
+    def test_stages_group_old_and_current_tasks_without_changing_the_ledger(self) -> None:
+        common = {"status": "completed", "timestamp_epoch": BASE}
+        path = self.write_run("mixed", [
+            {**common, "event_type": "pass_finished", "called_task": "worker.impl", "pass_elapsed_seconds": 12},
+            {**common, "event_type": "activity_finished", "called_task": "direct.impl", "activity_elapsed_seconds": 13},
+            {**common, "event_type": "stage_finished", "task": "delegate.impl", "elapsed_seconds": 14},
+            {**common, "event_type": "pass_finished", "called_task": "worker.implement", "pass_elapsed_seconds": 15},
+        ])
+        before = path.read_bytes()
+        report = cast(dict[str, object], json.loads(self.report("--group", "task", command="stages")))
+        rows = cast(list[dict[str, str]], report["rows"])
+        self.assertEqual([(row["task"], row["n"]) for row in rows], [("worker.implement", "4")])
+        self.assertEqual(path.read_bytes(), before)
 
     def test_open_route_lists_the_handoff_identity_age_and_closure(self) -> None:
         path = self.write_run("origin-run", self.route_records())

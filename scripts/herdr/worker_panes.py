@@ -39,7 +39,7 @@ from scripts.lib import conf, file_lock, models_registry, nix_env, operation_dea
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.transcripts import open_transcript, uncompressed_path
 from scripts.whoami import note_file, quota_state
-from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
+from scripts.production import hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
@@ -616,10 +616,14 @@ def _uncertain(row: staff.StaffRow, reason: str) -> UncertainWorker:
     return UncertainWorker(row, reason)
 
 
+class PaneTransition(str):
+    """The scan saw a pane start or change. A fresh scan can resolve its identity."""
+
+
 def _worker_reuse_reason(pane: herdr.UnknownPane) -> str:
-    if pane.codex_identity_pending:
-        return f"{pane.pane}: {pane_reader.PaneSessionsStarting.CODEX_IDENTITY.value}"
-    return pane.reason
+    reason = (f"{pane.pane}: {pane_reader.PaneSessionsStarting.CODEX_IDENTITY.value}"
+              if pane.codex_identity_pending else pane.reason)
+    return PaneTransition(reason) if pane.starting or pane.changing else reason
 
 
 def agent_name(owner: staff.StaffRow, name: str) -> str:
@@ -745,11 +749,11 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
             if incomplete:
                 states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
             elif any(item.changing for item in blocking):
-                states.append(UncertainWorker(row, "a pane is changing; absence is unproved"))
+                states.append(UncertainWorker(row, PaneTransition("a pane is changing; absence is unproved")))
             else:
                 pending_codex = next((item for item in blocking if item.codex_identity_pending), None)
                 cause = "a pane is starting" if pending_codex is None else _worker_reuse_reason(pending_codex)
-                states.append(UncertainWorker(row, f"{cause}; absence is unproved"))
+                states.append(UncertainWorker(row, PaneTransition(f"{cause}; absence is unproved")))
         else:
             states.append(ClosedWorker(row))
     terminals: frozenset[str] = frozenset()
@@ -1084,7 +1088,8 @@ def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnap
 
 def worker_run(member: staff.StaffRow, *,
                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
-               scanned: dict[str, list[str]] | None = None) -> Path:
+               read: Callable[[Path], dict[str, object]] | None = None,
+               scanned: dict[str, list[str]] | None = None, quiet: bool = False) -> Path:
     """Find dispatches by fixed worker id within the current parent's runs."""
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
     current = record.by_id(member.id)
@@ -1096,8 +1101,10 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
-    read = cache(run_state)
-    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
+    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned,
+                          read=read or unit_runs.read_run_fields, quiet=quiet)
+    if read is None:
+        read = cache(run_state)
     runs = _parent_runs(parent, held, read=read)
     if base_kind(member.kind) != "worker":
         return runs.default_run
@@ -1176,10 +1183,11 @@ def worker_passes(run: Path, record: staff.StaffSnapshot, *,
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,
-                record: staff.StaffSnapshot | None = None) -> dict[str, object]:
+                record: staff.StaffSnapshot | None = None,
+                read: Callable[[Path], dict[str, object]] = run_state) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""
     record = staff.local_snapshot() if record is None else record
-    return _pass_in(row, _run_state(run), record)
+    return _pass_in(row, _run_state(run, read), record)
 
 
 def _pass_in(row: staff.StaffRow, fields: dict[str, object], record: staff.StaffSnapshot) -> dict[str, object]:
@@ -1453,25 +1461,10 @@ class CompletedWorkerPass:
     dispatch_id: str
 
 
-class StoppedPassCleanup(Enum):
-    COMPLETE = "no stop cleanup needs a retry"
-    RETRY = "retry the stop cleanup"
-
-
 class StoppedDiagnosticRecovery(Enum):
     SETTLED = "all diagnostics were delivered"
     PENDING = "diagnostic delivery remains pending"
     UNREADABLE = "diagnostic evidence is unreadable"
-
-
-@dataclass(frozen=True)
-class StoppedRunPassCompletion:
-    outcome: str
-    send_notice: Callable[[], StoppedPassCleanup]
-
-
-class NoOwningPanePass(Enum):
-    UNRECORDED = "the run has no open or stopped pane pass"
 
 
 class ReleasedWorkerPass(Enum):
@@ -1582,13 +1575,15 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
 TRANSCRIPT_TAIL_CHUNK = 1 << 16
 
 
-def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False) -> Generator[tuple[int, bytes]]:
+def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False,
+                             checkpoint: Callable[[], None] = lambda: None) -> Generator[tuple[int, bytes]]:
     """Read complete lines from the end. Raw mode includes line endings and any unfinished line."""
     position = stream.seek(0, os.SEEK_END)
     end = position
     fragments: list[bytes] = []
     tail = True
     while position:
+        checkpoint()
         size = min(TRANSCRIPT_TAIL_CHUNK, position)
         position -= size
         _ = stream.seek(position)
@@ -1951,8 +1946,7 @@ def _configured_worker_profile(row: staff.StaffRow | None,
                                               member_launch.Effort(settings.effort))
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
-        test_pin = development_roles.is_test_kind(row.kind)
-        pin = moves.member_pin(row.id, group, test_pin=test_pin)
+        pin = moves.member_pin(row.id, group, test_member=is_test_kind(row.kind))
         if isinstance(pin, note_file.NumberedAccountLabel):
             return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
                                                   member_launch.Effort(settings.effort))
@@ -2394,11 +2388,76 @@ def profile_worker_berth_environment(row: staff.StaffRow, record: staff.StaffSna
     key = phase_reservation.phase_session_for_owner(owner, run, phase) if phase else ""
     if not key:
         return {}
-    environment = {"UNIT_RUN_DIR": str(run), phase_reservation.SESSION_ENVIRONMENT: key}
-    if (is_test_kind(row.kind)
-            and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run)):
+    return {"UNIT_RUN_DIR": str(run), **_berth_variables(owner, row.kind, run, key)}
+
+
+def _berth_variables(owner: staff.StaffRow, kind: staff.Kind, run: Path, key: str) -> dict[str, str]:
+    """Name the phase reservation that the worker uses."""
+    if not key:
+        return {}
+    environment = {phase_reservation.SESSION_ENVIRONMENT: key}
+    if is_test_kind(kind) and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(run):
         environment[BOUND_PHASE_ENVIRONMENT] = "1"
     return environment
+
+
+@dataclass(frozen=True)
+class WorkerVariables:
+    """The variables that tell a worker session its role, its run and its phase."""
+
+    values: dict[str, str]
+    removed: frozenset[str]
+    agent_name: str = ""
+
+
+def _worker_variables(name: str, run: Path | None, berth: dict[str, str]) -> WorkerVariables:
+    """Name the role and the run, and drop the owner's own identity."""
+    values = {"UNIT_TEAM_ROLE": name, **berth}
+    removed = frozenset({"STAFF_ID"})
+    if phase_reservation.SESSION_ENVIRONMENT not in berth:
+        removed |= {phase_reservation.SESSION_ENVIRONMENT}
+    if run is not None:
+        values["UNIT_RUN_DIR"] = str(run)
+    return WorkerVariables(values, removed)
+
+
+def switch_variables(row: staff.StaffRow, record: staff.StaffSnapshot, run: Path) -> WorkerVariables:
+    """Give the new session of a worker the variables of its old session."""
+    owner = record.parent_of(row)
+    variables = _worker_variables(row.name, run, profile_worker_berth_environment(row, record, run))
+    saved = pane_launch.newest_publication(pane_launch.record_directory(), (row.id, row.current_session))
+    temporary = saved.entry["environment"].get("TMPDIR") if saved is not None else os.environ.get("TMPDIR")
+    if temporary:
+        variables.values["TMPDIR"] = temporary
+    return replace(variables, agent_name=agent_name(owner, row.name) if owner is not None else "")
+
+
+def owner_policy(owner: staff.StaffRow | None, policy: LaunchPolicy) -> LaunchPolicy:
+    """A worker of an enrolled showrunner has read tools only."""
+    if owner is not None and isinstance(enrolled_worker_owner(owner), EnrolledPaths):
+        return replace(policy, tools=ToolAccess.SHOWRUNNER_REVIEW)
+    return policy
+
+
+class NoSwitchSplit(Enum):
+    OWNER_CLOSED = "the owner has no pane to split"
+
+
+def open_switch_split(row: staff.StaffRow, client: herdr.Herdr, directory: Path, environment: dict[str, str],
+                      label: str) -> herdr.ExistingPane | NoSwitchSplit:
+    """Open an empty shell beside the owner for a worker that has no pane."""
+    record = staff.snapshot()
+    owner = record.parent_of(row)
+    if owner is None:
+        return NoSwitchSplit.OWNER_CLOSED
+    destination = _destination(owner, row.name, _evidence(owner.id, record, client), client)
+    if isinstance(destination, herdr.ExistingPane):
+        return destination
+    if not isinstance(destination, herdr.SplitPane):
+        return NoSwitchSplit.OWNER_CLOSED
+    pane = herdr.open_split(client, replace(destination, label=label), directory, environment)
+    client.label_pane(pane, label)
+    return herdr.ExistingPane(pane, client.command_terminal(pane))
 
 
 def wake_worker_results(hold: WorkerLockHold, identity: StaffId) -> None:
@@ -2532,6 +2591,12 @@ def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
     settings = conf.read("direct")
     deadline = time.monotonic() + settings.number("worker_first_turn_seconds")
     with operation_deadline.within(deadline):
+        ready = client.wait_for_prompt_input(pane, int(operation_deadline.remaining() * 1000), codex=True)
+        if isinstance(ready, herdr.PromptInputTimedOut):
+            screen = ready.screen if isinstance(ready.screen, str) else "Herdr could not read the screen."
+            command = shlex.join(client.argv("pane", "list"))
+            raise herdr_types.HerdrFailure(
+                f"The Codex start screen has no empty input line. Run `{command}` to see the open panes.\n{screen}")
         client.prompt_terminal(pane, terminal, settings.text("worker_first_turn_text"))
         return wait_first_turn(client, pane, deadline)
 
@@ -2555,8 +2620,8 @@ def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session:
     raise herdr_types.HerdrFailure(failure)
 
 
-def _codex_start_session(client: herdr.Herdr, pane: str, *,
-                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
+def codex_start_session(client: herdr.Herdr, pane: str, *,
+                        pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
     row = client.pane_row(pane) if isinstance(pane_row, pane_reader.PaneNotRead) else pane_row
     if isinstance(row, pane_reader.NoPane):
         raise herdr_types.HerdrFailure("Codex pane is missing")
@@ -2687,7 +2752,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                         return AdmissionRefused(str(error))
                 recorder_lock.close()
                 try:
-                    native = (_codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
+                    native = (codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
                               client.native_session(identity, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane))
                     if policy.settings.kind == "codex":
                         entry = client.codex_launch(identity)
@@ -2815,17 +2880,11 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         environment = policy.configuration.environment(environment)
     launch_home = (staff.SessionHome(Path(environment["CODEX_HOME"]))
                    if policy.settings.kind == "codex" else staff.HomeUnknown())
-    environment["UNIT_TEAM_ROLE"] = name.value
-    unset_environment = frozenset({"STAFF_ID"})
-    if berth_session:
-        environment[phase_reservation.SESSION_ENVIRONMENT] = berth_session
-        if (is_test_kind(kind)
-                and phase_reservation.retained_phase_environment(owner).get("UNIT_RUN_DIR") == str(allowed.run)):
-            environment[BOUND_PHASE_ENVIRONMENT] = "1"
-    else:
-        unset_environment |= {phase_reservation.SESSION_ENVIRONMENT}
-    if explicit or base_kind(owner.kind) == "unit" or isinstance(paths, EnrolledPaths):
-        environment["UNIT_RUN_DIR"] = str(allowed.run)
+    names_run = explicit or base_kind(owner.kind) == "unit" or isinstance(paths, EnrolledPaths)
+    variables = _worker_variables(name.value, allowed.run if names_run else None,
+                                  _berth_variables(owner, kind, allowed.run, berth_session))
+    environment.update(variables.values)
+    unset_environment = variables.removed
     if temporary := os.environ.get("TMPDIR"):
         environment["TMPDIR"] = temporary
     prepared = herdr.prepare_session_environment(str(row.current_session) if row is not None and not switching else "", str(directory), environment,
@@ -2926,7 +2985,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if not identity and policy.settings.kind == "codex":
             if isinstance(outcome, herdr.PromptNotSubmitted) and deferred_opening is None:
                 raise herdr_types.HerdrFailure(outcome.reason)
-            native = _codex_start_session(client, launched.pane)
+            native = codex_start_session(client, launched.pane)
             command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
                 command.environment, command.argv, kind="codex")
@@ -3127,10 +3186,6 @@ def close(parent: StaffId, name: WorkerName, *,
                     if (isinstance(observed, ClosedWorker) and terminal
                             and any(_text(item, "terminal_id") in ("", terminal) for item in read.panes)):
                         return _uncertain(row, "the parked terminal's closure is unconfirmed")
-                    if not isinstance(observed, ClosedWorker) or terminal:
-                        confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
-                                       import_module("scripts.agents.detached_runs").confirm_worker_park)
-                        confirm(park.run, row, passed)
             _retire_launch(row, client, record)
             _layout(parent, evidence)
             return Closed()
@@ -3253,7 +3308,7 @@ def main(arguments: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start-or-resume")
     _ = start.add_argument("name")
-    _ = start.add_argument("--role", required=True)
+    _ = start.add_argument("--role", choices=staff.ORDINARY_WORKER_ROLES, required=True)
     _ = start.add_argument("--account", default="")
     end = commands.add_parser("close")
     _ = end.add_argument("name")
@@ -3286,13 +3341,10 @@ def main(arguments: list[str] | None = None) -> int:
             return ExitCode.REFUSED
         role = cast(WorkerRole, args.role)
         account = DestinationWorkerAccount(args.account) if args.account else ConfiguredWorkerAccount.CURRENT
-        existing = worker_admission.find_worker(record, owner.id, name.value)
         configuration: models_registry.LaunchModelConfiguration | None = None
 
         def preflight_kind() -> Literal["claude", "codex"] | None:
             nonlocal configuration
-            if role.startswith("astra-"):
-                return resume_launch_kind(role, existing)
             try:
                 configuration = models_registry.launch_snapshot()
             except (OSError, ValueError, subprocess.SubprocessError):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from hashlib import sha256
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -19,12 +20,17 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from typing import cast
+from typing import TypedDict, cast
 
+from scripts.list_stop import admission
+from scripts.list_stop.admission import admitted
 from scripts.lib import atomic_file
-from scripts.production import change_review as tables
+from scripts.production import change_move, change_review as tables
 from scripts.production import investigation, issues, list_records, proposal_issue, record_store, staff, the_list
-from scripts.review_links import review_page
+from scripts.production import update_registration
+from scripts.production import list_settings
+from scripts.production.list_destination import ListDestination
+from scripts.review_links import item_links, new_item_dialog, review_page
 
 # Use the same table format, locks and writer as change_review.
 from scripts.production.change_review import (
@@ -537,14 +543,297 @@ def run(path: Path, *, apply: bool, import_only: bool = False) -> int:
     return removed
 
 
+@dataclass(frozen=True)
+class OldSource:
+    kind: str
+    path: Path
+    stored: bool = False
+
+    def digest(self, key: str) -> str:
+        if self.kind == "change":
+            return change_move.digest(key, self.path)
+        return sha256(self.path.read_bytes()).hexdigest()
+
+
+@dataclass
+class OldRecords:
+    sources: dict[str, OldSource]
+    rows: dict[str, list_records.ScannedListRow]
+    targets: dict[str, list_records.ScannedListRow]
+    investigations: tuple[tuple[str, Path, bool], ...] = ()
+
+
+def old_records() -> OldRecords:
+    """Read the records without opening a proof lock or updating an index."""
+    return _old_records(list_records.scan_list_records(require_root=True))
+
+
+def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords:
+    root = record_store.state_root()
+    docs = Path.home() / "rust/hanadocs"
+    sources: dict[str, OldSource] = {}
+    aliases: list[tuple[str, str]] = []
+    destinations: list[tuple[str, ListDestination]] = []
+    rows: dict[str, list_records.ScannedListRow] = {}
+    for row in scanned:
+        if row.item.id in rows:
+            raise ValueError(f"Ambiguous item {row.item.id}")
+        rows[row.item.id] = row
+    investigations: list[tuple[str, Path, bool]] = []
+    owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
+    paths = (path for owner in owners for path in investigation.review_record_paths(owner, strict=True))
+    for path in sorted(paths, key=lambda path: ("archive" in path.relative_to(root).parts, path)):
+        fields = {name: value.text for name, value in issues.located_numbered_note(path.read_text()).fields.items()}
+        key = f"investigation/{fields['owner']}/{fields['id']}"
+        stored = (fields.get("kind") != investigation.InvestigationKind.BUG
+                  and fields["state"] == investigation.InvestigationState.READ and not fields.get("list_destination"))
+        investigations.append((key, path, fields["state"] != investigation.InvestigationState.READ))
+        sources[key] = OldSource("investigation", path, stored)
+        if fields.get("list_destination"):
+            destinations.append((key, ListDestination.decode(fields["list_destination"])))
+        submission = new_item_dialog.decode_submission(fields.get("review_submission", ""))
+        if isinstance(submission, new_item_dialog.ReviewSubmission):
+            kind = new_item_dialog.SubmissionKind(fields.get("kind", "investigation"))
+            aliases.append((key, new_item_dialog.submission_key(kind, staff.StaffId(fields["owner"]),
+                                                               fields["id"], submission.request_id)))
+    for path in sorted([*root.glob("*/questions/*.md"), *docs.glob("issues/question-*.md")]):
+        question = update_registration.read_question_record(path)
+        key = update_registration.staff_question_source_key(question)
+        if key in sources and not sources[key].stored:
+            continue
+        sources[key] = OldSource("question", path, question.status == "closed")
+        if details := question.item.get("review_submission"):
+            request = new_item_dialog.read_submission(details).request_id
+            aliases.append((key, "submission/question/" + request))
+            aliases.append((key, new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
+                question.owner, question.item.get("review_id", ""), request)))
+    for path in sorted([*root.glob("*/proposals/*.md"), *docs.glob("issues/*.md")]):
+        if issues.issue_text_header(path.read_text()).decoded_fields().get("proposal_id"):
+            sources[f"proposal/{path}"] = OldSource("proposal", path)
+    changes = list(change_move.records())
+    for key, path, _ in changes:
+        sources[key] = OldSource("change", path)
+    ledger = Path.home() / ".local/state/nightly-review/ledger.md"
+    if ledger.is_file():
+        for index, line in enumerate(ledger.read_text().splitlines()):
+            if line.startswith("- "):
+                sources[f"efficiency/{ledger}/{index}"] = OldSource("efficiency", ledger)
+    for key, alias in aliases:
+        _ = sources.setdefault(alias, sources[key])
+    for row in scanned:
+        origin = row.item.native_question
+        if (isinstance(origin, list_records.NativeQuestionItem) and origin.source_key.startswith("submission/question/")
+                and row.item.question_registration):
+            metadata = update_registration.read_question_metadata(row.item.id, row.item.question_registration)
+            request = origin.source_key.rsplit("/", 1)[1]
+            aliases.append((origin.source_key, f"question/{metadata.owner}/{row.item.id}.md"))
+            aliases.append((origin.source_key, new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
+                metadata.owner, str(metadata.fields.get("review_id", "")), request)))
+    targets = item_links.old_item_targets(rows.values(), aliases, destinations)
+    family = list_settings.Family.CHANGES
+    moved = list_settings.is_moved(family)
+    stop = admission.read() if moved else None
+    released = moved and not (stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED)
+    for key, path, _ in changes:
+        # After release, a transfer takes precedence over the original Item cell.
+        if released and key in targets:
+            continue
+        destination = change_move.withdrawn_item(key, path, key in targets)
+        if destination == "stored":
+            sources[key] = OldSource("change", path, stored=True)
+        elif destination:
+            if destination in rows:
+                targets[key] = rows[destination]
+            else:
+                _ = targets.pop(key, None)
+    return OldRecords(sources, rows, targets, tuple(investigations))
+
+
+def destination_map(records: OldRecords) -> str:
+    lines = ["kind\tkey\titem\trule"]
+    for key in sorted(records.sources.keys() | records.targets.keys()):
+        source = records.sources.get(key)
+        prefix = key.partition("/")[0]
+        kind = source.kind if source else "change" if re.fullmatch(r"[^/]+/[CAD]\d+", key) else prefix
+        if row := records.targets.get(key):
+            item = row.item.id
+            rule = "open" if row.item.state is not list_records.ItemState.CLOSED else "closed"
+            rule += ", reviews" if key in row.item.reviews else ", stored link"
+            rule += ", latest opening, highest number"
+        elif source and source.stored:
+            item, rule = "stored, read only", "closed " + source.kind
+        else:
+            item, rule = "none", "no stored link"
+        lines.append("\t".join((kind, key, item, rule)))
+    return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class Join:
+    kind: str
+    key: str
+    item: str
+    action: str
+    reason: str
+
+
+def joins(path: Path) -> list[Join]:
+    lines = path.read_text().splitlines()
+    if not lines or lines[0] != "kind\tkey\titem\taction\treason":
+        raise ValueError("Expected kind, key, item, action and reason")
+    plans: list[Join] = []
+    seen: set[str] = set()
+    for line in lines[1:]:
+        kind, key, item, action, reason = line.split("\t")
+        if not reason or key in seen or action != "join" or not re.fullmatch(r"L[1-9]\d*", item):
+            raise ValueError(f"Invalid join {line}")
+        list_records.validate_review_keys((key,))
+        plans.append(Join(kind, key, item, action, reason))
+        seen.add(key)
+    return plans
+
+
+def join_source(records: OldRecords, plan: Join) -> OldSource:
+    source = records.sources[plan.key]
+    if source.kind != plan.kind or source.stored:
+        raise ValueError("Wrong kind or stored question")
+    return source
+
+
+class JoinRecovery(TypedDict):
+    kind: str
+    key: str
+    item: str
+    keeper: staff.StaffId
+    source_path: str
+    source_hash: str
+    before: str
+    linked_before: bool
+
+
+def checked_joins(records: OldRecords, plans: list[Join], *, show: bool) -> list[JoinRecovery]:
+    entries: list[JoinRecovery] = []
+    counts: Counter[str] = Counter()
+    for plan in plans:
+        try:
+            row = records.rows[plan.item]
+            source = join_source(records, plan)
+            path = the_list.change_backfill_item_path(row.keeper, plan.item)
+            before = path.read_bytes().decode()
+            fields, _ = list_records.item_store(row.keeper).parse_text(plan.item, before)
+            links = list_records.read_review_keys(cast(object, json.loads(fields.get("reviews", "[]"))))
+            entries.append(JoinRecovery(kind=plan.kind, key=plan.key, item=plan.item, keeper=row.keeper,
+                                        source_path=str(source.path), source_hash=source.digest(plan.key),
+                                        before=before, linked_before=plan.key in links))
+            counts[plan.kind] += 1
+            if show:
+                print(plan.action, plan.key, plan.item, fields["state"], plan.reason, sep="\t")
+        except (KeyError, OSError, ValueError) as error:
+            print(plan.key, plan.item, error, file=sys.stderr)
+    if show:
+        print(f"{len(entries)} joins, {len(plans) - len(entries)} errors", dict(counts))
+    return entries
+
+
+def plan_joins(records: OldRecords, plans: list[Join]) -> int:
+    return int(len(checked_joins(records, plans, show=True)) != len(plans))
+
+
+JOIN_SOURCE = "List 1103"
+
+
+class LinkHistory(StrEnum):
+    OTHER = "No current tool link or manual removal"
+    OUR_LINK = "The tool added the current link"
+    REMOVED = "Someone removed a link after a join"
+
+
+def link_history(item: list_records.ListItem, key: str) -> LinkHistory:
+    later_change = False
+    for entry in reversed(item.log):
+        event = entry.what
+        if not isinstance(event, list_records.ReviewLinksChanged) or key not in event.keys:
+            continue
+        if key in item.reviews:
+            if entry.source == JOIN_SOURCE and event.action == "Linked reviews":
+                return LinkHistory.OUR_LINK
+            return LinkHistory.OTHER
+        if entry.source == JOIN_SOURCE:
+            if not later_change and event.action == "Unlinked reviews":
+                return LinkHistory.OTHER
+            return LinkHistory.REMOVED
+        later_change = True
+    return LinkHistory.OTHER
+
+
+def join_row(entry: JoinRecovery, links: the_list.LockedReviewLinks, *, undo: bool) -> None:
+    keeper, identity, key = entry["keeper"], entry["item"], entry["key"]
+    item = list_records.load(keeper, identity)
+    if undo:
+        if not entry["linked_before"] and key in item.reviews and link_history(item, key) is LinkHistory.OUR_LINK:
+            _ = the_list.unlink(keeper, identity, [key], source=JOIN_SOURCE, keep_unread=True)
+        return
+    if key in item.reviews:
+        return
+    if link_history(item, key) is LinkHistory.REMOVED:
+        raise ValueError("Someone removed this link. It stays removed.")
+    source = OldSource(entry["kind"], Path(entry["source_path"]))
+    if source.digest(key) != entry["source_hash"]:
+        raise ValueError("Source changed. Make a new list file with this row.")
+    fields, _ = list_records.item_store(keeper).parse_text(identity, entry["before"])
+    if (fields["state"] == list_records.ItemState.CLOSED) != (item.state is list_records.ItemState.CLOSED):
+        raise ValueError("The open or closed state changed. Make a new list file with this row.")
+    _ = the_list.link(keeper, identity, [key], source=JOIN_SOURCE, keep_unread=True, review_links=links)
+
+
+def run_joins(path: Path, *, undo: bool = False) -> int:
+    plans = joins(path)
+    journal = path.with_name(path.name + ".recovery.json")
+    with the_list.LockedReviewLinks.hold([plan.key for plan in plans]) as links:
+        if journal.exists() or undo:
+            entries = cast(list[JoinRecovery], json.loads(journal.read_text()))
+        else:
+            entries = checked_joins(_old_records(links.initial_rows()), plans, show=False)
+            if len(entries) != len(plans):
+                return 1
+            if not atomic_file.create_text_atomic(journal, json.dumps(entries)):
+                raise ValueError("Recovery file already exists")
+        for plan, entry in zip(plans, entries, strict=True):
+            if (plan.key, plan.item, plan.kind) != (entry["key"], entry["item"], entry["kind"]):
+                raise ValueError("Join list changed")
+        errors = 0
+        for entry in reversed(entries) if undo else entries:
+            try:
+                join_row(entry, links, undo=undo)
+            except (OSError, ValueError, KeyError) as error:
+                # All remaining links need the same scan.
+                if not undo and isinstance(error, list_records.IncompleteListScan):
+                    raise
+                print(entry["key"], entry["item"], error, file=sys.stderr)
+                errors += 1
+        return int(bool(errors))
+
+
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("verb", choices=("plan", "import-closed", "apply"))
-    _ = parser.add_argument("file", type=Path)
+    _ = parser.add_argument("verb", choices=("plan", "import-closed", "apply", "join-plan", "join-apply",
+                                               "join-undo", "destinations"))
+    _ = parser.add_argument("file", type=Path, nargs="?")
     args = parser.parse_args()
     try:
         verb = cast(str, args.verb)
-        _ = run(cast(Path, args.file), apply=verb != "plan", import_only=verb == "import-closed")
+        if verb == "destinations":
+            print(destination_map(old_records()), end="")
+            return 0
+        path = cast(Path | None, args.file)
+        if path is None:
+            parser.error("Supply a file.")
+        if verb == "join-plan":
+            return plan_joins(old_records(), joins(path))
+        if verb in ("join-apply", "join-undo"):
+            return run_joins(path, undo=verb == "join-undo")
+        _ = run(path, apply=verb != "plan", import_only=verb == "import-closed")
     except (OSError, ValueError, KeyError, sqlite3.Error, tables.ChangeReviewError) as error:
         print(f"obsolete_records: {error}", file=sys.stderr)
         return 1
@@ -552,4 +841,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], lambda _: main()))

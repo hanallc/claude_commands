@@ -32,9 +32,7 @@ PROMPT_RECORD = "production/prompt_record.py"
 LEDGER_PATH = "~/.local/state/prompt-ledger"
 PYTHON = "~/.claude/scripts/lib/py"
 DENY_RULES = (
-    f"Write({LEDGER_PATH}/**)",
     f"Edit({LEDGER_PATH}/**)",
-    "Write(~/.claude*/projects/**/*.jsonl)",
     "Edit(~/.claude*/projects/**/*.jsonl)",
     "Bash(herdr pane send-text*)",
     "Bash(herdr pane send-keys*)",
@@ -52,11 +50,14 @@ LEDGER_LOCATION = re.compile(
 
 
 def matching_rules(tool: str, value: str) -> tuple[str, ...]:
-    """Match the Bash prefixes and recursive path globs in this rule set."""
+    """Match the Bash prefixes and recursive path globs in this rule set.
+
+    Claude applies an Edit rule to every built-in tool that edits files, so it also refuses a Write call.
+    """
     matches: list[str] = []
     for rule in (*DENY_RULES, EXISTING_GH_RULE):
         rule_tool, _, pattern = rule[:-1].partition("(")
-        if tool != rule_tool:
+        if rule_tool != ("Edit" if tool == "Write" else tool):
             continue
         if tool == "Bash":
             if fnmatchcase(value, pattern):
@@ -297,18 +298,20 @@ class DenyRuleReachTests(TestCase):
     def test_console_and_agent_routes_use_python_delivery(self) -> None:
         console_sender = (
             ("review_links/change_page.py", "console_words_outcome", "unrouted_alert.message_outcome"),
-            ("production/unrouted_alert.py", "message_outcome", "session_send.send_argv"),
-            ("production/unrouted_alert.py", "message_outcome", "subprocess.run"),
+            ("production/unrouted_alert.py", "message_outcome", "session_send.send_words"),
+            ("message/session_send.py", "send_words", "send_argv"),
+            ("message/session_send.py", "send_words", "subprocess.run"),
         )
         routes = {
             "Console Go": (
-                (SERVE, "go_post", "list_page.deliver_go"),
-                ("review_links/list_page.py", "_deliver_go", "change_page.send_once"),
+                (SERVE, "go_post", "self.save_and_send_go"),
+                (SERVE, "save_and_send_go", "list_page.deliver_go"),
+                ("review_links/list_page.py", "_deliver_go", "send_to_recipients"),
+                ("review_links/list_page.py", "send_to_recipients", "change_page.send_once"),
                 *console_sender,
             ),
             "Review answer": (
-                (SERVE, "review_post", "self.read_review_save"),
-                (SERVE, "read_review_save", "self.save_review"),
+                (SERVE, "review_post", "self.save_review"),
                 (SERVE, "save_review", "self.deliver_review"),
                 (SERVE, "browser_answer", "change_browser.submit"),
                 (SERVE, "browser_answer", "change_page.deliver"),
@@ -375,10 +378,10 @@ class DenyRuleReachTests(TestCase):
             ("Bash", "gh api repos/hanallc/hana/actions/variables/MACOS_CI -X PATCH",
              ("Bash(gh api *actions/variables*)",)),
             ("Edit", f"{LEDGER_PATH}/2026-12.jsonl", (f"Edit({LEDGER_PATH}/**)",)),
-            ("Write", f"{LEDGER_PATH}/old/2026-12.jsonl", (f"Write({LEDGER_PATH}/**)",)),
+            ("Write", f"{LEDGER_PATH}/old/2026-12.jsonl", (f"Edit({LEDGER_PATH}/**)",)),
             ("Edit", f"{LEDGER_PATH}-backup/2026-12.jsonl", ()),
             ("Edit", "~/.claude1/projects/x/y.jsonl", ("Edit(~/.claude*/projects/**/*.jsonl)",)),
-            ("Write", "~/.claude/projects/y.jsonl", ("Write(~/.claude*/projects/**/*.jsonl)",)),
+            ("Write", "~/.claude/projects/y.jsonl", ("Edit(~/.claude*/projects/**/*.jsonl)",)),
             ("Edit", "~/.claude1/projects/x/y.json", ()),
         ):
             with self.subTest(tool=tool, value=value):
@@ -405,7 +408,7 @@ class DenyRuleReachTests(TestCase):
         self.assertTrue(calls(function(ledger, "append"), "writing"))
         writer = function(function(ledger, "writing"), "write")
         self.assertTrue(calls(writer, "os.write"))
-        hook = python_source("hooks/user-prompt-submit-conversation-pause.py")
+        hook = python_source("hooks/prompt_steps.py")
         self.assertTrue(calls(hook, "prompt_ledger.append"))
         recorder = python_source(PROMPT_RECORD)
         for name in ("record_queued", "_import"):

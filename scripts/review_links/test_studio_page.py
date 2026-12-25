@@ -14,8 +14,8 @@ from unittest.mock import patch
 from scripts.agents.remote import local_machine
 from scripts.production import list_records
 from scripts.production import staff
-from scripts.review_links import change_page, list_page, studio_page
-from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
+from scripts.review_links import change_page, list_page, page_frame, studio_page
+from scripts.review_links.browser_test_support import MarionetteFirefox, UNTIL_SCRIPT, firefox_probe_results, shared_firefox
 
 
 def producer(identity: str, name: str) -> staff.StaffRow:
@@ -95,11 +95,7 @@ class StudioPageTests(unittest.TestCase):
         # Firefox uses bits for coarse (1), fine (2) and hover (4).
         pointer(f'Services.prefs.setIntPref("ui.primaryPointerCapabilities",{6 if hover else 1})')
         _ = self.enterContext(browser.page(page.as_uri(), 960, 480, reduced_motion=True))
-        _ = browser.command("WebDriver:ExecuteAsyncScript", {"script": """
-const done=arguments[0];
-if(document.readyState==="complete") done();
-else window.addEventListener("load",()=>done(),{once:true});
-""", "args": []})
+        browser.wait_for_load(page.as_uri())
         return browser
 
     def point_at(self, browser: MarionetteFirefox, selector: str) -> None:
@@ -139,6 +135,44 @@ return visible ? 'visible' : 'clipped';
             self.point_at(browser, selector)
             self.assertEqual(browser.script(width, [selector]), before)
             self.assertFalse(browser.script("return !!document.querySelector('.studio-preview')", []))
+
+    def test_pause_and_resume_survive_a_pending_pause(self) -> None:
+        page = """<!doctype html><body><div data-studio-view></div><div data-org-view>
+<div class="org-col"><div data-staff-id="unit"><span class="org-name">Studio</span>
+<button data-pause-member="unit" aria-checked="true">Run</button></div>
+<div data-staff-id="child"><span class="org-name">Child</span>
+<button data-pause-member="child" aria-checked="false">Run</button></div>
+<div data-pause-progress hidden><progress></progress><span role="status"></span></div></div></div>
+<script>""" + page_frame.HELD_SEND_SCRIPT + studio_page.org_script("Studio") + """
+(async()=>{""" + UNTIL_SCRIPT + """
+ const send=fetch,failures=[],posts=[];
+ let release;
+ window.fetch=async(url,options)=>{
+  if(url.endsWith('/confirm')) return Response.json({});
+  if(!url.endsWith('/pause-actions.json')) return new Promise(()=>{});
+  const {verb}=JSON.parse(options.body);
+  posts.push(verb);
+  if(verb==='pause') await new Promise(resolve=>{release=resolve;});
+  return Response.json({state:'done',members:{unit:verb==='resume'}});
+ };
+ try{
+  const button=document.querySelector('[data-pause-member]');
+  const child=document.querySelector('[data-pause-member=child]');
+  button.click();
+  button.click();
+  child.click();
+  const keys=()=>Object.keys(localStorage).filter(key=>key.startsWith('console-save:'));
+  if(keys().length!==3 || posts.join()!=='pause') throw Error('Each Resume must wait in the store.');
+  if(button.getAttribute('aria-checked')!=='true') throw Error('The second press did not show Resume.');
+  release();
+  await until(()=>!keys().length,'The commands did not finish.');
+  if(posts.join()!=='pause,resume,resume' || button.getAttribute('aria-checked')!=='true')
+   throw Error('The commands lost their order.');
+ }catch(error){failures.push(String(error));}
+ await send('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_tabs_put_all_first_then_each_active_producer_by_name(self) -> None:
         markup = self.markup(Counter({DWIGHT.id: 2, GHOST: 1}))

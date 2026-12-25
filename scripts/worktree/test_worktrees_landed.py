@@ -1,29 +1,105 @@
 """Test worktrees landed."""
 from __future__ import annotations
+import io
 import fcntl
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
+import sys
 import socket
 import subprocess
-from typing import cast
+from types import SimpleNamespace
+from typing import cast, override
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
+from dataclasses import replace
+from scripts.direct import phase_reservation, plan_history
 from unittest.mock import patch
 from uuid import uuid4
-from scripts.agents import remote
-from scripts.lib import build_folder_lock, build_folders, finished_output, removal_guard, scratch
+from scripts.agents import pane_record, remote
+from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, process_start, removal_guard, scratch
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
 
 
+def fixture_claim(tree: Path, tools: Path, target: str, *, retry: bool = False, rewritten: bool = False,
+                  protected: str = "HEAD") -> dict[str, str]:
+    """Use a private ledger in gate guests that lack cargo-berth. An open claim protects the commit `protected`."""
+    from scripts.direct.test_phase_reservation import checkout_board
+
+    board = checkout_board(tree)
+    command = tools / "cargo-berth"
+    _ = command.write_text(f"""#!{sys.executable}
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+verb, *args = sys.argv[1:]
+claims = ["fixture-claim", "second-claim"] if {retry!r} else ["fixture-claim"]
+claim = args[args.index("--reservation") + 1] if "--reservation" in args else args[-2] if verb == "release" else ""
+ledger = Path(__file__).with_name(claim + ".json")
+if verb == "board" and "--reservation" in args and ledger.is_file():
+    print(ledger.read_text())
+elif verb == "board" and "--reservation" in args:
+    tip = subprocess.run(["git", "rev-parse", {protected!r}], capture_output=True, text=True, check=True).stdout.strip()
+    print(json.dumps(dict(payload=dict(data=dict(
+        reservation_id=claim, lifecycle=dict(status="outstanding", protected_tip=tip))))))
+elif verb == "board":
+    board = json.loads({json.dumps(board)!r})
+    entries = board["payload"]["data"]["targets"][0]["reservations"]
+    entries[:] = [dict(entries[0], reservation_id=name) for name in claims
+                  if not ledger.with_name(name + ".json").is_file()]
+    print(json.dumps(board))
+elif verb == "release" and claim in claims and args[-1] == "--json":
+    assert Path.cwd() == Path({str(tree)!r})
+    if "--abandon" in args:
+        status = "released"
+        disposition = dict(kind="abandoned", evidence=args[args.index("--why") + 1])
+    elif subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", {target!r}]).returncode == 0:
+        status = "integrated"
+        disposition = dict(kind="rewritten_integration" if {rewritten!r} else "integrated")
+    else:
+        status = "outstanding"
+        disposition = dict(kind="outstanding")
+    lifecycle = dict(status="outstanding" if status == "outstanding" else "released_after_checkpoint",
+                     disposition=disposition)
+    data = dict(reservation_id=claim, lifecycle=lifecycle)
+    if claim == "second-claim" and not ledger.with_suffix(".retry").is_file():
+        ledger.with_suffix(".retry").touch()
+        status = "outstanding"
+        disposition = dict(kind="outstanding")
+    elif status != "outstanding":
+        ledger.write_text(json.dumps(dict(payload=dict(data=data))))
+    release = dict(status="released", reservation_id=claim, disposition=disposition)
+    if status == "outstanding":
+        release = dict(status="checkpointed", reservation_id=claim, pending_paths=["code.txt"])
+    print(json.dumps(dict(verb=verb, status=status, reservations=[claim],
+                          payload=dict(kind="release", data=release))))
+else:
+    sys.exit(1)
+""")
+    command.chmod(0o755)
+    return {"reservation_id": "fixture-claim", "coordination_run_id": "fixture-run"}
+
+
 NO_HOLDER_LINE = ("Send this line to the showrunner: no staff row holds the kept-branches duty. "
                   + "Run: agents duty move kept-branches --to <staff>")
 
 class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        tools = self.root / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        self.environment["PATH"] = str(tools) + os.pathsep + self.environment["PATH"]
+
     def test_merged_checkpoint_and_plan_shrink_end_all_recorded_items(self) -> None:
         for branch in ("checkpoint", "ancestor-with-earlier-target-date", "without-branch-config",
                        "protected-origin", "protected-origin-ahead", "protected-origin-unknown-commit"):
@@ -134,7 +210,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             return run_git(repo, *arguments, check=check, input_text=input_text)
 
         with patch.dict(os.environ, self.environment, clear=True), patch.object(worktrees, "git", counted):
-            results = worktrees.end_landed(self.repository, "integration", present=False)
+            results = worktrees.end_landed(self.repository, "integration")
 
         self.assertCountEqual(
             [(type(result).__name__, result.path) for result in results],
@@ -282,6 +358,162 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                                                 + f"branch {name} here and on origin\n")
                 self.assert_ended(tree, name)
 
+    def test_finish_rechecks_the_checkout_after_the_move_lock_wait(self) -> None:
+        for case in ("free", "dirty", "busy", "timeout", "automatic", "branch", "output"):
+            with self.subTest(case=case):
+                if case != "free":
+                    self.setUp()
+                config = Path(self.environment["CONF_DIR"])
+                _ = write_config_fixture(config / "lint.conf", "disk_cleanup.lock_wait_seconds=11\ndisk_cleanup.lock_retry_seconds=3\n")
+                _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={self.trees}\n")
+                if case == "output":
+                    tree, branch, output = self.landed_with_output()
+                else:
+                    tree = self.trees / case
+                    branch = case
+                    self.make(tree, branch)
+                    output = tree
+                if case in ("automatic", "branch", "output"):
+                    _ = self.git(self.repository, "worktree", "remove", str(tree))
+                notes = tree / "notes.txt"
+                if case == "busy":
+                    _ = notes.write_text("unsaved")
+                waits: list[float] = []
+                clock = SimpleNamespace(monotonic=lambda: sum(waits))
+                with (patch.dict(os.environ, self.environment, clear=True),
+                      patch.object(build_folder_lock, "time", clock),
+                      patch.object(finished_worktrees, "time", clock),
+                      patch.object(checkout_safety, "process_directories") as scan,
+                      patch.object(finished_worktrees, "program_name", return_value="editor")):
+                    scan.return_value = checkout_safety.ProcessDirectoriesRead(())
+                    folder = worktrees.move_folder()
+                    folder.mkdir(parents=True, exist_ok=True)
+                    with (folder / "move.lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+
+                        def release(seconds: float) -> None:
+                            waits.append(seconds)
+                            if case != "timeout" and case != "output":
+                                fcntl.flock(lock, fcntl.LOCK_UN)
+                            if case == "busy":
+                                scan.return_value = checkout_safety.ProcessDirectoriesRead((
+                                    checkout_safety.ProcessDirectory(os.getpid(), tree),))
+                            if case == "dirty":
+                                _ = notes.write_text("unsaved")
+
+                        clock.sleep = release
+                        if case == "automatic":
+                            result_row, = worktrees.end_landed(self.repository, "integration")
+                            self.assertEqual(result_row, worktrees.Kept(tree, "another worktree move is in progress"))
+                            self.assertEqual(waits, [])
+                            continue
+                        stdout, stderr = io.StringIO(), io.StringIO()
+                        with redirect_stdout(stdout), redirect_stderr(stderr):
+                            code = finished_worktrees.finish_command(tree, discard=case == "busy")
+                        result = subprocess.CompletedProcess(["finish"], code, stdout.getvalue(), stderr.getvalue())
+                notice = f"{tree}: waits for another worktree command, at most 11 seconds"
+                self.assertEqual(result.stdout.splitlines().count(notice), 1, result.stdout + result.stderr)
+                if case in ("timeout", "output"):
+                    self.assertEqual(waits, [3, 3, 3, 2])
+                    prefix = "the checkout is removed; its build output stays: " if case == "output" else ""
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"{output} kept: {prefix}another worktree command held the move lock for 11 seconds", result.stdout)
+                    self.assertTrue(output.is_dir())
+                elif case in ("dirty", "busy"):
+                    self.assertEqual(result.returncode, 4 if case == "dirty" else 1, result.stdout + result.stderr)
+                    self.assertEqual(notes.read_text(), "unsaved")
+                    if case == "busy":
+                        self.assertIn(f"your own session (editor, pid {os.getpid()}) in {tree}", result.stdout)
+                else:
+                    self.assertEqual(waits, [3])
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assert_ended(tree, branch)
+
+    def test_finish_releases_checkout_reservations(self) -> None:
+        for recorded in (False, True):
+            for merged in (False, True):
+                for discard in (False, True):
+                    with self.subTest(recorded=recorded, merged=merged, discard=discard):
+                        if recorded or merged or discard:
+                            self.setUp()
+                        self.check_finish_release(recorded, merged, discard)
+
+        with self.subTest(retry=True):
+            self.setUp()
+            self.check_finish_release(True, True, False, retry=True)
+
+        with self.subTest(rewritten=True):
+            self.setUp()
+            self.check_finish_release(True, True, True, rewritten=True)
+
+    def check_finish_release(self, recorded: bool, merged: bool, discard: bool, *,
+                             retry: bool = False, rewritten: bool = False) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "topic"
+        self.make(tree, tree.name)
+        target = "integration" if merged else "unit-home"
+        if not retry and not rewritten and shutil.which("cargo-berth"):
+            self.environment["PATH"] = os.environ["PATH"]
+            init = self.command(tree, ["cargo-berth", "init", "--json"])
+            self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+            claim = self.command(tree, ["cargo-berth", "claim", "--target", target, "code.txt", "--json"])
+            self.assertEqual(claim.returncode, 0, claim.stdout + claim.stderr)
+            data = cast(dict[str, str], json.loads(claim.stdout)["payload"]["data"])
+        else:
+            data = fixture_claim(tree, self.root / "unconfigured", target, retry=retry, rewritten=rewritten)
+        reservation = data["reservation_id"]
+        tip = self.on_main(tree, tree.name)
+        run = self.root / "run"
+        directory = phase_reservation.phase_directory(run, "2")
+        second = phase_reservation.phase_directory(run, "3")
+        if recorded:
+            run.mkdir()
+            self.environment["UNIT_HISTORY_DIR"] = str(run / "history")
+            staff_file = Path(self.environment["STAFF_FILE"])
+            record = staff.StaffSnapshot.decode(staff_file.read_text())
+            rows = tuple(replace(row, run=staff.OpenRun(run)) if row.kind == "unit" else row for row in record.rows)
+            _ = staff_file.write_text(replace(record, rows=rows).encode())
+            _ = (run / plan_history.STATE_FILENAME).write_text('{"open_phases":[]}')
+            with patch.dict(os.environ, self.environment, clear=True):
+                claims = [(directory, "2", reservation)]
+                if retry:
+                    claims.append((second, "3", "second-claim"))
+                for folder, phase, claim_id in claims:
+                    _ = phase_reservation.enroll(folder, phase, "board_ready")
+                    _ = (folder / phase_reservation.WORKTREE_FILE).write_text(str(tree))
+                    acquisition = phase_reservation.Acquisition(claim_id, data["coordination_run_id"], self.base)
+                    self.assertTrue(phase_reservation.record_active(folder, acquisition))
+
+        if retry:
+            refused = self.finish_worktree(tree, discard=discard)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn(f"{tree} kept: reservation second-claim", refused.stdout)
+            self.assertEqual(self.git(tree, "rev-parse", "HEAD"), tip)
+            self.assertEqual(phase_reservation.read_state(second)["kind"], phase_reservation.ACTIVE)
+        result = self.finish_worktree(tree, discard=discard)
+        if not merged and not discard:
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f"{tree} kept: reservation {reservation}", result.stdout)
+            self.assertIn("outstanding", result.stdout)
+            self.assertEqual(self.git(tree, "rev-parse", "HEAD"), tip)
+            if recorded:
+                self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+            return
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_ended(tree, tree.name)
+        if recorded:
+            self.assertEqual(phase_reservation.read_state(directory), {})
+        if retry:
+            self.assertEqual(phase_reservation.read_state(second), {})
+        board = self.command(self.merge_tree, ["cargo-berth", "board", "--reservation", reservation, "--json"])
+        self.assertEqual(board.returncode, 0, board.stdout + board.stderr)
+        disposition = cast(dict[str, str], json.loads(board.stdout)["payload"]["data"]["lifecycle"]["disposition"])
+        expected = "rewritten_integration" if rewritten else "integrated"
+        self.assertEqual(disposition["kind"], expected if merged else "abandoned")
+        if not merged:
+            self.assertEqual((self.state / worktrees.DISCARD_LOG).read_text().splitlines(), [disposition["evidence"]])
+
     def landed_with_output(self) -> tuple[Path, str, Path]:
         self.layout_fixture(source=self.repository)
         tree, branch = self.trees / "origin/fixture-unit/probe", "fixture-unit-probe"
@@ -355,6 +587,8 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"{output} kept: the checkout is removed; its build output stays: busy", result.stdout)
         self.assertFalse(tree.exists())
+        self.assertFalse(tree.with_name(tree.name + ".lock").exists())
+        self.assertFalse(tree.with_name(tree.name + ".lease.json").exists())
         self.assertTrue(self.record_path(tree).is_file())
         self.assertTrue((output / "artifact").is_file())
 
@@ -449,7 +683,9 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     _ = (tree / "notes.txt").write_text("unsaved\n")
                 before = self.repository_state()
 
-                result = self.finish_worktree(tree, directories=(tree / "src",) if case == "in-use" else ())
+                with (patch.object(finished_worktrees, "program_name", return_value="vim"),
+                      patch.object(finished_worktrees, "session_processes", return_value=set())):
+                    result = self.finish_worktree(tree, directories=(tree / "src",) if case == "in-use" else ())
 
                 expected = {
                     "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. The producer and the showrunner decide; "
@@ -457,7 +693,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     "pushed": (3, f"{tree} kept: the branch is on origin and not on main: "
                                   + f"{case}: work has not reached main (local, origin): {tip}. {NO_HOLDER_LINE}"),
                     "local": (1, f"{tree} kept: {case}: work has not reached main (local): {tip}"),
-                    "in-use": (1, f"{tree} kept: a process works in the checkout"),
+                    "in-use": (1, f"{tree} kept: a process works in the checkout: vim (pid 42) in {tree / 'src'}"),
                 }[case]
                 # The fixture staff record holds no kept-branches duty, so the line names the showrunner and the cause.
                 self.assertEqual((result.returncode, result.stdout.removesuffix("\n")), expected, result.stderr)
@@ -476,6 +712,9 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 recorded = self.git(self.repository, "rev-parse", "refs/heads/renamed").strip()
                 _ = self.git(tree, "switch", "-c", "renamed-real")
                 _ = self.on_main(tree, "renamed-real")
+                tip = self.git(tree, "rev-parse", "HEAD").strip()
+                saved = (f"refs/rescue/discarded/renamed-real/{tip[:12]}: git push origin {tip}:refs/heads/renamed-real\n"
+                         if discard else "")
 
                 result = self.finish_worktree(tree, discard=discard)
 
@@ -483,7 +722,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(result.stdout, f"{tree}: HEAD is on branch renamed-real, not the recorded branch "
                                                 + "renamed; the record now names renamed-real, and branch renamed stays\n"
                                                 + f"finished {tree}: removed the checkout, its build output and "
-                                                + "branch renamed-real here and on origin\n")
+                                                + f"branch renamed-real here and on origin\n{saved}")
                 self.assert_ended(tree, "renamed-real")
                 self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/renamed").strip(), recorded)
 
@@ -607,6 +846,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.make(tree, "renamed")
         _ = self.git(tree, "switch", "-c", "renamed-r1")
         self.publish(tree, "renamed-r1")
+        local = self.git(tree, "rev-parse", "HEAD")
         writer = self.root / "writer"
         _ = self.git(self.root, "clone", "--branch", "renamed-r1", str(self.origin), str(writer))
         tip = self.commit(writer, "remote.txt", "remote\n")
@@ -616,6 +856,9 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Kept origin/renamed-r1 because the local branch did not contain the origin tip", result.stdout)
+        hidden, _, command = result.stdout.splitlines()[-1].partition(": ")
+        self.assertEqual((hidden, command), (f"refs/rescue/discarded/renamed-r1/{local[:12]}", f"git branch renamed-r1 {local}"))
+        self.assertEqual(self.git(self.repository, "rev-parse", hidden), local)
         self.assertFalse(tree.exists())
         self.assertFalse(self.record_path(tree).exists())
         self.assertNotIn("refs/heads/renamed-r1 ", self.repository_state().branches)
@@ -699,11 +942,92 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
 
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
-                                                + f"branch {case} here and on origin\n")
+                                                + f"branch {case} here and on origin\n"
+                                                + f"refs/rescue/discarded/{case}/{local[:12]}: "
+                                                + f"git push origin {local}:refs/heads/{case}\n")
                 self.assert_ended(tree, case)
                 log = Path(self.environment["WORKTREES_STATE_DIR"]) / worktrees.DISCARD_LOG
                 self.assertRegex(log.read_text(encoding="utf-8"),
                                  rf"(?m)^\S+ branch={case} local={local} origin={origin}$")
+
+    def unpushed_worktree(self, name: str) -> tuple[Path, str, str]:
+        """A worktree whose origin branch lacks its last commit; return it with its local tip and origin tip."""
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / name
+        self.make(tree, name)
+        origin = self.commit(tree, "pushed.txt", "pushed\n")
+        self.publish(tree, name)
+        return tree, self.commit(tree, "work.txt", "work\n"), origin
+
+    def test_finish_discard_saves_both_tips_and_prints_their_restore_commands(self) -> None:
+        for removed in (False, True):
+            with self.subTest(checkout_removed=removed):
+                if removed:
+                    self.setUp()
+                tree, local, origin = self.unpushed_worktree("saved")
+                if removed:
+                    _ = self.git(self.repository, "worktree", "remove", str(tree))
+
+                result = self.finish_worktree(tree, discard=True)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_ended(tree, "saved")
+                for tip in (local, origin):
+                    ref = f"refs/rescue/discarded/saved/{tip[:12]}"
+                    self.assertEqual(self.git(self.repository, "rev-parse", ref), tip)
+                    self.assertIn(f"{ref}: git push origin {tip}:refs/heads/saved\n", result.stdout)
+                restore = result.stdout.partition(f"{local[:12]}: git ")[2].splitlines()[0]
+                _ = self.git(self.repository, *restore.split())
+                self.assertEqual(self.git(self.origin, "show", "refs/heads/saved:work.txt"), "work")
+
+    def test_finish_discard_removes_nothing_when_a_tip_cannot_be_saved(self) -> None:
+        for removed in (False, True):
+            with self.subTest(checkout_removed=removed):
+                if removed:
+                    self.setUp()
+                tree, local, origin = self.unpushed_worktree("unsaved")
+                ref = f"refs/rescue/discarded/unsaved/{local[:12]}"
+                _ = self.git(self.repository, "update-ref", ref, origin)
+                if removed:
+                    _ = self.git(self.repository, "worktree", "remove", str(tree))
+                before = self.repository_state()
+
+                result = self.finish_worktree(tree, discard=True)
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"{tree} kept: {ref} does not hold {local}", result.stderr)
+                self.assertEqual(self.repository_state(), before)
+                self.assertEqual(self.git(self.repository, "rev-parse", ref), origin)
+                self.assertEqual((tree / "work.txt").exists(), not removed)
+                self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
+
+    def test_finish_discard_saves_a_reserved_commit_that_the_branch_lost(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        for absent in (True, False):
+            with self.subTest(absent=absent):
+                tree = self.trees / f"moved-{absent}".lower()
+                self.make(tree, tree.name)
+                lost = "2" * 40 if absent else self.commit(tree, "code.txt", "first\n")
+                if not absent:
+                    _ = self.git(tree, "reset", "--hard", "HEAD~1")
+                kept = self.commit(tree, "code.txt", "second\n")
+                _ = fixture_claim(tree, self.root / "unconfigured", "unit-home", protected=lost)
+
+                result = self.finish_worktree(tree, discard=True)
+
+                if absent:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"cannot save protected commit {lost}: the repository lacks commit {lost}", result.stdout)
+                    self.assertEqual(self.git(tree, "rev-parse", "HEAD"), kept)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_ended(tree, tree.name)
+                for tip in (lost, kept):
+                    ref = f"refs/rescue/discarded/{tree.name}/{tip[:12]}"
+                    self.assertEqual(self.git(self.repository, "rev-parse", ref), tip)
+                    self.assertIn(f"{ref}: git push origin {tip}:refs/heads/{tree.name}\n", result.stdout)
 
     def test_finish_discard_keeps_a_worktree_in_use(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
@@ -713,9 +1037,12 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         _ = (tree / "notes.txt").write_text("unsaved\n")
         before = self.repository_state()
 
-        result = self.finish_worktree(tree, directories=(tree,), discard=True)
+        with (patch.object(finished_worktrees, "program_name", return_value="codex"),
+              patch.object(finished_worktrees, "session_processes", return_value={42})):
+            result = self.finish_worktree(tree, directories=(tree,), discard=True)
 
-        self.assertEqual((result.returncode, result.stdout), (1, f"{tree} kept: a process works in the checkout\n"),
+        expected = f"{tree} kept: a process works in the checkout: your own session (codex, pid 42) in {tree}\n"
+        self.assertEqual((result.returncode, result.stdout), (1, expected),
                          result.stderr)
         self.assertEqual(self.repository_state(), before)
         self.assertTrue((tree / "notes.txt").is_file())
@@ -972,6 +1299,44 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
 
 
 
+class CheckoutProcessTests(unittest.TestCase):
+    def test_finish_prefers_the_nearest_agents_processes_and_counts_each_pid_once(self) -> None:
+        tree = Path("/fixture")
+        scan = checkout_safety.ProcessDirectoriesRead((
+            checkout_safety.ProcessDirectory(11, tree / "other"),
+            checkout_safety.ProcessDirectory(12, Path("/fixture (deleted)")),
+            checkout_safety.ProcessDirectory(12, tree),
+            checkout_safety.ProcessDirectory(13, tree / "one\ntwo"),
+        ))
+        for agent, expected in (
+            ("codex", "your own session (my editor, pid 13) in /fixture/one two"),
+            ("claude", "your own session (my editor, pid 13) in /fixture/one two"),
+            ("shell", "a program (pid 11) in /fixture/other"),
+        ):
+            def arguments(pid: int) -> list[str]:
+                if pid == 23 and agent != "shell":
+                    return ["claude"]
+                return [agent if pid == 22 else "sh"]
+
+            with (self.subTest(agent=agent),
+                  patch.object(checkout_safety, "process_directories", return_value=scan),
+                  patch.object(process_start, "running_ancestor_starts", return_value={21: "1", 22: "1", 23: "1"}),
+                  patch.object(pane_record, "process_arguments", side_effect=arguments),
+                  patch.object(subprocess, "check_output", side_effect=["13 24\n24 22\n22 23\n11 23\n23 1\n", "my\neditor\n"]
+                               if agent != "shell" else ProcessLookupError()) as ps):
+                self.assertEqual(finished_worktrees.checkout_process_reason(tree),
+                                 f"a process works in the checkout: {expected}, and 2 more")
+                self.assertEqual(ps.call_count, 1 if agent == "shell" else 2)
+
+    def test_finish_keeps_a_checkout_that_a_sealed_program_mounts(self) -> None:
+        tree = Path("/fixture")
+        scan = checkout_safety.ProcessDirectoriesRead(
+            (checkout_safety.ProcessDirectory(11, Path("/box")),), sealed_folders=(tree / "home",))
+        with patch.object(checkout_safety, "process_directories", return_value=scan):
+            self.assertEqual(finished_worktrees.checkout_process_reason(tree), "a process works in the checkout")
+            self.assertEqual(finished_worktrees.checkout_process_reason(Path("/other")), "")
+
+
 class KeptBranchReceiverTests(unittest.TestCase):
     def test_the_line_names_the_holder_of_the_kept_branches_duty(self) -> None:
         holder = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000b1"), "producer", "ada", staff.StaffRoot(),
@@ -987,6 +1352,25 @@ class KeptBranchReceiverTests(unittest.TestCase):
             self.assertEqual(finished_worktrees.kept_branch_receiver(),
                              "Send this line to the showrunner: the kept-branches holder is unknown: "
                              + "natedev not reached second line. Check it with: agents duty list")
+
+
+class BranchKeepReasonTests(unittest.TestCase):
+    def test_a_test_producer_launch_folder_keeps_no_branch(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout, launch = root / "checkout", root / "launch"
+            checkout.mkdir()
+            launch.mkdir()
+            _ = subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            for kind in ("producer", "test_producer"):
+                with self.subTest(kind=kind):
+                    row = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000c1"), kind, "ada",
+                                         staff.StaffRoot(),
+                                         current_session=staff.StaffId("00000000-0000-4000-8000-0000000000c2"),
+                                         worktree=staff.PresentWorktree(remote.local_machine(), launch))
+                    self.assertEqual(worktrees.branch_keep_reason(checkout, "feature", staff.StaffSnapshot((row,))), "")
+
 
 if __name__ == "__main__":
     _ = unittest.main()

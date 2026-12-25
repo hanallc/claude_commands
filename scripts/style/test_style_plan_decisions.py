@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from scripts.style.ledger_test_support import ticket_owner_id
 
+import io
 import os
 import shutil
 import sqlite3
 import subprocess
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from datetime import date
 from pathlib import Path
 from typing import final
 from unittest import mock
@@ -21,8 +23,9 @@ from scripts.style import style_proposals
 from scripts.style import rules
 from scripts.style import style_ledger
 
-from scripts.style.style_plan_test_support import StylePlanFixture
-from scripts.production import proposal_issue
+from scripts.style.moved_proposals_test_support import configured_keeper, move_to_list
+from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
+from scripts.production import proposal_issue, the_list
 from scripts.production.staff_test_support import fixture_member
 
 
@@ -120,7 +123,7 @@ class StylePlanTests(StylePlanFixture):
                         with self.assertRaisesRegex(RuntimeError, "interruption"):
                             _ = style_plan.next_phase("names", self.plan, self.repo)
                 elif boundary == "assigned":
-                    with mock.patch.object(style_plan, "write_phase", side_effect=RuntimeError("interruption")):
+                    with mock.patch.object(style_plan, "write_rust_phase", side_effect=RuntimeError("interruption")):
                         with self.assertRaisesRegex(RuntimeError, "interruption"):
                             _ = style_plan.next_phase("names", self.plan, self.repo)
                 else:
@@ -269,6 +272,35 @@ class StylePlanTests(StylePlanFixture):
                 self.assertEqual(set(ticket["finding_ids"]), {f.finding_id for f in ledger.proposal_findings(issue)})
                 ledger.ticket_drop(ticket["id"])
                 _ = self.plan.write_text(self.plan_header())
+
+    def test_refill_takes_the_answer_of_the_list_item_after_the_proposals_move(self) -> None:
+        rule = self.rule("read")
+        self.sync()
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        keeper = configured_keeper().id
+        names = ("approved", "closed", "waiting", "another-production")
+        approved, closed, waiting, other = (self.approved_decision(rule, (source,), "type", name=name,
+                                                                                   store="rust/hanadocs/issues")
+                                            for name, source in zip(names, self.sources, strict=False))
+        for number, issue in enumerate((approved, closed, waiting, other), 51):
+            holder = keeper if issue is other else owner
+            text = issue.read_text().replace("\nplan: approved\n",
+                f"\nplan: approved\nproposal_id: P{number}\nproduction_id: {holder}\nproposed_by: {holder}\n")
+            if issue in (approved, waiting):
+                text = text.replace(f"unit: {unit_staff_id('names')}\n", "")
+            _ = issue.write_text(text)
+        issues = approved, closed, waiting, other
+        _, closed_item, _, _ = move_to_list(issues, owner, keeper)
+        files = {issue: issue.read_bytes() for issue in issues}
+        _ = the_list.close(keeper, closed_item.stem, "Keep the names", source="nate")
+        with redirect_stdout(io.StringIO()):
+            _ = proposal_issue.approve(approved, {"unit": "names"}, "user", owner, date(2026, 12, 24))
+        _ = self.refill_decisions()
+        ledger = self.ledger()
+        proposals = [ledger.ticket_proposals(ticket["id"]) for ticket in ledger.ticket_open(ticket_owner_id("names"))
+                     if ticket["kind"] == "proposal"]
+        self.assertEqual(proposals, [(approved,)])
+        self.assertEqual({issue: issue.read_bytes() for issue in files}, files)
 
     def test_queued_and_new_decisions_share_unchanged_site_proof_and_followed_coordinates(self) -> None:
         _ = self.types_unit()

@@ -10,9 +10,9 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from enum import Enum
+from enum import Enum, auto
 import fcntl
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from hashlib import sha256
 from heapq import heapreplace
 from importlib.metadata import packages_distributions
@@ -35,7 +35,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Final, cast
 
 from scripts.lib import cancellation, conf, conf_reads
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.python_startup.sitecustomize import TEST_RUNNER_FILES, TEST_STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -108,6 +109,7 @@ class SelectionNotRun:
 
 class EvidenceKind(str, Enum):
     CHANGED_MODULE = "changed module"
+    TEST_RUNNER_FILE = "test runner file"
     IMPORT = "import"
     FIXTURE_IMPORT = "fixture import"
     NAMED_PATH = "named path"
@@ -219,6 +221,38 @@ class AffectedSelection:
     run: SelectionRun | SelectionNotRun = field(default_factory=SelectionNotRun, compare=False)
     evidence: tuple[ModuleSelectionEvidence, ...] = field(default=(), compare=False)
     records: RecordAge = field(default=RECORD_AGE_NOT_READ, compare=False)
+    inputs: str = field(default="", compare=False)
+
+
+@dataclass(frozen=True)
+class EarlySelection:
+    """The test modules that a gate selected before it asked for a place."""
+
+    inputs: str
+    modules: tuple[str, ...]
+
+
+class NoEarlySelection(Enum):
+    ABSENT = auto()
+
+
+NO_EARLY_SELECTION: Final = NoEarlySelection.ABSENT
+
+
+def write_early_selection(path: Path, repo: Path, selection: AffectedSelection) -> None:
+    names = [module.relative_to(repo).as_posix() for module in selection.modules]
+    write_text_atomic(path, json.dumps([selection.inputs, names]))
+
+
+def read_early_selection(path: Path) -> EarlySelection | NoEarlySelection:
+    """Read the saved modules. A missing or unusable file makes the gate select after the grant."""
+    try:
+        inputs, names = cast(tuple[object, object], json.loads(path.read_text(encoding="utf-8")))
+        if not isinstance(inputs, str):
+            return NO_EARLY_SELECTION
+        return EarlySelection(inputs, scan_strings(names))
+    except (OSError, ValueError, TypeError):
+        return NO_EARLY_SELECTION
 
 
 @dataclass(frozen=True)
@@ -1372,7 +1406,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
 MODULE_INPUT_VERSION: Final = 4
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
-    *STARTUP_FILES,
+    *TEST_STARTUP_FILES,
     "scripts/production/gate.py",
     "scripts/test_times/module_run.py",
 )
@@ -1707,11 +1741,26 @@ class AffectedEvidence:
     has_folder_records: bool
     has_content_records: bool
 
+    @cached_property
+    def changed_runner_files(self) -> frozenset[str]:
+        """The changed files that every test process loads through its runner or its Python startup."""
+        return frozenset(TEST_RUNNER_FILES) & self.changed
+
+    @cached_property
+    def changed_module_names(self) -> dict[str, str]:
+        return {path: path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+                for path in self.changed if path.endswith(".py")}
+
     def matches(self, path: str, reads: ModuleReadRecord, evidence: SelectionEvidence) -> bool:
         if path in self.changed:
             if evidence is SKIP_EVIDENCE:
                 return True
             evidence.append(SelectionMatch(EvidenceKind.CHANGED_MODULE, path, path, ""))
+        if self.changed_runner_files:
+            if evidence is SKIP_EVIDENCE:
+                return True
+            evidence.extend(SelectionMatch(EvidenceKind.TEST_RUNNER_FILE, target, path, "")
+                            for target in self.changed_runner_files)
         if self.removed and (historical := self.old_imports.get(path, set()) & self.removed):
             if evidence is SKIP_EVIDENCE:
                 return True
@@ -1725,6 +1774,17 @@ class AffectedEvidence:
                 evidence.append(SelectionMatch(EvidenceKind.FIXTURE_IMPORT, source, source, "changed fixture"))
             imported = self.graph.imports.get(source, set())
             tokens = self.graph.tokens.get(source, frozenset())
+            if ("scripts/lib/module_budget.py" in imported
+                    and any(token.rpartition(".")[2] == "loaded_modules" for token in tokens)):
+                for script in imported:
+                    stated = self.graph.tokens.get(script, frozenset())
+                    for changed, name in self.changed_module_names.items():
+                        # A package file also runs when the script loads a module of the package.
+                        if name in stated or (changed.endswith("/__init__.py")
+                                              and any(token.startswith(name + ".") for token in stated)):
+                            if evidence is SKIP_EVIDENCE:
+                                return True
+                            evidence.append(SelectionMatch(EvidenceKind.NAMED_PATH, changed, script, name))
             if evidence is SKIP_EVIDENCE:
                 if not self.named.isdisjoint(imported) or names_path(tokens, source, self.named, self.folder_names):
                     return True
@@ -1841,9 +1901,29 @@ def sibling_matches(module: Path, patterns_by_path: Mapping[str, re.Pattern[str]
             yield path
 
 
+def selection_inputs(repo: Path, base: CertifiedBase, modules: Sequence[Path], changed: set[str],
+                     declarations: Mapping[str, frozenset[str]], recorded: Mapping[str, ModuleReadRecord]) -> str:
+    """Name everything that decides the selection of a clean checkout. Equal names give equal modules."""
+    def values(record: RecordedConfigReads | RecordedFolderScans | RecordedContentReads | NoConfigReadRecord
+               | NoFolderScanRecord | NoContentReadRecord) -> list[str]:
+        match record:
+            case RecordedConfigReads(entries) | RecordedFolderScans(entries) | RecordedContentReads(entries):
+                return ["recorded", *sorted(map(repr, entries))]
+            case _:
+                return []
+
+    reads = [(path, values(record.config_reads), values(record.folder_scans), values(record.content_reads))
+             for path, record in sorted(recorded.items())]
+    tree = git_output(repo, "rev-parse", "HEAD^{tree}").strip()
+    names = sorted(module.relative_to(repo).as_posix() for module in modules)
+    scans = [(path, sorted(roots)) for path, roots in sorted(declarations.items())]
+    return sha256(json.dumps([tree, base.commit, names, sorted(changed), scans, reads]).encode()).hexdigest()
+
+
 def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                     modules: Sequence[Path], dirty: set[str], *,
                     state_dir: Path | None = None, explain: bool = False,
+                    early: EarlySelection | NoEarlySelection = NO_EARLY_SELECTION,
                     input_mode: LiveSelection | SelectionReplay = LIVE_SELECTION) -> AffectedSelection | FullSuite:
     started = monotonic()
     run = SelectionRun()
@@ -1886,6 +1966,12 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             recorded, records = latest.reads, latest.records
             if isinstance(records, (RecordsTooOld, NoFullRunRecord)):
                 return FullSuite(records.reason(), run)
+        inputs = ""
+        if isinstance(input_mode, LiveSelection) and not dirty:
+            inputs = selection_inputs(repo, base, modules, changed, declarations, recorded)
+        if isinstance(early, EarlySelection) and early.inputs == inputs and inputs and not explain:
+            return AffectedSelection(base, tuple(sorted(changed)), tuple(repo / name for name in early.modules),
+                                     run, records=records, inputs=inputs)
         paths, blobs = files(repo, dirty)
         processes = settings.value("affected_tests.extract.processes", conf.positive_whole)
         with fact_cache(state_dir, run) as cached:
@@ -1952,7 +2038,7 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                 selected.append(module)
                 if matches is not SKIP_EVIDENCE:
                     explanations.append(ModuleSelectionEvidence(module, tuple(sorted(set(matches)))))
-        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations), records)
+        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations), records, inputs)
     except (GraphError, OSError, ValueError, SyntaxError, sqlite3.Error) as error:
         return FullSuite(f"graph error: {error}", run)
     finally:

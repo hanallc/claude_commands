@@ -243,6 +243,7 @@ class PushoverTests(unittest.TestCase):
         _ = write_config_fixture(folder / "notify.conf", "pushover.max_source_chars=80\n")
         _ = write_config_fixture(folder / "user_zone.conf")
         _ = write_config_fixture(folder / "send.conf")
+        _ = write_config_fixture(folder / "models.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(folder)})))
         binary = folder / "bin"
         binary.mkdir()
@@ -447,7 +448,7 @@ class PushoverTests(unittest.TestCase):
             self.assertEqual(pushover.deliver_here(push, self.keys, post), 0)
             queued = send.queue_path(send.USER)
             queued.parent.mkdir(parents=True)
-            row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+            row = {"time": "now", "turn_order": 1, "from": push["source"], "to": send.USER, "key": push["key"],
                    "summary": "", "text": "Details", "reason": "fixture copy", "reference": reference}
             unrelated = {**row, "from": "different sender"}
             _ = queued.write_text(json.dumps(row) + "\n" + json.dumps(unrelated) + "\n")
@@ -469,7 +470,7 @@ class PushoverTests(unittest.TestCase):
         source = escalate.JOB
         queue = send.queue_path(send.USER)
         queue.parent.mkdir(parents=True)
-        old_row = {"time": "now", "from": source, "to": send.USER, "key": key, "summary": "", "text": "Details",
+        old_row = {"time": "now", "turn_order": 1, "from": source, "to": send.USER, "key": key, "summary": "", "text": "Details",
                    "reason": "fixture", "reference": old}
         new_row = {**old_row, "reference": new}
         unbound_row = {field: value for field, value in old_row.items() if field != "reference"}
@@ -803,7 +804,7 @@ class PushoverTests(unittest.TestCase):
         other_opening: silence.KeptPush = {**push, "reference": {**reference, "since": "earlier"}}
         queue = send.queue_path(send.USER)
         queue.parent.mkdir(parents=True)
-        row = {"time": "now", "from": push["source"], "to": send.USER, "key": push["key"],
+        row = {"time": "now", "turn_order": 1, "from": push["source"], "to": send.USER, "key": push["key"],
                "summary": "", "text": "Details", "reason": "fixture"}
         bound_row = {**row, "reference": reference}
         self.silence_on()
@@ -1087,44 +1088,6 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(self.log_lines()[-1]["priority"], "0")
         self.assertEqual(self.log_lines()[-1]["header"], header)
 
-    def test_silence_drops_old_restart_failure_without_resume_values(self) -> None:
-        push: silence.KeptPush = {"source": "shutdown", "priority": "0", "title": "Claude coding work remains stopped",
-            "message": "Action: In the Claude session named natedev on the natedev computer, run /agents restart claude4.\n"
-                       + "After your restart request, 5 sessions on Claude account claude4 did not restart on natedev.",
-            "detail": "", "key": "resume-ended:old", "text_id": "shutdown.restart_failed"}
-        post = mock.Mock(side_effect=AssertionError("posted an old restart action"))
-        self.silence_on()
-        self.assertIsInstance(silence.keep_here(push), silence.Kept)
-        with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post)), 0)
-        self.assertEqual(silence.read_kept(), [])
-        self.assertIn("0 kept pushes delivered; 1 dropped", output.getvalue())
-        post.assert_not_called()
-        entries = pushover.LOG_FILE.read_text().splitlines()
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(json.loads(entries[0])["outcome"], "dropped: restart failure lacks saved resume values")
-
-    def test_silence_renders_a_named_old_restart_failure_again(self) -> None:
-        push: silence.KeptPush = {"source": "shutdown", "priority": "0", "title": "Claude coding work remains stopped",
-            "message": "Action: In the Claude session named natedev on the natedev computer, run /agents restart claude4.\n"
-                       + "After your restart request, trunk on Claude account claude4 did not restart on natedev.",
-            "detail": "", "key": "resume-ended:old", "text_id": "shutdown.restart_failed"}
-        posted: list[dict[str, list[str]]] = []
-
-        def post(_url: str, data: bytes) -> tuple[int, bytes]:
-            posted.append(urllib.parse.parse_qs(data.decode()))
-            return 200, b'{"status":1}'
-
-        self.silence_on()
-        self.assertIsInstance(silence.keep_here(push), silence.Kept)
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post)), 0)
-        self.assertEqual(silence.read_kept(), [])
-        self.assertEqual(len(posted), 1)
-        self.assertEqual(posted[0]["title"], ["trunk did not start on claude4"])
-        action = "Action: In the natedev session, run: /agents resume trunk --to claude4"
-        self.assertEqual(posted[0]["message"], [footed(action, "shutdown", "shutdown.restart_failed")])
-
     def test_decision_template_reviews_agent_values_at_each_send(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "decision.choices")
         path = self.keys.parent / "question-example.md"
@@ -1262,12 +1225,13 @@ class PushoverTests(unittest.TestCase):
                         self.assertEqual(form["title"], [title])
                         self.assertEqual(form["priority"], [posted_priority])
 
-    def test_another_nixos_template_sends_with_both_alerts_off(self) -> None:
+    def test_another_template_sends_with_both_alerts_off(self) -> None:
         _ = write_config_fixture(self.keys.parent / "alerts.conf", "off=6 7\n")
         with redirect_stdout(io.StringIO()):
-            code, form = self.run_send(["--text-id", "nixos.disk_low", "--value", "free=149", "--value", "shortfall=1"])
+            code, form = self.run_send(["--text-id", "nightly.not_run", "--value", "branch=main", "--value", "time=02:17 EDT",
+                                         "--value", "reason=GitHub credentials are cold", "--value", "action="])
         self.assertEqual(code, 0)
-        self.assertEqual(form["title"], ["Builds need more disk space"])
+        self.assertEqual(form["title"], ["Nightly check did not run"])
 
     def test_no_action_send_with_session_posts_session_and_body(self) -> None:
         code, form = self.run_send(["--no-action", "Owner is ready", "Session: Owner\nThe check passed."])
@@ -1774,7 +1738,7 @@ class PushoverTests(unittest.TestCase):
         def read(draft: review.Draft, revision: bool) -> review.ReviewOutcome:
             return REAL_REVIEW(draft, revision, runner=runner)
         with (mock.patch.object(review, "GUIDE", self.keys.parent),
-              mock.patch.object(review, "reviewer_environment", return_value=({}, "default")),
+              mock.patch.object(review, "reviewer_environment", return_value=({"CONF_DIR": os.environ["CONF_DIR"]}, "default")),
               mock.patch.object(review, "review", side_effect=read)):
             self.assertEqual(self.run_send(self.arguments(answerable=True)), (6, {}))
         with mock.patch.object(time, "time", return_value=time.time() + review.claim_stale_seconds() + 600):
@@ -2107,7 +2071,7 @@ class PushoverTests(unittest.TestCase):
             return 200, b'{"status":1}'
 
         with (mock.patch.object(review, "GUIDE", self.keys.parent),
-              mock.patch.object(review, "reviewer_environment", return_value=({}, "default")),
+              mock.patch.object(review, "reviewer_environment", return_value=({"CONF_DIR": os.environ["CONF_DIR"]}, "default")),
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed[0]),
               mock.patch.object(review, "review", side_effect=read),
               mock.patch.object(review, "review_timeout_seconds", return_value=90)):

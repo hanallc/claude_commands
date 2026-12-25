@@ -19,6 +19,7 @@ from collections.abc import Generator
 from unittest import mock
 
 
+from scripts.style.fixture_storage_test_support import fast_fixture_storage
 from scripts.copies.copies_test_support import copies_environment
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
@@ -27,6 +28,7 @@ from scripts.style import approved_renames, style_next_adapter, style_reader
 from scripts.style import style_footprint
 from scripts.style import style_plan
 from scripts.style import style_proposals
+from scripts.agents import remote
 from scripts.production import proposal_issue
 
 from scripts.lib import berth_board
@@ -182,6 +184,7 @@ class StylePlanFixture(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _ = cls.enterClassContext(fast_fixture_storage())
         fixture_parent = Path(tempfile.mkdtemp(prefix="style-plan-fixture-")).resolve()
         cls.addClassCleanup(shutil.rmtree, fixture_parent)
         environment = fixture_git_environment(fixture_parent)
@@ -195,6 +198,7 @@ class StylePlanFixture(unittest.TestCase):
         # Match setUp's isolated Git configuration while building the class template.
         with mock.patch.dict(os.environ, {"HOME": str(cls.template_repo.parent)}):
             _ = fixture.git("init", "-q", "--initial-branch=main")
+            _ = fixture.git("config", "core.fsync", "none")
             _ = fixture.git("config", "user.name", "Planner tests")
             _ = fixture.git("config", "user.email", "planner@example.invalid")
             fixture.write("Cargo.toml", '[workspace]\nmembers = ["crates/alpha", "crates/beta"]\n')
@@ -282,7 +286,7 @@ class StylePlanFixture(unittest.TestCase):
             if not any(row.name == name for row in members):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                     runtime_id=fixture_runtime_id("planner-owner:" + name),
-                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + name)))
+                    worktree=staff.RemovedWorktree(remote.local_machine(), self.root / ("unused-" + name)))
         self.rule_dir.mkdir(parents=True)
         fake_fmt.install(self.root / "bin", self.root / "fmt")
         _ = self.git("worktree", "add", "-q", "-b", "style/main", str(self.style))
@@ -317,7 +321,7 @@ class StylePlanFixture(unittest.TestCase):
             members = staff.initial_snapshot().find(kind="unit", parent=owner.id)
             if not any(row.name == assignment.unit for row in members):
                 _ = fixture_member("unit", name=assignment.unit, parent=owner.id,
-                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + assignment.unit)))
+                    worktree=staff.RemovedWorktree(remote.local_machine(), self.root / ("unused-" + assignment.unit)))
         write_style_units(self.doc, assignments)
 
     def unit_plan_config(self, worktree: Path, plan_name: str) -> None:
@@ -487,9 +491,9 @@ class StylePlanFixture(unittest.TestCase):
             connection.commit()
 
     def approved_decision(self, rule: str, files: tuple[str, ...], kind: style_ledger.FindingKind,
-                          *, name: str = "decision") -> Path:
-        folder = self.root / "issues"
-        folder.mkdir(exist_ok=True)
+                          *, name: str = "decision", store: str = "issues") -> Path:
+        folder = self.root / store
+        folder.mkdir(parents=True, exist_ok=True)
         issue = folder / (name + ".md")
         with style_ledger.open_ledger(self.repo) as ledger:
             blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
@@ -554,7 +558,7 @@ class StylePlanFixture(unittest.TestCase):
         judge_owner = fixture_member("unit", name=f"judge-{family}", parent=owner.id)
         if isinstance(judge_owner.worktree, staff.WorktreeUnfilled):
             judge_owner = staff.set_worktree(judge_owner.id,
-                staff.RemovedWorktree("natedev", self.root / ("judge-" + family)),
+                staff.RemovedWorktree(remote.local_machine(), self.root / ("judge-" + family)),
                 expected=judge_owner.worktree)
         judge = ledger.next_ticket_id()
         ledger.ticket_add(judge, str(judge_owner.id), "read", family, "crates/alpha", [path], [rule])
@@ -635,6 +639,9 @@ class StylePlanFixture(unittest.TestCase):
 
     def refill_decisions(self) -> str:
         """Refills with the proposal commands stubbed and a GitHub root for the rule links a decision refresh writes."""
+        if not (self.rule_dir.parent / ".git").exists():
+            _ = self.git("init", "-q", "--initial-branch=main", cwd=self.rule_dir.parent)
+            _ = self.git("remote", "add", "origin", "https://github.com/example/nate_style.git", cwd=self.rule_dir.parent)
         with (mock.patch.object(style_proposals, "proposal_command"),
               mock.patch.object(style_proposals, "github_rule_root", return_value=style_proposals.GitHubRuleRoot("example/nate_style", "main"))):
             code, output, errors = self.run_next()

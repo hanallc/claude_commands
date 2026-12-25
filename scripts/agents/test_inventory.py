@@ -22,7 +22,7 @@ from typing import ClassVar, IO, cast, final, override
 from unittest.mock import call, patch
 
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production.staff_test_support import fixture_member, unit_membership, recorded_showrunner, StaffTestCase, fixture_worker
 from scripts.production import staff, worker_admission
 from scripts.lib.atomic_file import write_text_atomic
@@ -129,6 +129,26 @@ assert inventory.worker_resumes(parent, staff.StaffSnapshot(())) == []
 class InventoryTests(ShutdownTestCase):
     seed: ClassVar[ImmutableGitSeed]
     seed_head: ClassVar[str]
+
+    def test_codex_roles_read_the_account_once_for_two_panes_in_one_home(self) -> None:
+        from scripts.herdr.place import HerdrPlace
+        from scripts.message import roster
+        from scripts.whoami import agent_accounts
+
+        home = self.root / ".codex"
+        members = [fixture_member("producer", name=name) for name in ("north", "west")]
+        membership = staff.snapshot()
+        _ = membership.backends
+        panes = [roster.CodexPane(HerdrPlace("agents", f"w1:p{i}"), "idle", str(self.root), 1200 + i,
+                                  "start", roster.CodexThread(member.current_session), home)
+                 for i, member in enumerate(members)]
+        report = inventory.Inventory(machine="natedev", login="", label="", sessions=[], unattributed=[])
+        identity = agent_accounts.KnownCodexAccount(home, "fixture@example.invalid", "codex2")
+        with (patch.object(roster, "codex_panes", return_value=iter(panes)),
+              patch.object(agent_accounts, "codex_account", return_value=identity) as read):
+            inventory.add_codex_roles(report, membership, homes_only=False)
+        self.assertEqual([row.get("codex_account") for row in report["sessions"]], ["codex2", "codex2"])
+        read.assert_called_once_with(home)
 
     @classmethod
     @override
@@ -552,7 +572,7 @@ class InventoryTests(ShutdownTestCase):
         )
 
         self.director_pid = os.getpid()
-        socket_path = Path(self.enterContext(short_socket_directory())) / "director.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / "director.sock"
         self.live_socket.close()
         self.live_socket = socket.socket(socket.AF_UNIX)
         self.live_socket.bind(str(socket_path))
@@ -1107,13 +1127,15 @@ elif "comm=" in joined:
         rows[str(supervisor_pid)] = [DIRECTOR_SHELL_PID, "python3"]
         read_bytes = Path.read_bytes
 
+        python_command = b"python3\0/tmp/relaunch.py\0run\0--\0claude\0"
+        command = python_command
+
         def cmdline(path: Path) -> bytes:
-            if path == Path(f"/proc/{supervisor_pid}/cmdline"):
-                return b"python3\0/tmp/relaunch.py\0run\0--\0claude\0"
-            return read_bytes(path)
-        for refresh in (True, False):
+            return command if path == Path(f"/proc/{supervisor_pid}/cmdline") else read_bytes(path)
+        for refresh, command in ((True, python_command), (False, python_command),
+                                 (False, b"bash\0-p\0/tmp/relaunch_wait.sh\0" + python_command)):
             with (
-                self.subTest(refresh=refresh),
+                self.subTest(refresh=refresh, command=command),
                 patch.dict(os.environ, {"SHUTDOWN_TEST_PARENT_ROWS": json.dumps(rows)}),
                 patch.object(Path, "read_bytes", autospec=True, side_effect=cmdline),
             ):

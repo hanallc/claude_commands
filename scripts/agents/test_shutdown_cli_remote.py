@@ -5,7 +5,7 @@ import fcntl
 import json
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
@@ -17,7 +17,7 @@ from scripts.copies.remote_test_support import local_mirror_removal_transport
 from scripts.lib import build_folders, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import unit_move, staff, unit_config, change_review, the_list
-from scripts.agents import shutdown, remote, stop_resume
+from scripts.agents import shutdown, remote, stop_resume, unit_retirement
 from scripts.agents.stop_results import StopResult
 from scripts.worktree import worktree_links
 from scripts.agents.shutdown_cli_test_support import (
@@ -80,8 +80,8 @@ class RetireUnitTests(RetireUnitFixture):
                         raise staff.StaffUnreadable(f"fixture {failure} failed")
 
                     remove = shutdown.retirement_remove
-                    def blocked_remove(unit: shutdown.RetiringUnit, checked: shutdown.RetirementCheck, *,
-                                         settings: conf.ConfigRead) -> list[str]:
+                    def blocked_remove(unit: unit_retirement.RetiringUnit, checked: shutdown.RetirementCheck, *,
+                                         close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
                         case.assertEqual(remote.local_machine(), "mac")
                         if failure == "remove":
                             return ["fixture removal failed"]
@@ -89,7 +89,7 @@ class RetireUnitTests(RetireUnitFixture):
                             _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
                             _ = git(case.checkout, "branch", "-D", "alpha-branch")
                             return ["fixture branch deletion failed"]
-                        result = remove(unit, checked, settings=settings)
+                        result = remove(unit, checked, close_tabs=close_tabs, settings=settings)
                         return ["fixture completion failed"] if failure == "branch" else result
                     def stop(identity: str, *, deadline: float = math.inf) -> StopResult:
                         case.assertEqual(remote.local_machine(), "mac")
@@ -175,7 +175,7 @@ class RetireUnitTests(RetireUnitFixture):
                     if failure == "copy":
                         case.assertIn("Copy cleanup is incomplete: TEST copy removal failed", output)
                     if failure in ("ssh", "answer"):
-                        case.assertFalse(shutdown.retirement_journal(row).exists())
+                        case.assertFalse(unit_retirement.retirement_journal(row).exists())
                         case.assertFalse(journal.exists())
                     case.assertNotIn("alpha retired", output)
                     case.assertEqual(staff.by_id(row.id), row if failure in ("ssh", "answer") else None)
@@ -316,7 +316,7 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertEqual(set(path.parent.iterdir()), entries)
         self.assertEqual(staff.authority_snapshot(), before)
         self.assertEqual(self.stops(), [])
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertTrue(self.worktree.exists())
         self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
 
@@ -332,14 +332,14 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertIn(f"unowned process {child.pid}", output)
         self.assertEqual(staff.authority_snapshot(), before)
         self.assertEqual(self.stops(), [])
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertTrue(self.worktree.exists())
         self.assertIsNone(child.poll())
         move_items.assert_not_called()
 
     def test_remote_retirement_requires_a_writable_forwarding_journal(self) -> None:
         row = self.move_to_other_machine()
-        journal = shutdown.retirement_journal(row)
+        journal = unit_retirement.retirement_journal(row)
         before = staff.authority_snapshot()
 
         def write(path: Path, content: str) -> None:
@@ -375,7 +375,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(review.read_text(), malformed)
         self.assertEqual(staff.authority_snapshot(), before)
         self.assertEqual(self.stops(), [])
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         move.assert_not_called()
 
     def test_remote_retirement_refuses_a_busy_mirror_without_writing_a_forwarding_journal(self) -> None:
@@ -403,7 +403,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.calls.clear()
         with mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "remote-shutdown")}):
             _ = self.save_retirement_before_staff_write(row, pane_only=True)
-            journal = shutdown.retirement_journal(row)
+            journal = unit_retirement.retirement_journal(row)
         mirror = remote_copy_records.RemoteMirror(str(row.id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
         copies.register_remote(mirror)
         with copies.remote_lease(mirror), mock.patch.object(copies, "remove_trees") as remove:
@@ -411,7 +411,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(code, 0, output)
         self.assertIsNone(staff.by_id(row.id))
         self.assertFalse(journal.exists())
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertTrue(self.worktree.is_dir())
         self.assertTrue(remote_copy_records.remote_record_path(mirror).is_file())
         remove.assert_not_called()
@@ -420,6 +420,7 @@ class RetireUnitTests(RetireUnitFixture):
         other = remote_copy_records.RemoteMirror("beta-unit", copies.SelectedRepository("hana"), "mac", "mirror/beta", "beta-session")
         copies.register_remote(other)
         with (mock.patch.object(shutdown, "other_machine", return_value="mac"),
+              mock.patch.object(unit_retirement, "other_machine", return_value="mac"),
               mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
@@ -433,6 +434,7 @@ class RetireUnitTests(RetireUnitFixture):
                                      str(self.root / "mirrors/alpha"), "alpha-session")
         with (local_mirror_removal_transport(self.root),
               mock.patch.object(shutdown, "other_machine", return_value="mac"),
+              mock.patch.object(unit_retirement, "other_machine", return_value="mac"),
               mock.patch.object(shutdown, "read_peer_retirement_mirrors", return_value=(255, "")) as peer):
             self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
@@ -451,7 +453,9 @@ class RetireUnitTests(RetireUnitFixture):
         sessions_before = self.claude.copy()
         mirror = remote_copy_records.RemoteMirror(str(row.id), copies.SelectedRepository("hana"), "mac", "mirror/alpha", "alpha-session")
         with (ExitStack() as held, mock.patch.object(shutdown, "local_machine", return_value="mac"),
+                                   mock.patch.object(unit_retirement, "local_machine", return_value="mac"),
               mock.patch.object(shutdown, "other_machine", return_value="natedev"),
+              mock.patch.object(unit_retirement, "other_machine", return_value="natedev"),
               mock.patch.object(shutdown, "retirement_move_list_items") as move_items):
             with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "peer-mirrors"):
                 copies.register_remote(mirror)
@@ -464,7 +468,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(staff.authority_snapshot(), before)
         self.assertEqual(self.claude, sessions_before)
         self.assertEqual(self.stops(), [])
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertTrue(self.worktree.exists())
         self.assertTrue(registration.is_file())
         move_items.assert_not_called()
@@ -480,13 +484,13 @@ class RetireUnitTests(RetireUnitFixture):
             self.assertEqual(code, 0, output)
             self.assertIn("Copy cleanup is incomplete: fixture mirror removal failed", output)
             self.assertIsNone(staff.by_id(row.id))
-            self.assertTrue(shutdown.retirement_journal(row).exists())
+            self.assertTrue(unit_retirement.retirement_journal(row).exists())
             self.assertTrue(self.worktree.is_dir())
             self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
             code, output = self.retire()
         self.assertEqual(code, 0, output)
         remove.assert_called_once_with(mirror)
-        self.assertFalse(shutdown.retirement_journal(row).exists())
+        self.assertFalse(unit_retirement.retirement_journal(row).exists())
         self.assertFalse(self.worktree.exists())
 
     def test_remote_retirement_can_retry_by_staff_id_without_a_forwarding_journal(self) -> None:
@@ -496,7 +500,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertEqual(code, 0, output)
         self.assertIn("Cleanup journal retained", output)
         self.assertIsNone(staff.by_id(row.id))
-        shutdown.retirement_journal(row).unlink()
+        unit_retirement.retirement_journal(row).unlink()
         code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn("alpha retired", output)

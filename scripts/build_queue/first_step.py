@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from functools import partial
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
@@ -18,7 +19,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
 from scripts.buildlog import store, treekey
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, cancellation, conf
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, FirstStepRefused as FirstStepRefused, StepJob
 from scripts.build_queue.admission_wire import (
@@ -399,7 +400,7 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
             arguments.extend(('--type-dirs', word.partition('=')[2]))
             break
     else:
-        if '--types-only' in script_arguments or '--nightly' in script_arguments:
+        if '--types-only' in script_arguments:
             arguments.extend(('--type-dirs', *NIGHTLY_TYPE_DIRS))
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
@@ -561,16 +562,6 @@ def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: boo
     return ""
 
 
-def nightly_launch_command(command: Sequence[str]) -> bool:
-    """A nightly launcher fetches its test checkout before it requests placement."""
-    program = parse_command_program(command)
-    if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
-        return False
-    arguments = program[1]
-    return '--nightly' in arguments and not any(word == '--nightly-copy-commit'
-        or word.startswith('--nightly-copy-commit=') for word in arguments)
-
-
 def gate_targets(command: Sequence[str], source: Path, *, registry_default: bool = False) -> placement.GateTargets:
     """Read the source repository's gate targets from the configuration; no caller names one (L2602 part a)."""
     program = parse_command_program(command)
@@ -583,7 +574,6 @@ def gate_targets(command: Sequence[str], source: Path, *, registry_default: bool
     arguments = tuple(command)
     if isinstance(parent_reservation(arguments), wire.ParentReservation):
         return placement.GateTargets((), ())
-    registry_default = registry_default or '--nightly' in program[1]
     pin = None if registry_default else _gate_pin_module().command_pin(arguments)
     try:
         selected = eligible_gate_targets(source, arguments)
@@ -671,7 +661,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
                                      run_kind=run_kind).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     # A placement with no source key always ends in the gate's source check refusal, so refuse before placement.
-    tree_key = treekey.read_tree_key(str(source))
+    tree_key = treekey.read_source_key(source)
     if isinstance(tree_key, treekey.KeyUnread):
         raise FirstStepRefused(f'The source tree key cannot be read: {tree_key.reason}')
     source_key = execution_identity.SourceKeyKnown(tree_key)
@@ -680,13 +670,9 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     if isinstance(built, str):
         raise FirstStepRefused(built)
     candidates, targets = built
-    # The nightly uses the registry. Other requests carry the caller's pin.
-    program = parse_command_program(command)
-    nightly = not isinstance(program, OtherCommand) and '--nightly' in program[1]
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
         candidates, command_kind='final')
-    if not nightly:
-        constraints = replace(constraints, aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
+    constraints = replace(constraints, aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
     facts: list[wire.StepFactWord] = []
     if flag is not None:
         facts.append("local-only")
@@ -700,19 +686,17 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         local=queue_place.local_context(local))
 
 
-def source_mismatch(assignment: placement.PlacementAssignment, source: Path) -> str | None:
-    """Check the current checkout against the assignment source key.
-
-    A mismatch gives both keys and the read result, so the refusal saves them; a match gives None.
-    """
-    key = treekey.tree_key(str(source))
-    if key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key):
-        return None
+def source_refusal(assignment: placement.PlacementAssignment, source: Path) -> str | None:
+    """Why the current checkout cannot use the assignment, or None when its key is the assignment source key."""
+    key = treekey.read_source_key(source)
+    if isinstance(key, treekey.KeyUnread):
+        return f'The source tree key cannot be read: {key.reason}'
     placed = assignment.source_key
+    if placed == execution_identity.SourceKeyKnown(key):
+        return None
     placed_text = (f'placement key {placed.key}' if isinstance(placed, execution_identity.SourceKeyKnown)
                    else f'placement key unavailable ({placed.reason})')
-    read_text = f'checkout key {key}' if key is not None else 'checkout key read failed'
-    return f'{placed_text}, {read_text}'
+    return f'The requested source does not match the placement source: {placed_text}, checkout key {key}'
 
 
 def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, targets: tuple[str, ...]
@@ -734,13 +718,34 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
         raise FirstStepRefused('the placement owner has a different gate job')
     if targets and assignment.destination.target not in targets:
         raise FirstStepRefused('the placement target is outside the caller target list')
-    if (mismatch := source_mismatch(assignment, source)) is not None:
-        raise FirstStepRefused(f'the requested source does not match the placement source: {mismatch}')
+    if (refusal := source_refusal(assignment, source)) is not None:
+        raise FirstStepRefused(refusal)
     status = client.placement_status(assignment.episode, assignment.attempt).status
     if (not isinstance(status, KnownPlacementStatus) or status.assignment != assignment
             or not isinstance(status.state, placement.CurrentAssignment)):
         raise FirstStepRefused('the placement assignment is no longer current')
     return grant
+
+
+def early_selection_file(assignment_file: Path) -> Path:
+    """Name the file that holds the test modules selected before the place request."""
+    return assignment_file.with_name(assignment_file.name + '.early-selection')
+
+
+def _select_early(command: Sequence[str], source: Path, assignment_file: Path) -> None:
+    """Select the test modules with the code of the source, so that a gate holds no place during the selection.
+
+    The process ends before the request, so the wait holds none of its memory.
+    After a failure, or with a source that has no early selection, the gate selects after the grant.
+    """
+    if ('--affected' not in command or '--full' in command
+            or not (source / 'scripts/production/early_selection.py').is_file()):
+        return
+    argv = [str(source / 'scripts/lib/py'), '-m', 'scripts.production.early_selection', str(source), str(assignment_file)]
+    result = cancellation.interruptible(partial(subprocess.run, argv, cwd=source, check=False))
+    if result.returncode:
+        print(f'The early test selection ended with status {result.returncode}. The gate selects after the grant.',
+              file=sys.stderr, flush=True)
 
 
 @contextmanager
@@ -766,7 +771,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
     if gate and not PROC_ROOT.is_dir():
         raise FirstStepRefused('gate.py runs only on Linux; this host has no /proc')
     inherited = (os.environ.get('BUILDLOG_PLACEMENT_FILE')
-                 if gate and inherit_placement and not nightly_launch_command(command) else None)
+                 if gate and inherit_placement else None)
     if inherited is not None:
         try:
             file = Path(inherited)
@@ -780,6 +785,24 @@ def admitted_run(command: Sequence[str], source: Path, *,
         selection = gate_targets(command, source)
         if not selection.names and local_only_flag(tuple(command)) is not None and is_claude_gate_source(source):
             selection = replace(selection, names=(local_gate_name(),))
+    if (gate and not no_handoff and selection and selection.names and local_only_flag(tuple(command)) is None
+            and is_claude_gate_source(source)):
+        from scripts.build_targets.gate_targets import gate_scalers, scaler_gate_exclusion
+
+        registry = conf.read("build_targets")
+        for target in gate_scalers(registry):
+            if target.name not in selection.names:
+                continue
+            from scripts.aws_target import style_tools
+
+            try:
+                style_tools.prepare_gate(source)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                reason = "Cannot prepare cargo-style: " + " ".join(str(error).splitlines())
+                if not scaler_gate_exclusion(registry, target):
+                    raise FirstStepRefused(reason, 1) from error
+                print(reason, file=sys.stderr, flush=True)
+            break
     start = records.process_start_time(os.getpid())
     if start is None:
         raise FirstStepRefused('the command has no live process identity')
@@ -808,9 +831,12 @@ def admitted_run(command: Sequence[str], source: Path, *,
             grant: wire.Admitted | wire.LocalPlacementGranted | wire.Assignment | GatePlacement
             if isinstance(verify, VerifyCommand):
                 request = _verify_request(verify, source, folder, owner, position)
-                request = replace(request, identity=replace(request.identity, replaces=replaces))
+                if replaces:
+                    ids = (*request.identity.replaces, *replaces)
+                    request = replace(request, identity=replace(request.identity, replaces=ids))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
+                _select_early(command, source, assignment_file)
                 gate_request = _gate_request(command, source, selection, owner, position, run,
                                              folder / 'placement.cgroup', replaces, no_handoff=no_handoff,
                                              run_kind=run_kind)

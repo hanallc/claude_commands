@@ -125,6 +125,17 @@ def _sets_target_folder(raw_argv: object) -> bool:
     return any("target-dir" in value for value in cargo_config_values(words))
 
 
+def last_step_ends(connection: sqlite3.Connection, host: str) -> dict[Path, float]:
+    """Give the end of the last build step of the host for each target folder that a step records."""
+    rows = cast(list[tuple[str, float]], connection.execute(
+        """SELECT target_folder, MAX(unixepoch(ended_at, 'subsec')) AS ended FROM steps
+           WHERE host = ? AND step != 'sweep' AND target_folder IS NOT NULL
+           GROUP BY target_folder HAVING ended IS NOT NULL""",
+        (host,),
+    ).fetchall())
+    return {Path(folder): ended for folder, ended in rows}
+
+
 def recorded_output_roots(index_path: Path, host: str) -> RecordedStepOutputs | RecordedRootsUnavailable:
     """Read distinct row facts without metadata calls or index writes."""
     try:

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast, final, overload
 
 # Each function imports the modules that it uses. Help and the refusals load only these two.
-from scripts.production.development_roles import base_kind
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.direct import recorder_state
 from scripts.usage.agents_log import PHASE_REVIEW_LENSES
 
@@ -142,7 +142,6 @@ def absolute_reply_file(value: str) -> str:
 def recovery_options_allowed() -> bool:
     """Check the local caller before adding the recovery options."""
     from scripts.production import staff
-    from scripts.production.development_roles import is_test_kind
 
     try:
         session = staff.runtime_id()
@@ -879,8 +878,10 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
             work=work, prompt_source=proposed.encode("utf-8"), record=record, new_pass_instance_id=instance)
         if isinstance(admission, staff_worker.ExitCode):
             return admission
-        if named:
-            chosen = staff.WorkerName.parse(named)
+        if named and isinstance(admission.action, pass_recorder.MatchedDispatch):
+            chosen = staff.WorkerName.parse(admission.action.worker_name)
+        elif named:
+            chosen = staff_worker.worker_for_name(parent.id, role, named, record, additional_runs=(run,))
         else:
             chosen = staff_worker.select_worker(parent.id, role, record, additional_runs=(run,))
         if not isinstance(chosen, staff.WorkerName):
@@ -954,10 +955,8 @@ def _execute_herdr(args: Arguments, run: Path, phase: str, role: staff.WorkerRol
                "--session-dir", str(run), "--phase", phase, "--slot", slot, "--kind", "assign", "--reply", str(reply),
                "--lens", args.lens, "--fix-cause", args.fix_cause,
                "--fix-pass", str(args.pass_number if role == "fix" else 0)]
-    if worker_panes.WORKER_LAUNCH_BINDING_ENV in env:
+    if worker_panes.WORKER_LAUNCH_BINDING_ENV in env or args.to or args.new_worker:
         command += ["--name", slot]
-    elif args.to or args.new_worker:
-        command += ["--name", args.to or args.new_worker]
     if bound_settings is not None:
         if args.model:
             command += ["--model", bound_settings.model]
@@ -1401,7 +1400,10 @@ def execute_retry_assignment(args: Arguments, env: dict[str, str], instance: uui
         "--reply", reply, "--early-ready", early_ready, "--lens", lens, "--fix-cause", saved.fix_cause,
         "--fix-pass", str(fix_pass), "--launcher-command", json.dumps(launcher),
         "--completion-actions", json.dumps(asdict(actions)), "--new-pass-instance-id", str(instance)]
-    if saved.model or saved.effort:
+    # A saved model belongs to the program of the first launch.
+    first_family = text(passed.get("launch_family"))
+    same_program = not first_family or first_family == text(object_map(passed.get("called_agent")).get("family"))
+    if same_program and (saved.model or saved.effort):
         _, model, effort, _ = resolve_model(saved, role, worker_env)
         command += ["--model", model, "--effort", effort]
     return call(command, worker_env, check=False).returncode
@@ -1503,6 +1505,7 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
     from scripts.agents import remote
     from scripts.astra import astra_work
     from scripts.herdr import herdr_types
+    from scripts.lib import conf
     from scripts.production import document_job, staff, worker_admission
 
     try:
@@ -1520,7 +1523,8 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
         prompt = prompt_bytes.decode("utf-8")
         plans = tuple(path.strip() for path in paths_bytes.decode("utf-8").splitlines() if path.strip())
         allowed = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in plans))
-        if role == "reviewer" and allowed or role == "designer" and not allowed:
+        if (role == "reviewer" and allowed and base_kind(parent.kind) != "producer"
+                or role == "designer" and not allowed):
             raise ValueError("A designer requires named plan paths. A reviewer has read-only access.")
         named = tuple(dict.fromkeys(str(astra_work.job_path(checkout, path)) for path in args.document))
         inputs = {path: astra_work.job_revision(checkout, path) for path in named if path not in allowed}
@@ -1542,6 +1546,11 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
+            profile = conf.UseConfiguredValue.CURRENT
+            if role == "reviewer" and allowed:
+                profile = document_job.document_job_profile(role, args.profile_name, test_account=is_test_kind(parent.kind))
+                if profile.family == "claude":
+                    raise ValueError("Claude reviewers cannot use --paths. Select a Codex reviewer.")
             revisions = dict(inputs)
             for path in allowed:
                 revisions[path] = astra_work.job_revision(checkout, path)
@@ -1553,7 +1562,7 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
             if not staff.same_worktree_host(host, remote.local_machine()):
                 print(f"Document job {identity} is recorded on {host} at {folder}.")
                 return 0
-            job = document_job.open_document_job(folder, brief, parent)
+            job = document_job.open_document_job(folder, brief, parent, selected_profile=profile)
         else:
             if local.brief.request_digest != request_digest:
                 raise ValueError("The saved document job has different inputs.")

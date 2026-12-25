@@ -442,11 +442,12 @@ class SendTests(SendFixture):
         main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
         payload = {"session_id": "resumed", "source": "resume"}
         with (mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
+              mock.patch.object(staff, "recover_after_restart"),
               mock.patch.object(review_hold, "_start_release") as launch):
             main()
         launch.assert_called_once()
         command = cast(list[str], launch.call_args.args[0])
-        self.assertEqual(command[2:], ["_recover-director-groups", "recipient"])
+        self.assertEqual(command[2:], ["_release-director-groups", "recipient"])
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               open(os.devnull, "w") as discarded, redirect_stdout(discarded), redirect_stderr(discarded)):
             _ = shutdown.main(command[2:])
@@ -1342,7 +1343,7 @@ class SendTests(SendFixture):
         send.record_once(files.followup_key)
         self.staff_rows["recipient"] = resuming
         timers = FakeProducerTimers(self.root)
-        for callback in timers.active_callbacks():
+        for callback in timers.active_callbacks(include_scan=True):
             timers.stop(callback)
         refusal = self.root / "refuse-producer-timer"
         refusal.touch()
@@ -1357,7 +1358,7 @@ class SendTests(SendFixture):
         self.assertEqual([files.sealed_path.read_bytes(), files.followup_path.read_bytes()], snapshots)
         self.staff_rows["recipient"] = row
         self.outcome = send.Result("sent", "accepted the group")
-        callback, = (timer for timer in timers.active_callbacks() if timer.callback[0] == "_recover-director-groups")
+        callback, = (timer for timer in timers.active_callbacks(include_scan=True) if timer.callback == ["_retry-director-groups"])
         for _retry in range(2):
             self.assertEqual(shutdown.main(callback.callback), 0)
         self.assertEqual([message.key for message in self.relayed], [resume.key, files.followup_key, receipt])

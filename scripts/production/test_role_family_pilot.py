@@ -69,7 +69,8 @@ class RoleFamilyPilotTests(unittest.TestCase):
                     (("blocks", 2), ("message_chars", 4000), ("tool_chars", 500), ("window_bytes", 4096))),
             encoding="utf-8")
         _ = (config / "direct.conf").write_text(
-            "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n", encoding="utf-8")
+            "# range: 0..1\nworker_split_ratio=0.5\n# range: 1..60\npane_agent_start_seconds=1\n"
+            + "# range: 0.01..600\nworker_publish_lock_seconds=15\n", encoding="utf-8")
         self.staff_file = self.root / "staff.json"
         self.registry = config / "models.conf"
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1", showrunners="claude1", producers="claude1"),
@@ -102,7 +103,8 @@ accounts_quota_urgent_percent=2
 # whole: 1..
 accounts_quota_same_window_seconds=3600
 """, encoding="utf-8")
-        _ = (config / "accounts.conf").write_text("""# whole: 1..60
+        _ = (config / "accounts.conf").write_text(f"""notes_directory={self.root / 'notes'}
+# whole: 1..60
 group_stop_drain_seconds=10
 # whole: 1..
 rate.lookback_minutes=60
@@ -171,7 +173,7 @@ status.accounts.age_limit_seconds=45
     def accounts_page(self, *members: tuple[staff.StaffRow, str, accounts.ObservedSessionModel],
                       move_form: bool = False) -> str:
         counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
-        models: dict[tuple[Path, str], accounts.ObservedSessionModel] = {}
+        models: dict[tuple[Path, str], accounts.CountedSessionModel] = {}
         names: dict[tuple[Path, str], str] = {}
         for member, role, model in members:
             assert isinstance(member.home, staff.SessionHome)
@@ -248,7 +250,7 @@ status.accounts.age_limit_seconds=45
             self.assertTrue(label)
             details = "</tr>".join(rest.split("</tr>", 3)[1:3])
             for account, busy in (("codex2", codex_busy), ("claude1", 1)):
-                self.assertRegex(details, rf'>{account}</span></td><td[^>]*>[^\n]*?</td><td class="right">{busy}</td>')
+                self.assertRegex(details, rf'>{account}</span></td><td class="right">{busy}</td>')
             self.assertNotIn('data-model-sort="designer"', markup)
             self.assertNotIn('data-model-sort="reviewer"', markup)
             for model in ("gpt-6.2-astra-xhigh", "claude-sonnet-fixture-medium", "gpt-6.2-sol-high"):
@@ -587,7 +589,8 @@ status.accounts.age_limit_seconds=45
             _ = staff.import_assignment_delivery(self.unit.id, f"document-job:{job_id}",
                                                 staff.DeliveryReceiptEvidence(datetime.now(timezone.utc)))
             launch = foreground[-1]
-            (stop_command,) = self.job_hooks(hook_settings(launch), "Stop")
+            # The first Stop handler records the completion. A Codex home also has the role hook of a director.
+            stop_command, *_ = self.job_hooks(hook_settings(launch), "Stop")
             _ = self.run_job_hook(stop_command, {
                 "hook_event_name": "Stop", "session_id": native, "cwd": str(checkout),
                 "transcript_path": str(transcript(native)),
@@ -659,10 +662,10 @@ status.accounts.age_limit_seconds=45
         shell_environment: dict[str, str] = {}
         _, directory = shutdown_record.launch_folder(source, staff.local_snapshot())
         if family == "codex":
-            expected_permissions = ["-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
+            expected_permissions = ["--no-daemon", "-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
                                     + '={trust_level="trusted"}}']
             if role == "workers":
-                expected_permissions = ["--no-daemon", *expected_permissions, "--sandbox", "read-only",
+                expected_permissions = [*expected_permissions, "--sandbox", "read-only",
                                         "--ask-for-approval", "never", "-c", "notice.hide_rate_limit_model_nudge=true"]
         elif role == "workers":
             stop_command = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "herdr/turn_end.py")])
@@ -787,6 +790,7 @@ status.accounts.age_limit_seconds=45
             _ = patches.enter_context(patch.object(restart, "profile_switch_pane", return_value="pilot-pane"))
             verify_screen = patches.enter_context(patch.object(restart, "verify_live_pane_profile"))
             _ = patches.enter_context(patch.object(herdr, "prepare_session_environment", side_effect=prepare))
+            _ = patches.enter_context(patch.object(worker_panes, "codex_start_session"))
             _ = patches.enter_context(patch.object(worker_panes, "worker_run", return_value=self.root / "run"))
             preview = accounts.preview_move(scope, target, request)
             self.assertEqual((preview["eligible"], preview["account"]), (True, account.label), preview)

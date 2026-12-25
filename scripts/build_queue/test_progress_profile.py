@@ -1,6 +1,7 @@
 """Progress counters and the remaining anonymous memory need."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import os
 import tempfile
@@ -500,6 +501,15 @@ class ProfileHistoryTests(unittest.TestCase):
             progress.save_profile(path, profile, 100.5,
                 peak_processes=progress.PeakProcesses("build:1", 4, GIB, processes))
             self.assertEqual(progress.read_history_entry(path), progress.HistoryEntry(profile, 100.5))
+            # The peak process list follows the profile and the time, so the read does not decode it.
+            with patch.object(json, "loads", side_effect=AssertionError("the read decoded the process list")):
+                self.assertEqual(progress.read_history_entry(path), progress.HistoryEntry(profile, 100.5))
+            # A record with a different layout, or a time at the end of the read, gives the same answer.
+            text = path.read_text()
+            with patch.object(progress, "_RECORD_HEAD_CHARACTERS", text.index('"at":100.5') + len('"at":100')):
+                self.assertEqual(progress.read_history_entry(path), progress.HistoryEntry(profile, 100.5))
+            _ = path.write_text(json.dumps(json.loads(text), indent=1))
+            self.assertEqual(progress.read_history_entry(path), progress.HistoryEntry(profile, 100.5))
             _ = path.write_text('{"measurement":"attributed_anonymous","record":{"kind":"Other"}}')
             self.assertIsInstance(progress.read_history_entry(path), progress.NoMatchingProfile)
 
@@ -514,9 +524,68 @@ class ProfileHistoryTests(unittest.TestCase):
             history = progress.ProfileHistory(root)
             for passes in (1, 2, 3):
                 history.prune(90, 0)
-                self.assertEqual(len(history.merged), passes)
+                self.assertEqual(len(history.oldest_files), passes)
                 self.assertEqual(len(list(root.glob("*/old.json"))), 3 - passes)
             self.assertEqual(history.matching("second", 90), progress.merge_profiles((profile,)))
+
+    def test_the_sweep_lists_the_key_folders_again_only_after_the_root_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw) / "profiles"
+            history = progress.ProfileHistory(root)
+            history.prune(90, 60)
+            (root / "first").mkdir(parents=True)
+            os.utime(root, ns=(1, 1))
+            with patch.object(progress, "_key_folders", wraps=progress._key_folders) as listed:  # pyright: ignore[reportPrivateUsage]
+                for _ in range(2):
+                    history.prune(90, 60)
+                listed.assert_called_once_with(root)
+                (root / "second").mkdir()
+                expired = root / "second" / "run.json"
+                _ = expired.write_text("{}")
+                os.utime(expired, (1, 1))
+                history.prune(90, 60)
+                self.assertEqual(listed.call_count, 2)
+            self.assertFalse(expired.exists())
+
+    def test_the_sweep_removes_each_record_at_its_end_time_and_reads_no_record(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            slow, fast = (progress.ProgressProfile((progress.PhaseProfile("build:1", (peak,) * 20),))
+                          for peak in (4 * GIB, GIB))
+            (root / "build").mkdir()
+            progress.save_profile(root / "build" / "first.json", slow, 100.25)
+            progress.save_profile(root / "build" / "second.json", fast, 200.5)
+            history = progress.ProfileHistory(root)
+            history.observe("gone", "build", progress.ProgressCounter("build:1", 5, 100), GIB, 150)
+            self.assertEqual(history.matching("build", 90), progress.merge_profiles((slow, fast)))
+            with patch.object(progress, "read_history_entry", side_effect=AssertionError("the sweep read a record")):
+                for cutoff, names in ((100.25, {"first.json", "second.json", "gone.active"}),
+                                      (100.5, {"second.json", "gone.active"}), (150, {"second.json", "gone.active"}),
+                                      (150.5, {"second.json"}), (200.5, {"second.json"})):
+                    history.prune(cutoff, 60)
+                    self.assertEqual({path.name for path in (root / "build").iterdir()}, names)
+                    if cutoff > 100.25:
+                        # The merge after a removal uses the records that the service already read.
+                        self.assertEqual(history.matching("build", cutoff), fast)
+                history.prune(201, 60)
+            self.assertEqual(list((root / "build").iterdir()), [])
+            self.assertIsInstance(history.matching("build", 201), progress.NoMatchingProfile)
+            # A folder that the sweep found empty takes part again after a new sample.
+            history.observe("later", "build", progress.ProgressCounter("build:1", 5, 100), GIB, 300)
+            history.prune(301, 60)
+            self.assertEqual(list((root / "build").iterdir()), [])
+
+    def test_the_sweep_lists_a_folder_again_only_when_a_record_can_be_at_its_end(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "build").mkdir()
+            progress.save_profile(root / "build" / "run.json", progress.ProgressProfile(()), 100)
+            history = progress.ProfileHistory(root)
+            history.prune(90, 60)
+            with patch.object(history, "_remove_expired", side_effect=AssertionError("the sweep listed the folder")):
+                history.prune(100, 60)
+            history.prune(101, 60)
+            self.assertEqual(list(root.rglob("*.json")), [])
 
     def test_failed_publication_can_retry_the_same_finish(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

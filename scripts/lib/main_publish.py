@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
@@ -14,6 +14,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from typing import NamedTuple, TypedDict, cast
 
 from scripts.lib import conf, land_main, main_push_lock, ssh_command, waiting_rows
@@ -305,6 +306,47 @@ def ready(checkout: Path, *, fetch_limit: CommandTimeLimit | NoTimeLimit = UNLIM
             raise Refusal(f"main is unchanged: {' '.join(str(error).split())}") from error
 
 
+@contextmanager
+def _publication_additions(checkout: Path, paths: list[str]) -> Generator[None]:
+    """Let the first checkout move compare new files after a lost push reply."""
+    additions: list[str] = []
+    if paths:
+        untracked = waiting_rows.git(checkout, "--literal-pathspecs", "ls-files", "--others", "-z", "--", *paths)
+        additions = untracked.split("\0")[:-1]
+    try:
+        if additions:
+            _ = waiting_rows.git(checkout, "--literal-pathspecs", "add", "--intent-to-add", "--", *additions)
+        yield
+    except BaseException:
+        if additions:
+            with suppress(OSError):
+                _ = git(checkout, "--literal-pathspecs", "reset", "-q", "--", *additions)
+        raise
+
+
+def publish_paths(checkout: Path, paths: list[str], message: str, *, allow_empty: bool) -> bool:
+    """Push only the requested files before the live checkout advances."""
+    with main_push_lock.main_push_lock(checkout), _publication_additions(checkout, paths):
+        ready(checkout)
+        base = waiting_rows.git(checkout, "rev-parse", "origin/main").strip()
+        original = waiting_rows.git(checkout, "rev-parse", f"{base}^{{tree}}").strip()
+        tree = original
+        if paths:
+            with tempfile.TemporaryDirectory(prefix="production-index-") as directory:
+                env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+                _ = waiting_rows.git(checkout, "read-tree", base, environment=env)
+                _ = waiting_rows.git(checkout, "--literal-pathspecs", "add", "--", *paths, environment=env)
+                tree = waiting_rows.git(checkout, "write-tree", environment=env).strip()
+        if tree == original and not allow_empty:
+            return False
+        commit_id = waiting_rows.git(checkout, "commit-tree", tree, "-p", base, "-m", message).strip()
+        landed = land_main.land(checkout, commit_id)
+        if isinstance(landed.hook, land_main.HookFailed):
+            print(land_main.hook_report(landed.hook), file=sys.stderr)
+        ready(checkout)
+        return True
+
+
 def _rebuilt(checkout: Path, commits: list[tuple[str, str, str]]) -> str:
     """Copy each publisher commit onto origin/main without the worktree; drop a commit that origin has."""
     def run(*arguments: str, input_text: str | None = None,
@@ -381,21 +423,8 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
     return ssh_command.run(remote, ssh_program=ssh_program, host=host, timeout=time_limit.seconds)
 
 
-def forward(script: str, arguments: list[str], *, label: str, ssh_program: str) -> int:
-    """Run a ~/.claude/scripts command on natedev with these arguments and pass on its output and exit."""
-    command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" ' + shlex.join(arguments)
-    limit = CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
-    done = ssh(command, ssh_program=ssh_program, host="natedev", time_limit=limit)
-    if isinstance(done, str):
-        print(f"{label}: natedev: {done}", file=sys.stderr)
-        return 1
-    print(done.stdout, end="")
-    print(done.stderr, end="", file=sys.stderr)
-    return done.returncode
-
-
 def remote_path(path: PurePosixPath) -> str:
-    """Quote a Mac path and let the Mac expand its home directory."""
+    """Quote a path and let the remote shell expand its home directory."""
     text = str(path)
     if text == "~":
         return '"$HOME"'

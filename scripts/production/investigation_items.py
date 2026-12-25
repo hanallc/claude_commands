@@ -16,6 +16,7 @@ except FileNotFoundError:
 
 import sys
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.production import investigation, staff, the_list
@@ -81,6 +82,7 @@ def move(*, write: bool) -> int:
     return apply(moving, members) if write else 0
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["move"]:
@@ -93,4 +95,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

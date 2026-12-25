@@ -32,7 +32,7 @@ from functools import cache
 from importlib import import_module
 from pathlib import Path
 from sys import platform
-from typing import Literal, NoReturn, Protocol, TextIO, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeGuard, cast
 
 from scripts.production.development_roles import base_kind
 from scripts.agents import worker_lifecycle  # noqa: E402
@@ -47,6 +47,8 @@ from scripts.direct.pass_record import require_ordinary_review_run as require_or
 from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
 from scripts.lib import conf, file_lock, git_files, session_folder, unit_runs
+if TYPE_CHECKING:
+    from scripts.lib import models_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -396,7 +398,7 @@ def _unlink_run_artifact(path: Path) -> None:
 
 
 def _stored_fields(fields: dict[str, object]) -> dict[str, object]:
-    """Keep plan paths relative to the recorded folder."""
+    """Keep local plans relative to the recorded folder and outside plans absolute."""
     stored = dict(fields)
     directory = pass_recorder.string(fields.get("working_dir"))
     for key in ("plan_doc", "project_plan_doc"):
@@ -469,7 +471,7 @@ def _refresh_phase_table(session_dir: Path) -> None:
             Path(pass_recorder.string(state.get("working_dir"))),
             plan_doc,
         )
-        if isinstance(plan_history.plan_member(plan_path), session_staff.NoSuchMember):
+        if isinstance(phase_table.plan_member(plan_path), session_staff.NoSuchMember):
             return
     except (OSError, UnicodeError, SystemExit) as error:
         print(f"phase table not written: {error}", file=sys.stderr)
@@ -953,19 +955,22 @@ _dispatch_reads: ContextVar[DispatchReads | ReadDispatches] = ContextVar("dispat
 
 @contextmanager
 def dispatch_reads(record: staff.StaffSnapshot, runs: Iterable[Path], *,
-                   expected_states: Collection[Path] = ()) -> Generator[DispatchReads]:
+                   expected_states: Collection[Path] = (),
+                   read: Callable[[Path], dict[str, object]] | None = None) -> Generator[DispatchReads]:
     """Share history reads within one command, without retaining them afterward."""
     states: dict[Path, dict[str, object] | DispatchHistoryUnknown] = {}
     for run in runs:
         path = run / unit_runs.STATE_FILE
         try:
-            state = pass_recorder.json_object(path.read_text(encoding="utf-8"))
+            state = read(run) if read is not None else pass_recorder.json_object(path.read_text(encoding="utf-8"))
             states[path] = (DispatchHistoryUnknown(f"{path}: invalid recorder state") if state is None else state)
         except FileNotFoundError as error:
             if path in expected_states or path.is_symlink():
                 states[path] = DispatchHistoryUnknown(str(error))
         except (OSError, UnicodeError) as error:
             states[path] = DispatchHistoryUnknown(f"{path}: {error}")
+        except ValueError as error:
+            states[path] = DispatchHistoryUnknown(str(error))
     reads = DispatchReads(record, states, {})
     token = _dispatch_reads.set(reads)
     try:
@@ -1116,8 +1121,10 @@ def _selected_phase(state: dict[str, object], args: argparse.Namespace, *, close
 def _optional_epoch(args: argparse.Namespace, name: str, option: str, now: float) -> float:
     """A past moment an option names, for a phase or activity recorded after the fact; now when absent."""
     value = pass_recorder.optional_arg(args, name)
-    if not value:
-        return now
+    return _past_epoch(value, option, now) if value else now
+
+
+def _past_epoch(value: str, option: str, now: float) -> float:
     text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
@@ -1233,20 +1240,37 @@ def _claim_run_pointer(owner: staff.StaffRow, session_dir: Path) -> None:
         _ = staff.set_run(owner.id, staff.OpenRun(session_dir))
 
 
+def _is_unit(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | None) -> TypeGuard[staff.StaffRow]:
+    return isinstance(member, staff.StaffRow) and base_kind(member.kind) == "unit"
+
+
+def _checked_plan_path(working_dir: Path, plan_doc: str) -> Path:
+    plan = plan_history.resolve_plan_path(working_dir, plan_doc)
+    if not plan.is_relative_to(working_dir):
+        if not Path(plan_doc).expanduser().is_absolute():
+            raise SystemExit(f"The relative plan must stay inside the working directory: {plan_doc}")
+        if not plan.is_file():
+            raise SystemExit(f"Missing plan file: {plan}")
+    return plan
+
+
 def _assign_unit_plan(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | None, working_dir: Path, plan_doc: str) -> None:
     """Name the plan in a unit's `.unit.toml`; other owners have no unit config."""
-    if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "unit":
-        unit_config.set_plan(working_dir, plan_history.resolve_plan_path(working_dir, plan_doc).relative_to(working_dir))
+    if _is_unit(member):
+        plan = _checked_plan_path(working_dir, plan_doc)
+        unit_config.set_plan(working_dir, plan.relative_to(working_dir) if plan.is_relative_to(working_dir)
+                             else Path(plan_doc).expanduser())
 
 
 def _record_plan(session_dir: Path, state: dict[str, object], plan_doc: str) -> dict[str, object]:
     """Point a reused run at the plan its start-run names; the same plan changes nothing."""
     working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
     recorded = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
-    wanted = plan_history.resolve_plan_path(working_dir, plan_doc)
+    owner = unit_runs.run_owner(state, staff.initial_snapshot())
+    wanted = (_checked_plan_path if _is_unit(owner) else plan_history.resolve_plan_path)(working_dir, plan_doc)
     if recorded and plan_history.resolve_plan_path(working_dir, recorded) == wanted:
         return state
-    _assign_unit_plan(unit_runs.run_owner(state, staff.initial_snapshot()), working_dir, plan_doc)
+    _assign_unit_plan(owner, working_dir, plan_doc)
     timing = _explicit_plan_timing(working_dir, plan_doc, pass_recorder.now_epoch())
     state["plan_doc"] = plan_doc
     state["project_started_at"] = timing["started_at"]
@@ -1366,6 +1390,10 @@ def _work_order_metrics(work_order_file: str) -> dict[str, object]:
     }
 
 
+def _item_start(args: argparse.Namespace, phase_id: str, plan_doc: str) -> bool:
+    return not plan_doc and pass_recorder.optional_arg(args, "item").strip().upper() == f"L{phase_id}"
+
+
 def _start_phase(args: argparse.Namespace) -> None:
     from scripts.direct import phase_reservation
     from scripts.production.development_roles import is_test_kind
@@ -1386,6 +1414,7 @@ def _start_phase(args: argparse.Namespace) -> None:
     now = pass_recorder.now_epoch()
     phase_id = pass_recorder.arg_string(args, "phase_id", "ad hoc")
     plan_doc = pass_recorder.optional_arg(args, "plan_doc")
+    item_start = _item_start(args, phase_id, plan_doc)
     # An unchanged retry keeps the open phase, regardless of the caller's worktree.
     open_phase = pass_recorder.open_phase_named(state, phase_id)
     if open_phase is not None:
@@ -1394,7 +1423,8 @@ def _start_phase(args: argparse.Namespace) -> None:
                       or _optional_epoch(args, "started_at", "--started-at", now)
                       == pass_recorder.number(open_phase.get("started_at")))
         if same_title and same_start:
-            _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
+            if not item_start:
+                _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
             _finish_phase_start(session_dir, state, open_phase)
             return
         worktree = phase_reservation.phase_worktree(phase_reservation.phase_directory(session_dir, phase_id))
@@ -1405,7 +1435,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         return
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
-    missing_from = _phase_missing_from_plan(state, phase_id, plan_doc)
+    missing_from = None if item_start else _phase_missing_from_plan(state, phase_id, plan_doc)
     work_order = pass_recorder.arg_string(args, "work_order_file")
     kind, item = _work_identity(args, state, phase_id, plan_doc, work_order)
     if missing_from is not None:
@@ -1513,6 +1543,8 @@ def _work_identity(
     named = pass_recorder.optional_arg(args, "kind")
     if named:
         return work_record.WorkKind(named), item
+    if _item_start(args, phase_id, plan_doc):
+        return work_record.WorkKind.ITEM, item
     plan = Path(plan_doc).expanduser() if plan_doc else _run_plan_path(state)
     if plan is not None and _plan_lists_phase(plan, phase_id):
         return work_record.WorkKind.PHASE, item
@@ -2090,7 +2122,7 @@ def recorded_dispatch_runs(worker_ids: Iterable[staff.StaffId]) -> dict[staff.St
     return found
 
 
-def _link_dispatch_state(worker_id: staff.StaffId, session_dir: Path) -> None:
+def link_dispatch_state(worker_id: staff.StaffId, session_dir: Path) -> None:
     link = _dispatch_state_link(worker_id)
     link.parent.mkdir(parents=True, exist_ok=True)
     temporary = link.with_name(f".{worker_id}.{uuid.uuid4().hex}")
@@ -2107,7 +2139,7 @@ def move_dispatch_links(old: Path, new: Path) -> None:
     links = _dispatch_state_links()
     for link in sorted(links.iterdir()) if links.is_dir() else ():
         if not link.name.startswith(".") and link.is_symlink() and os.readlink(link) == target:
-            _link_dispatch_state(staff.StaffId(link.name), new)
+            link_dispatch_state(staff.StaffId(link.name), new)
 
 
 @dataclass(frozen=True)
@@ -2130,12 +2162,13 @@ def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.Work
                    selection: pass_recorder.DispatchSelection | pass_recorder.SelectDispatchAtRecorder =
                    pass_recorder.SelectDispatchAtRecorder.SELECT) -> str:
     """Record a published worker's dispatch and return its durable pass id."""
+    from scripts.lib.models_registry import recorded_role_name
     if role not in staff.WORKER_ROLES:
         raise ValueError(f"Unknown worker role: {role}")
     args = argparse.Namespace(
         session_dir=str(session_dir), team_slot=slot, phase_id=phase, pass_kind=role, launcher_pid=os.getpid(),
         worker_name=worker_name, worker_id=worker_id, launcher_command=json.dumps(launcher_command) if launcher_command else "",
-        prompt_file=str(prompt), activity=activity or f"{role} dispatch", called_task=f"worker.{role}",
+        prompt_file=str(prompt), activity=activity or f"{role} dispatch", called_task=recorded_role_name(role),
         called_family=called.family, called_model=called.model, called_effort=called.effort,
         fix_pass=fix_pass, fix_cause=fix_cause, dispatch_kind=kind, lens=lens, dispatch_owned=True,
         new_pass_instance_id=new_pass_instance_id,
@@ -2145,13 +2178,13 @@ def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.Work
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
             instance_id = _start_pass(args, selection)
-            _link_dispatch_state(worker_id, session_dir)
-            from scripts.message import send
-
-            send.reconcile_run_results(worker_id)
-            return instance_id
+            link_dispatch_state(worker_id, session_dir)
+            reconcile = cast(Callable[[staff.StaffId], None], import_module("scripts.message.send").reconcile_run_results)
+            reconcile(worker_id)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    pass_recorder.record_pass_step(session_dir, instance_id)
+    return instance_id
 
 
 def complete_dispatch(session_dir: Path, slot: str, instance_id: str, *,
@@ -3128,6 +3161,30 @@ def record_worker_park(run: Path, identity: staff.StaffId, instance: str, stage:
     return False
 
 
+def rebind_pass(run: Path, identity: staff.StaffId, instance: str, session: str,
+                settings: models_registry.LaunchSettings, *, source_family: staff.NativeFamily) -> bool:
+    """Give the open pass to the worker's new session, unless that session already has it."""
+    with pass_recorder.recorder_lock_path(run).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = pass_recorder.read_state(run)
+        for passed in pass_recorder.open_passes(state).values():
+            if (passed.get("instance_id") != instance or passed.get("worker_id") != identity
+                    or passed.get("submitted_worker_thread") == session):
+                continue
+            stage = dispatch_delivery(passed).completion_id
+            passed["confirmed_delivery_ids"] = [item for item in pass_recorder.string_list(passed.get("confirmed_delivery_ids"))
+                                                if item != stage]
+            for name in ("submitted_worker_thread", "parked_completion_id", "parked_launch"):
+                _ = passed.pop(name, None)
+            # A retry of the saved launcher can name a model of this first program.
+            _ = passed.setdefault("launch_family", source_family)
+            passed["called_agent"] = {**(pass_recorder.object_dict(passed.get("called_agent")) or {}),
+                                      "family": settings.kind, "model": settings.model, "effort": settings.effort or "unset"}
+            pass_recorder.write_state(run, state)
+            return True
+    return False
+
+
 def save_hook_completion(run: Path, instance_id: str, completion: HookCompletion) -> None:
     _update_dispatch(run, instance_id, "hook_completion", asdict(completion))
 
@@ -3141,10 +3198,6 @@ class StoppedPassNotice:
     director_id: staff.StaffId
     phase_id: str
     reason: str
-
-
-class NoStoppedPassNotice(Enum):
-    UNRECORDED = "no stopped pass notice was recorded"
 
 
 @dataclass(frozen=True)
@@ -3247,23 +3300,6 @@ def worker_pass_stopped(run: Path, worker_id: staff.StaffId, instance: str) -> b
     notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
     notice = pass_recorder.object_dict(notices.get(instance))
     return notice is not None and notice.get("worker_id") == worker_id
-
-
-def stopped_run_notice(run: Path, run_id: str) -> StoppedPassNotice | NoStoppedPassNotice:
-    """Read the notice even if another pass now occupies the slot."""
-    if not pass_recorder.state_path(run).is_file():
-        return NoStoppedPassNotice.UNRECORDED
-    state = _read_state(run, resolve_staff=False)
-    notices = pass_recorder.object_dict(state.get("stopped_pass_notices")) or {}
-    for value in notices.values():
-        fields = pass_recorder.object_dict(value)
-        if fields is not None and fields.get("run_id") == run_id:
-            return StoppedPassNotice(
-                pass_recorder.string(fields.get("instance_id")), run_id, staff.StaffId(pass_recorder.string(fields.get("worker_id"))),
-                pass_recorder.string(fields.get("worker_name")), staff.StaffId(pass_recorder.string(fields.get("director_id"))),
-                pass_recorder.string(fields.get("phase_id")), pass_recorder.string(fields.get("reason")),
-            )
-    return NoStoppedPassNotice.UNRECORDED
 
 
 class StopDispatchRefused(Enum):
@@ -3573,7 +3609,8 @@ def _arm_review(args: argparse.Namespace) -> None:
             + "Without an open pass, launch it through assign.sh and let it record its own pass."
         )
     now = pass_recorder.now_epoch()
-    called_task = pass_recorder.arg_string(args, "called_task", "direct.review") or "direct.review"
+    from scripts.lib.models_registry import recorded_role_name
+    called_task = "direct.review"
     lens = pass_recorder.arg_string(args, "lens")
     suffix = f"_{lens}" if lens else ""
     worker = pass_recorder.arg_string(args, "worker") or "review"
@@ -3587,7 +3624,7 @@ def _arm_review(args: argparse.Namespace) -> None:
         "phase_instance_id": pass_recorder.string(phase.get("instance_id")),
         "activity": pass_recorder.arg_string(args, "activity"),
         "started_at": now,
-        "called_task": called_task,
+        "called_task": recorded_role_name(called_task),
         "called_agent": _resolve_worker_agent(called_task),
         # Named reviewers use their worker prefix. Legacy reviewers use review.
         "status_file": str(artifact_dir / f"{worker}_status{suffix}"),
@@ -7309,9 +7346,9 @@ def _checkpoint_run(session_dir: Path) -> tuple[dict[str, object], list[dict[str
     return state, events
 
 
-def _checkpoint(args: argparse.Namespace) -> None:
+def _checkpoint(args: argparse.Namespace) -> dict[str, object] | None:
     if os.environ.get(PROBE_ENV) == "1":
-        return
+        return None
     from scripts.production import checkpoint_store
 
     session_dir = pass_recorder.argument_session_dir(args)
@@ -7340,7 +7377,7 @@ def _checkpoint(args: argparse.Namespace) -> None:
             _checkpoint_file(state, event, session_dir=session_dir,
                              phase_working_dir=_recorded_phase_working_dir(events, phase))
             print(pass_recorder.string(event.get("event_id")))
-            return
+            return event
     checked: list[str] = []
     for folder in _phase_working_dirs(session_dir, state, events, phase):
         if checkpoint_store.is_commit(folder, commit):
@@ -7358,6 +7395,7 @@ def _checkpoint(args: argparse.Namespace) -> None:
     _append_event(state, event)
     _checkpoint_file(state, event)
     print(event["event_id"])
+    return event
 
 
 def _recorded_phase_working_dir(events: list[dict[str, object]], phase: dict[str, object]) -> str:
@@ -7474,13 +7512,27 @@ def _start_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
     commit = pass_recorder.arg_string(args, "commit")
-    attribution = (ProductionHandoff(pass_recorder.arg_string(args, "production"), commit)
-                   if pass_recorder.arg_string(args, "command") == "start-handoff-wait" else
-                   resolve_checkpoint(commit, Path(pass_recorder.arg_string(args, "working_dir")), pass_recorder.arg_string(args, "phase_id")))
+    owner = pass_recorder.arg_string(args, "owner_session")
+    unit = pass_recorder.arg_string(args, "unit")
+    reason = pass_recorder.arg_string(args, "reason")
+    if pass_recorder.arg_string(args, "command") == "start-handoff-wait":
+        wait_id = start_handoff_wait(pass_recorder.arg_string(args, "production"), commit, owner, reason, unit)
+    else:
+        wait_id = start_checkpoint_wait(commit, Path(pass_recorder.arg_string(args, "working_dir")),
+                                        pass_recorder.arg_string(args, "phase_id"), unit, reason, owner)
+    print(wait_id)
+
+
+def start_checkpoint_wait(commit: str, working_dir: Path, phase_id: str, unit: str, reason: str,
+                          owner_session: str = "") -> str:
+    attribution = resolve_checkpoint(commit, working_dir, phase_id)
     if isinstance(attribution, ResolvedCheckpointPhase):
         _check_external_wait_run(attribution.identity)
-    with _external_wait_lock():
-        _record_external_wait(args, attribution, commit)
+    return _record_external_wait(attribution, commit, unit, reason, owner_session)
+
+
+def start_handoff_wait(production: str, commit: str, owner_session: str, reason: str, unit: str = "") -> str:
+    return _record_external_wait(ProductionHandoff(production, commit), commit, unit, reason, owner_session)
 
 
 def _check_external_wait_run(fields: dict[str, object]) -> None:
@@ -7488,19 +7540,21 @@ def _check_external_wait_run(fields: dict[str, object]) -> None:
         pass_recorder.refuse_old_state(Path(directory))
 
 
-def _record_external_wait(args: argparse.Namespace, attribution: ResolvedCheckpointPhase |
-                          ProductionHandoff | UnresolvedWaitAttribution, commit: str) -> None:
+@_external_wait_lock()
+def _record_external_wait(attribution: ResolvedCheckpointPhase | ProductionHandoff | UnresolvedWaitAttribution,
+                          commit: str, unit: str, reason: str, owner_session: str) -> str:
     now = pass_recorder.now_epoch()
-    owner = (pass_recorder.arg_string(args, "owner_session") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    owner = (owner_session or os.environ.get("CLAUDE_CODE_SESSION_ID")
              or os.environ.get("CODEX_THREAD_ID", ""))
     if not owner and isinstance(attribution, ResolvedCheckpointPhase):
         member = unit_runs.run_owner(attribution.identity, staff.initial_snapshot())
         owner = member.current_session if isinstance(member, staff.StaffRow) else ""
+    wait_id = str(uuid.uuid4())
     event: dict[str, object] = {"schema_version": pass_recorder.SCHEMA_VERSION, "event_id": str(uuid.uuid4()),
-        "event_type": "wait_started", "wait_id": str(uuid.uuid4()), "timestamp_epoch": now,
+        "event_type": "wait_started", "wait_id": wait_id, "timestamp_epoch": now,
         "timestamp": pass_recorder.iso_time(now), "wait_started_at": pass_recorder.iso_time(now), "wait_started_epoch": now,
-        "wait_kind": "WaitingForMergeGate", "wait_reason": pass_recorder.arg_string(args, "reason"),
-        "owner_session": owner, "unit": pass_recorder.arg_string(args, "unit"),
+        "wait_kind": "WaitingForMergeGate", "wait_reason": reason,
+        "owner_session": owner, "unit": unit,
         "checkpoint_commit": commit, "wait_end": {"state": "Open"}}
     if isinstance(attribution, ResolvedCheckpointPhase):
         event.update({key: attribution.identity[key] for key in
@@ -7519,7 +7573,7 @@ def _record_external_wait(args: argparse.Namespace, attribution: ResolvedCheckpo
     if isinstance(attribution, ResolvedCheckpointPhase):
         _check_external_wait_run(attribution.identity)
     _append_event({"history_file": str(_external_wait_file())}, event)
-    print(event["wait_id"])
+    return wait_id
 
 
 def _wait_file_version(path: Path) -> tuple[int, int, int] | None:
@@ -7533,8 +7587,11 @@ def _wait_file_version(path: Path) -> tuple[int, int, int] | None:
 def _finish_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
+    _ = finish_external_wait(pass_recorder.arg_string(args, "wait_id"))
+
+
+def finish_external_wait(wait_id: str) -> str:
     path = _external_wait_file()
-    wait_id = pass_recorder.arg_string(args, "wait_id")
     version = _wait_file_version(path)
     wait = _waits_by_id(_external_wait_events()).get(wait_id)
     if wait is not None and wait.get("event_type") == "wait_started":
@@ -7550,6 +7607,7 @@ def _finish_external_wait(args: argparse.Namespace) -> None:
                 raise SystemExit("Cannot finish a wait before its start")
             _check_external_wait_run(wait)
             _end_wait({"history_file": str(path)}, wait, now, unclosed=False)
+    return wait_id
 
 
 def _showrunner_supplier(state: dict[str, object]) -> NamedSupplier | NoNamedSupplier:
@@ -7582,8 +7640,19 @@ def _turn_supplier(state: dict[str, object], reason: str) -> NamedSupplier | NoN
     return _showrunner_supplier(state)
 
 
+def _codex_supplier(row: staff.StaffRow) -> NamedSupplier | NoNamedSupplier:
+    """Name a member on Codex unless its thread is proved stopped."""
+    from scripts.herdr import herdr
+
+    if isinstance(herdr.read_conversation(row.current_session, "codex"), herdr.StoppedConversation):
+        return NoNamedSupplier("supplier's Codex thread does not run")
+    return NamedSupplier("codex:" + row.current_session)
+
+
 def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | None = None) -> NamedSupplier | NoNamedSupplier:
     """Resolve the supplier alias at arrival, including a restarted showrunner."""
+    from scripts.lib.models_registry import member_family
+
     if identity.startswith("showrunner:"):
         from scripts.message import sessions
 
@@ -7591,6 +7660,8 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
         production = identity.removeprefix("showrunner:")
         records = {item["sessionId"]: item for item in sessions.live_sessions()}
         for row in staff.active(resolver.record, "showrunner"):
+            if row.name == production and member_family(row) == "codex":
+                return _codex_supplier(row)
             if row.name == production and row.current_session in records:
                 return NamedSupplier("uds:" + records[row.current_session]["messagingSocketPath"])
         return NoNamedSupplier("showrunner has no current address")
@@ -7606,7 +7677,7 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
             return NoNamedSupplier("worker alias has no current staff worker")
         for run in unit_runs.named_runs(run_id, os.environ.get("UNIT_RUN_ROOT")):
             try:
-                fields = worker_lifecycle.read_json_object(run / unit_runs.STATE_FILE)
+                fields = worker_lifecycle.read_json_object(unit_runs.run_record(run, run_id))
                 owner = unit_runs.run_owner(fields, membership)
                 if isinstance(owner, staff.StaffRow) and worker.parent == staff.ReportsTo(owner.id):
                     return NamedSupplier("codex:" + worker.current_session)
@@ -7626,6 +7697,8 @@ def _supplier_address(identity: str, *, resolver: session_staff.RowResolver | No
     if len(owners) > 1:
         return NoNamedSupplier(f"supplier alias has {len(owners)} live addresses")
     if owners:
+        if member_family(owners[0]) == "codex":
+            return _codex_supplier(owners[0])
         reference = str(owners[0].current_session)
     else:
         try:
@@ -8620,6 +8693,10 @@ class DetachedRunEnd(Protocol):
     def run_execution_blocker(self, run: Path, *, admission_lock_held: bool = False) -> unit_runs.RunExecutionState: ...
 
 
+class LostRunRecovery(Protocol):
+    def recover_lost_runs(self, run: Path) -> None: ...
+
+
 def _run_execution_blocker(session_dir: Path, state: dict[str, object], record: staff.StaffSnapshot, owner: staff.StaffRow,
                            *, admission_lock_held: bool = False,
                            ) -> unit_runs.RunExecutionState:
@@ -8781,13 +8858,18 @@ def _open_run_record() -> staff.StaffSnapshot:
 
 def _recover_run_ends(args: argparse.Namespace) -> None:
     root = pass_recorder.arg_string(args, "root")
+    rows = () if root else _open_run_record().rows
     runs = (unit_runs.run_folders(root) if root else list(dict.fromkeys(
-        row.run.path for row in _open_run_record().rows if isinstance(row.run, staff.OpenRun))))
+        row.run.path for row in rows if isinstance(row.run, staff.OpenRun))))
     for run in runs:
         try:
             _ = end_run(run, RetryRunEnd.RECOVER)
         except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused, staff.StaffNotFound) as error:
             print(f"{run}: run end recovery failed. {error}", file=sys.stderr)
+    detached = cast(LostRunRecovery, cast(object, import_module("scripts.agents.detached_runs")))
+    # A session with no open run keeps its detached runs in its staff folder.
+    for run in dict.fromkeys([*runs, *(unit_runs.staff_run_folder(row.id) for row in rows)]):
+        detached.recover_lost_runs(run)
 
 
 def _finding_lenses(event: dict[str, object]) -> set[str]:
@@ -8799,6 +8881,10 @@ def _finding_lenses(event: dict[str, object]) -> set[str]:
 
 
 SEPARATE_TRIAL_LENSES = ("ux",)
+
+
+def _review_turns_dir(session_dir: Path) -> Path:
+    return plan_history.history_root() / "review_turns" / recorder_state.run_id(session_dir)
 
 
 def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
@@ -8814,7 +8900,7 @@ def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
         "pass": pass_number, "started_at": started_at, "finished_at": time.time(),
         "status": status, "raised": raised, **details,
     }
-    root = plan_history.history_root() / "review_turns" / recorder_state.run_id(session_dir)
+    root = _review_turns_dir(session_dir)
     root.mkdir(parents=True, exist_ok=True)
     for sequence in itertools.count():
         try:
@@ -8825,6 +8911,20 @@ def write_review_turn(session_dir: Path, metadata: Mapping[str, object], *,
             json.dump(record, output, ensure_ascii=False)
             _ = output.write("\n")
         return
+
+
+def _review_points(session_dir: Path, instance_id: str, started: float) -> Iterable[int]:
+    """Yield the number of points from each completed review with numbered points."""
+    for path in _review_turns_dir(session_dir).glob("*.json"):
+        try:
+            turn = pass_recorder.object_dict(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+        except (OSError, ValueError):
+            continue
+        if not turn or turn.get("phase_instance_id") != instance_id or turn.get("status") != "reviewed":
+            continue
+        raised = turn.get("raised")
+        if type(raised) is int and raised > 0 and pass_recorder.number(turn.get("started_at")) >= started:
+            yield raised
 
 
 def _review_trial(args: argparse.Namespace) -> None:
@@ -8869,18 +8969,31 @@ def _review_trial(args: argparse.Namespace) -> None:
             f"No phase recorded in {pass_recorder.state_path(session_dir)}: review-trial reports "
             + "the phase start-phase opened, and this run has not opened one"
         )
-    ledger = findings.read_phase_ledger(session_dir, instance_id, phase_id, pass_recorder.now_epoch())
+    now = pass_recorder.now_epoch()
+    started = float("-inf")
+    if hasattr(args, "started"):
+        started = _past_epoch(pass_recorder.optional_arg(args, "started"), "--started", now)
+    ledger = findings.read_phase_ledger(session_dir, instance_id, phase_id, now)
     ux_finding_ids: set[str] = set()
     code_finding_ids: set[str] = set()
     for finding_id, value in (pass_recorder.object_dict(ledger.get("findings")) or {}).items():
         entry = pass_recorder.object_dict(value)
-        if entry is None:
+        if entry is None or pass_recorder.number(entry.get("opened_at"), started) < started:
             continue
         lenses = _finding_lenses(entry)
         if "ux" in lenses:
             ux_finding_ids.add(finding_id)
         if not lenses or lenses.difference(SEPARATE_TRIAL_LENSES):
             code_finding_ids.add(finding_id)
+    if not code_finding_ids and not ux_finding_ids:
+        points = list(_review_points(session_dir, instance_id, started))
+        if points:
+            reviews = "review" if len(points) == 1 else "reviews"
+            total = sum(points)
+            unit = "point" if total == 1 else "points"
+            print(f"Warning: {len(points)} completed {reviews} with {total} numbered {unit}. "
+                  + f"The ledger has no entry for this work. Record each finding with findings.py open --phase {phase_id} ...",
+                  file=sys.stderr)
     review_seconds = 0
     ux_check_seconds = 0
     fix_passes: list[dict[str, object]] = []
@@ -8891,6 +9004,9 @@ def _review_trial(args: argparse.Namespace) -> None:
         if pass_recorder.string(event.get("phase_instance_id")) != instance_id:
             continue
         event_type = pass_recorder.string(event.get("event_type"))
+        start_key = "pass_started_at" if event_type == "pass_finished" else "activity_started_at"
+        if pass_recorder.number(event.get(start_key)) < started:
+            continue
         if event_type == "pass_finished" and event is not finished_passes[pass_recorder.string(event.get("pass_instance_id"))]:
             continue
         if event_type == "pass_finished" and pass_recorder.string(event.get("pass_kind")) == "review":
@@ -9114,7 +9230,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _ = arm_review.add_argument("--session-dir", required=True)
     _ = arm_review.add_argument("--activity", required=True)
-    _ = arm_review.add_argument("--called-task", default="direct.review")
     _ = arm_review.add_argument("--lens", default="")
     _ = arm_review.add_argument("--worker", default="", help="the named assign.sh reviewer; omit for review.sh")
     _ = arm_review.add_argument("--phase-id", "--phase", default="", help="the open phase the review belongs to, as review.sh --phase names it")
@@ -9216,6 +9331,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _ = review_trial.add_argument("--session-dir", required=True)
     _ = review_trial.add_argument("--phase-id", "--phase", default="")
+    _ = review_trial.add_argument("--started", default=argparse.SUPPRESS, help="ISO 8601 start time of this work with a zone")
     review_trial.set_defaults(handler=_review_trial)
 
     aggregate = subparsers.add_parser("aggregate")
@@ -9251,6 +9367,10 @@ def _run_recorder_command(args: argparse.Namespace) -> None:
                 result = handler(args)
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        if handler is _checkpoint and result is not None:
+            from scripts.direct import item_steps
+
+            item_steps.checkpoint(session_dir, cast(dict[str, object], result))
     finally:
         passes: object = getattr(args, "interrupted_worker_passes", result)
         if isinstance(passes, InterruptedWorkerPasses):

@@ -745,10 +745,9 @@ os.execvp("mv", sys.argv)
         return forked_main(run, [str(PEER_TOOL), *arguments], self.env, self.root, timeout=20)
 
     def export_fixture(self, source: Path, rows: tuple[staff.StaffRow, ...],
-                       work_order: str = "phases/3/work-order.md", *, fork: bool = False) -> subprocess.CompletedProcess[str]:
+                       work_order: str = "phases/3/work-order.md") -> subprocess.CompletedProcess[str]:
         selectors = [argument for row in rows for argument in ("--member", row.id)]
-        run = self.fork_peer if fork else self.command_line
-        return run("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
+        return self.fork_peer("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
 
     def test_peer_restore_keeps_the_work_folders_of_a_unit(self) -> None:
         self.use_private_recovery_config()
@@ -763,7 +762,9 @@ os.execvp("mv", sys.argv)
         self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
         self.recorder_fixture(target, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
         work = source.parent / "task-3"
-        result = self.export_fixture(source, (*rows[:2], unit, reviewer), str(work / "work-order.md"))
+        result = self.command_line("peer-export", "--run", str(source),
+                                   *(argument for row in (*rows[:2], unit, reviewer) for argument in ("--member", row.id)),
+                                   "--work-order", str(work / "work-order.md"))
         self.assertEqual(result.returncode, 0, result.stderr)
         shutil.rmtree(work)
         restored = self.command_line("peer-restore", str(self.peer_archive(1)), "--into", str(target),
@@ -839,9 +840,9 @@ os.execvp("mv", sys.argv)
                 _ = (target_phase / phase_reservation.WORKTREE_FILE).write_bytes(f"{checkout}\n".encode())
                 final_diff = target / "artifacts/final.diff"
                 for _attempt in range(2):
-                    restored = self.command_line("peer-restore", str(archive), "--into", str(target),
-                                                 "--completion-id", key.completion_id,
-                                                 "--map", str(phase / "final.diff"), str(final_diff))
+                    restored = self.fork_peer("peer-restore", str(archive), "--into", str(target),
+                                              "--completion-id", key.completion_id,
+                                              "--map", str(phase / "final.diff"), str(final_diff))
                     self.assertEqual(restored.returncode, 0, restored.stderr)
                     self.assertIn("prepared", restored.stdout)
                 self.assertEqual(final_diff.read_bytes(), b"final diff bytes\n")
@@ -1001,8 +1002,8 @@ fixture-peer.hosts = fixture-peer
         failed = self.export_fixture(source, rows, "phases/3/private-draft")
         self.assertEqual(failed.returncode, 1, failed.stderr)
         self.assertIn("select the work orders saved in the recorder passes", failed.stderr)
-        missing = self.command_line("peer-export", "--run", str(source),
-                                    *(argument for row in rows for argument in ("--member", row.id)))
+        missing = self.fork_peer("peer-export", "--run", str(source),
+                                 *(argument for row in rows for argument in ("--member", row.id)))
         self.assertEqual(missing.returncode, 2, missing.stderr)
         self.assertIn("--work-order", missing.stderr)
         self.assertFalse(self.ssh_log.exists())
@@ -1434,6 +1435,46 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertEqual(state_backup_peer.read_revision(member_archive), revision)
         self.assertEqual(state_backup_peer.read_revision(self.peer_archive(1)), prior)
 
+    def test_a_test_worker_with_an_open_pass_and_no_work_order_completes_the_switch(self) -> None:
+        self.use_private_recovery_config()
+        _ = shutil.copyfile(ROOT / "config/catch_up.conf", self.root / "config/catch_up.conf")
+        self.env["USER_ZONE"] = "UTC"
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        run = self.root / "no-work-order-run"
+        unit = replace(unit, run=staff.OpenRun(run))
+        _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        (run / "phases/3/work-order.md").unlink()
+        state = pass_record.read_state(run)
+        passed = pass_record.pass_slots(state)["review"]
+        for phase in (*cast(list[dict[str, object]], state["open_phases"]), cast(dict[str, object], passed["phase"])):
+            del phase["work_order_file"]
+        pass_record.write_state(run, state)
+        transcript = self.root / "worker-transcript.jsonl"
+        _ = transcript.write_text('{"type":"user","message":{"content":"worker fixture context"}}\n', encoding="utf-8")
+        destination, home = staff.StaffId(str(uuid4())), self.root / ".codex1"
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(catch_up, "find_transcript", return_value=transcript),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            state_backup_peer.preflight_for_switch(members=(reviewer.id,))
+            self.stop_switch_fixture(operation, proof.started_at, (reviewer,))
+            state_backup_peer.export_for_switch(operation=operation, members=(reviewer.id,))
+            archive, = state_backup_peer.queued_revisions(self.state / "test-role-peer")
+            files = state_backup_peer.read_revision(archive).files
+            self.assertFalse([name for name in files if name.startswith("work-orders/")])
+            _ = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, destination)
+            state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                 native_start=proof.encode(), account_home=home)
+            owner = staff.resolve_owner(staff.authority_snapshot(), reviewer.id)
+            assert isinstance(owner, staff.StaffOwner), owner
+            self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+        restored = pass_record.pass_slots(pass_record.read_state(run))["review"]
+        for field in ("worker_id", "instance_id", "status", "phase", "prompt_file", "prompt_digest"):
+            self.assertEqual(restored[field], passed[field], field)
+
     def test_switch_export_requires_a_claim_for_its_operation(self) -> None:
         self.use_private_recovery_config()
         producer, _, _, reviewer = self.staff_for_recovery("claude", phase="3e")
@@ -1813,8 +1854,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         started_move = ClaudeUp(unrelated.current_session, "private-move-pane", "claude2")
 
         def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold,
-                               _claim_renewals: ExitStack, *, test_move: bool) -> ClaudeUp:
-            self.assertTrue(test_move)
+                               _claim_renewals: ExitStack) -> ClaudeUp:
+            self.assertEqual(move.row.kind, "test_worker")
             self.assertEqual(move.row.id, unrelated.id)
             self.assertTrue(hold.owns(unrelated))
             return started_move
@@ -2443,7 +2484,7 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                 proof = state.ACCEPTED if name == "expired" else state.PREPARED
                 self.recorder_fixture(source, unit, reviewer, key, True, proof)
                 self.recorder_fixture(target, unit, reviewer, key, False, proof)
-                exported = self.export_fixture(source, rows, fork=True)
+                exported = self.export_fixture(source, rows)
                 self.assertEqual(exported.returncode, 0, exported.stderr)
                 if name == "newer":
                     reviewer = replace(reviewer, ownership=staff.RecordedOwnership(2, "claude", "natedev"))

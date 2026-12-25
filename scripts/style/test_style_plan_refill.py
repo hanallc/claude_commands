@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import run_import_check, ticket_owner_id
 
 import io
+import os
 import shutil
 import sqlite3
 import subprocess
 import traceback
 import unittest
 from contextlib import closing, redirect_stdout
+from datetime import date
 from pathlib import Path
 from typing import cast, final
 from unittest import mock
 
 
 from scripts.direct import phase_reservation
-from scripts.style import style_plan
+from scripts.style import style_plan, style_config
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
@@ -25,13 +27,81 @@ from scripts.style import rules
 from scripts.style.unit_plans import AllCrates
 from scripts.style import style_ledger
 
-from scripts.production import staff
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_records, proposal_issue, staff
+from scripts.production.staff_test_support import fixture_member
 
-from scripts.style.style_plan_test_support import StylePlanFixture
+from scripts.style.moved_proposals_test_support import move_to_list, write_old_decision
+from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
 
 
 @final
 class StylePlanTests(StylePlanFixture):
+    def test_plan_actions_load_modules_before_work(self) -> None:
+        rule = self.rule("read")
+        self.sync()
+        refill = ("next-phase", "--unit", "names", "--plan", str(self.plan))
+        # The planner refuses Python selection before it opens the ledger.
+        with self.subTest(selection="python"), mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "python"}):
+            refused = run_import_check(self.repo, *refill)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn("selection=python is no longer supported", refused.stderr)
+
+        require_installed_selector()
+        for source in ("python", "rust"):
+            with self.subTest(selection="rust", writer=source):
+                if source == "rust" and not os.environ.get("STYLE_READER_BINARY"):
+                    self.skipTest("The Rust writer needs STYLE_READER_BINARY")
+                with mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "rust",
+                                                  "STYLE_TEST_READER_SOURCE": source, "STYLE_TEST_TICKET_SOURCE": source}):
+                    run = run_import_check(self.repo, *refill)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                ledger = self.ledger()
+                ticket, = ledger.ticket_open(ticket_owner_id("names"))
+                self.assertEqual(ticket["state"], "assigned")
+                self.assertIn(f"phase written: {ticket['id']}", run.stdout)
+                if source == "python":
+                    for path in ticket["files"]:
+                        self.record(rule, path, self.tip, ticket["id"])
+                    with self.subTest(action="gate"):
+                        gate = run_import_check(self.unit, "gate", "--ticket", ticket["id"])
+                        self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+                        self.assertEqual(gate.stdout, "mechanical\n")
+                    ledger.ticket_drop(ticket["id"])
+
+    def test_plan_actions_load_the_modules_of_the_moved_route_before_work(self) -> None:
+        require_installed_selector()
+        rule = self.rule("read")
+        self.sync()
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        keeper = fixture_member("producer", name="morty").id
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
+        decision = self.root / "rust/hanadocs/issues/names.md"
+        blob = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+        write_old_decision(decision, owner, f"style_rule: {rule}", f"style_rule_blob: {blob}", "style_crate: alpha")
+        with style_ledger.open_ledger(self.repo) as ledger:
+            finding = ledger.hold(rule, self.sources[0], 1, "held defect", "restructure", "before", "after", blob, "outside")
+            ledger.file_held(finding.finding_id, decision)
+        item, = move_to_list((decision,), owner, keeper)
+        _ = proposal_issue.approve(decision, {"unit": "names"}, "user", owner, date(2026, 11, 17))
+        with style_ledger.open_ledger(self.repo) as ledger:
+            ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("nate"))
+        with mock.patch.dict(os.environ, {"STYLE_TEST_SELECTION_SOURCE": "rust", "STYLE_TEST_READER_SOURCE": "python",
+                                          "STYLE_TEST_TICKET_SOURCE": "python"}):
+            with self.subTest(action="next-phase"):
+                run = run_import_check(self.repo, "next-phase", "--unit", "names", "--plan", str(self.plan))
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIs(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            ledger = self.ledger()
+            ticket, = ledger.ticket_open(ticket_owner_id("names"))
+            for path in ticket["files"]:
+                self.record(rule, path, self.tip, ticket["id"])
+            finding = ledger.hold(rule, self.sources[1], 1, "held defect", "restructure", "before", "after", blob, "outside")
+            ledger.file_held(finding.finding_id, decision)
+            with self.subTest(action="gate"):
+                gate = run_import_check(self.unit, "gate", "--ticket", ticket["id"])
+                self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+
     def test_ticket_worker_starts_with_enrollment_and_phase_files(self) -> None:
         run = self.root / "run"
         phase = phase_reservation.phase_directory(run, "7")
@@ -148,6 +218,11 @@ class StylePlanTests(StylePlanFixture):
         _ = self.plan.write_text(text)
         with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("board read")):
             self.assertEqual(self.run_next(), (0, "repair first\n", ""))
+            binary = os.environ.get("STYLE_READER_BINARY")
+            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1)):
+                    self.assertEqual(self.run_next(), (0, "repair first\n", ""))
         self.assertEqual(self.plan.read_text(), text)
         self.assertFalse((self.root / "state").exists())
 
@@ -222,8 +297,9 @@ class StylePlanTests(StylePlanFixture):
     def test_refill_holds_when_the_synced_tip_is_missing(self) -> None:
         _ = self.rule("read")
         self.sync()
-        with mock.patch.object(style_plan, "synced_tip", return_value="0" * 40):
-            code, output, errors = self.run_next()
+        with closing(sqlite3.connect(self.ledger().database)) as connection, connection:
+            _ = connection.execute("UPDATE sync SET tip=? WHERE id=1", ("0" * 40,))
+        code, output, errors = self.run_next()
         self.assertEqual(code, 3, errors)
         self.assertIn("waiting for sync: touched set unknown:", output)
         self.assertEqual(self.count_tickets(), 0)
@@ -436,6 +512,11 @@ class StylePlanTests(StylePlanFixture):
         _ = self.commit()
         with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("board read on resume")):
             self.assertEqual(self.run_next(), (0, "resume 1\n", ""))
+            binary = os.environ.get("STYLE_READER_BINARY")
+            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1)):
+                    self.assertEqual(self.run_next(), (0, "resume 1\n", ""))
         self.assertEqual(self.plan.read_bytes(), before)
         self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0], ticket)
         self.assertEqual(self.count_tickets(), 1)

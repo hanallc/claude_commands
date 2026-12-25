@@ -200,7 +200,7 @@ with patch.object(subprocess, 'run', pause_clone):
                     _, error = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.fail(f"The clone maker exited before Git started: {error.decode(errors='replace')}")
                 checkout = Path(line)
-                self.assertTrue(checkout.is_relative_to(self.base / "scratch"))
+                self.assertEqual(checkout.parent, self.base / "build")
                 process.kill()
                 _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -389,6 +389,7 @@ with patch.object(subprocess, 'run', pause_clone):
         checkout = copies.clone(self.source, "gate:remove-trust")
         self.add_clone_project_settings(checkout, paths)
         copies.mark_mirror(checkout, "clone-owner", "hana", "fixture")
+        self.assertIn(str(checkout), scratch.holds())
         remove = scratch.remove
 
         def delete(folder: Path) -> None:
@@ -405,6 +406,7 @@ with patch.object(subprocess, 'run', pause_clone):
                               "--repository", "hana", "--session", "fixture")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(checkout.exists())
+        self.assertNotIn(str(checkout), scratch.holds())
         self.assert_clone_project_removed(checkout, paths)
 
     def test_mirror_removal_writes_one_row_with_the_size_removed(self) -> None:
@@ -734,8 +736,9 @@ with patch.object(subprocess, 'run', pause_clone):
         result = self.cli("clone", str(self.source), "--task", "gate:symlink", "--name", "camera")
         self.assertEqual(result.returncode, 0, result.stderr)
         checkout = Path(result.stdout.strip())
-        self.assertTrue(checkout.is_relative_to(alias))
-        self.assertNotEqual(checkout, checkout.resolve())
+        self.assertFalse(checkout.is_relative_to(alias))
+        self.assertEqual(checkout.parent, self.base / "build")
+        self.assertEqual(checkout, checkout.resolve())
         self.assertEqual(self.git(checkout, "rev-parse", "--absolute-git-dir"),
                          str((checkout / ".git").resolve()))
         self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.head)

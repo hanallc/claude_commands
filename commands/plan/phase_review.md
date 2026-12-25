@@ -16,7 +16,22 @@ subagent prompt so the reviewer receives the same contract as `/unit:direct`.
 
 **Direct-ready plans.** If the plan follows `~/.claude/docs/direct_plan_format.md` (a `## Delegation Context` section + per-phase `#### Work Order`), this command must keep every remaining phase **dispatch-ready**: learnings are folded *into* the remaining Work Orders (Spec, Files, Acceptance gate, and especially **Constraints from prior phases**), not merely appended as review notes. The test after this command runs: `/unit:direct <plan> phase <next>` can assemble its prompt with zero codebase research. See `<MaintainWorkOrders/>` in Step 5.
 
-**Auto mode.** If `$ARGUMENTS` contains the token `auto` (passed by the `/unit:direct` loop), this command asks the user nothing: significant findings that survive filtering are deferred into the affected phase's Work Order as `**Pending decision:**` blocks (format: `~/.claude/docs/direct_plan_format.md`) instead of being presented. Invocations without `auto` behave exactly as written below.
+**Sequenced plan.** For `### Item` headings, follow “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
+
+- Treat each result as a phase. Use its item number as the phase ID.
+- Review the remaining results. Exclude items that the List shows as Delivered or Closed.
+- Skip the `status: done` edits. The List holds the state.
+- Edit the document in place. Run `plan_tool.py save --plan <document>` after each edit.
+
+**Work source.** If `plan_tool.py format` prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip all instructions for `NEXT_ITEMS_PATH`, `NEXT_ITEMS_PENDING` and the amendments file.
+After the move, use “Found work” for next-item candidates and architect proposals even in auto mode.
+The auto mode rules below still apply to other findings.
+
+**Auto mode.** The `/unit:direct` loop supplies the `auto` token in `$ARGUMENTS`.
+In this mode, ask only the questions that “Found work” permits.
+Put significant findings that survive filtering into the affected Work Order as `**Pending decision:**` blocks.
+Use the format in `~/.claude/docs/direct_plan_format.md`. Without `auto`, follow the steps below.
 
 ## Step 1: Locate the plan doc
 
@@ -29,9 +44,9 @@ The plan doc should already be in conversation context — it is the doc the jus
 - Under `/unit:direct`, inherit its `${SESSION_DIR}` and `${WORKING_DIR}`.
   Invoked standalone, create a session with `prepare_session.sh` now so every
   temporary review artifact has an explicit owner.
-- Set `${NEXT_ITEMS_PATH}` from the caller when available. Otherwise derive the
-  sibling kebab-case `{plan-name}-next.md` path using `/unit:direct`'s naming
-  rule. The file is optional.
+- Only before the move, use the caller's `${NEXT_ITEMS_PATH}` if available.
+  If the caller supplies no path before the move, derive `{plan-name}-next.md` beside the plan under `/unit:direct`'s naming rule.
+  The file is optional.
 
 State the path you picked in one line: `Reviewing <relative/path/to/plan.md>.`
 
@@ -81,11 +96,10 @@ recovery condition, diagnostic, or externally observable lifecycle, record:
    applicable.
 5. Its destination, named from this set: a test, an example in this repository,
    a feature in a consuming application, a reified tool in a tool-graph or
-   node-runtime repository, or none. Then its owner — an existing remaining Work
-   Order for an in-repository destination, or `${NEXT_ITEMS_PATH}` for one this
-   plan cannot implement. Name the acceptance test for every in-repository
-   destination. Keep a destination when it waits on code or belongs to another repository.
-   Record it as a next item.
+   node-runtime repository, or none. For each destination in this repository, name its remaining Work Order and acceptance test.
+   Keep a destination when it waits on code or belongs to another repository.
+   Before the move, name `${NEXT_ITEMS_PATH}` for work outside the plan and record a next item.
+   After the move, use “Found work” for that candidate.
 6. When no external surface is appropriate, `implementation-only because
    <reason>` instead of silently omitting it.
 
@@ -133,9 +147,8 @@ still assigns workers to them per `<MaintainWorkOrders/>`. Do not override the t
 re-derive the trigger test — the caller has the review results and the ledger,
 this command does not.
 
-The architect's job is an architectural review of the *remaining* phases and,
-when present, `${NEXT_ITEMS_PATH}` in light of what was just implemented and
-learned.
+The architect reviews the remaining phases against the implementation and the lessons from this phase.
+Before the move, the architect also reviews `${NEXT_ITEMS_PATH}` when present.
 
 **When the caller names a scope** — a list of phases whose Work Orders reference
 what actually changed — those are the architect's subject. It still reads the
@@ -152,7 +165,7 @@ bash ~/.claude/scripts/direct/assign.sh --role review --to "<full-worker-name>" 
   --prompt "${SESSION_DIR}/architect_prompt_<phase>.md" --pass <pass_index>
 ```
 
-If every open worker is busy, replace `--to "<full-worker-name>"` with `--new-worker review`.
+If every open worker is busy, replace `--to "<full-worker-name>"` with `--new-worker <free review name>`.
 For a phase review outside a unit run, omit both worker options.
 
 - Set `--pass` to one past the phase's last code review index.
@@ -162,8 +175,8 @@ For a phase review outside a unit run, omit both worker options.
 The prompt must include:
 
 - The absolute path to the plan doc.
-- The absolute `${NEXT_ITEMS_PATH}` and a directive to read it when it exists;
-  absence means there are no approved next items to review.
+- The owner's work source. Only before the move, include the absolute `${NEXT_ITEMS_PATH}`.
+  In that case, tell the architect to read the file if present. An absent file means no approved next items.
 - The phase that just completed (number and title).
 - A directive to read the implemented code referenced by that phase (so its review reads what actually exists, not what was planned).
 - A directive to read
@@ -190,7 +203,9 @@ The prompt must include:
      introduce or retain a bare `Option<T>` in a domain-owned type or API where
      a semantic type should replace it, including conversion around an external
      API boundary?
-  8. If `${NEXT_ITEMS_PATH}` exists, did this phase or the revised remaining plan
+  8. After the move, identify necessary results missing from the plan and proposals to remove planned work.
+     Name the target item and give evidence for each proposal.
+     Before the move, if `${NEXT_ITEMS_PATH}` exists, did this phase or the revised remaining plan
      make any item inaccurate, redundant, already satisfied, or aimed at the
      wrong target? Quote the current item and propose its exact replacement or
      removal with concrete evidence. Do not propose optional polish.
@@ -218,6 +233,11 @@ The architect does **not** edit the plan. It returns findings only.
 ## Step 5: Fold findings back into the plan
 
 <NextItemAmendments>
+After the move, separate `Destination: next-items` proposals from ordinary findings.
+Combine duplicates and exclude unsupported proposals, optional changes and current-phase defects.
+The director handles the remaining architect proposals under “Found work”.
+Skip the rest of this block after the move. Keep the current-phase defect procedure in <StateAndConsequenceAudit/>.
+
 Before normal finding routing, remove every `Destination: next-items` finding
 from the plan-finding set. Deduplicate by current item and observable outcome,
 reject unsupported or optional changes, then write validated proposals to
@@ -507,10 +527,10 @@ Style rules for the final update:
 - Do not relitigate the just-completed phase's implementation. The temporary retrospective records what was learned; the review is about what comes next.
 - Raw significant findings must be filtered before user review. Only unresolved user decisions go through the user; mechanical changes and already-implied work go straight into the plan.
 - User decisions never use `AskUserQuestion`. Single decision → inline decision template; two or more → `/adhoc_review`. See `<SignificantFindings/>`, `<FilterFindingsForUserReview/>`, and `<DecisionPresentationTemplate/>` in Step 5.
-- In auto mode this command asks the user nothing: unresolved decisions become `**Pending decision:**` blocks in the affected Work Orders, surfaced later by the `/unit:direct` pre-dispatch check.
-- Next-item amendments never use plan finding routing and never edit the next
-  file without approval; `/unit:direct` accumulates them for its next
-  interactive point.
+- In auto mode, ask only the questions that “Found work” permits.
+  Record unresolved plan decisions in `**Pending decision:**` blocks for the `/unit:direct` check before dispatch.
+- Before the move, keep next-item amendments separate from plan findings.
+  In that case, `/unit:direct` collects them for its next interactive point. Edit the next-items file only with approval.
 - Never write retrospective, finding, reviewer, pass, or approval prose into the
   plan. Review text exists only under `${SESSION_DIR}` until shrink cleanup.
 - Never edit an earlier `done` phase. A finding about past work becomes an

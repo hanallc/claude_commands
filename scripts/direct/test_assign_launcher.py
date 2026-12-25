@@ -1030,7 +1030,7 @@ with ExitStack() as cleanup:
     def assert_restored_review_resumes_once(self, family: staff.NativeFamily) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
         director = fixture_unit_saved_name(use_test_tree(self.fixture.fixture.parent), f"{prefix}-director")
-        reviewer = f"{prefix}-review"
+        reviewer = f"{prefix}-director-review"
         _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}}, update=True)
         source = self.fixture.run_dir
         source_state = pass_record.state_path(source)
@@ -1616,6 +1616,11 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(self.turn_starts, 0)
         passed = worker_panes.worker_pass(opened.row, self.session_dir)
         self.assertNotIn("delivery", passed)
+        path = pass_record.state_path(self.session_dir)
+        state = read_object(path)
+        slots = pass_record.pass_slots(state)
+        slots["impl"]["called_task"] = "worker.impl"
+        write_text_atomic(path, json.dumps({**state, "pass": slots}))
         parent = self.native.fixture.parent
         director = herdr.TabSession("director-pane", "unit", "workspace", str(parent.current_session))
         world = self.native.fixture.world
@@ -1678,6 +1683,32 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(self.native.agent.submitted, submitted)
         self.assertEqual(self.native.agent.waited, [])
         self.assertEqual(sum(event.get("event_type") == "pass_started" for event in self.events()), 1)
+
+    def test_a_retry_ignores_the_saved_model_after_the_worker_changes_its_program(self) -> None:
+        self.native.agent.without_done = True
+        first = self.launch("implement", "--model", "gpt-test", "--effort", "high")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(self.native.finish("impl"), turn_end.TurnOutcome.NO_DONE)
+        path = pass_record.state_path(self.session_dir)
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], assign.call)
+        commands: list[list[str]] = []
+
+        def call(command: list[str], *arguments: object, **options: object) -> subprocess.CompletedProcess[str]:
+            if "--new-pass-instance-id" not in command:
+                return original(command, *arguments, **options)
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        for launch_family, keeps_model in (("", True), ("codex", True), ("claude", False)):
+            with self.subTest(launch_family=launch_family):
+                state = read_object(path)
+                slots = pass_record.pass_slots(state)
+                slots["impl"].update(launch_family=launch_family, called_agent={"family": "codex"})
+                write_text_atomic(path, json.dumps({**state, "pass": slots}))
+                commands.clear()
+                with patch.object(assign, "call", side_effect=call):
+                    _ = retry_assignment(self.session_dir, "implement", str(slots["impl"]["instance_id"]))
+                self.assertEqual(["--model" in command for command in commands], [keeps_model])
 
     def test_unnamed_assignment_finishes_the_selected_workers_pass_and_artifacts(self) -> None:
         commands = record_worker_assignments(self)
@@ -1750,7 +1781,7 @@ class AssignLauncherTests(HookAssignmentFixture):
             model = self.native.fixture.world.requests[-1][1]
             self.assertEqual(model[model.index("--model") + 1], "gpt-refreshed-sol")
             sync.reset_mock()
-            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-effort", "--effort", "medium")
+            _ = self.successful("test", "--new-worker", "i1716-00e4a339-6-refresh-effort", "--effort", "medium")
             sync.assert_called_once()
             effort = self.native.fixture.world.requests[-1][1]
             self.assertIn('model_reasoning_effort="medium"', effort)

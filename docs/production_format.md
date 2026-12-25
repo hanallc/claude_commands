@@ -25,7 +25,7 @@ The staff row stores each unit's type: `direct`, `merge`, or `style`.
 
 An absent type reads as `direct`; invalid values make the row unreadable.
 Readers discard the field on other staff kinds; the next write removes it.
-Promotion removes the type; demotion selects an explicit type with `--unit-type`, default `direct`.
+`agents promote UNIT` removes the type. `agents demote SHOWRUNNER` uses `--unit-type` or defaults to `direct`.
 Pending admission and demotion records keep the selected type until the operation completes.
 Launch, resume, account move, rename, and compaction select the command from this type.
 
@@ -48,6 +48,7 @@ Launch, resume, account move, rename, and compaction select the command from thi
   The director writes Work Orders and dispatches workers.
   The director controls gates, checkpoints, and reports.
   The director writes no implementation code.
+  In no-worker mode, subagents have the worker roles; the Hana repository is the exception (`docs/direct/no_worker_mode.md`).
 - **Worker** — a staff member under a unit or showrunner, with a native Claude or Codex conversation in a pane.
   Launchers use the run's existing transport pin.
   Pane assignments reuse an idle or resumable worker in role-number order.
@@ -88,19 +89,23 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Source plans:** <path(s)> — split on <date> by /producer:to_production
 - **Kind:** style — optional; absent means a product production. A style production
   reads `~/.claude/docs/style_production.md`
-- **Branch point:** `<branch>` — style productions only: the parent's merge branch
-  to sync from and hand back to
+- **Branch point:** `<branch>` — the parent's merge branch. A style production syncs from it
+  and hands back to it. A child production also uses it when its parent merges its units.
+  The claims of those units then target that branch
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
-- **Merge tests:** <backticked commands for the integration checkout on every merge,
-  in addition to the changed packages' tests. The nightly run checks types.
-  Exclude type checks from Merge tests.
-  Use `bash ~/.claude/scripts/direct/verify.sh test app`, for example.
-  Text after the first unbackticked `(` is commentary>; `—` if none. Each command runs with no shell;
-  `~` and `$VAR` expand. Its first word must be on PATH or an executable file in the
-  checkout: a package name, a directory or an unset variable is refused before the merge
-  starts
+- **Merge tests:** Use `—` for no extra tests. By default, the merge tests each package that owns a changed file.
+  Write changed crates and their dependents without backticks in place of crate names.
+  This rule also selects crates that name changed files in Rust source and all direct and indirect workspace dependents.
+  A non-Markdown change outside the member folders or in the root package selects all workspace members.
+  A Markdown file in a member package, including the root package, selects that package and its dependents.
+  An external Markdown file selects only crates that name it and their dependents.
+  You can also list commands in backticks, such as `bash ~/.claude/scripts/direct/verify.sh test app`.
+  Each command runs on every merge in the integration checkout without a shell.
+  The first `(` outside backticks starts a comment. The merge expands `~` and `$VAR` and refuses unset variables.
+  The first word must name a program on PATH or an executable file in the checkout.
+  Exclude type checks. The nightly run checks types.
 - **Capacity:** <cores and memory read by /producer:greenlight, and the unit count it allows>
 - **UX guide:** <path to the project's UX rules, e.g. `~/rust/hanadocs/ux`>; omit when
   nothing users see changes
@@ -279,6 +284,10 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    recommend. Its answer settles it: act on it, and on a design change it
    sends unasked, without waiting for the user. Where `/unit:direct` says to
    stop and ask the user about one of these, ask the showrunner.
+
+   After the owner moves to the List, nate settles each add-on. The director
+   follows "Found work" in `~/.claude/docs/direct_plan_format.md`. A later
+   showrunner answer to an old add-on is only recorded, as that section says.
 
    Two kinds stay the user's, and no showrunner message is the user's approval
    for them: an action that cannot be undone, and a choice only the user knows

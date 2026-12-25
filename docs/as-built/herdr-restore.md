@@ -123,8 +123,10 @@ The command prints one result line.
 - `member_launch.codex_command` builds the program, arguments and environment for a Codex start, resume or fork.
   Herdr sends the command to the pane. Accounts executes the command for a direct launch.
 - A Codex worker pane launch passes `--no-daemon`. A daemon-attached Codex reports no `agent_session`.
-- A fresh Codex worker gets one short first turn, `worker_first_turn_text`, with the limit
-  `worker_first_turn_seconds` (`config/direct.conf`). `worker_panes.start_or_resume` then publishes
+- A fresh Codex worker waits for an empty input line before Herdr sends `worker_first_turn_text`.
+  The wait, the message and the first turn share the `worker_first_turn_seconds` limit in `config/direct.conf`.
+  If no empty input line appears, Herdr reports the last screen and sends nothing.
+  After the first turn ends, `worker_panes.start_or_resume` publishes
   the staff row from the pane's `agent_session`.
 - A known identity launches with `resume <id>` and gets no first turn.
 - A Codex launch entry holds `codex_policy`: the `--sandbox`, `--ask-for-approval` and `-c` option
@@ -133,7 +135,7 @@ The command prints one result line.
 - `pane_record.resume_arguments` passes the saved identity and policy to `member_launch.codex_command`.
   The command uses `resume <id>` and keeps the saved effort, service tier, rate-limit notice and `notify` settings.
   Configured producer resumes use the current model, effort and service tier.
-- The record omits `-c projects=...` so a resume uses the current launch folder after a move.
+- The record omits `-c projects=...` and `-c mcp_servers.local-statusline=...`, so a resume uses the current launch folder after a move.
   `member_launch.codex_command` passes one `projects` value when the launch needs folder trust.
   It trusts the launch folder. For a linked worktree, it also trusts the main checkout when Git confirms it.
 - `herdr.pane_native_process` reads pane membership for one foreground `codex`:
@@ -163,6 +165,8 @@ Each upkeep run uses this order:
 3. Refresh the detection rules.
 4. Close each launched pane whose agent ended and that nothing keeps, through `pane_end.sweep`.
 5. Check each selected producer. Call `stop_resume.resume_for_upkeep(row.id)` for recovery.
+   A stopped producer waits while its start account has 0% of its weekly usage left and no paid credits.
+   One phone message names the account and the reset time. The first run after the reset starts the producer.
 6. Check unassigned nightly and main red results.
 
 If a Herdr step raises an exception, upkeep still checks those results and the job fails.
@@ -178,14 +182,15 @@ Resume uses its current conversation, the current producer profile, and family a
 
 Upkeep first checks whether Claude copied the conversation in the same staffed pane.
 The foreground process must match the saved process ID and start time.
-The Claude registry must list the previous ID in `formerNames[].sessionId` and supply a new `sessionId`.
+Upkeep changes the staff row only if the Claude registry lists the previous ID in `formerNames[].sessionId`.
 Upkeep reads the launch records and the Herdr pane list once for the producer, showrunner and unit copy checks.
 It checks showrunner and unit processes only when the pane reports a different ID from the staff row.
 Upkeep records the new ID in staff if the row still names the former conversation.
-If staff already has the new ID, upkeep repairs only a pane that reports a former ID of the same process.
+If staff, the registry and the foreground runtime agree on the new ID, upkeep can correct a different pane ID without that history.
+Upkeep sends the new session ID with `--seq` from `time.time_ns()` and `--session-start-source resume`.
 A current pane ID needs no write.
-After a successful report, upkeep restores the pane and tab labels from staff.
-A report or label failure prints one line.
+Upkeep reads the pane again to verify the new ID before it restores the pane and tab labels from staff.
+If the report, verification or label change fails, upkeep prints one line with the member name.
 It leaves the same process running.
 
 Upkeep checks the current conversation and its account folder before it takes a row lock.

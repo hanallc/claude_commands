@@ -16,16 +16,16 @@ from collections.abc import Collection, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, current_thread
 from typing import override
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, list_settings, new_records
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, settled_as_given
 from scripts.lib import atomic_file
@@ -45,7 +45,7 @@ from scripts.review_links import list_question_delivery, prove_list_conversation
 from scripts.review_links import (
     answer_sources, change_browser, change_page, image_store, images, list_draft, list_page, new_item_dialog,
     question_path, question_record, reply_proofs,
-    reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
+    page_frame, reply_tokens, review_actions, review_items, review_later, review_page, review_submissions, staff_names,
 )
 from scripts.review_links.review_events import ReviewLog, decode, encode, rows
 
@@ -429,7 +429,7 @@ class AnswerSourceTests(unittest.TestCase):
                  ((prompt, followup), the_list.QuestionFiling.HISTORY, list_records.ItemState.CLOSED))
         for exchanges, filing, state in cases:
             with self.subTest(answer=type(exchanges[1].answer).__name__, filing=filing):
-                self.assertIs(the_list.question_filing_state(exchanges, filing), state)
+                self.assertIs(the_list.question_filing_state(exchanges, filing, model=list_settings.Model.OLD), state)
 
     def cut_native_question(self, name: str, *, waiting: bool = False, answered: bool = False
                             ) -> update_registration.QuestionRecord:
@@ -445,6 +445,192 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native(name, fields)
         path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
         return update_registration.read_question_record(path)
+
+    def test_moved_question_uses_the_open_time_when_since_has_no_zone(self) -> None:
+        record = self.cut_native_question("old-zone", answered=True)
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Taipei"}):
+            moved = answer_sources.moved_question(record, replace(item, opened=START), destination, MEMBERS, was_open=False)
+        exchange, = moved.exchanges
+        self.assertEqual(exchange.asked_at, START)
+        self.assertIsInstance(exchange.answer, list_exchange.ExchangeAnswer)
+        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual((exchange.answer.text, exchange.answer.time), ("Use the local runner.", FIRST_REPLY))
+
+        wrong = replace(exchange, asked_at=START.replace(tzinfo=ZoneInfo("Asia/Taipei")))
+        held = replace(item, filed_exchanges=(wrong,))
+        for log, previous, expected in ((record.item.get("review_log", ""), held, wrong.asked_at),
+                                        ("", held, wrong.asked_at), ("", item, list_exchange.TimeNotRecorded.ABSENT)):
+            record.item["review_log"] = log
+            result = answer_sources.moved_question(record, previous, destination, MEMBERS, was_open=False)
+            self.assertEqual(result.exchanges[0].asked_at, expected)
+
+    def test_move_keeps_a_closed_submission_without_a_reply(self) -> None:
+        request = origin("request-1234567890")
+        key = self.native("unanswered", {
+            "since": FILED, "text": "Choose a runner", "question": "Which runner should we use?",
+            "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(request),
+            "review_log": encode((ReviewLog(FIRST_REPLY, "nate", "feedback sent: Cancel this request."),)),
+        }, status="closed")
+        record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
+        item = replace(the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={}), opened=START)
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        exchange, feedback = moved.exchanges
+        self.assertEqual((feedback.question, feedback.asked_at), ("Cancel this request.", FIRST_REPLY))
+        self.assertEqual(exchange.source_key, "submission/question/" + request.request_id)
+        self.assertEqual(exchange.question, "Which runner should we use?")
+        self.assertEqual((exchange.asker, exchange.asked_at), (list_exchange.Nate.USER, START))
+        self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        self.assertIsNone(moved.registration)
+
+        record.item["followups"] = [{"followup": "Which host?", "reply": "The local host."}]
+        record.item["followup"] = {"text": "How long?", "sent": FILED}
+        result = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        first, pair, pending, again = result.exchanges
+        self.assertEqual(feedback, again)
+        self.assertEqual(first.question, exchange.question)
+        self.assertEqual(pair.answerer, list_exchange.UNRECORDED_ANSWERER)
+        self.assertEqual((pending.question, pending.answer), ("How long?", list_exchange.QuestionWithoutAnswer.CLOSED))
+
+        record.item["followups"] = [{"followup": exchange.question, "reply": "Yes."},
+                                     {"followup": "Which host?", "reply": "Yes."}]
+        record.item["reply_log_positions"] = {"1": 2}
+        record.item["review_log"] = encode((ReviewLog(FIRST_REPLY, "nate", "question: How long?"),
+                                            ReviewLog(SECOND_ASK, "nate", "question: Which host?"),
+                                            ReviewLog(SECOND_REPLY, OWNER.id, "Answer: Yes.")))
+        result = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        first, second, pending, earlier = result.exchanges
+        self.assertEqual((first.answerer, second.answerer), (list_exchange.UNRECORDED_ANSWERER, OWNER.id))
+        self.assertEqual((pending.asked_at, earlier.asked_at), (list_exchange.TimeNotRecorded.ABSENT, FIRST_REPLY))
+        record.item["review_log"] = encode((ReviewLog(FIRST_REPLY, "nate", "question: " + exchange.question),
+                                            ReviewLog(SECOND_ASK, "nate", "question: Which host?"),
+                                            ReviewLog(SECOND_REPLY, OWNER.id, "Answer: Yes.")))
+        result = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        self.assertEqual([entry.asked_at for entry in result.exchanges[:2]], [START, FIRST_REPLY])
+        record.item["review_log"] = encode((ReviewLog(SECOND_ASK, "nate", "question: Which host?"),
+                                            ReviewLog(READ, "nate", "read"), ReviewLog(FIRST_REPLY, OWNER.id, "Answer: Yes.")))
+        with self.assertRaisesRegex(list_records.ListError, record.path.name):
+            _ = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+
+    def test_an_answer_in_a_submission_is_a_message_of_nate(self) -> None:
+        request = origin("request-1234567890")
+        key = self.native("submission-answer", {
+            "since": FILED, "text": "Choose a runner", "question": "Which runner should we use?",
+            "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(request),
+            "followups": [{"followup": "Which runner should we use?", "reply": "The local one. Do you want it now?"}],
+            "reply_log_positions": {"0": 0},
+            "review_log": encode((ReviewLog(FIRST_REPLY, ASKER.id, "Answer: The local one. Do you want it now?"),
+                                  ReviewLog(SECOND_ASK, "nate", "answer: Do it."))),
+        }, status="closed")
+        record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
+        item = replace(the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={}), opened=START)
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        self.assertEqual([(row.asker, row.question, row.asked_at, row.answerer) for row in moved.exchanges], [
+            (list_exchange.Nate.USER, "Which runner should we use?", START, ASKER.id),
+            (list_exchange.Nate.USER, "Do it.", SECOND_ASK, OWNER.id)])
+        self.assertEqual(moved.exchanges[1].exchange_id, "log:1")
+        self.assertIs(moved.exchanges[1].answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        history = answer_sources.source_messages(record, MEMBERS, (), item.opened)
+        self.assertEqual((history.prompts, history.replies, history.answers), (2, 1, 0))
+
+    def test_a_question_time_with_no_zone_gets_its_zone_by_the_four_steps(self) -> None:
+        """List items 2711 and 2569: a program wrote the first event in UTC, or the item kept a wrong zone."""
+        local = "2026-12-11T19:23"
+        east, wrong = timezone(timedelta(hours=8)), timezone(timedelta(hours=7))
+        moment = datetime.fromisoformat(local)
+        opened = datetime(2026, 12, 11, 11, 23, 38, tzinfo=UTC)
+        late = opened + timedelta(hours=5, minutes=30)
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        cases = (
+            ("the open time wins over an event in UTC", UTC, opened, None, moment.replace(tzinfo=east)),
+            ("the open time wins over the time on the item", None, opened, wrong, moment.replace(tzinfo=east)),
+            ("the zone of the first event", wrong, late, None, moment.replace(tzinfo=wrong)),
+            ("the time on the item", UTC, late, wrong, moment.replace(tzinfo=wrong)),
+            ("not recorded", UTC, late, None, list_exchange.TimeNotRecorded.ABSENT),
+        )
+        for number, (name, log_zone, item_opened, held, expected) in enumerate(cases):
+            with self.subTest(name):
+                answered = datetime(2026, 12, 12, 3, tzinfo=log_zone or UTC)
+                log = (ReviewLog(answered, "nate", "answer: The local one"),) if log_zone else ()
+                key = self.native(f"zone-{number}", {
+                    "since": local, "text": "Which runner?", "question": "Which runner?", "review_id": f"Q{number + 1}",
+                    "review_log": encode(log)}, status="closed" if log else "open")
+                record = update_registration.read_question_record(
+                    record_store.default_question_folder(OWNER.id) / Path(key).name)
+                previous = (list_exchange.FiledExchange(
+                    list_exchange.Source.STAFF_QUESTION, key, "initial", list_exchange.Direction.QUESTION_TO_NATE,
+                    "Which runner?", moment.replace(tzinfo=held), ASKER.id, list_exchange.Nate.USER,
+                    list_exchange.QuestionWithoutAnswer.OPEN),) if held else ()
+                current = replace(item, opened=item_opened, filed_exchanges=previous)
+                moved = answer_sources.moved_question(record, current, destination, MEMBERS, was_open=not log)
+                self.assertEqual([str(row.asked_at) for row in moved.exchanges], [str(expected)])
+
+    def test_a_followup_time_does_not_get_the_zone_of_the_open_time(self) -> None:
+        log = (ReviewLog(datetime(2026, 12, 12, 3, tzinfo=UTC), "nate", "answer: The local one"),)
+        key = self.native("zone-followup", {
+            "since": "2026-12-11T19:23", "text": "Which runner?", "question": "Which runner?", "review_id": "Q1",
+            "review_log": encode(log),
+            "followup": {"text": "Is it free?", "sent": "2026-12-11T18:23", "recipient": OWNER.id},
+        })
+        record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
+        history = answer_sources.source_messages(record, MEMBERS, (), datetime(2026, 12, 11, 11, 23, 38, tzinfo=UTC))
+        self.assertEqual({turn.identity: str(turn.asked_at) for turn in history.turns}, {
+            "initial": "2026-12-11 19:23:00+08:00", "followup:1": str(list_exchange.TimeNotRecorded.ABSENT)})
+
+    def test_moved_registration_preserves_slots_authors_and_closed_prompts(self) -> None:
+        record = self.cut_native_question("slots")
+        record.item["review_id"] = "Q39"
+        answer_sources.file_saved_question(record, MEMBERS, required=True)
+        item, = the_list.records(KEEPER.id)
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        record.item["followups"] = [{"followup": "Which host?", "reply": "Local.", "question_id": "first"},
+                                     {"followup": "How long?", "reply": "One hour.", "replied_at": SECOND_REPLY.isoformat()}]
+        record.item["review_log"] = encode((ReviewLog(START + timedelta(minutes=1), "nate", "question: Which host?", "first"),
+                                            ReviewLog(FIRST_REPLY, ASKER.id, "Answer: Local.", "answer:first"),
+                                            ReviewLog(READ, "nate", "question: Cancelled?"),
+                                            ReviewLog(SECOND_ASK, "nate", "question: How long?")))
+        moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=True)
+        assert moved.registration is not None
+        conversation = moved.registration.conversation
+        self.assertIs(conversation.turn, list_exchange.ConversationTurn.NATE)
+        self.assertEqual(conversation.cancelled, {list_exchange.exchange_message_id(moved.exchanges[-1])})
+        link = update_registration.question_link(record)
+        path = list_records.item_store(KEEPER.id).path(item.id)
+        with patch.object(record_store.NumberedRecords, "write", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                the_list.save_moved_history(KEEPER.id, item.id, moved)
+        self.assertFalse(link.exists(), "A reader must never see a link to an unpublished registration.")
+        the_list.save_moved_history(KEEPER.id, item.id, moved)
+        saved = update_registration.read_question_record(path)
+        first, second = saved.item.get("followups", [])
+        self.assertEqual((first.get("question_id"), second["reply"]), ("first", "One hour."))
+        log = decode(saved.item.get("review_log", ""))
+        positions = saved.item.get("reply_log_positions", {})
+        self.assertEqual(log[positions["0"]].who, ASKER.id)
+        self.assertEqual(log[positions["1"]].who, list_exchange.UNRECORDED_ANSWERER.name)
+        self.assertNotIn("followup", saved.item)
+
+    def test_moved_route_keeps_the_planned_state_of_an_unanswered_question(self) -> None:
+        record = self.cut_native_question("planned-state")
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        list_settings.write_routes(list_records.folder(KEEPER.id), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        stored = update_registration.read_question_record(record.path)
+        self.assertEqual(stored.status, "closed")
+        moved = answer_sources.moved_question(stored, item, destination, MEMBERS, was_open=True)
+        exchange, = moved.exchanges
+        self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+        stored.item["review_log"] = encode((ReviewLog(FIRST_REPLY, "nate", "answer: First."),
+                                             ReviewLog(SECOND_ASK, "nate", "answer: Second.")))
+        result = answer_sources.moved_question(stored, item, destination, MEMBERS, was_open=False)
+        self.assertEqual([(row.exchange_id, row.answer.text) for row in result.exchanges
+                          if isinstance(row.answer, list_exchange.ExchangeAnswer)],
+                         [("initial:answer:0", "First."), ("initial", "Second.")])
 
     def test_studio_question_keeps_its_answer_box_after_a_zone_change(self) -> None:
         record = self.cut_native_question("zone-change")
@@ -682,7 +868,8 @@ class AnswerSourceTests(unittest.TestCase):
         def check() -> dict[str, str]:
             return prove_list_conversation.check_row(KEEPER.id, item, source.conversation, MEMBERS)
 
-        self.assertEqual(check()["expected"], "answering")
+        # Nate asked back, so the question waits for its unit and not for nate.
+        self.assertEqual(check()["expected"], json.dumps(["answering"]))
         with patch.object(list_page, "question_answering_note", return_value=""), self.assertRaises(AssertionError):
             _ = check()
         with patch.object(list_page, "count_list_row", return_value=True), self.assertRaises(AssertionError):
@@ -690,6 +877,26 @@ class AnswerSourceTests(unittest.TestCase):
         with (patch.object(list_records, "unread_answer_ids", side_effect=[frozenset(), frozenset({"Q1"})]),
               self.assertRaises(AssertionError)):
             _ = check()
+
+    def test_question_item_shows_the_picture_that_arrives_after_a_followup(self) -> None:
+        record = self.cut_native_question("late-picture", answered=True)
+        answer_sources.file_saved_question(record, MEMBERS)
+        item, = the_list.records(KEEPER.id)
+        _ = list_question_delivery.ask_question(KEEPER.id, item.id, list_records.PageRequest("late", "question", "Image:"),
+                                                change_page.DeliveryStatus(self.review))
+        asked = list_records.load(KEEPER.id, item.id)
+        label = the_list.question_picture_label(item.id, the_list.latest_question_id(asked, "Image:"))
+        _ = the_list.save_feedback(KEEPER.id, item.id, list_records.PageFeedback(
+            "picture", f"{label}\nPicture 1 (gate.png) /old/pasted/{'0' * 20}.png", action="action-words", recipient=OWNER.id))
+        saved = list_records.load(KEEPER.id, item.id)
+        self.assertIn("Image:", [question.words for question in saved.questions])
+        names = staff_names.StaffNames(MEMBERS)
+        links = list_page.AnswerLinks(KEEPER.id, list_page.ListLinks.loaded(KEEPER.id))
+        cards = "".join(card.markup for card in list_page.filed_exchange_cards(saved, START, names, frozenset(), answer_links=links))
+        cards += list_page.pending_followup_cards(saved, START, frozenset(), links)
+        self.assertIn("Picture not found", cards)
+        self.assertNotIn("Image:", cards)
+        self.assertNotIn("/pasted/", cards)
 
     def test_original_command_replies_to_an_imported_followup(self) -> None:
         record = self.cut_native_question("source-only")
@@ -1466,6 +1673,34 @@ class AnswerSourceTests(unittest.TestCase):
                     self.assertGreater(second.destination.number, fresh.number)
                     _ = write_config_fixture(config, f"page.list.owner={KEEPER.id}\n")
 
+    def test_the_source_scan_reads_only_its_own_rows(self) -> None:
+        key = self.native("own-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        linked = the_list.add(KEEPER.id, "Linked row", owner=OWNER.id, source="nate", changes={})
+        for title in ("Other row", "Last row"):
+            _ = the_list.add(KEEPER.id, title, owner=OWNER.id, source="nate", changes={})
+
+        def found(source: str, **options: list_destination.ListDestination) -> list[int]:
+            return sorted(row.item.number for row in the_list.scan_exchange_destinations(source, **options))
+
+        self.assertEqual(found(key), [1])
+        self.assertEqual(found(key, linked=list_destination.ListDestination(KEEPER.id, linked.number)), [1, linked.number])
+        # A row can hold this key in another encoding, so the scan reads each row.
+        self.assertEqual(the_list.exchange_naming("question/owner/a name.md"), ())
+        self.assertEqual(found("question/owner/a name.md"), [1, 2, 3, 4])
+
+    def test_the_source_scan_finds_a_key_in_an_encoded_link(self) -> None:
+        key = self.native("encoded-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        link = "https://console.example/console/review.html#jump=" + quote(key, safe="")
+        named = the_list.add(KEEPER.id, "Row with an encoded link", owner=OWNER.id, source="nate", changes={"evidence": link})
+        _ = the_list.add(KEEPER.id, "Other row", owner=OWNER.id, source="nate", changes={})
+        saved = list_records.item_store(KEEPER.id).path(f"L{named.number}").read_text()
+        self.assertNotIn(key, saved)
+        naming = the_list.exchange_naming(key)
+        self.assertEqual(naming, (key.rpartition("/")[2],))
+        self.assertEqual(sorted(row.item.number for row in list_records.scan_list_records(naming=naming)), [1, named.number])
+
     def test_corrected_list_batch_uses_the_sequence_recovered_by_another_call(self) -> None:
         key = self.native("interrupted-batch", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
         with patch.object(record_store.NumberedRecords, "finish_reserved_number",
@@ -1549,6 +1784,68 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(receipt.read_bytes(), payload)
         item = next(card for card in review_items.read(self.review, members=MEMBERS) if card.key == key)
         self.assertTrue(review_items.on_list(item))
+
+    def test_receipt_matches_the_key_and_scope_of_one_report(self) -> None:
+        path = self.root / "proposal.md"
+        request = f"r6-{'5' * 32}-proposal-{OWNER.id}"
+        details = origin(request)
+        saved = review_submissions.SavedSubmission(
+            "P1", new_item_dialog.SubmissionKind.PROPOSAL, OWNER.id, request, details.request_digest, path, path,
+            OWNER.id, Issue(path, {}), attachments=review_submissions.VerifiedAttachments(), details=details)
+        key = review_items.submission_review_key(saved)
+        first = list_records.ListReport(list_records.ReportKind.BUG, "bug/B1", "Check the width.", "first")
+        later = list_records.ListReport(list_records.ReportKind.PROPOSAL, key, "Use a wider page.", saved.key)
+        item = the_list.add(KEEPER.id, "Check the width", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        reservation = review_submissions.list_filing_reservation(saved)
+        reservation.parent.mkdir(parents=True, exist_ok=True)
+        _ = reservation.write_text(destination.encode())
+        store = list_records.item_store(KEEPER.id)
+        for reports, linked in (((first, later), True), ((later, first), True),
+                                ((first, replace(later, evidence_key="new", original_evidence_key=key)), True),
+                                ((replace(first, submission_scope=saved.key), replace(later, submission_scope="other")), False)):
+            with self.subTest(reports=reports):
+                the_list.save_item(store, replace(item, report=reports[0], later_reports=(reports[1],)))
+                self.assertTrue(investigation.list_destination_has_submission(destination, saved.key))
+                self.assertFalse(investigation.list_destination_has_submission(destination, "unknown"))
+                with patch.object(list_records, "load", wraps=list_records.load) as loads:
+                    receipt = review_actions.submission_list_receipt(saved, MEMBERS)
+                self.assertEqual(loads.call_count, 1)
+                self.assertEqual("list_url" in receipt, linked)
+
+        record = self.registered_staff_question()
+        question = replace(saved, id="Q1", kind=new_item_dialog.SubmissionKind.QUESTION,
+                           path=record.path, original_path=record.path, record=record)
+        question_key = review_items.submission_review_key(question)
+        reservation = review_submissions.list_filing_reservation(question)
+        reservation.parent.mkdir(parents=True, exist_ok=True)
+        _ = reservation.write_text(destination.encode())
+        change = list_records.ListReport(list_records.ReportKind.CHANGE, "sdlc/C1", "Keep the width.")
+        the_list.save_item(store, replace(item, reviews=(question_key,), report=change))
+        receipt = review_actions.submission_list_receipt(question, MEMBERS)
+        self.assertEqual(receipt["list_url"], page_frame.STUDIO_PAGE_PATH +
+                         page_frame.list_item_fragment(KEEPER.id, item.number))
+
+    def test_moved_report_matches_the_kind_of_the_selected_report(self) -> None:
+        key = self.native("moved", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
+                           "review_log": encode((ReviewLog(START, "nate", "moved to List item 1"),))})
+        card = self.review_card(key)
+        item = the_list.add(KEEPER.id, "Choose a plan", owner=OWNER.id, source="nate", changes={})
+        question = list_records.ListReport(list_records.ReportKind.QUESTION, "renamed", "Which plan?")
+        bug = list_records.ListReport(list_records.ReportKind.BUG, key, "The page closed.")
+        for first, later, linked in (
+                (replace(question, submission_scope=key), (), True),
+                (replace(question, original_evidence_key=key), (), True),
+                (bug, (question,), False),
+                (question, (bug,), False),
+                (replace(bug, evidence_key="B1"), (replace(question, submission_scope=key),), True)):
+            with self.subTest(first=first, later=later):
+                saved = replace(item, report=first, later_reports=later)
+                the_list.save_item(list_records.item_store(KEEPER.id), saved)
+                row = the_list.read_review_handoff(KEEPER.id, item.id, user_zone())
+                rows = answer_sources.ReviewHandoffRows(reports=(row,))
+                result = answer_sources.apply_review_handoff(card, key, rows, user_zone(), MEMBERS, None)
+                self.assertEqual(review_items.on_list(result), linked)
 
     def test_moved_question_requires_a_readable_report_for_its_source(self) -> None:
         key = self.native("moved-question", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
@@ -2039,6 +2336,28 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertNotIn(earlier.id, current.conversation.replies())
         self.assertEqual((reply.reply_to, reply.words), (prompt.id, "Two minutes."))
 
+    def test_the_list_answer_command_replies_to_a_question_on_a_staff_question(self) -> None:
+        """List 5816: nate asks about a question of staff. The List command answers him with the ID in the order."""
+        saved = self.registered_staff_question()
+        asked = review_actions.list_question_action(saved, "question", "What is the cost?",
+            change_page.DeliveryStatus(self.review), OWNER.id, request="review-ask", verify_revision=lambda: None)
+        assert asked is not None
+        send = asked[0]
+        if isinstance(send, change_page.PageQuestionSend) and isinstance(send.job, change_page.QuestionJob):
+            send.job.release()
+        item, = the_list.records(KEEPER.id)
+        question, = item.questions
+        self.assertEqual(the_list.waiting_native_questions(item), ())
+        with (patch.object(staff, "caller_identity", return_value=OWNER.current_session), accepting_console_text(),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", question.question_id,
+                                            "--text", "It costs nothing."]), 0, errors.getvalue())
+        current = list_records.load(KEEPER.id, item.id)
+        assert current.conversation is not None
+        _, prompt, reply = current.conversation.messages
+        self.assertEqual((prompt.words, reply.reply_to, reply.words), ("What is the cost?", prompt.id, "It costs nothing."))
+        self.assertEqual(the_list.open_question_ids(current), set())
+
     def test_keyed_staff_ask_retry_files_the_existing_question(self) -> None:
         request = reply_proofs.StaffQuestionRequestKey("the-same-request")
         key = self.native("keyed", {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
@@ -2068,6 +2387,38 @@ class AnswerSourceTests(unittest.TestCase):
         return review_items.ReviewItem("fixture/C1", "C1", review_items.ReviewType.CHANGE, ASKER.id, ASKER.id,
             "Check the result", review_items.ReviewState.OPEN, review_items.ReviewTimes(START, SECOND_REPLY),
             log, ("works", "not works"), source, answer_time=SECOND_REPLY)
+
+    def test_change_handoff_requires_the_keyed_fault_or_validation_attempt(self) -> None:
+        item = the_list.add(KEEPER.id, "Check the switch", owner=OWNER.id, source="nate", changes={})
+        marker = ReviewLog(START, "nate", f"moved to List item {item.number}")
+        card = self.change_with_log((marker,), delivery_state.OpenQuestion("q", "Which switch?", delivery_state.NoDelivery()))
+        assert isinstance(card.source, review_items.ChangeSource)
+        source = card.source
+        list_settings.write_routes(list_records.folder(KEEPER.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        publication = list_records.ListReport(list_records.ReportKind.CHANGE, card.key, "A blue switch.")
+        validation = list_records.ListReport(list_records.ReportKind.VALIDATION, card.key, "Check the switch.")
+        for key, verdict, attempt, linked in (
+                (card.key, "", "", False), (card.key, "works", "", False),
+                ("fixture/C2", "not works", "", False), (card.key, "not works", "", True),
+                (card.key, "", "earlier", False), (card.key, "", "current", True)):
+            with self.subTest(key=key, verdict=verdict, attempt=attempt):
+                details: new_records.ChangeDetails = {
+                    "listing": source.path.name, "merge": "", "live": "", "check": "Try the switch.", "image": "",
+                    "production": "", "producer": "", "from_record": True, "request": "", "urgency": ""}
+                current = card
+                if verdict:
+                    details["verdict"] = {"words": verdict, "date": "2026-12-20"}
+                if attempt:
+                    details["validation"] = {"attempt": attempt}
+                    slots = replace(source.slots, validation=delivery_state.ValidationRequested("current", ""))
+                    current = replace(card, source=replace(source, slots=slots))
+                saved = replace(item, report=replace(publication, evidence_key=key, submission_scope=card.key),
+                                later_reports=(validation,) if attempt else (), record_details={key: details})
+                the_list.save_item(list_records.item_store(KEEPER.id), saved)
+                row = the_list.read_review_handoff(KEEPER.id, saved.id, user_zone())
+                rows = answer_sources.ReviewHandoffRows(reports=(row,))
+                result = answer_sources.apply_review_handoff(current, card.key, rows, user_zone(), MEMBERS, None)
+                self.assertEqual(review_items.on_list(result), linked)
 
     def test_reply_uses_its_exchange_id_and_saved_author_after_owner_changes(self) -> None:
         first_id = "first"
@@ -3451,7 +3802,7 @@ class AnswerSourceTests(unittest.TestCase):
         inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)
         exchanges = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in inventory.exchanges)
         self.assertTrue(exchanges)
-        projected = the_list.project_question_migration(closed, exchanges,
+        projected = the_list.project_question_migration(closed, exchanges, model=list_settings.Model.OLD,
             submission_question=inventory.exchanges[0].question_origin)
         self.assertIs(projected.state, list_records.ItemState.ANSWERED)
         self.assertEqual(list_records.load(KEEPER.id, identity), closed)

@@ -3,14 +3,24 @@
 
 from __future__ import annotations
 
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
+
 import argparse
 import json
 import os
 import re
 import subprocess
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
+
+from scripts.lib.git_blob import git_blob_id
+from scripts.style import _rule_request, style_config
+from scripts.style.style_reader import json_integer, json_list, json_object, json_text
 
 RUST_DIR = Path(os.environ.get("STYLE_HISTORY_RUST_DIR", str(Path.home() / "rust")))
 NATE_STYLE_DIR = Path(os.environ.get("STYLE_HISTORY_NATE_STYLE_DIR", str(RUST_DIR / "nate_style")))
@@ -172,6 +182,19 @@ class RuleFrontmatter:
         return [value] if isinstance(value, str) else value
 
 
+def _metadata(path: Path) -> dict[str, object]:
+    content = path.read_bytes()
+    text = content.decode().replace("\r\n", "\n").replace("\r", "\n")
+    return _rule_request.metadata(path, git_blob_id(content), text)
+
+
+def _evaluation(kind: str, **inputs: object) -> dict[str, object]:
+    reply = _rule_request.read("rule_evaluation", evaluation=kind, **inputs)
+    if "invalid" in reply:
+        raise ValueError(json_text(reply["invalid"]))
+    return reply
+
+
 def parse_frontmatter(path: Path) -> RuleFrontmatter:
     """Parse only column-zero keys, block lists, and a candidates mapping.
 
@@ -180,6 +203,11 @@ def parse_frontmatter(path: Path) -> RuleFrontmatter:
     All other structures, duplicate keys, BOMs and tab indentation are errors.
     Delimiters must occupy their own unindented line. Bodies are not interpreted.
     """
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _metadata(path)
+        if "invalid" in reply:
+            raise ValueError(json_text(reply["invalid"]))
+        return RuleFrontmatter(deepcopy(cast(MetadataFields, json_object(reply["fields"]))))
     lines = path.read_text().splitlines()
     fields: MetadataFields = {}
     if lines and (lines[0].startswith("\ufeff") or (lines[0].strip() == "---" and lines[0] != "---")):
@@ -236,6 +264,8 @@ def parse_frontmatter(path: Path) -> RuleFrontmatter:
 
 
 def extract_title(path: Path) -> str:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        return json_text(_metadata(path)["title"])
     for line in path.read_text().splitlines():
         if line.startswith("#"):
             return line.lstrip("#").strip()
@@ -248,6 +278,12 @@ def read_pre_filter(path: Path) -> str:
     Returns the regex string, or empty string when absent. Strips surrounding
     quotes (single or double) so the value can be passed directly to ripgrep.
     """
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _metadata(path)
+        for key in ("invalid", "invalid_filter"):
+            if key in reply:
+                raise ValueError(json_text(reply[key]))
+        return json_text(reply["pre_filter"])
     value = parse_frontmatter(path).fields.get("pre_filter", "")
     if not isinstance(value, str):
         raise ValueError(f"{path}: pre_filter must be a scalar")
@@ -264,11 +300,24 @@ def list_style_files(project_root: Path) -> list[Path]:
     return [Path(line.strip()) for line in result.stdout.splitlines() if line.strip()]
 
 
+def _corpus(project_root: Path, files: list[Path]) -> dict[str, object]:
+    return {"project": str(project_root), "global_root": str(NATE_STYLE_DIR), "paths": list(map(str, files))}
+
+
+def _unit(row: dict[str, object]) -> Unit:
+    return Unit(json_text(row["unit_id"]), json_integer(row["budget_cost"]), json_integer(row["checklist_index"]),
+                json_text(row["display_name"]), tuple(map(json_text, json_list(row["guideline_ids"]))),
+                tuple(map(json_text, json_list(row["see_also_guideline_ids"]))), json_text(row["pre_filter"]))
+
+
 def build_units_from_files(
     style_files: list[Path],
     project_root: Path,
     resolution_corpus: list[Path],
 ) -> list[Unit]:
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        reply = _evaluation("units", corpus=_corpus(project_root, resolution_corpus), files=list(map(str, style_files)))
+        return [_unit(json_object(row)) for row in json_list(reply["units"])]
     # Resolve see_also wikilink stems against the full style-file population,
     # not just the subset being built into units. This matters for focused evals
     # where only a handful of guidelines are requested but their see_alsos may
@@ -313,6 +362,12 @@ def resolve_focus_targets(requested: list[str], project_root: Path) -> list[Path
     Raises SystemExit with the first unresolvable entry so the caller can fix input.
     """
     style_files = list_style_files(project_root)
+    if style_config.ticket_source() is style_config.ReaderSource.RUST:
+        try:
+            reply = _evaluation("focus", corpus=_corpus(project_root, style_files), requested=requested)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+        return [Path(json_text(path)) for path in json_list(reply["targets"])]
     by_stem: dict[str, Path] = {p.stem: p for p in style_files}
     by_name: dict[str, Path] = {p.name: p for p in style_files}
     by_guideline_id: dict[str, Path] = {

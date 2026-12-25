@@ -12,13 +12,14 @@ from unittest.mock import patch
 from scripts.alerts import registry
 from scripts.aws_target.aws_target import CPU_GATE_IMAGE_ALERT
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
+from scripts.production.staff import Duty
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 def setting_files() -> set[str]:
-    return {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats, alert.goes_to)
-            if isinstance(part, (registry.Setting, registry.ConfigText))}
+    return {part.file for alert in registry.alerts() for part in (*alert.threshold, *alert.repeats)
+            if isinstance(part, registry.Setting)}
 
 
 class RegistryTests(unittest.TestCase):
@@ -47,7 +48,7 @@ class RegistryTests(unittest.TestCase):
         configs = registry.Configs()
         self.assertEqual(alert.name, "CPU gate images unavailable")
         self.assertEqual(alert.starts, "A gate region has no current CPU gate image, or an AWS read fails")
-        self.assertEqual(alert.goes_to, "aws-gate-faults duty")
+        self.assertEqual(alert.goes_to, registry.CodeDuty(Duty.AWS_GATE_FAULTS))
         self.assertEqual(alert.clears, "All gate regions have current images")
         self.assertIs(alert.switch, registry.Switch.ON)
         self.assertEqual(registry.parts_source(alert.threshold), "aws_target.conf cpu_gate_image_check_interval_s")
@@ -57,7 +58,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_an_unreadable_key_or_file_shows_a_dash(self) -> None:
         configs = registry.Configs()
-        self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
+        self.assertEqual(registry.setting_text(registry.Setting("lint", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
 
     def test_cost_read_rows_show_their_threshold_and_repeat(self) -> None:
@@ -90,13 +91,12 @@ class RegistryTests(unittest.TestCase):
         configs = registry.Configs()
         self.assertEqual(launch_problem.name, "AWS launch problem")
         self.assertEqual(registry.row_text(launch_problem.starts, configs),
-                         "A launch fails outside capacity, quota, or price limits")
+                         "AWS refuses a test run for a cause other than no capacity")
         self.assertEqual(registry.parts_text(launch_problem.threshold, configs), "—")
         self.assertEqual(launch_problem.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
-        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Per region and type streak")
-        self.assertEqual(launch_problem.clears, "A confirmed launch in that region and type")
+        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Once per open cause")
+        self.assertEqual(launch_problem.clears, "The receiver clears the line")
         self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
-        self.assertIsInstance(launch_problem.sender, registry.Built)
         self.assertIs(launch_problem.switch, registry.Switch.ON)
 
     def test_aws_failure_alerts_route_to_the_aws_notices_duty(self) -> None:
@@ -117,21 +117,31 @@ class RegistryTests(unittest.TestCase):
         accounts = next(section for section in registry.SECTIONS if section.title == "Accounts and keys")
         alert, = (alert for alert in accounts.alerts if alert.number == 75)
         config = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(config / "accounts.conf", "fault_bug.after_minutes=12\nfault_bug.repeat_minutes=45\n")
+        _ = write_config_fixture(config / "accounts.conf",
+                                 "fault_bug.after_minutes=12\nfault_bug.repeat_minutes=45\nfault_bug.clean_reads_to_close=4\n")
         configs = registry.Configs()
         self.assertEqual(alert.name, "Accounts fault")
-        self.assertEqual(alert.goes_to, "account-faults duty")
+        self.assertEqual(alert.goes_to, registry.CodeDuty(Duty.ACCOUNT_FAULTS))
         self.assertEqual(registry.parts_text(alert.threshold, configs), "12 min")
         self.assertEqual(registry.parts_source(alert.repeats), "accounts.conf fault_bug.repeat_minutes")
         self.assertEqual(registry.parts_text(alert.repeats, configs), "Every 45 min while the fault stays")
-        self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
+        self.assertEqual(registry.row_text(alert.clears, configs), "After 4 account reads with no fault")
+        self.assertIs(alert.switch, registry.Switch.ON)
+
+    def test_move_fault_has_no_hold_and_uses_the_repeat_of_moves(self) -> None:
+        alert, = (row for row in registry.alerts() if row.number == 82)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.alert_repeat_minutes=45\n")
+        self.assertEqual((alert.name, alert.goes_to), ("Move fault", registry.CodeDuty(Duty.MOVE_FAULTS)))
+        self.assertEqual(registry.parts_source(alert.repeats), "accounts.conf move.alert_repeat_minutes")
+        self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")
+        self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), "Once per cause, at most every 45 min")
         self.assertIs(alert.switch, registry.Switch.ON)
 
     def test_save_fault_has_no_hold_and_uses_its_own_repeat(self) -> None:
         alert, = (row for row in registry.alerts() if row.number == 79)
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "review_links.conf", "save_fault.repeat_minutes=45\n")
         self.assertEqual(registry.parts_source(alert.repeats), "review_links.conf save_fault.repeat_minutes")
-        self.assertEqual((alert.name, alert.goes_to), ("Save failed", "save-faults duty"))
+        self.assertEqual((alert.name, alert.goes_to), ("Save failed", registry.CodeDuty(Duty.SAVE_FAULTS)))
         self.assertEqual(alert.clears, "A save succeeds on that page or all failed sources load, disappear or leave Review")
         self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")
         self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), "Every 45 min while failures continue")
@@ -143,15 +153,31 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(alert.name, "Mac available with build queue turned off")
         self.assertEqual(alert.starts, "The Mac answers again while its switch is off")
 
+    def test_no_row_shows_a_config_key(self) -> None:
+        configs = registry.Configs()
+        for alert in registry.alerts():
+            texts = (alert.name, registry.row_text(alert.starts, configs), registry.parts_text(alert.threshold, configs),
+                     registry.parts_text(alert.repeats, configs), registry.row_text(alert.clears, configs))
+            for text in texts:
+                with self.subTest(alert=alert.number, text=text):
+                    self.assertNotRegex(text, r"\w_\w")
+
+    def test_no_row_names_a_duty_only_as_text(self) -> None:
+        # A duty in a text gives the page no holder and no control: use DutyRoute or CodeDuty.
+        names = re.compile("|".join((r"\bdut(?:y|ies)\b", *(re.escape(duty) for duty in Duty))), re.IGNORECASE)
+        for wrong in ("machine-outage-alerts duty", "Phone · disk-floor-alerts", "Duty holder"):
+            self.assertRegex(wrong, names)
+        for alert in registry.alerts():
+            for part in alert.receivers:
+                with self.subTest(alert=alert.number, receiver=part):
+                    self.assertNotRegex(part if isinstance(part, str) else part.before, names)
+
     def test_rows_are_numbered_once_and_name_programs_that_exist(self) -> None:
         # A number stays with its alert: the Alerts switch setting stores numbers, so a removed row leaves a gap.
         numbers = [alert.number for alert in registry.alerts()]
         self.assertEqual(len(numbers), len(set(numbers)))
         for alert in registry.alerts():
             with self.subTest(alert=alert.number):
-                if isinstance(alert.sender, registry.Missing):
-                    self.assertIs(alert.switch, registry.Switch.LOCKED)
-                    continue
                 self.assertEqual(alert.switch is registry.Switch.LOCKED, bool(alert.locked))
                 for program in alert.program.split(", "):
                     if not program.startswith("/etc/"):

@@ -220,6 +220,7 @@ class LifecycleFixture(unittest.TestCase):
         self.checkout.mkdir()
         _ = self.git("init", "--bare", str(self.origin), cwd=self.root)
         _ = self.git("init", "-b", "main", cwd=self.checkout)
+        (self.checkout / ".git" / "cargo-berth").mkdir()
         _ = self.git("config", "user.name", "Lifecycle Test")
         _ = self.git("config", "user.email", "lifecycle@example.invalid")
         _ = self.git("remote", "add", "origin", str(self.origin))

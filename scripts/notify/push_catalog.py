@@ -86,7 +86,7 @@ def snapshot_failure_values(given: dict[str, str]) -> TemplateValues:
                            "for_you_line": f"\nFor you: {url}" if url else ""}, dict(given))
 
 
-RESTART_FAILED_TEXT_ID = "shutdown.restart_failed"
+RESTART_FAILED_TEXT_ID = "accounts.restart_failed"
 _RESTART_FAILED_SUFFIX = " did not start on "
 
 
@@ -113,6 +113,21 @@ def restart_failed_values(given: dict[str, str]) -> TemplateValues:
     command = [*target, "--", reference] if reference.startswith("-") else [reference, *target]
     return TemplateValues({"session": title_session, "account": title_account,
                            "resume_arguments": shlex.join(command)}, dict(given))
+
+
+RESTART_WAITS_TEXT_ID = "accounts.restart_waits_for_quota"
+_RESTART_WAITS_SUFFIX = " did not start: account used up"
+
+
+def restart_waits_values(given: dict[str, str]) -> TemplateValues:
+    """Fit the session name in the title and name the reset time."""
+    if given.keys() != {"session", "identity", "account", "reset"} or not given["reset"].strip():
+        raise ValueError(f"{RESTART_WAITS_TEXT_ID}: supply session, identity, account and reset")
+    session = given["session"] or "A session"
+    room = 44 - len(_RESTART_WAITS_SUFFIX)
+    title_session = session if len(session) <= room else session[:room - 1].rstrip(" -_./:\t–—") + "…"
+    return TemplateValues({"title_session": title_session, "session": given["session"] or given["identity"],
+                           "account": given["account"], "reset": given["reset"]}, dict(given))
 
 
 def account_roles_values(given: dict[str, str]) -> TemplateValues:
@@ -414,7 +429,7 @@ ENTRIES = (
         + "{producer} is not stuck at the permission prompt. It continues to work.",
         (PushExample("typical", {"producer": SAMPLE_AGENT, "agent": SAMPLE_AGENT}),),
         purpose="An unattended permission prompt refused a delegate call."),
-    PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
+    PushText(RESTART_FAILED_TEXT_ID, "accounts", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
         ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
         "",
         (PushExample("typical", {"session": SAMPLE_AGENT, "identity": "019b3a40-4250-7000-8000-000000000101",
@@ -425,6 +440,15 @@ ENTRIES = (
              "account": "codex2"})),
         purpose="A session resume failed and needs a retry.",
         expand_values=restart_failed_values),
+    PushText(RESTART_WAITS_TEXT_ID, "accounts", "decision", "{title_session}" + _RESTART_WAITS_SUFFIX,
+        ActionTemplate("On the Accounts page, move the {session} session to another account, or resume it after {reset}."),
+        "The {session} session did not start. Its account, {account}, has 0% of its usage left until {reset}.\n\n"
+        + "Move it (recommended): {session} starts on an account with usage left, without a wait.\n\n"
+        + "Resume it later: {session} stays on {account} and does no work until then.",
+        (PushExample("typical", {"session": SAMPLE_AGENT, "identity": "019b3a40-4250-7000-8000-000000000104",
+             "account": "codex2", "reset": "Sun 2026-12-27 10:02 +07"}),),
+        purpose="A session cannot start because its account has no usage left.",
+        expand_values=restart_waits_values),
     PushText("quota.claude_next_move", "quota_alert", "note", "{account} has {remaining} left with no move",
         ActionTemplate("Move it on the Accounts page."),
         "",
@@ -562,14 +586,6 @@ ENTRIES = (
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Review ~/old-output first (recommended): deleting it frees 26.0 GiB, which covers the 10.0 GiB shortfall."})),
         purpose="A low-disk alert recommends one folder for natedev review."),
-    # Current disk-floor.nix: alertGib=150, build floor=300 GiB.
-    PushText("nixos.disk_low", "disk_floor", "note", "Builds need more disk space",
-        ActionTemplate("In a terminal on natedev, delete {shortfall} GiB of personal files you no longer need."),
-        "The natedev computer has {free} GiB free on its main disk. Builds need 300 GiB. "
-        + "Automated cleanup could not restore that space; builds may fail until you free more.",
-        (PushExample("typical", {"free": "149", "shortfall": "151"}),
-         PushExample("no_free_space", {"free": "0", "shortfall": "300"})),
-        purpose="Cleanup did not free enough disk on natedev. Delete your files."),
     # GPU watch examples use the Xid codes in the user's 2026-10-30 alert request.
     PushText("nixos.gpu_stopped", "gpu", "decision", "natedev GPU stopped",
         ActionTemplate("Restart natedev."),

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.agents import remote
-from scripts.lib import conf
+from scripts.lib import conf, peer_reach
 from scripts.production import delivery_state, duty_alert, record_store, staff, unrouted_alert
 from scripts.production.development_roles import base_kind
 from scripts.production.issues import source_paths
@@ -114,6 +114,11 @@ class UnroutedChange:
         return ()
 
 
+@dataclass(frozen=True)
+class ProducerWithoutSession(UnroutedChange):
+    """The producer exists, but no session can receive its messages."""
+
+
 ChangeOwner = StaffRoutedChange | ShowrunnerOwnChange | UnroutedChange
 
 
@@ -138,7 +143,7 @@ def _route_producer(record: staff.StaffSnapshot, identity: staff.StaffId) -> Cha
         owner = staff.resolve_owner(record, identity)
         if (not isinstance(owner, (staff.LegacyOwner, staff.StaffOwner)) or not producer.current_session
                 or isinstance(producer.exited, staff.Exited)):
-            return UnroutedChange(f"No current session for producer {identity}")
+            return ProducerWithoutSession(f"No current session for producer {identity}")
         return ProducerOwnChange(producer.id, producer.name)
     if base_kind(producer.kind) == "showrunner":
         return ShowrunnerOwnChange(producer.id, producer.name)
@@ -221,8 +226,9 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             if isinstance(machine, remote.MachineNameRefused):
                 return ReviewDocumentRoute.REMOTE_UNVERIFIED
             remote_read = shlex.join(["cat", "--", str(document.path)])
-            result = subprocess.run(["ssh", "-o", "BatchMode=yes", machine.alias, remote_read],
-                                    capture_output=True, text=True, timeout=2, check=False)
+            result = peer_reach.confirmed_process(
+                machine.alias, ("ssh", "-o", "BatchMode=yes", machine.alias), remote_read,
+                lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=2, check=False))
             if result.returncode:
                 return ReviewDocumentRoute.REMOTE_UNVERIFIED
             content = result.stdout
@@ -397,7 +403,7 @@ class StaffRouting:
             return ShowrunnerOwnChange(MissingShowrunner(list_owner), list_owner)
         owner = _route_producer(self.record, staff.StaffId(identity))
         if isinstance(owner, UnroutedChange):
-            return self.unrouted(review_list, row, owner.note, identity)
+            return self.unrouted(review_list, row, owner, identity)
         return owner
 
     def owner_and_production(self, review_list: Path, row: dict[str, str]) -> ChangeAssignment:
@@ -421,7 +427,8 @@ class StaffRouting:
                                             else ShowrunnerOwnChange(root.id, root.name), root_document)
         return ChangeAssignment(owner, document if document is not None else UnavailableProduction(review_list))
 
-    def unrouted(self, review_list: Path, row: dict[str, str], note: str, producer: str) -> UnroutedChange:
+    def unrouted(self, review_list: Path, row: dict[str, str], owner: UnroutedChange, producer: str) -> UnroutedChange:
+        note = owner.note
         list_owner = self.list_owner(review_list)
         print(f"staff: {note[0].lower() + note[1:]} (change {list_owner}/{row['#']})", file=sys.stderr)
         if (unrouted_alert_policy is UnroutedAlertPolicy.SEND_WHEN_UNTRACKED and self.sources is None
@@ -441,7 +448,9 @@ class StaffRouting:
 
             member = self.record.by_id(identity)
             names = (member.name if member is not None else producer,)
-            unrouted_alert.notify(root, list_owner, row, note, names, still_unrouted=still_unrouted)
+            duty = (staff.Duty.MISSING_AGENT_QUESTIONS if isinstance(owner, ProducerWithoutSession)
+                    else unrouted_alert.ConfiguredDuty.UNROUTED_ALERT_RECIPIENT)
+            unrouted_alert.notify(root, list_owner, row, note, names, still_unrouted=still_unrouted, duty=duty)
         return UnroutedChange(note + "; no message goes out")
 
 

@@ -1,6 +1,6 @@
 """List 2607 plan A: one alert while a finished change on main is missing from its List item.
 
-The count runs at the end of each merge tool (merge_checkpoint, gate.py, fast_track) and in the nightly run.
+The count runs at the end of each merge tool (merge_checkpoint, gate.py, fast_track).
 A change counts only when nate cannot check it: it has a visible change and no entry on its item.
 A record that waits for its reviewer, and a delivery that needs no entry, do not count.
 The holder of the change-record-alerts duty gets one alert for each new missing change: a change that clears and
@@ -140,7 +140,7 @@ def studio_line() -> str:
 
 
 def main(argv: list[str]) -> int:
-    """The nightly run: check the repo named, or this checkout."""
+    """Check the specified repository or this checkout."""
     check(Path(argv[0]) if argv else Path(__file__).resolve().parents[2])
     return 0
 

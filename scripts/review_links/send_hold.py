@@ -1,72 +1,202 @@
-"""Hold one console send for a short time so the user can undo it, as an email client does.
+"""Store console saves until Undo or a recorded action ends each request.
 
-The browser marks a send with the hold header. The server saves the request and answers 202 at once.
-When the hold time ends, the server replays the saved request to itself; the normal handler then saves and sends.
-An undo before that time replaces the saved request with an undone mark, so nothing is saved and nothing is sent.
-Each hold is a file, so a server restart replays the holds that it finds, and a browser that lost its
-connection reads the same result again. A replay first writes a "may have left" result, so a server that stops
-during a replay never sends that request again.
+A restart checks the receipts of interrupted actions before it releases pending requests.
+A List stop keeps List sends pending. One timer retries them in due order.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
+import math
 import secrets
+import stat
 import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
+from urllib.parse import urlsplit
 
+from scripts.lib import conf
+from scripts.review_links import save_log
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.list_stop import admission
 
 HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
 REQUEST_HEADER = "X-Undo-Request"
 REPLAY_HEADER = "X-Undo-Replay"
+# A tool that sends for an agent sets this header to "1". A POST without it is a save of nate.
+AGENT_HEADER = "X-Console-Agent"
 REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
 LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
-# Keep the body type, origin checks, and receipt request for replay.
+# Keep the body type, origin checks, agent mark, and receipt request for replay.
 REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
-REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
+PICTURES_HEADER = "X-Save-Pictures"
+REPLAY_HEADERS = frozenset((PICTURES_HEADER.lower(), "x-review-save-attempt", "content-type", "origin", "host", "accept",
+                            AGENT_HEADER.lower(), REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
-# A browser reads the result of a released send within this time; the sweep then deletes the result file.
-RESULT_KEEP_SECONDS = 600.0
 RESULT_WAIT_SECONDS = 25.0
-# A handler that runs longer than this gives the "may have left" result.
+# The handler can still finish after this timeout.
 REPLAY_TIMEOUT_SECONDS = 300.0
 # A replay handler exits within this time after its answer. The result waits for the exit,
 # so a page read after the result no longer hides the card of the send.
 HANDLER_EXIT_SECONDS = 5.0
 NO_TRACKED_PATHS: frozenset[str] = frozenset()
-MAY_HAVE_LEFT = "The send may have left. Check before you send again."
+
+
+@dataclass(frozen=True)
+class Done:
+    response: dict[str, object]
+    status: int = 200
+    kept: bool = False
+
+
+@dataclass(frozen=True)
+class NotDone:
+    """No record confirms this save."""
+
+
+@dataclass(frozen=True)
+class Partly:
+    missing: Literal["not-applied", "feedback", "owner-message", "words", "priority", "filing-receipt", "assignee-message"]
+
+
+type Receipt = Done | NotDone | Partly
+type Check = Callable[[str, Mapping[str, str], bytes, str], Receipt]
+
+
+class StoreError(OSError):
+    code: str = "console_down"
+
+
+class IncompleteHold(StoreError):
+    """Keep a request whose saved fields do not permit replay."""
+
+
+class MessagePending(OSError):
+    """The server handled the save. Only its message to the producer waits."""
+
+
+class AlertRoute(TypedDict):
+    """Keep one recipient and key for all attempts to send an alert."""
+
+    key: str
+    recipient: str
+
 
 class PendingFile(TypedDict):
-    state: Literal["pending"]
+    state: Literal["pending", "applying"]
+    request_id: NotRequired[str]
+    digest: NotRequired[str]
     path: str
     headers: dict[str, str]
     body: str
     due: float
+    received: NotRequired[float]
+    # The end of the last List stop, or of a failed alert. The time limit starts again there.
+    approval_since: NotRequired[float]
+    approval_alert: NotRequired[str]
+    approval_route: NotRequired[AlertRoute]
+    # The first of the tries in a row that the server could not apply.
+    failed_since: NotRequired[float]
     accepted_list: NotRequired[Literal[True]]
+    # The console token was valid when the server saved the send. A later server has another token.
+    token_checked: NotRequired[Literal[True]]
+
+
+class FiledSubmission(TypedDict):
+    kind: Literal["submission"]
+    submission: str
+
+
+class ListPicture(TypedDict):
+    kind: Literal["list"]
+    keeper: str
+    item: str
+    # The question whose words were sent before the picture.
+    question: NotRequired[str]
+
+
+class ReviewPicture(TypedDict):
+    kind: Literal["review"]
+    row: str
+    question: NotRequired[str]
+
+
+class AnswerPicture(TypedDict):
+    kind: Literal["answer"]
+    image: str
+    answer: str
+
+
+class QuestionPicture(TypedDict):
+    kind: Literal["question"]
+    image: str
+    question: str
+
+
+class KillPicture(TypedDict):
+    kind: Literal["kill"]
+    reference: str
+    recipient: str
+
+
+class UnknownDestination(TypedDict):
+    kind: Literal["unknown"]
+    path: str
+
+
+type PictureDestination = FiledSubmission | ListPicture | ReviewPicture | AnswerPicture | QuestionPicture | KillPicture | UnknownDestination
+
+
+class PictureAlert(TypedDict):
+    """Keep the alert for pictures that do not arrive. `sent` holds the key of the confirmed alert."""
+
+    since: float
+    route: NotRequired[AlertRoute]
+    sent: NotRequired[str]
+
+
+class PictureBatch(TypedDict):
+    count: int
+    target: PictureDestination
+    results: dict[str, dict[str, str]]
+    alert: NotRequired[PictureAlert]
 
 
 class ReleasedFile(TypedDict):
+    log_offset: NotRequired[int]
+    pictures: NotRequired[PictureBatch]
     state: Literal["released"]
     status: int
     content_type: str
     body: str
+    digest: NotRequired[str]
     released_at: float
+    item: NotRequired[str]
+    action: NotRequired[str]
+    location: NotRequired[str]
+
+
+class ConfirmedFile(TypedDict):
+    pictures: NotRequired[PictureBatch]
+    state: Literal["confirmed"]
+    digest: str
+    confirmed_at: float
 
 
 class UndoneFile(TypedDict):
     state: Literal["undone"]
+    digest: NotRequired[str]
     undone_at: float
 
 
@@ -81,7 +211,7 @@ class JoinedFile(TypedDict):
     joined_at: float
 
 
-HoldFile = PendingFile | ReleasedFile | UndoneFile | ClosingFile | JoinedFile
+HoldFile = PendingFile | ReleasedFile | ConfirmedFile | UndoneFile | ClosingFile | JoinedFile
 
 
 class BadFile(Enum):
@@ -101,15 +231,54 @@ class HeldFields(TypedDict):
     seconds: float
 
 
-class HoldsStopped(Exception):
-    """The server restarts, so it takes no new hold."""
-
-
 @dataclass(frozen=True)
 class HeldResponse:
     status: int
     content_type: str
     body: bytes
+    location: str = ""
+    kept: bool = False
+
+    def needs_retry(self) -> bool:
+        if self.status != 202:
+            return self.status >= 500
+        try:
+            reply = cast(object, json.loads(self.body))
+            if not isinstance(reply, dict):
+                return False
+            fields = cast(dict[str, object], reply)
+            return fields.get("outcome") in ("pending", "unknown") or fields.get("pending") is True
+        except ValueError:
+            return False
+
+
+@dataclass(frozen=True)
+class FirstSave:
+    """The oldest open save of an order group."""
+    start: float
+    saved: PendingFile
+    failed_since: float | None
+    waiting: int
+
+
+@dataclass
+class DirectSave:
+    """The original HTTP handler owns this request until it finishes."""
+    hold: str
+    result: HeldResponse | HoldState = field(default_factory=lambda: HoldState.PENDING)
+    # Review cards without a request ID end with the first reply.
+    repeats_failure: bool = True
+    follow_hold: bool = False
+    reply_started: bool = False
+    token_checked: bool = False
+
+    def defer_reply(self, response: HeldResponse) -> bool:
+        self.result = response
+        return self.follow_hold and response.needs_retry()
+
+    def finished(self) -> bool:
+        return (isinstance(self.result, HeldResponse)
+                and not (self.repeats_failure and self.result.needs_retry()))
 
 
 @dataclass(frozen=True)
@@ -126,17 +295,12 @@ class HoldReplayRefused:
 
 @dataclass(frozen=True)
 class HoldReplayUnconfirmed:
-    reason: str = MAY_HAVE_LEFT
-
-
-@dataclass(frozen=True)
-class HoldReplayInterrupted:
-    reason: str = MAY_HAVE_LEFT
+    reason: str = "The replay did not return a result."
 
 
 type HoldReplayOutcome = HeldResponse | HoldReplayRefused | HoldReplayUnconfirmed
 type Replay = Callable[[str, Mapping[str, str], bytes], HoldReplayOutcome]
-type RecordedHoldReplay = HoldReplayOutcome | HoldReplayInterrupted
+type RecordedHoldReplay = HoldReplayOutcome
 type RecordHoldReplay = Callable[[str, RecordedHoldReplay], HeldResponse]
 
 
@@ -145,6 +309,7 @@ def replay_response(_hold_id: str, outcome: RecordedHoldReplay) -> HeldResponse:
 
 
 class HoldState(Enum):
+    CONFIRMED = "confirmed"
     PENDING = "pending"
     UNDONE = "undone"
     MISSING = "missing"
@@ -163,11 +328,21 @@ class UndoResult(Enum):
     MISSING = "missing"
 
 
-def result_wait(page_limit_seconds: float) -> float:
+def result_keep_seconds() -> int:
+    settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+    return settings.whole("save.result_keep_days") * 86400
+
+
+def result_wait(page_limit_seconds: float | None = None) -> float:
     """Return how long a result read waits for a pending send.
 
     The answer comes before the page time limit ends, so the page knows that the send is still running.
     """
+    if page_limit_seconds is None:
+        try:
+            page_limit_seconds = conf.read("review_links").whole("page_request_timeout_seconds")
+        except (conf.Unusable, OSError):
+            return 0.25
     return min(RESULT_WAIT_SECONDS, page_limit_seconds / 2)
 
 
@@ -179,16 +354,42 @@ def valid_hold_id(text: str) -> bool:
     return len(text) == 24 and all(character in "0123456789abcdef" for character in text)
 
 
+def action_id(request_id: str) -> str:
+    """Use the hold ID in forms that need 32 hexadecimal digits."""
+    return request_id.zfill(32) if valid_hold_id(request_id) else request_id
+
+
 def failed(reason: str) -> HeldResponse:
     return HeldResponse(503, "application/json; charset=utf-8", json.dumps({"reason": reason}).encode("utf-8"))
 
 
-REPLAY_GUARD_RESPONSE = failed(MAY_HAVE_LEFT)
+def _digest(path: str, body: bytes) -> str:
+    return hashlib.sha256(path.encode() + b"\0" + body).hexdigest()
+
+
+def draft_identity(body: bytes) -> bytes:
+    """Ignore a renewed token when the server compares New item drafts."""
+    try:
+        draft = cast(dict[str, object], json.loads(body))
+        del draft["token"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return body
+    return json.dumps(draft, sort_keys=True).encode()
+
+
+def _refused(saved: ReleasedFile) -> bool:
+    return 400 <= saved["status"] < 500
 
 
 def released_file(response: HeldResponse) -> ReleasedFile:
-    return {"state": "released", "status": response.status, "content_type": response.content_type,
-            "body": base64.b64encode(response.body).decode("ascii"), "released_at": time.time()}
+    saved: ReleasedFile = {"state": "released", "status": response.status, "content_type": response.content_type,
+                           "body": base64.b64encode(response.body).decode("ascii"), "released_at": time.time()}
+    if response.location:
+        saved["location"] = response.location
+    return saved
+
+
+type PictureReceipt = Callable[[str, PendingFile, HeldResponse], PictureBatch]
 
 
 class Holds:
@@ -200,43 +401,121 @@ class Holds:
     """
 
     def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
+                 check: Check | None = None, picture_receipt: PictureReceipt | None = None,
+                 other_paths: frozenset[str] = NO_TRACKED_PATHS,
                  tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
         self._replay: Replay = replay
+        self._check: Check | None = check
+        self._picture_receipt: PictureReceipt | None = picture_receipt
+        self._recovering: set[str] = set()
+        self._read_retries: set[str] = set()
+        self._retrying: set[str] = set()
+        self._yielding: set[str] = set()
+        self._retry_delays: dict[str, float] = {}
+        self._targets: dict[str, save_log.Target] = {}
+        self._order: dict[str, frozenset[str]] = {}
+        # A save that waited behind another save starts its alert time when it comes first.
+        self._behind: set[str] = set()
+        self._first_since: dict[str, float] = {}
+        # The alert check copies these times to the hold files, so a restart keeps them.
+        self._failed_since: dict[str, float] = {}
+        self.list_stopped: bool = False
+        # The alert time of each applied save that waits for a picture. The alert check reads no other hold file.
+        self._picture_waits: dict[str, float] = {}
+        self._unwritten: dict[str, ReleasedFile] = {}
+        self._confirmed_during_release: set[str] = set()
         self._record_outcome: RecordHoldReplay = record_replay
         self._lock: threading.Condition = threading.Condition()
         self._timers: dict[str, threading.Timer] = {}
+        self._other_paths: frozenset[str] = other_paths
+        self._waiting_for_list: set[str] = set()
         self._releasing: set[str] = set()
         self._active: dict[str, PendingFile] = {}
+        self._direct: dict[str, DirectSave] = {}
         self._list_commits: dict[str, ListCommit] = {}
         # A replay to one of these paths carries a proof that its handler claims with replay_handler.
         self._tracked_paths: frozenset[str] = tracked_paths
         self._replay_proofs: dict[str, str] = {}
+        # The replays in progress whose console token was valid when the server saved them.
+        self._token_checked: set[str] = set()
         self._replay_handlers: dict[str, ReplayResultTiming] = {}
         # Results that the server could not write; the page reads them from memory.
         self._failed: dict[str, HeldResponse] = {}
         self._answering: int = 0
         self._stopping: bool = False
 
+    @property
+    def root(self) -> Path:
+        """The store that the saves of these holds change."""
+        return self._folder.parent
+
     def _file(self, hold_id: str) -> Path:
         return self._folder / f"{hold_id}.json"
 
     def _write(self, hold_id: str, saved: HoldFile) -> None:
         # A hold keeps the user's words and images, so only the owner can read it.
-        self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_text_atomic(self._file(hold_id), json.dumps(saved), new_file_mode=0o600)
+        if not self._folder.is_dir():
+            self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sync_folder(self._folder.parent)
+        # A fixture takes its store lock before this lock. Confirmation can cancel a retry while it waits.
+        with self._lock:
+            if saved["state"] == "released" and hold_id in self._confirmed_during_release:
+                return
+            if saved["state"] == "pending" or saved["state"] == "applying":
+                kept: PendingFile = saved
+                active = self._active.get(hold_id)
+                if saved["state"] == "applying" and active is not None and active["state"] == "pending":
+                    # Preserve approval changes that arrived while the replay waited for the fixture.
+                    kept = {**active, "state": "applying", "request_id": hold_id}
+                elif saved is not active and (
+                        any(name in saved for name in ("approval_since", "approval_route", "failed_since"))
+                        or (active is not None and "failed_since" in active)):
+                    if active is None or not self._unfinished(hold_id):
+                        return
+                    current = self._read_hold(self._file(hold_id))
+                    if current is BadFile.UNREADABLE or current["state"] not in ("pending", "applying"):
+                        return
+                    kept = {**kept, "due": active["due"], "state": active["state"]}
+                write_text_atomic(self._file(hold_id), json.dumps(kept), new_file_mode=0o600)
+                if active is not None:
+                    self._active[hold_id] = kept
+                return
+            write_text_atomic(self._file(hold_id), json.dumps(saved), new_file_mode=0o600)
 
     def _saved(self, path: Path) -> HoldFile | BadFile:
-        """Read one hold file, or name it on stderr when it is not a hold."""
+        """Skip a failed read during the preliminary scan for legacy results."""
+        try:
+            return self._read_hold(path)
+        except StoreError as error:
+            print(f"review-links send hold {path.name}: {error}", file=sys.stderr)
+            return BadFile.UNREADABLE
+
+    def _read_hold(self, path: Path) -> HoldFile | BadFile:
         try:
             saved = cast(HoldFile, json.loads(path.read_text(encoding="utf-8")))
             if saved["state"] == "joined":
                 if valid_hold_id(saved["hold"]) and saved["hold"] != path.stem:
                     return saved
-            elif saved["state"] in ("pending", "released", "undone", "closing"):
+            elif saved["state"] == "pending" or saved["state"] == "applying":
+                try:
+                    _ = urlsplit(saved["path"])
+                    _ = base64.b64decode(saved["body"], validate=True)
+                    if not math.isfinite(saved["due"]) or not isinstance(cast(object, saved["headers"]), dict):
+                        raise ValueError("Invalid deadline or headers.")
+                except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as error:
+                    raise IncompleteHold(str(error)) from error
                 return saved
-        except (OSError, ValueError, KeyError, TypeError) as error:
+            elif saved["state"] in ("released", "confirmed", "undone", "closing"):
+                return saved
+        except FileNotFoundError:
+            return BadFile.UNREADABLE
+        except IncompleteHold:
+            raise
+        except OSError as error:
+            raise StoreError(str(error)) from error
+        except (ValueError, KeyError, TypeError) as error:
             print(f"review-links send hold {path.name}: {error}", file=sys.stderr)
             return BadFile.UNREADABLE
         print(f"review-links send hold {path.name}: unknown state", file=sys.stderr)
@@ -244,13 +523,8 @@ class Holds:
 
     @contextmanager
     def answering(self) -> Generator[None]:
-        """Keep the server from a restart while a request saves a hold or answers it.
-
-        Raise HoldsStopped after a stop, because the browser could then lose the answer of a saved hold.
-        """
+        """Finish a write during shutdown. The next process releases the request."""
         with self._lock:
-            if self._stopping:
-                raise HoldsStopped
             self._answering += 1
         try:
             yield
@@ -269,10 +543,13 @@ class Holds:
 
     def _existing(self, hold_id: str) -> HoldFile | BadFile:
         refusal = self._refusals / f"{hold_id}.json"
-        if refusal.exists():
-            return self._saved(refusal)
-        path = self._file(hold_id)
-        return self._saved(path) if path.exists() else BadFile.UNREADABLE
+        try:
+            _ = refusal.stat()
+        except FileNotFoundError:
+            return self._read_hold(self._file(hold_id))
+        except OSError as error:
+            raise StoreError(str(error)) from error
+        return self._read_hold(refusal)
 
     def canonical_hold_id(self, hold_id: str) -> str:
         """Return the original hold ID for a request that joined it."""
@@ -294,8 +571,104 @@ class Holds:
             self._write(request_id, {"state": "joined", "hold": hold_id, "joined_at": time.time()})
         return self._held_fields(hold_id)
 
+    new_item_paths: frozenset[str] = NO_TRACKED_PATHS
+
+    def _matches_request(self, existing: HoldFile, path: str, body: bytes, digest: str) -> bool:
+        previous = existing.get("digest")
+        if previous == digest:
+            return True
+        # Main hashed the complete body. Only an unfinished hold still has its original token.
+        if path in self.new_item_paths and previous == _digest(path, body):
+            return True
+        if existing["state"] == "pending" or existing["state"] == "applying":
+            original = base64.b64decode(existing["body"])
+            if existing["path"] == path and path in self.new_item_paths:
+                if _digest(path, draft_identity(original)) == digest:
+                    return True
+            if not previous:
+                previous = _digest(existing["path"], original)
+        return not previous or previous == digest
+
+    def last_other_send(self, path: str, body: bytes, items: frozenset[str]) -> str:
+        """Name the latest save of these items that is not this same form. An unread log makes the form a new send."""
+        digest = _digest(path, body)
+        try:
+            with self._lock:
+                for request in save_log.sends(self._folder.parent, (items | {save_log.target(path, body).item}) - {""}):
+                    direct = self._direct.get(request)
+                    if direct is not None and isinstance(direct.result, HeldResponse) and 400 <= direct.result.status < 500:
+                        # This refusal has no line in the log yet.
+                        continue
+                    saved = self._existing(request)
+                    if saved is BadFile.UNREADABLE or saved.get("digest") != digest:
+                        return request
+        except OSError as error:
+            print(f"review-links save log: {error}", file=sys.stderr)
+            return new_hold_id()
+        return ""
+
+    def request_key(self, request: str, path: str, body: bytes, *, identity: bytes = b"") -> str:
+        """Choose the hold before the server reserves an action receipt."""
+        if not request:
+            return new_hold_id()
+        with self._lock:
+            existing = self._active.get(request) or self._existing(request)
+            if existing is BadFile.UNREADABLE or existing["state"] in ("closing", "joined"):
+                return request
+            digest = _digest(path, identity or body)
+            if not self._matches_request(existing, path, body, digest):
+                return hashlib.sha256((request + digest).encode()).hexdigest()[:24]
+            return request
+
+    @contextmanager
+    def direct(self, path: str, headers: Mapping[str, str], body: bytes, request_id: str, *,
+               token_checked: bool = False, identity: bytes = b"") -> Generator[DirectSave | HeldFields]:
+        """Store a zero-delay save. Use the original handler when no earlier action must finish first."""
+        with self._lock:
+            existing = self.has_hold(request_id)
+            held = self.hold(path, headers, body, 0, request_id=request_id, token_checked=token_checked,
+                             immediate=True, identity=identity)
+            key = held["hold"]
+            claimed = not (existing or self._stopping) and key in self._timers and self._ready(key)
+            if claimed:
+                applying: PendingFile = {**self._active[key], "state": "applying"}
+                try:
+                    self._write(key, applying)
+                except OSError as error:
+                    print(f"review-links direct save {key}: {error}", file=sys.stderr)
+                    claimed = False
+                else:
+                    self._timers.pop(key).cancel()
+                    self._releasing.add(key)
+        if not claimed:
+            yield held
+            return
+        action = DirectSave(key, token_checked=token_checked)
+        with self._lock:
+            self._direct[key] = action
+        try:
+            yield action
+        finally:
+            try:
+                if isinstance(action.result, HeldResponse) and action.finished():
+                    self._record_replay(key, action.result)
+                else:
+                    self._retry_reply(key, action.result if isinstance(action.result, HeldResponse) else None)
+            finally:
+                with self._lock:
+                    del self._direct[key]
+                    self._releasing.remove(key)
+                    self._finish_release(key)
+                    self._lock.notify_all()
+
+    def received(self, hold_id: str) -> float:
+        with self._lock:
+            saved = self._active[hold_id]
+            return saved.get("received", saved["due"])
+
     def hold(self, path: str, headers: Mapping[str, str], body: bytes, seconds: float, *,
-             request_id: str = "", validate_list: Callable[[], None] | None = None) -> HeldFields:
+             request_id: str = "", accepted_list: bool = False,
+             token_checked: bool = False, immediate: bool = False, identity: bytes = b"") -> HeldFields:
         """Save a send or return its existing hold with the remaining Undo time."""
         hold_id = request_id or new_hold_id()
         if not valid_hold_id(hold_id):
@@ -303,29 +676,123 @@ class Holds:
         saved: PendingFile = {
             "state": "pending", "path": path, "body": base64.b64encode(body).decode("ascii"),
             "headers": {name: value for name, value in headers.items() if name.lower() in REPLAY_HEADERS},
-            "due": time.time() + seconds + RELEASE_GRACE_SECONDS}
+            "received": time.time(), "due": time.time() + (0 if immediate else seconds + RELEASE_GRACE_SECONDS)}
+        if token_checked:
+            saved["token_checked"] = True
+        if accepted_list:
+            saved["accepted_list"] = True
+        digest = _digest(path, identity or body)
+        saved["digest"] = digest
         with self._lock:
-            if hold_id in self._active or hold_id in self._failed:
-                return self._held_fields(hold_id)
-            existing = self._existing(hold_id)
-            if existing is not BadFile.UNREADABLE:
+            while True:
+                existing = self._active.get(hold_id) or self._existing(hold_id)
+                if existing is BadFile.UNREADABLE:
+                    break
                 if existing["state"] == "joined":
                     return self._held_fields(existing["hold"])
-                if existing["state"] != "closing":
-                    return {"hold": hold_id, "seconds": 0}
-                saved["due"] = time.time()
-                seconds = 0
-            if validate_list is not None:
-                validate_list()
-                saved["accepted_list"] = True
-            self._write(hold_id, saved)
+                if existing["state"] == "closing":
+                    saved["due"] = time.time()
+                    seconds = 0
+                    break
+                if self._matches_request(existing, path, body, digest):
+                    if hold_id not in self._active and existing["state"] == "pending":
+                        try:
+                            sync_folder(self._folder)
+                        except OSError as error:
+                            raise StoreError(str(error)) from error
+                        self._schedule(hold_id, existing)
+                    return self._held_fields(hold_id)
+                hold_id = hashlib.sha256((hold_id + digest).encode()).hexdigest()[:24]
+            saved["request_id"] = hold_id
+            try:
+                self._write(hold_id, saved)
+            except OSError as error:
+                raise StoreError(str(error)) from error
+            self._targets[hold_id] = save_log.target(path, body)
+            save_log.record(self._folder.parent, hold_id, self._targets[hold_id], "stored", saved["due"])
             self._schedule(hold_id, saved)
         return {"hold": hold_id, "seconds": seconds}
 
-    def active_bodies(self, path: str) -> tuple[bytes, ...]:
-        """Return the bodies of scheduled sends and replays for this path."""
+    def _unfinished(self, key: str) -> bool:
+        return (key not in self._unwritten and key not in self._confirmed_during_release
+                and (key not in self._direct or not self._direct[key].finished()))
+
+    def open_saves(self) -> dict[str, PendingFile]:
         with self._lock:
-            bodies = [saved.get("body", "") for saved in self._active.values() if saved.get("path") == path]
+            return {key: saved.copy() for key, saved in self._active.items()
+                    if self._unfinished(key)}
+
+    def _retry_later(self, hold_id: str, *, failed: bool = True) -> None:
+        """Repeat the save. A reply that waits for a delivery proves that the server applied the save."""
+        with self._lock:
+            self._retrying.add(hold_id)
+            if failed:
+                _ = self._failed_since.setdefault(hold_id, time.time())
+            else:
+                _ = self._failed_since.pop(hold_id, None)
+
+    def _retry_reply(self, hold_id: str, reply: HeldResponse | None) -> None:
+        """Repeat the save. Only a pending reply keeps its place in the order and ends the failed time."""
+        with self._lock:
+            pending = reply is not None and reply.status == 202
+            if pending:
+                self.pending_retry(hold_id)
+            self._retry_later(hold_id, failed=not pending)
+
+    def first_saves(self) -> dict[str, FirstSave]:
+        """Return the oldest open save of each order group and the start of its alert time."""
+        with self._lock:
+            # As in `_ready`, a save that yields waits for each other save of its group.
+            keys = sorted((key for key in self._active if self._unfinished(key)),
+                          key=lambda key: (key in self._yielding, self._active[key]["due"]))
+            groups: dict[str, list[str]] = {}
+            for key in keys:
+                before = [group for group in groups.values() if any(self._shares_order(key, earlier) for earlier in group)]
+                for group in before:
+                    group.append(key)
+                if not before:
+                    groups[key] = [key]
+            first = list(groups)
+            now = time.time()
+            self._first_since = {key: self._first_since.get(key, now if key in self._behind else self.received(key))
+                                 for key in first}
+            self._behind = set(keys) - set(first)
+            return {key: FirstSave(max(self._first_since[key], self._active[key].get("approval_since", 0.0)),
+                                   self._active[key].copy(), self._failed_since.get(key), len(group) - 1)
+                    for key, group in groups.items()}
+
+    def _shares_order(self, key: str, other: str) -> bool:
+        """An order value that ends with `*` stands for each value with its prefix until its owner can be read."""
+        return self._outside_list(key) == self._outside_list(other) and any(
+            mine == theirs or (mine.endswith("/*") and theirs.startswith(mine[:-1]))
+            or (theirs.endswith("/*") and mine.startswith(theirs[:-1]))
+            for mine in self._order[key] for theirs in self._order[other])
+
+    def update_approval(self, key: str, snapshot: PendingFile) -> bool:
+        """Keep the alert with the open press. A result always takes precedence."""
+        with self._lock:
+            saved = self._active.get(key)
+            if saved is None or not self._unfinished(key):
+                return False
+            if snapshot == saved:
+                current = self._read_hold(self._file(key))
+                return current is not BadFile.UNREADABLE and current["state"] in ("pending", "applying")
+        self._write(key, snapshot)
+        with self._lock:
+            active = self._active.get(key)
+            return (active is not None and self._unfinished(key)
+                    and active.get("approval_route") == snapshot.get("approval_route")
+                    and active.get("approval_since") == snapshot.get("approval_since"))
+
+    def active_bodies(self, path: str) -> tuple[bytes, ...]:
+        """Return the bodies of unfinished sends for this path.
+
+        A direct save sets its result before the reply leaves. A page read after the reply shows the card.
+        """
+        with self._lock:
+            finished = {key for key, action in self._direct.items() if action.finished()}
+            bodies = [saved.get("body", "") for key, saved in self._active.items()
+                      if saved.get("path") == path and key not in finished]
         decoded: list[bytes] = []
         for body in bodies:
             try:
@@ -354,8 +821,16 @@ class Holds:
         with self._lock:
             del self._replay_handlers[hold_id]
             if hold_id not in self._releasing:
-                del self._active[hold_id]
+                self._finish_release(hold_id)
             self._lock.notify_all()
+
+    def has_checked_token(self, proof: str) -> bool:
+        """Report if this request replays a send whose console token was valid when the server saved it."""
+        hold_id, _, secret = proof.partition(".")
+        with self._lock:
+            expected = self._replay_proofs.get(hold_id)
+            return (hold_id in self._token_checked and expected is not None
+                    and secrets.compare_digest(secret.encode(), expected.encode()))
 
     @contextmanager
     def replay_handler(self, proof: str) -> Generator[bool]:
@@ -373,11 +848,33 @@ class Holds:
             if accepted:
                 self._finish_replay_handler(hold_id)
 
+    def shared_values(self, saved: PendingFile) -> frozenset[str]:
+        """A server can add values that several items share."""
+        del saved
+        return frozenset()
+
+    def order_values(self, hold_id: str, saved: PendingFile) -> frozenset[str]:
+        """Return the values that put this request behind each earlier request with one of them."""
+        # A status request can read the saved words while the owner message waits.
+        item = "" if urlsplit(saved["path"]).path == "/console/review-save-failure" else self._targets[hold_id].item
+        shared = self.shared_values(saved)
+        return shared | {item} if item else shared
+
     def _schedule(self, hold_id: str, saved: PendingFile) -> None:
-        timer = threading.Timer(max(0.0, saved["due"] - time.time()), self._release, (hold_id,))
+        self._active[hold_id] = saved
+        if hold_id not in self._targets:
+            self._targets[hold_id] = save_log.target(saved["path"], base64.b64decode(saved["body"]))
+        self._order[hold_id] = self.order_values(hold_id, saved)
+        if "failed_since" in saved:
+            _ = self._failed_since.setdefault(hold_id, saved["failed_since"])
+        if saved["state"] == "applying":
+            self._recovering.add(hold_id)
+        self._start_timer(hold_id, 0 if saved["state"] == "applying" else max(0.0, saved["due"] - time.time()))
+
+    def _start_timer(self, hold_id: str, seconds: float) -> None:
+        timer = threading.Timer(seconds, self._release, (hold_id,))
         timer.daemon = True
         self._timers[hold_id] = timer
-        self._active[hold_id] = saved
         timer.start()
 
     def undo(self, hold_id: str) -> UndoResult:
@@ -389,10 +886,20 @@ class Holds:
         with self._lock:
             timer = self._timers.get(hold_id)
             if timer is not None:
+                saved_request = self._active[hold_id]
+                if saved_request["state"] == "applying":
+                    return UndoResult.ALREADY_SENT
                 undone: UndoneFile = {"state": "undone", "undone_at": time.time()}
+                if digest := saved_request.get("digest"):
+                    undone["digest"] = digest
                 self._write(hold_id, undone)
+                save_log.record(self._folder.parent, hold_id, self._targets.pop(hold_id), "undone", saved_request["due"])
+                self._lock.notify_all()
                 del self._timers[hold_id]
+                _ = self._retry_delays.pop(hold_id, None)
+                _ = self._failed_since.pop(hold_id, None)
                 del self._active[hold_id]
+                del self._order[hold_id]
                 timer.cancel()
                 return UndoResult.UNDONE
             if hold_id in self._releasing or hold_id in self._replay_handlers or hold_id in self._failed:
@@ -414,6 +921,13 @@ class Holds:
                     self._write(hold_id, {"state": "closing", "closed_at": time.time()})
                     return True
                 return saved["state"] == "closing"
+            saved = self._active[hold_id]
+            if saved["state"] == "pending":
+                saved["due"] = min(saved["due"], time.time())
+                try:
+                    self._write(hold_id, saved)
+                except OSError as error:
+                    print(f"review-links send now {hold_id}: {error}", file=sys.stderr)
             timer.cancel()
         threading.Thread(target=self._release, args=(hold_id,), daemon=True).start()
         return True
@@ -424,7 +938,10 @@ class Holds:
         A timer that fires after the stop leaves its file pending, and the next server sends it.
         """
         with self._lock:
-            self._stopping = not self._releasing and not self._replay_handlers and not self._answering
+            if not self._stopping:
+                self._stopping = not self._releasing and not self._replay_handlers and not self._answering
+            if self._stopping:
+                self._lock.notify_all()
             return self._stopping
 
     def stop_when_idle(self, timeout: float) -> bool:
@@ -432,60 +949,243 @@ class Holds:
         with self._lock:
             return self._lock.wait_for(self.stop_if_idle, timeout)
 
-    def _release(self, hold_id: str) -> None:
+    def pending_retry(self, hold_id: str) -> None:
+        """Keep the request in order after a pending reply."""
+        self._retrying.add(hold_id)
+
+    def _ready(self, hold_id: str) -> bool:
+        """Give interrupted actions one attempt first within their admission group."""
+        outside = self._outside_list(hold_id)
+        if self._recovering:
+            recovering = (key for key in self._active if key in self._recovering and self._outside_list(key) == outside)
+            first = min(recovering, key=lambda key: self._active[key]["due"], default="")
+            if first:
+                return hold_id == first
+        keys = self._order[hold_id]
+        if not keys:
+            return True
+        group = (key for key in self._active if not keys.isdisjoint(self._order[key])
+                 and self._outside_list(key) == outside)
+        first = ""
+        for key in group:
+            if key in self._yielding:
+                if key not in self._timers:
+                    return False
+                continue
+            if not first or self._active[key]["due"] < self._active[first]["due"]:
+                first = key
+        return not first or first == hold_id
+
+    def wait_for_recovery(self) -> None:
+        """Let other startup workers wait without blocking the HTTP listener."""
         with self._lock:
-            if self._stopping or self._timers.pop(hold_id, None) is None:
+            _ = self._lock.wait_for(lambda: self._stopping or not self._recovering)
+
+    def _release(self, hold_id: str) -> None:
+        try:
+            self._try_release(hold_id)
+        except Exception as error:
+            print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
+            with self._lock:
+                if self._stopping or hold_id not in self._timers or hold_id in self._waiting_for_list:
+                    return
+                self._recovering.discard(hold_id)
+                self._retry_later(hold_id)
+                self._finish_release(hold_id)
+                self._lock.notify_all()
+
+    def _try_release(self, hold_id: str) -> None:
+        """Wait outside List admission so a stop can drain active writers."""
+        with self._lock:
+            # A cancelled timer can still wait for the lock while a direct save schedules its retry.
+            caller = threading.current_thread()
+            if isinstance(caller, threading.Timer) and self._timers.get(hold_id) is not caller:
                 return
+            _ = self._lock.wait_for(lambda: self._stopping or hold_id not in self._timers or self._ready(hold_id))
+            if self._stopping or hold_id not in self._timers:
+                return
+            if hold_id in self._waiting_for_list:
+                return
+            other = self._outside_list(hold_id)
+        if other:
+            self._release_admitted(hold_id)
+            return
+        with admission.operation(wait=False) as entered:
+            if entered is admission.Admission.ADMITTED:
+                self._release_admitted(hold_id)
+                return
+            with self._lock:
+                if self._stopping or hold_id not in self._timers:
+                    return
+                if not self._waiting_for_list:
+                    self._retry_list(admission.poll_seconds())
+                # Include overdue timers that have not run yet, also after a restart.
+                now = time.time()
+                self._waiting_for_list.add(hold_id)
+                self._waiting_for_list.update(key for key in self._timers
+                                              if self._active[key]["due"] <= now and not self._outside_list(key)
+                                              and key not in self._retry_delays)
+
+    def _outside_list(self, hold_id: str) -> bool:
+        return urlsplit(self._active[hold_id]["path"]).path in self._other_paths
+
+    def _retry_list(self, delay: float) -> None:
+        timer = threading.Timer(delay, self._drain_list)
+        timer.daemon = True
+        timer.start()
+
+    def _drain_list(self) -> None:
+        """Keep one retry timer for the stop. Undo can still remove a waiting timer."""
+        first = ""
+        try:
+            with self._lock:
+                if self._stopping:
+                    return
+                # The timer map keeps arrival order. Recovery inserts equal times in ID order.
+                self._waiting_for_list.intersection_update(self._timers)
+                waiting = (key for key in self._timers if key in self._waiting_for_list and self._ready(key))
+                first = min(waiting, key=lambda key: self._active[key]["due"], default="")
+                if not first:
+                    if self._waiting_for_list:
+                        self._retry_list(admission.poll_seconds())
+                    return
+            with admission.operation(wait=False) as entered:
+                if entered is admission.Admission.STOPPED:
+                    with self._lock:
+                        if not self._stopping:
+                            self._retry_list(admission.poll_seconds())
+                    return
+                self._release_admitted(first, after_stop=True)
+        except Exception as error:
+            print(f"review-links List admission {first}: {error}", file=sys.stderr)
+            with self._lock:
+                self._recovering.discard(first)
+                self._lock.notify_all()
+                if self._waiting_for_list and not self._stopping:
+                    self._retry_list(1)
+            return
+        with self._lock:
+            self._waiting_for_list.discard(first)
+            if self._waiting_for_list and not self._stopping:
+                self._retry_list(0)
+
+    def _release_admitted(self, hold_id: str, *, after_stop: bool = False) -> None:
+        with self._lock:
+            if not after_stop and hold_id in self._waiting_for_list:
+                return
+            if self._stopping or hold_id not in self._timers:
+                return
+            # A new save can claim the item while a retry enters List admission.
+            if hold_id in self._yielding and not self._ready(hold_id):
+                self._waiting_for_list.discard(hold_id)
+                self._start_timer(hold_id, 0)
+                return
+            del self._timers[hold_id]
             self._releasing.add(hold_id)
+            released = self._unwritten.get(hold_id)
         answered = False
         try:
-            answered = self._send(hold_id)
+            if released:
+                self._write(hold_id, released)
+                with self._lock:
+                    _ = self._unwritten.pop(hold_id, None)
+                    _ = self._failed.pop(hold_id, None)
+            else:
+                answered = self._send(hold_id)
+        except Exception as error:
+            print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
+            self._retry_later(hold_id)
         finally:
             with self._lock:
                 if answered:
                     _ = self._lock.wait_for(lambda: hold_id not in self._replay_handlers, HANDLER_EXIT_SECONDS)
+                if hold_id in self._confirmed_during_release:
+                    self._confirmed_during_release.remove(hold_id)
+                    self._retrying.discard(hold_id)
+                self._recovering.discard(hold_id)
                 self._releasing.remove(hold_id)
                 _ = self._replay_proofs.pop(hold_id, None)
+                self._token_checked.discard(hold_id)
                 if hold_id not in self._replay_handlers:
-                    del self._active[hold_id]
+                    self._finish_release(hold_id)
                 self._lock.notify_all()
 
-    def _send(self, hold_id: str) -> bool:
-        """Replay the held send. Return whether its handler answered."""
-        guarded = False
-        answered = False
-        outcome: HoldReplayOutcome = HoldReplayRefused("The held send could not start.")
-        try:
+    def _finish_release(self, hold_id: str) -> None:
+        if hold_id in self._retrying:
+            self._retrying.remove(hold_id)
             try:
-                saved = cast(PendingFile, json.loads(self._file(hold_id).read_text(encoding="utf-8")))
-                path, headers, body = saved["path"], saved["headers"], base64.b64decode(saved["body"])
-                # The guard prevents a second replay if the server stops during the request.
-                self._write(hold_id, released_file(REPLAY_GUARD_RESPONSE))
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
-                outcome = HoldReplayRefused(f"The held send failed: {error}")
-            else:
-                guarded = True
-                outcome = HoldReplayUnconfirmed()
+                settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+                delay = settings.whole("save.retry_seconds")
+            except (conf.Unusable, OSError):
+                delay = 5
+            self._retry_delays[hold_id] = delay
+            self._start_timer(hold_id, delay)
+            return
+        _ = self._retry_delays.pop(hold_id, None)
+        _ = self._failed_since.pop(hold_id, None)
+        del self._active[hold_id]
+        del self._targets[hold_id]
+        del self._order[hold_id]
+        self._yielding.discard(hold_id)
+
+    def _send(self, hold_id: str) -> bool:
+        """Keep the request until its handler or its receipt supplies the result."""
+        saved = self._active[hold_id]
+        path, headers, body = saved["path"], saved["headers"], base64.b64decode(saved["body"])
+        outcome: HoldReplayOutcome
+        try:
+            if saved["state"] == "applying":
+                if self._check is None:
+                    raise OSError("Recovery needs a receipt check.")
                 try:
-                    if saved.get("accepted_list") is True:
-                        outcome = self._commit_list(hold_id, path, headers, body)
-                    else:
-                        if path in self._tracked_paths:
-                            proof = secrets.token_hex(32)
-                            with self._lock:
-                                self._replay_proofs[hold_id] = proof
-                            headers = {**headers, REPLAY_PROOF_HEADER: f"{hold_id}.{proof}"}
-                        outcome = self._replay(path, headers, body)
-                        answered = True
-                except TimeoutError:
-                    # The handler can still finish after the replay stops waiting.
-                    pass
-                except (OSError, http.client.HTTPException, ValueError) as error:
-                    outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
-        finally:
-            self._record_replay(hold_id, outcome, guarded=guarded)
-        return answered
+                    receipt = self._check(path, headers, body, hold_id)
+                except (OSError, conf.Unusable):
+                    raise
+                except Exception as error:
+                    # The handler can answer a form that the receipt reader cannot interpret.
+                    print(f"review-links receipt {hold_id}: {error}", file=sys.stderr)
+                    receipt = NotDone()
+                if isinstance(receipt, Done):
+                    response = HeldResponse(receipt.status, "application/json; charset=utf-8",
+                                            json.dumps(receipt.response).encode(), kept=receipt.kept)
+                    self._record_replay(hold_id, response)
+                    return True
+                # NotDone starts the action. Partly completes only its missing steps with the same ID.
+            else:
+                self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
+            self._retry_later(hold_id, failed=not isinstance(error, MessagePending))
+            return False
+        try:
+            if self._check is not None:
+                headers = {**headers, REQUEST_HEADER: hold_id}
+            if saved.get("accepted_list"):
+                outcome = self._commit_list(hold_id, path, headers, body)
+            else:
+                token_checked = saved.get("token_checked") is True
+                if path in self._tracked_paths or token_checked:
+                    proof = secrets.token_hex(32)
+                    with self._lock:
+                        self._replay_proofs[hold_id] = proof
+                        if token_checked:
+                            self._token_checked.add(hold_id)
+                    headers = {**headers, REPLAY_PROOF_HEADER: f"{hold_id}.{proof}"}
+                outcome = self._replay(path, headers, body)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
+        if not isinstance(outcome, HeldResponse):
+            if self._check is not None:
+                self._retry_later(hold_id)
+            else:
+                with self._lock:
+                    self._failed[hold_id] = replay_response(hold_id, outcome)
+            return False
+        if self._check is not None and outcome.needs_retry():
+            self._retry_reply(hold_id, outcome)
+            return True
+        self._record_replay(hold_id, outcome)
+        return True
 
     def _commit_list(self, hold_id: str, path: str, headers: Mapping[str, str], body: bytes) -> HoldReplayOutcome:
         proof = secrets.token_hex(32)
@@ -497,27 +1197,128 @@ class Holds:
             with self._lock:
                 _ = self._list_commits.pop(hold_id, None)
 
-    def _record_replay(self, hold_id: str, outcome: HoldReplayOutcome, *, guarded: bool) -> None:
+    def _record_replay(self, hold_id: str, outcome: HeldResponse) -> None:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
+        target = self._targets[hold_id]
+        released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
+        saved = self._active[hold_id]
+        count = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
+        if count and self._picture_receipt and 200 <= response.status < 300:
+            released["pictures"] = self._picture_receipt(count, saved, response)
+        digest = saved.get("digest")
+        if saved["path"] in self.new_item_paths:
+            original = base64.b64decode(saved["body"])
+            if not digest or digest == _digest(saved["path"], original):
+                digest = _digest(saved["path"], draft_identity(original))
+        released["digest"] = digest or _digest(saved["path"], base64.b64decode(saved["body"]))
+        with self._lock:
+            self._track_pictures(hold_id, released)
         try:
-            if guarded:
-                self._write(hold_id, released)
-            else:
-                # Record the refusal outside the hold folder before removing the pending file.
-                self._refusals.mkdir(mode=0o700, exist_ok=True)
-                write_text_atomic(self._refusals / f"{hold_id}.json", json.dumps(released), new_file_mode=0o600)
-                sync_folder(self._refusals.parent)
+            self._write(hold_id, released)
         except OSError as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
             with self._lock:
                 self._failed[hold_id] = response
-        finally:
-            if not guarded:
-                try:
-                    self._file(hold_id).unlink(missing_ok=True)
-                except OSError as error:
-                    print(f"review-links send hold cleanup {hold_id}: {error}", file=sys.stderr)
+                self._unwritten[hold_id] = released
+                self._retrying.add(hold_id)
+        state: save_log.State = ("kept by rule 3" if outcome.kept else
+                                 "refused" if response.status >= 400 else "applied")
+        save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"])
+
+    def pictures(self, hold_id: str) -> PictureBatch:
+        with self._lock:
+            saved = self._existing(hold_id)
+            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+                if "pictures" in saved:
+                    return saved["pictures"]
+            raise StoreError("The words have no picture receipt yet.")
+
+    def record_picture(self, hold_id: str, identity: str, result: dict[str, str]) -> None:
+        with self._lock:
+            saved = self._existing(hold_id)
+            if saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed"):
+                if "pictures" in saved:
+                    saved["pictures"]["results"][identity] = result
+                    self._write(hold_id, saved)
+                    self._track_pictures(hold_id, saved)
+                    return
+            raise StoreError("The picture receipt is unavailable.")
+
+    def _track_pictures(self, hold_id: str, saved: HoldFile | BadFile) -> None:
+        """Remember the start of the alert time while a picture is due. The caller holds the lock."""
+        if saved is not BadFile.UNREADABLE and saved["state"] in ("pending", "applying"):
+            # The result of this save is not in its file yet.
+            return
+        _ = self._picture_waits.pop(hold_id, None)
+        if saved is BadFile.UNREADABLE or saved["state"] not in ("released", "confirmed") or "pictures" not in saved:
+            return
+        batch = saved["pictures"]
+        try:
+            if len(batch["results"]) < batch["count"] and ("alert" not in batch or "sent" not in batch["alert"]):
+                applied = saved["released_at"] if saved["state"] == "released" else saved["confirmed_at"]
+                self._picture_waits[hold_id] = batch["alert"]["since"] if "alert" in batch else applied
+        except (KeyError, TypeError, AttributeError) as error:
+            print(f"review-links pictures of send hold {hold_id}: {error}", file=sys.stderr)
+
+    def picture_waits(self) -> dict[str, float]:
+        """Return the start of the alert time of each applied save that waits for a picture."""
+        with self._lock:
+            return self._picture_waits.copy()
+
+    def waiting_pictures(self, hold_id: str) -> PictureBatch | None:
+        """Read the hold again. Return None when no picture is due or the hold file is gone."""
+        with self._lock:
+            saved = self._unwritten.get(hold_id) or self._existing(hold_id)
+            self._track_pictures(hold_id, saved)
+            if (hold_id in self._picture_waits and saved is not BadFile.UNREADABLE
+                    and saved["state"] in ("released", "confirmed") and "pictures" in saved):
+                return saved["pictures"]
+            return None
+
+    def update_picture_alert(self, hold_id: str, alert: PictureAlert) -> bool:
+        """Change only the alert, so that no picture result is lost. Return whether a picture is still due."""
+        with self._lock:
+            saved = self._unwritten.get(hold_id) or self._existing(hold_id)
+            if (saved is not BadFile.UNREADABLE and saved["state"] in ("released", "confirmed") and "pictures" in saved):
+                saved["pictures"]["alert"] = alert
+                if hold_id not in self._unwritten:
+                    self._write(hold_id, saved)
+            self._track_pictures(hold_id, saved)
+            return hold_id in self._picture_waits
+
+    def confirm(self, hold_id: str, browser: save_log.BrowserDelay | save_log.NoBrowserDelay = save_log.NoBrowserDelay.ABSENT) -> None:
+        """Keep the digest and picture receipts after the page receives the result.
+
+        A refusal keeps its response, because another tab can still hold the words.
+        """
+        with self._lock:
+            saved = self._unwritten.get(hold_id) or self._existing(hold_id)
+            if saved is BadFile.UNREADABLE or saved["state"] != "released":
+                return
+            confirmed: ReleasedFile | ConfirmedFile = saved
+            if not _refused(saved):
+                confirmed = {"state": "confirmed", "digest": saved.get("digest", ""), "confirmed_at": time.time()}
+                if "pictures" in saved:
+                    # The alert time starts when the server applies the save, not at the confirmation.
+                    _ = saved["pictures"].setdefault("alert", {"since": saved["released_at"]})
+                    confirmed["pictures"] = saved["pictures"]
+            if isinstance(browser, save_log.BrowserDelay):
+                target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
+                save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser,
+                                offset=saved.get("log_offset", 0))
+            self._write(hold_id, confirmed)
+            if hold_id in self._unwritten:
+                del self._unwritten[hold_id]
+                del self._failed[hold_id]
+                self._retrying.discard(hold_id)
+                if timer := self._timers.pop(hold_id, None):
+                    timer.cancel()
+                    self._waiting_for_list.discard(hold_id)
+                    self._finish_release(hold_id)
+                elif hold_id in self._releasing:
+                    self._confirmed_during_release.add(hold_id)
+                self._lock.notify_all()
 
     def result(self, hold_id: str, *, wait: float = RESULT_WAIT_SECONDS) -> HeldResponse | HoldState:
         """Return the response of a released send, waiting a short time for a pending one.
@@ -526,7 +1327,8 @@ class Holds:
         """
         deadline = time.monotonic() + wait
         with self._lock:
-            while (hold_id in self._timers or hold_id in self._releasing
+            while (hold_id in self._read_retries or hold_id in self._releasing
+                   or (hold_id in self._timers and hold_id not in self._unwritten)
                    or self._replay_handlers.get(hold_id) is ReplayResultTiming.LIST_HANDLER_EXIT):
                 left = deadline - time.monotonic()
                 if left <= 0:
@@ -538,74 +1340,91 @@ class Holds:
         if saved is BadFile.UNREADABLE:
             return HoldState.MISSING
         match saved["state"]:
-            case "pending":
+            case "pending" | "applying":
                 # Only a stopped server keeps a pending file without its timer; the next server sends it.
                 # The wait keeps the page from asking again at once.
                 time.sleep(max(0.0, deadline - time.monotonic()))
                 return HoldState.PENDING
             case "undone":
                 return HoldState.UNDONE
+            case "confirmed":
+                return HoldState.CONFIRMED
             case "closing" | "joined":
                 return HoldState.MISSING
             case "released":
-                return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]))
+                return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]),
+                                    saved.get("location", ""))
 
     def recover(self) -> None:
-        """Schedule pending holds and record interrupted replays."""
+        """Register all interrupted requests before any timer can enter the List."""
         if not self._folder.is_dir():
             return
-        guard = released_file(REPLAY_GUARD_RESPONSE)
-        interrupted: list[str] = []
         with self._lock:
             for path in sorted(self._folder.glob("*.json")):
-                hold_id = path.stem
-                if not valid_hold_id(hold_id) or hold_id in self._failed or hold_id in self._active:
-                    continue
-                saved = self._existing(hold_id)
-                if saved is BadFile.UNREADABLE:
-                    continue
-                if saved["state"] == "pending":
-                    self._schedule(hold_id, saved)
-                elif (saved["state"] == "released" and saved["status"] == guard["status"]
-                      and saved["content_type"] == guard["content_type"] and saved["body"] == guard["body"]):
-                    interrupted.append(hold_id)
-        for hold_id in interrupted:
-            _ = self._record_outcome(hold_id, HoldReplayInterrupted())
+                if valid_hold_id(path.stem):
+                    self._recover_one(path.stem)
         self.expire()
 
-    def expire(self) -> None:
-        """Delete each result and undone mark older than RESULT_KEEP_SECONDS, and each file that is not a hold.
+    def _recover_one(self, hold_id: str) -> None:
+        with self._lock:
+            if self._stopping or hold_id in self._failed or hold_id in self._active or hold_id in self._read_retries:
+                return
+            try:
+                saved = self._existing(hold_id)
+            except StoreError as error:
+                print(f"review-links send hold {hold_id}.json: {error}", file=sys.stderr)
+                if not isinstance(error, IncompleteHold):
+                    self._read_retries.add(hold_id)
+                    timer = threading.Timer(1, self._retry_read, (hold_id,))
+                    timer.daemon = True
+                    timer.start()
+                return
+            if saved is not BadFile.UNREADABLE and (saved["state"] == "pending" or saved["state"] == "applying"):
+                self._schedule(hold_id, saved)
+            else:
+                self._track_pictures(hold_id, saved)
 
-        The folder is private to the holds, so a bad hold, or an old temporary file of a cut write, goes too.
-        """
-        oldest = time.time() - RESULT_KEEP_SECONDS
-        self._expire_refusals(oldest)
+    def _retry_read(self, hold_id: str) -> None:
+        with self._lock:
+            self._read_retries.remove(hold_id)
+            self._recover_one(hold_id)
+            self._lock.notify_all()
+
+    def expire(self) -> None:
+        """Keep incomplete requests and files that the server cannot read. They can hold the only copy of the words."""
+        oldest = time.time() - result_keep_seconds()
+        # A refusal stays as long as an applied result and its confirmation mark together.
+        oldest_refusal = oldest - result_keep_seconds()
+        self._expire_refusals(oldest_refusal)
         if not self._folder.is_dir():
             return
-        with self._lock:
-            busy = set(self._active)
-        # A released or undone file does not change again, so the reads need no lock.
         for path in self._folder.iterdir():
-            if path.stem in busy:
-                continue
             if path.suffix != ".json" or not valid_hold_id(path.stem):
-                if path.is_file() and path.stat().st_mtime < oldest:
-                    path.unlink(missing_ok=True)
+                # A write can rename its temporary file at any time.
+                with suppress(FileNotFoundError):
+                    details = path.stat()
+                    if stat.S_ISREG(details.st_mode) and details.st_mtime < oldest:
+                        path.unlink()
                 continue
-            saved = self._saved(path)
-            if saved is BadFile.UNREADABLE:
-                path.unlink(missing_ok=True)
-            elif saved["state"] == "released" and saved["released_at"] < oldest:
-                path.unlink(missing_ok=True)
-            elif saved["state"] == "undone" and saved["undone_at"] < oldest:
-                path.unlink(missing_ok=True)
-            elif saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"]):
-                path.unlink(missing_ok=True)
-            elif saved["state"] == "closing" and saved["closed_at"] < oldest:
-                with self._lock:
-                    current = self._existing(path.stem)
-                    if current == saved:
+            with self._lock:
+                if path.stem in self._active:
+                    continue
+                try:
+                    saved = self._read_hold(path)
+                    if saved is not BadFile.UNREADABLE and saved["state"] == "released":
+                        if _refused(saved):
+                            if saved["released_at"] < oldest_refusal:
+                                path.unlink(missing_ok=True)
+                        elif saved["released_at"] < oldest:
+                            self.confirm(path.stem)
+                    elif saved is not BadFile.UNREADABLE and (
+                            saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
+                            or saved["state"] == "undone" and saved["undone_at"] < oldest
+                            or saved["state"] == "joined" and saved["joined_at"] < oldest and not self.has_hold(saved["hold"])
+                            or saved["state"] == "closing" and saved["closed_at"] < oldest):
                         path.unlink(missing_ok=True)
+                except (OSError, KeyError, TypeError) as error:
+                    print(f"review-links send hold cleanup {path.name}: {error}", file=sys.stderr)
 
     def _expire_refusals(self, oldest: float) -> None:
         for path in self._refusals.glob("*.json"):
@@ -644,7 +1463,7 @@ def replay_to(address: str, port: int) -> Replay:
             connection.endheaders(body)
             answer = connection.getresponse()
             return HeldResponse(answer.status, answer.getheader("Content-Type") or "text/plain; charset=utf-8",
-                                answer.read())
+                                answer.read(), answer.getheader("Location") or "", answer.getheader("X-Save-Kept") == "1")
         except (OSError, http.client.HTTPException, ValueError):
             return HoldReplayUnconfirmed()
         finally:

@@ -17,6 +17,7 @@ import errno
 import io
 import json
 from functools import lru_cache
+from importlib import import_module
 from io import StringIO
 from multiprocessing import get_context
 import os
@@ -91,6 +92,10 @@ SCENARIOS = {
         'test_worker_confirms_termination_after_the_request_times_out',
         'test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region',
     ),
+    'test_instance_catalog.InstanceCatalogTests': (
+        'test_keeps_the_last_catalog_when_a_daily_refresh_fails',),
+    'test_gate_wait.WaitProgramTests': (
+        'test_the_wait_program_reads_the_credentials_and_the_box_state',),
     'test_gate_instances.GateInstancesTests': (
         'test_reads_next_page_with_the_service_token',),
     'test_teardown.GateBucketRemovalTests': (
@@ -1090,7 +1095,16 @@ os._exit = finish
             expected = source_calls()
             origins: dict[CliCommand, set[CallSite]] = {}
             before = os.times()
-            with ProcessPoolExecutor(max_workers=2, mp_context=get_context('spawn')) as fixtures:
+            # Linux workers share imports by fork. Other systems use spawn because macOS can start threads during imports.
+            if sys.platform == 'linux':
+                # Some fixture modules set account variables when they load. The later tests must not get them.
+                with mock.patch.dict(os.environ):
+                    for module in dict.fromkeys(key.rsplit('.', 1)[0] for key in SCENARIOS):
+                        _ = import_module(f'scripts.aws_target.{module}')
+                context = get_context('fork')
+            else:
+                context = get_context('spawn')
+            with ProcessPoolExecutor(max_workers=2, mp_context=context) as fixtures:
                 jobs = [fixtures.submit(fixture_commands, root, endpoint, os.environ['PATH'], name)
                         for name in scenario_names()]
                 for job in jobs:
@@ -1103,6 +1117,8 @@ os._exit = finish
             collected = time.monotonic()
             after = os.times()
             fixture_cpu = after.children_user + after.children_system - before.children_user - before.children_system
+            if sys.platform == 'linux':
+                fixture_cpu += after.user + after.system - before.user - before.system
             # Group calls with the same credentials so the driver can keep the command tables.
             def replay_order(command: CliCommand) -> tuple[str, Operation]:
                 words = command.arguments

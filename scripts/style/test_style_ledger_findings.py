@@ -209,6 +209,43 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                             case.tearDown()
                             case.doCleanups()
 
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_bulk_release_matches_local_rename_refusals(self) -> None:
+        from scripts.style.test_approved_renames import PARAMETER_CHANGES
+        for label, original, current, blocked in PARAMETER_CHANGES:
+            with self.subTest(parameter=label):
+                case = StyleLedgerFindingsTests()
+                case.setUp()
+                try:
+                    ledger, issue, _ = case.binding_ticket(original, ((2, "g", "checkout_info"),))
+                    finding, = ledger.proposal_findings(issue)
+                    case.write(case.sources[0], current)
+                    _ = case.commit("Change the parameter before release")
+                    for variant in ("current", "unproved"):
+                        if variant == "unproved":
+                            case.write(case.sources[0], "#[inject] " + current)
+                            _ = case.commit("Add an attribute before release")
+                        readings: list[style_ledger.HeldFinding] = []
+                        for source in ("python", "rust"):
+                            copy = case.root / f"release-{variant}-{source}.sqlite"
+                            style_ledger.backup_ledger(ledger.database, copy)
+                            with (assert_finding_proof_source(source, "local_rename_admission"),
+                                  style_ledger.Ledger(case.repo, copy) as reading):
+                                released = reading.bulk_release("1", {finding.finding_id: "execution failed"})
+                                self.assertEqual(len(released), 1)
+                                reopened, = reading.proposal_findings(issue)
+                                readings.append(reopened)
+                        self.assertEqual(readings[0], readings[1])
+                        if variant == "unproved":
+                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingUnproved)
+                        elif blocked:
+                            self.assertIsInstance(readings[0].rename_disposition, style_ledger.OuterBindingBlocked)
+                        else:
+                            self.assertIsInstance(readings[0].rename_disposition, NoOuterBindingBlock)
+                finally:
+                    case.tearDown()
+                    case.doCleanups()
+
     def test_bulk_release_records_only_current_parameter_blockers(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
         for label, source, current, blocked in PARAMETER_CHANGES:
@@ -1176,6 +1213,20 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                 raise RuntimeError("preview failed")
         self.assertFalse(folder.exists())
 
+    def test_preview_reuses_the_first_name_and_removes_later_ended_copies(self) -> None:
+        capture = self._preview_capture()
+        ended = subprocess.run(["sh", "-c", "echo $$"], capture_output=True, text=True, check=True)
+        for suffix in ("", "-3"):
+            spec = build_folders.BuildFolderSpec(kind="tool", parent=capture, purpose="style-ledger-preview",
+                                                 suffix=suffix, suffix_length=0, owner_pid=int(ended.stdout))
+            with build_folders.temporary_build_folder(spec, keep_on_exit=lambda: True) as folder:
+                (folder / "old").touch()
+        self.assertEqual(len(list(capture.glob("*/old"))), 2)
+        with style_ledger.preview_ledger(self.repo) as ledger:
+            self.assertEqual(ledger.database.parent, capture / "style-ledger-preview")
+            self.assertEqual(list(capture.glob("*/old")), [])
+        self.assertEqual(list(capture.iterdir()), [])
+
     def test_preview_ledger_removes_only_the_ended_run(self) -> None:
         capture = self._preview_capture()
         capture.mkdir(parents=True)
@@ -1288,12 +1339,12 @@ class StyleLedgerFindingsTests(LedgerTestCase):
     def test_binding_merge_keeps_unapplied_and_unproved_findings_filed(self) -> None:
         source = "fn f() {\n    let old = input;\n    consume(old);\n    let second = input;\n    consume(second);\n}\n"
         ledger, issue, _ = self.binding_ticket(source, ((2, "old", "fresh"), (4, "second", "next")))
-        # One declaration changed without its use; the other rename was never attempted.
+        # The first rename missed a use. The second kept the original declaration.
         self.write(self.sources[0], source.replace("let old", "let fresh"))
         checkpoint = self.commit("Incomplete rename")
         findings = ledger.proposal_findings(issue)
         by_old = {f.before: ledger.applied_check(f, checkpoint) for f in findings}
-        self.assertEqual(by_old, {"old": NoAppliedCheck("rename"), "second": RenameNotApplied(self.sources[0])})
+        self.assertEqual(by_old, {"old": RenameNotApplied(self.sources[0]), "second": RenameNotApplied(self.sources[0])})
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
         not_built = merged_not_built(ledger.ticket_merge("1"))

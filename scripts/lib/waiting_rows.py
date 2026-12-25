@@ -23,8 +23,9 @@ import tempfile
 from types import EllipsisType
 from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, registry_rows
+from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, index_move, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.checkout_move_lock import journal_path as journal_path
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
@@ -161,11 +162,6 @@ class WaitingChangeRecord(TypedDict):
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
     return stem, conf.current_setting_key(stem, key.lower())
-
-
-def journal_path() -> Path:
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
-    return Path(state) / "live-settings" / "waiting.json"
 
 
 @dataclass(frozen=True)
@@ -382,9 +378,12 @@ def _previous_setting(stem: str, settings: dict[str, conf.Setting], key: str) ->
 
 
 def _saved_setting_text(source: str, stem: str, key: str, value: str) -> str:
-    settings = conf.settings(source)
+    settings = conf.named_settings(source)
     current = settings.get(key)
     previous = _previous_setting(stem, settings, key)
+    if current is None and conf.has_sections(source):
+        # A row that main removed has no section to go back to.
+        return source
     if previous is None:
         return replace_value(source, current.line, value) if current else append_setting(source, key, value)
     # An earlier restore can leave the current AWS key without its limit.
@@ -412,12 +411,12 @@ def publish_setting_text(head: str, local: str, change: WaitingChange) -> str:
     if cli_tier_key(change.stem, change.key):
         return cli_tier_text(head, change.key, change.value, change.action)
     text = _saved_setting_text(head, change.stem, change.key, change.value)
-    local_setting = conf.settings(local).get(change.key)
+    local_setting = conf.named_settings(local).get(change.key)
     if local_setting is None or local_setting.value != change.value:
         return text
     lines = text.splitlines(keepends=True)
     local_line = local.splitlines(keepends=True)[local_setting.line]
-    _replay_inline_comment(lines, conf.settings(text).get(change.key), local_line, change.value)
+    _replay_inline_comment(lines, conf.named_settings(text).get(change.key), local_line, change.value)
     return "".join(lines)
 
 
@@ -478,7 +477,7 @@ def tree_text(checkout: Path, commit: str, path: str) -> str | None:
 
 
 def tree_value(checkout: Path, commit: str, stem: str, key: str) -> str | None:
-    setting = conf.settings(tree_text(checkout, commit, f"config/{stem}.conf") or "").get(key)
+    setting = conf.named_settings(tree_text(checkout, commit, f"config/{stem}.conf") or "").get(key)
     return setting.value if setting else None
 
 
@@ -831,6 +830,7 @@ class MovePlan(TypedDict):
     kept_settings: NotRequired[list[str]]
     before_index_write: NotRequired[Literal[True]]
     writes: NotRequired[MoveWrites]
+    index_lock: NotRequired[index_move.IndexLock]
 
 
 def changed_paths(checkout: Path, before: str, after: str, *paths: str) -> set[str]:
@@ -842,6 +842,18 @@ def changed_paths(checkout: Path, before: str, after: str, *paths: str) -> set[s
 
 def index_path(checkout: Path) -> Path:
     return Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+
+
+def _end_index_lock(checkout: Path, plan: MovePlan, head: str) -> None:
+    """Put the moved index in place when HEAD moved, or drop it, then remove the move's own index lock."""
+    if (held := plan.get("index_lock")) is None:
+        return
+    moved = head == plan["target"]
+    if not moved and (writes := plan.get("writes")) is not None:
+        # The live index was never written, so the rollback starts from the index before the move.
+        _ = writes.pop("index_after_give", None)
+    index_move.end(checkout, held, moved=moved)
+    del plan["index_lock"]
 
 
 def staged_paths(checkout: Path, tree: str) -> set[str]:
@@ -873,6 +885,7 @@ def _recover_move(checkout: Path, head: str, marker: Path) -> None:
     plan = cast(MovePlan, json.loads(record))
     if head == "HEAD":
         head = git(checkout, "rev-parse", "HEAD").strip()
+    _end_index_lock(checkout, plan, head)
     if head == plan["source"] and plan.get("before_index_write"):
         marker.unlink()
         return
@@ -1130,10 +1143,14 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
         plan["writes"] = writes
         try:
             write_text_atomic(marker, json.dumps(plan) + "\n")
-            give(checkout, rows)
+            # Until HEAD moves, other processes read the old index; the lock makes Git commands wait (List 5889).
+            plan["index_lock"] = index_move.take(checkout)
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            environment = index_move.private_environment(checkout)
+            give(checkout, rows, environment)
             writes["index_after_give"] = rows.index_after_give
             write_text_atomic(marker, json.dumps(plan) + "\n")
-            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
+            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target, environment=environment)
             writes["index_after_git"] = rows.index_after_git
             written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
             writes["files_written_by_git"] = {
@@ -1142,6 +1159,7 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
             }
             write_text_atomic(marker, json.dumps(plan) + "\n")
             _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
+            index_move.end(checkout, plan.pop("index_lock"), moved=True)
         finally:
             _recover_move(checkout, "HEAD", marker)
             pending.restore_rows(checkout, "HEAD")

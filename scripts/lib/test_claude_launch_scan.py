@@ -15,7 +15,9 @@ import re
 import tempfile
 import unittest
 
+from scripts.lib.ast_walk import append_children, walk_nodes
 from scripts.lib.code_kind import is_test_code
+from scripts.lib.source_scan_test_support import module_nodes
 
 
 @dataclass(frozen=True)
@@ -54,7 +56,7 @@ def scope_nodes(scope: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef) -> l
         if node is not scope and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         nodes.append(node)
-        pending.extend(ast.iter_child_nodes(node))
+        append_children(node, pending)
     return nodes
 
 
@@ -63,11 +65,12 @@ def calls_guard(nodes: list[ast.AST], guards: set[str]) -> bool:
                and node.func.id in guards for node in nodes)
 
 
-def module_guard_functions(tree: ast.Module) -> set[str]:
-    functions = {node.name: scope_nodes(node) for node in tree.body
-                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+def module_guard_functions(functions: dict[str, list[ast.AST]]) -> set[str]:
     guards: set[str] = set()
     for name, nodes in functions.items():
+        if not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "ensure" for node in nodes):
+            continue
         loaders = {"nix_env"}
         for node in nodes:
             if isinstance(node, ast.Assign):
@@ -81,27 +84,30 @@ def module_guard_functions(tree: ast.Module) -> set[str]:
             if any(isinstance(part, ast.Call) and isinstance(part.func, ast.Name)
                    and part.func.id == "import_module" and part.args
                    and isinstance(part.args[0], ast.Constant) and isinstance(part.args[0].value, str)
-                   and part.args[0].value.endswith("nix_env") for part in ast.walk(value)):
+                   and part.args[0].value.endswith("nix_env") for part in walk_nodes(value)):
                 loaders.update(targets)
         if any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                and isinstance(node.func.value, ast.Name) and node.func.value.id in loaders
                and node.func.attr == "ensure" for node in nodes):
             guards.add(name)
-    while True:
+    while guards:
         discovered = {name for name, nodes in functions.items() if calls_guard(nodes, guards)}
         if discovered <= guards:
             return guards
         guards.update(discovered)
+    return guards
 
 
 def python_launches(path: Path, source: str, relative: str, tree: ast.Module | None = None) -> list[UnguardedLaunch]:
     tree = ast.parse(source, filename=str(path)) if tree is None else tree
-    guards = module_guard_functions(tree)
+    top_level = {node: scope_nodes(node) for node in tree.body
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    guards = module_guard_functions({node.name: nodes for node, nodes in top_level.items()})
     found: list[UnguardedLaunch] = []
     scopes: list[ast.Module | ast.FunctionDef | ast.AsyncFunctionDef] = [tree]
-    scopes.extend(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    scopes.extend(node for node in module_nodes(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     for scope in scopes:
-        nodes = scope_nodes(scope)
+        nodes = top_level[scope] if scope in top_level else scope_nodes(scope)
         assignments: dict[str, ast.AST] = {target.id: node.value for node in nodes if isinstance(node, ast.Assign)
                        for target in node.targets if isinstance(target, ast.Name)}
         guarded = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -110,7 +116,7 @@ def python_launches(path: Path, source: str, relative: str, tree: ast.Module | N
         guarded = guarded or any(isinstance(node, ast.Constant) and isinstance(node.value, str)
                                  and "nix_env.py" in node.value for node in nodes)
         guarded = guarded or calls_guard(nodes, guards)
-        guarded = guarded or (scope in tree.body and scope.name in guards)
+        guarded = guarded or (scope in top_level and scope.name in guards)
         for node in nodes:
             if not isinstance(node, ast.Call):
                 continue
@@ -129,7 +135,8 @@ def python_launches(path: Path, source: str, relative: str, tree: ast.Module | N
             if relative != "lib/agent_program.py" and _process_lookup(words):
                 found.append(UnguardedLaunch(relative, node.lineno))
                 continue
-            agents = [index for index, word in enumerate(words) if Path(word).name in {"claude", "codex"}]
+            agents = [index for index, word in enumerate(words) if ("claude" in word or "codex" in word)
+                      and Path(word).name in {"claude", "codex"}]
             starts = any(index + 1 >= len(words) or words[index + 1] not in NON_START_COMMANDS for index in agents)
             starts = starts or ("agent" in words and "start" in words)
             if starts and not guarded:

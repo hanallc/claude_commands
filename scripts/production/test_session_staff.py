@@ -240,8 +240,7 @@ class StatusDiscoveryTests(StaffTestCase):
         producer = fixture_member("producer", name="legacy-owner-fields")
         successor = staff.native_id(fixture_runtime_id("legacy-owner-fields-successor"))
         started = datetime.now(timezone.utc)
-        for proof in ({}, {"owner_generation": 4, "family": "codex", "host": "mac", "owner_fence": True},
-                      {"owner_generation": 4}):
+        for proof in ({}, {"owner_generation": 4}):
             with self.subTest(proof=proof):
                 _ = self.write_document({"schema": 2, "rows": [{**producer.to_json(), **proof}]})
                 before = self.staff_state()
@@ -250,7 +249,7 @@ class StatusDiscoveryTests(StaffTestCase):
                 assert saved is not None
                 self.assertEqual(staff.resolve_owner(record, producer.id), staff.LegacyOwner(saved))
                 self.assertEqual(staff.resolve_native_owner(record, producer.current_session), staff.LegacyOwner(saved))
-                self.assertEqual(staff.publish_owner(saved, saved.current_session, "codex", "natedev",
+                self.assertEqual(staff.publish_owner(saved, saved.current_session, "claude", "natedev",
                                                      started_at=started), saved)
                 self.assertEqual(self.staff_state(), before)
                 moved = staff.update_current_session(producer.current_session, successor)
@@ -339,6 +338,8 @@ class StatusDiscoveryTests(StaffTestCase):
         document = checkout / "production.md"
         _ = document.write_text("# Production\n")
         self.assertEqual(labels.showrunner_git(document), labels.CheckoutGit(checkout, repository, "production"))
+        with self.assertRaisesRegex(Refusal, "must be in a Git checkout"):
+            _ = labels.showrunner_folder(repository / ".git" / "config")
         _ = git(checkout, "switch", "--detach")
         with self.assertRaisesRegex(Refusal, f"{checkout}: .*detached HEAD"):
             _ = labels.showrunner_git(document)

@@ -25,7 +25,8 @@ from scripts.lib import (
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output import (
-    FINGERPRINT_DIR as FINGERPRINT_DIR, RUSTC_INFO as RUSTC_INFO, build_trees,
+    CARGO_PROFILES, CARGO_TARGET_DIRS, CARGO_TARGET_FILES, CARGO_TARGET_TRIPLE, FINGERPRINT_DIR as FINGERPRINT_DIR,
+    NEXTEST_HANG_WRAPPER, RUSTC_INFO as RUSTC_INFO, build_trees,
     find_build_trees as find_build_trees, is_cargo_target as is_cargo_target,
 )
 from scripts.lib.cargo_target_config import (
@@ -42,6 +43,7 @@ from scripts.lib.output_sweep_request import (
 )
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib.sizes import gib
+from scripts.lib.target_units import LOCK_NAMES as LOCK_NAMES
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.worktree import worktree_records
 
@@ -51,15 +53,23 @@ if TYPE_CHECKING:
 
 
 FINISHED_REASON = "finished build folder"
+RETIRED_BUILD_REASON = "the build folder belongs to a retired unit"
+# The worktree still exists, and no build used its output for folders.unused_days (List 6356).
+IDLE_WORKTREE_OUTPUT_REASON = "unused output of an open worktree"
+# The same two rules for an output that holds test repositories of cargo-berth (removal_guard.TEST_REPOSITORIES).
+FINISHED_BERTH_REASON = "finished build folder with test repositories of cargo-berth"
+IDLE_BERTH_REASON = "unused output of an open worktree, with test repositories of cargo-berth"
+BERTH_REASONS = {FINISHED_REASON: FINISHED_BERTH_REASON, IDLE_WORKTREE_OUTPUT_REASON: IDLE_BERTH_REASON}
+NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
 NEXTEST_ARG = "nextest"
+BUILDING_PROGRAMS = frozenset(("cargo", "rustc", "rustdoc", "clippy-driver", "cargo-mend", "mend"))
 MAC_BUILD_PS = ("ps", "-axww", "-o", "pid=,ppid=,args=")
 MAC_BUILD_PS_TIMEOUT = 10
 MAC_TARGET_ARGUMENT = re.compile(r"(?:^|\s)--target-dir(?:=|\s+)(\S+)")
 DOC_DIR = "doc"
 DOC_LOCK_NAME = ".lock"
-LOCK_NAMES = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 INCREMENTAL_DIR = "incremental"
 DAY_SECONDS = 86_400
@@ -522,8 +532,10 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
 ) -> dict[str, BuildHoldTarget]:
     """Protect session workspaces and recently written build trees without reading build output."""
     from scripts.build_hold import build_hold
-    from scripts.lib import scratch
+    from scripts.herdr import herdr
+    from scripts.lib import models_registry, scratch
     from scripts.message import sessions
+    from scripts.production import staff
 
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
@@ -531,6 +543,7 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     if isinstance(state, build_hold.NoHolders):
         return {}
     records = sessions.live_sessions()
+    membership = staff.initial_snapshot()
     own_deletes = read_target_deletes(target_deletes_path(), time.time())
     protected: dict[str, BuildHoldTarget] = {}
     lookback = lint_settings.number("sweep_holder_lookback_seconds")
@@ -538,11 +551,20 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     tree_depth = lint_settings.whole("sweep_max_tree_depth")
     for holder in state.holders:
         folders: list[Path] = []
-        for record in records:
-            if record["sessionId"] != holder.key:
-                continue
+        member = membership.by_id(staff.StaffId(holder.key))
+        session = member.current_session if member is not None else holder.key
+        pids = [record["pid"] for record in records if record["sessionId"] == session]
+        if member is not None and models_registry.conversation_family(member) == "codex":
+            observed = herdr.read_conversation(session, "codex")
+            if isinstance(observed, herdr.UnknownConversation):
+                # The working folder is not known, so each target can be in it.
+                print(f"lint sweep: {holder.name} holds {machines.this_machine()} builds; {observed.reason}")
+                return protected | {root: BuildHoldTarget(holder.name) for root in targets if root not in protected}
+            if isinstance(observed, herdr.LiveConversation):
+                pids.extend(observed.pids)
+        for pid in pids:
             try:
-                folder = Path(os.readlink(Path(proc) / str(record["pid"]) / "cwd")).resolve(strict=True)
+                folder = Path(os.readlink(Path(proc) / str(pid) / "cwd")).resolve(strict=True)
             except OSError:
                 continue
             if folder.is_dir():
@@ -638,8 +660,13 @@ class LeasedCargoGroup(Enum):
     PROFILE_PART = "the caller holds the Cargo locks of the profile of this part"
 
 
+class OutputUsedAgain(OSError):
+    """A build used the output after the last complete check."""
+
+
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
                          lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
+                         before_stage: build_folders.RemovalTreeAction | None = None,
                          reserved_stage: Path | None = None) -> ConfirmedDeletion:
     freed = removed = 0
     device_bytes: dict[int, int] = {}
@@ -664,12 +691,12 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
             removal_guard.remove(checked, account=account)
         elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
               or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete,
-                                       reserved_stage=reserved_stage)):
+                                       before_stage=before_stage, reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if lease is LeasedCargoGroup.MAC_OUTPUT:
             print(display_field(f"{error} (kept {checked.path})"))
-        elif not isinstance(lease, LeasedCargoGroup):
+        elif not isinstance(lease, LeasedCargoGroup) and not isinstance(error, OutputUsedAgain):
             print(f"kept {checked.path}: {removal_guard.single_line(error)}")
         fault = error
         failures = 1
@@ -679,7 +706,8 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 def record_sweep_removal(target: str,
                          cause: Literal[
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
-                             "leftover part", "session clone target", "ended session folder",
+                             "leftover part", "session clone target", "ended session folder", "ended session scratch",
+                             "idle worktree output",
                          ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
@@ -687,8 +715,9 @@ def record_sweep_removal(target: str,
 
     try:
         record.sweep_trim(os.path.abspath(target), bytes_freed, extent, cause, at)
-    except OSError as error:
-        print(f"lint sweep: could not record removal of {target}: {error}", file=sys.stderr)
+    except (OSError, UnicodeEncodeError) as error:
+        message = f"lint sweep: could not record removal of {target}: {error}"
+        print(message.encode(errors="backslashreplace").decode(), file=sys.stderr)
         return False
     return True
 
@@ -742,27 +771,78 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
 
 
 @dataclass(frozen=True)
-class WaitingStepsUnread:
-    """The published queue view did not answer, so a waiting step can use any folder."""
+class QueuedStepOutputs:
+    """The build folders that one waiting or running step uses."""
+
+    step: str
+    checkout: str
+    folders: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class QueuedStepsUnread:
+    """The queue view or the output of a step is unknown, so a queued step can use any folder."""
 
     reason: str
 
 
-type WaitingSteps = tuple[admission_records.WaitingStep, ...] | WaitingStepsUnread
+type QueuedOutputs = tuple[QueuedStepOutputs | QueuedStepsUnread, ...]
+
+
+@dataclass(frozen=True)
+class PublishedQueueOutputs:
+    """The outputs of the queued steps in one view, and the time when that view becomes old."""
+
+    fresh_until: float
+    outputs: QueuedOutputs
+
+
+def queued_step_outputs(waiting: Iterable[admission_records.WaitingStep],
+                        running: Iterable[admission_records.RunningStep]) -> QueuedOutputs:
+    """Read the build folders of each queued step. The first unknown output ends the read."""
+    from scripts.build_queue import admission_records
+
+    names: dict[str, str] = {}
+    for step in waiting:
+        _ = names.setdefault(step.folder, f"waiting step pid {step.pid}")
+    for step in running:
+        _ = names.setdefault(step.folder, "running step with no recorded pid"
+                             if isinstance(step.pid, admission_records.PidNotRecorded) else f"running step pid {step.pid}")
+    root = build_folders.build_root().resolve()
+    steps: list[QueuedStepOutputs | QueuedStepsUnread] = []
+    for checkout, name in names.items():
+        # A remote row can have no folder, and the compiler service row holds a slice name.
+        if not os.path.isabs(checkout):
+            continue
+        try:
+            folders = recorded_output_names(Path(checkout))
+            # A numbered copy builds in itself and has no output record.
+            if found := _containing_form(Path(checkout).resolve(), root):
+                folders = (*folders, found[0])
+        except (OSError, ValueError, git_files.GitFilesError) as error:
+            return *steps, QueuedStepsUnread(f"cannot read the output of {name}: {removal_guard.single_line(error)}")
+        steps.append(QueuedStepOutputs(name, checkout, folders))
+    return tuple(steps)
 
 
 @lru_cache(maxsize=1)
-def _published_waiting_steps(view: Path, _stamp: tuple[int, int]) -> WaitingSteps:
+def _published_queue_outputs(view: Path, _stamp: tuple[int, int]) -> PublishedQueueOutputs:
     from scripts.build_queue import admission_protocol, queue_snapshot
 
     try:
-        return tuple(queue_snapshot.read_view_snapshot(view.parent).reading.view.waiting)
+        published = queue_snapshot.read_view_snapshot(view.parent)
     except admission_protocol.AdmissionUnavailable as error:
-        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+        return PublishedQueueOutputs(math.inf, (
+            QueuedStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}"),))
+    steps = published.reading.view
+    return PublishedQueueOutputs(published.fresh_until, queued_step_outputs(steps.waiting, steps.running))
 
 
-def waiting_steps() -> WaitingSteps:
-    """Read the waiting build steps from the published queue view. No view means that nothing waits."""
+def queued_outputs() -> QueuedOutputs:
+    """Read the build folders of the waiting and running steps from the published queue view.
+
+    An absent, unreadable or old view does not show which steps are in the queue.
+    """
     from scripts.build_queue import queue_snapshot
     from scripts.buildlog import store
 
@@ -770,28 +850,26 @@ def waiting_steps() -> WaitingSteps:
     try:
         info = view.stat()
     except FileNotFoundError:
-        return ()
+        return (QueuedStepsUnread("the build queue publishes no view"),)
     except OSError as error:
-        return WaitingStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}")
+        return (QueuedStepsUnread(f"the build queue view is unreadable: {removal_guard.single_line(error)}"),)
     # The service replaces the view file, so a new file has a new stamp.
-    return _published_waiting_steps(view, (info.st_ino, info.st_mtime_ns))
+    published = _published_queue_outputs(view, (info.st_ino, info.st_mtime_ns))
+    # A cached view becomes old, so each call checks the age.
+    if published.fresh_until < time.time():
+        return (QueuedStepsUnread("the build queue view is too old"),)
+    return published.outputs
 
 
-def waiting_step_use(path: Path, steps: WaitingSteps) -> str:
-    """Name a waiting build step whose checkout builds in the folder, in a child or in a parent (item 2795)."""
-    if isinstance(steps, WaitingStepsUnread):
-        return steps.reason
+def queued_step_use(path: Path, steps: QueuedOutputs) -> str:
+    """Name a queued build step that builds in the folder, in a child or in a parent (item 2795)."""
     folder = path.resolve()
     for step in steps:
-        if not step.folder:
-            continue
-        try:
-            outputs = recorded_output_names(Path(step.folder))
-        except (OSError, ValueError, git_files.GitFilesError) as error:
-            return f"cannot read the output of waiting step pid {step.pid}: {removal_guard.single_line(error)}"
-        for output in outputs:
+        if isinstance(step, QueuedStepsUnread):
+            return step.reason
+        for output in step.folders:
             if output == folder or folder in output.parents or output in folder.parents:
-                return f"waiting step pid {step.pid} builds {step.folder} in {output}"
+                return f"{step.step} builds {step.checkout} in {output}"
     return ""
 
 
@@ -802,7 +880,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     check_hold: Callable[[str], bool] = whole_folder_build_held,
                     read_linux_uses: Callable[[Sequence[str]], Mapping[str, TargetUse]] = process_uses,
                     read_mac_use: Callable[[Path], TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse] = mac_build_process_use,
-                    read_waiting: Callable[[], WaitingSteps] = waiting_steps,
+                    read_queued: Callable[[], QueuedOutputs] = queued_outputs,
                     ) -> str:
     """Give the reason that a whole build folder stays.
 
@@ -832,7 +910,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
         return ""
     if check_hold(target):
         return "a build hold protects this folder"
-    if use := waiting_step_use(path, read_waiting()):
+    if use := queued_step_use(path, read_queued()):
         return use
     if not process_paths_checked:
         root = path.resolve()
@@ -857,21 +935,38 @@ def form_last_used(path: Path, mtime: float) -> float:
         return mtime
 
 
+@dataclass(frozen=True)
+class AssessedFolder:
+    """A whole folder that passed each check, and the reason of its list row."""
+
+    size: int
+    reason: str
+
+
 def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                        *,
-                       check_use: Callable[[Path, removal_guard.RemovalGuard], str]) -> int | removal_guard.Kept:
-    """Return the assessed size or the reason the folder stays."""
-    with guard.check(path) as checked, form_folder_locks(path) as lease:
-        checked.recheck()
-        kept = lease if isinstance(lease, str) else check_use(path, guard)
-        if kept:
-            return removal_guard.Kept(kept)
-        size = _folder_file_bytes(str(path))
-        stamp = removal_guard.fingerprint(path, checked)
-        if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_checked(checked, size, reason, stamp)
-        return size
+                       check_use: Callable[[Path, removal_guard.RemovalGuard], str],
+                       allows_test_repositories: bool = False) -> AssessedFolder | removal_guard.Kept:
+    """List one folder, or return the reason it stays. By default, any Git data keeps the folder.
+
+    With allows_test_repositories, a folder that holds test repositories gets its reason of BERTH_REASONS.
+    """
+    with guard.check(path) as checked:
+        checked = replace(checked, allows_test_repositories=allows_test_repositories)
+        # The folder locks and the survey each walk the whole folder, so look for Git work first (List 2901).
+        removal_guard.refuse_near_git(checked)
+        with form_folder_locks(path) as lease:
+            checked.recheck()
+            kept = lease if isinstance(lease, str) else check_use(path, guard)
+            if kept:
+                return removal_guard.Kept(kept)
+            found = removal_guard.survey(path, checked, refuse_bare=reason == IDLE_WORKTREE_OUTPUT_REASON)
+            if found.test_repositories:
+                reason = BERTH_REASONS[reason]
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_checked(checked, found.size, reason, found.fingerprint)
+            return AssessedFolder(found.size, reason)
 
 
 def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
@@ -883,8 +978,10 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
                         on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> None:
     """List one whole folder that passes the guard, the folder locks and the use check."""
     try:
+        # Each Mac row is of the kind mac, so the Mac keeps an output with test repositories.
         result = check_whole_folder(
             guard, path, plan, reason, check_use=lambda target, guard: check_use(target, guard, uses),
+            allows_test_repositories=sys.platform == "linux" and reason in BERTH_REASONS,
         )
     except (OSError, removal_guard.Refused) as error:
         detail = removal_guard.single_line(error)
@@ -895,14 +992,23 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
     if isinstance(result, removal_guard.Kept):
         print(f"kept {str(path)!r}: {result.reason}")
         return
-    print(f"would remove {path}: {gib(result)}" + ("" if reason == "idle build folder" else f" ({reason})"))
+    print(f"would remove {path}: {gib(result.size)}"
+          + ("" if result.reason == "idle build folder" else f" ({result.reason})"))
+
+
+class OutputWaitingForMove(removal_guard.Kept):
+    """The move lock kept the output."""
+
+
+class OutputMoveLockHeld(BlockingIOError):
+    """A worktree move blocks output removal."""
 
 
 @contextmanager
 def finished_output_removal_lock(path: Path, root: Path) -> Generator[None]:
     """Hold the lock that worktree make takes before it assigns output."""
     move = worktree_records.move_folder().resolve() / "move"
-    busy = BlockingIOError("another worktree move or make is in progress")
+    busy = OutputMoveLockHeld("another worktree move or make is in progress")
     changed = ValueError("the worktree move lock changed")
     with (build_folder_lock.hold_named_lock(move, Path(move.anchor), mode=fcntl.LOCK_EX, create=True,
                                            busy=busy, changed=changed),
@@ -917,17 +1023,20 @@ def record_output_delete(path: str) -> None:
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard, *,
                          check_use: Callable[[Path, removal_guard.RemovalGuard], str],
                          parent: build_folders.AuthorizedRemovalParent | None = None,
+                         before_stage: build_folders.RemovalTreeAction | None = None,
                          record_delete: Callable[[str], None] = record_output_delete,
                          on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                          ) -> removal_guard.Removed | removal_guard.Kept:
     if row.path != row.anchor:
         return removal_guard.Kept("a whole build folder must match the selected path")
     path = str(row.path)
-    finished = row.reason == FINISHED_REASON
+    finished = row.reason in (FINISHED_REASON, FINISHED_BERTH_REASON, RETIRED_BUILD_REASON)
+    idle = row.reason in (IDLE_WORKTREE_OUTPUT_REASON, IDLE_BERTH_REASON)
     with ExitStack() as locks:
         if parent is None:
             parent = locks.enter_context(build_folders.authorized_removal_parent(row.path, root=guard.root))
-        checked = locks.enter_context(guard.check(row.path))
+        checked = replace(locks.enter_context(guard.check(row.path)),
+                          allows_test_repositories=row.reason in BERTH_REASONS.values())
         if not os.path.samestat(os.fstat(checked.parent), os.fstat(parent.directory)):
             raise removal_guard.ChangedEntry("the build folder parent changed")
         stage = build_folders.removal_stage_path(row.path)
@@ -938,17 +1047,22 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             parent.recheck(row.path)
         except (OSError, ValueError) as error:
             return removal_guard.Kept(removal_guard.single_line(error))
-        if finished:
+        if finished or idle:
             _ = locks.enter_context(finished_output_removal_lock(row.path, guard.root))
-        lease = locks.enter_context(form_folder_locks(row.path, reserve_name=finished, parent=parent))
+        lease = locks.enter_context(form_folder_locks(row.path, reserve_name=finished or idle, parent=parent))
         checked.recheck()
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
         if not isinstance(lease, build_folders.AuthorizedFolderRemovalLease):
             return removal_guard.Kept("the folder lease does not permit removal")
-        if reason := staff_home_output_use(row.path, guard.root):
-            return removal_guard.Kept(reason)
-        if reason := check_use(row.path, guard):
+        if idle:
+            reason = unused_output_keep(
+                row.path, guard.root, unused_cutoff(time.time()), building_programs(),
+                staff_use=partial(staff_home_output_use, root=guard.root, rule=HomeOutputRule.OLD_OUTPUT_GOES),
+                check_use=lambda path: check_use(path, guard))
+        else:
+            reason = staff_home_output_use(row.path, guard.root) or check_use(row.path, guard)
+        if reason:
             return removal_guard.Kept(reason)
         if form_last_used(row.path, checked.info.st_mtime) > row.assessed_ns / 1_000_000_000:
             return removal_guard.Kept("the build folder was used after assessment")
@@ -958,10 +1072,21 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
-        account = remove_checked_entry(checked, lease, reserved_stage=stage)
-        cause: Literal["budget take", "floor take", "finished worktree"] = (
+
+        def check_late_use(tree: build_folders.CheckedRemovalTree) -> None:
+            # A Cargo call in a build scope refreshes the mark without the lock. Read the mark after the last walk.
+            if before_stage is not None:
+                before_stage(tree)
+            if reason := _use_mark_keep(row.path, unused_cutoff(time.time())):
+                raise OutputUsedAgain(reason)
+
+        account = remove_checked_entry(checked, lease, before_stage=check_late_use if idle else before_stage,
+                                       reserved_stage=stage)
+        if isinstance(account.fault, OutputUsedAgain):
+            return removal_guard.Kept(removal_guard.single_line(account.fault))
+        cause: Literal["budget take", "floor take", "finished worktree", "idle worktree output"] = (
             "floor take" if row.reason == "below the free-space floor"
-            else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
+            else "finished worktree" if finished else "idle worktree output" if idle else "budget take")
         extent = "partial" if account.failures else "whole"
         stamp_error = ""
         if account.removed and not account.failures:
@@ -997,13 +1122,16 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
     try:
         guard = removal_guard.read()
         def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
-            return _staff_output_use((path,), staff_home_outputs(guard.root)) or form_folder_use(path, guard)
+            protected = _protected_outputs(guard.root, staff_folders.local_folder_sources(), HomeOutputRule.OUTPUT_STAYS)
+            return _protected_output_use((path,), protected) or form_folder_use(path, guard)
 
         assessed = check_whole_folder(guard, path, plan, FINISHED_REASON, check_use=check_finished_use)
         if isinstance(assessed, removal_guard.Kept):
             return assessed
         _ = plan.publish()
         return remove_listed_output(plan.rows[path], guard, parent=parent, check_use=form_folder_use)
+    except OutputMoveLockHeld as error:
+        return OutputWaitingForMove(removal_guard.single_line(error))
     except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
         return removal_guard.Kept(removal_guard.single_line(error))
 
@@ -1075,11 +1203,23 @@ class FinishedBuildFolders:
 
     worktree_outputs: tuple[Path, ...] = ()
     numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+    idle_worktree_outputs: tuple[Path, ...] = ()
+    """Old outputs of open worktrees. They are in kept_outputs too, because their kind can wait for its approval."""
     kept_outputs: tuple[Path, ...] = ()
     """Outputs that stay whole. The sweep lists their target folder parts that no later build reads."""
+    runner_uses: Mapping[str, TargetUse] = field(default_factory=dict[str, TargetUse])
 
 
 STAFF_HOME_OUTPUT = "an active staff home uses this output"
+OPEN_RETIREMENT_OUTPUT = "an open retirement holds this output"
+STAFF_HOME_FOLDER = "a staff home folder is in this output"
+
+
+class HomeOutputRule(Enum):
+    """How an active staff home protects its build output."""
+
+    OUTPUT_STAYS = "the home keeps its output"
+    OLD_OUTPUT_GOES = "only a home folder in the output keeps it"
 
 
 class NoManagedOutput(Enum):
@@ -1209,11 +1349,11 @@ def managed_move_names() -> Iterator[build_folders.PublicationName]:
 
 def staff_home_outputs(root: Path) -> set[Path]:
     """Find protected output for discovery from the local replica."""
-    return _staff_home_outputs(root, staff_folders.local_published_folders())
+    homes = staff_folders.local_published_folders()
+    return _staff_home_outputs(root, copy_record.worktree_root(), homes)
 
 
-def _staff_home_outputs(root: Path, homes: Iterable[Path]) -> set[Path]:
-    workspace = copy_record.worktree_root()
+def _staff_home_outputs(root: Path, workspace: Path, homes: Iterable[Path]) -> set[Path]:
     protected: set[Path] = set()
     for home in homes:
         if home.is_relative_to(root):
@@ -1238,24 +1378,41 @@ def _staff_home_outputs(root: Path, homes: Iterable[Path]) -> set[Path]:
     return protected
 
 
-def _staff_output_use(paths: tuple[Path, ...], homes: set[Path]) -> str:
-    for path in paths:
-        if any(home.is_relative_to(path) or path.is_relative_to(home) for home in homes):
-            return STAFF_HOME_OUTPUT
+type ProtectedOutputs = tuple[tuple[set[Path], str], ...]
+
+
+def _protected_outputs(root: Path, published: staff_folders.PublishedFolders, rule: HomeOutputRule) -> ProtectedOutputs:
+    """Give the outputs that staff homes and open retirements protect, each group with its reason."""
+    workspace = copy_record.worktree_root()
+    if rule is HomeOutputRule.OUTPUT_STAYS:
+        homes = _staff_home_outputs(root, workspace, published.homes)
+        home_reason = STAFF_HOME_OUTPUT
+    else:
+        homes = {folder for home in published.homes for folder in (home, home.resolve()) if folder.is_relative_to(root)}
+        home_reason = STAFF_HOME_FOLDER
+    return (homes, home_reason), (_staff_home_outputs(root, workspace, published.retirements), OPEN_RETIREMENT_OUTPUT)
+
+
+def _protected_output_use(paths: tuple[Path, ...], protected: ProtectedOutputs) -> str:
+    for outputs, reason in protected:
+        for path in paths:
+            if any(output.is_relative_to(path) or path.is_relative_to(output) for output in outputs):
+                return reason
     return ""
 
 
-def _authority_output_use(paths: tuple[Path, ...], root: Path) -> str:
+def _authority_output_use(paths: tuple[Path, ...], root: Path,
+                          rule: HomeOutputRule = HomeOutputRule.OUTPUT_STAYS) -> str:
     names = tuple(build_folders.PublicationName(root, path) for path in paths)
     if reason := build_folders.publication_removal_use(names):
         return reason
-    return _staff_output_use(paths, _staff_home_outputs(root, staff_folders.authority_published_folders()))
+    return _protected_output_use(paths, _protected_outputs(root, staff_folders.authority_published_folders(), rule))
 
 
-def staff_home_output_use(path: Path, root: Path) -> str:
+def staff_home_output_use(path: Path, root: Path, *, rule: HomeOutputRule = HomeOutputRule.OUTPUT_STAYS) -> str:
     """Check the current staff homes while the caller holds the removal locks."""
     try:
-        return _authority_output_use((path.resolve(),), root.resolve())
+        return _authority_output_use((path.resolve(),), root.resolve(), rule)
     except (OSError, RuntimeError, ValueError) as error:
         return removal_guard.single_line(error)
 
@@ -1402,6 +1559,7 @@ def _record_runner_use(owners: TargetOwnerIndex, uses: dict[str, TargetUse], pro
 def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
                                report_use: Collection[Path] = (),
                                report_checkouts: Mapping[Path, Path] | None = None,
+                               open_worktree_outputs: Collection[Path] = (),
                                ignore_unreadable: bool = False,
                                read_runner_uses: Callable[[str, int], None] | None = None,
                                on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
@@ -1410,6 +1568,7 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
     """Keep staff home outputs and folders that a process uses.
 
     A folder in report_use, or a checkout location in report_checkouts, gets a "kept" line that names the process.
+    A staff home does not keep an output in open_worktree_outputs. The scan then prints which processes it cannot read.
     A check that keeps the whole root goes to on_failure, so a second run in a row sends one notice.
     A run whose checks list the root calls on_listed, which clears that count.
     """
@@ -1438,7 +1597,8 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
         protected = {folder for home in staff_home_outputs(root) for folder in (home, *home.parents)}
     except (OSError, RuntimeError, ValueError) as error:
         return keep_root(removal_guard.single_line(error))
-    candidates = {resolved: path for path in paths if (resolved := path.resolve()) not in protected}
+    candidates = {resolved: path for path in paths
+                  if (resolved := path.resolve()) not in protected or path in open_worktree_outputs}
     if not candidates:
         return ()
 
@@ -1446,6 +1606,10 @@ def unprotected_output_folders(paths: tuple[Path, ...], root: Path, *,
     if failure := _build_process_scan_failure(uses, ignore_unreadable=ignore_unreadable):
         return keep_root(removal_guard.single_line(failure))
     assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+    unread = {*uses.unreadable_process_pids, *uses.unreadable_cwd_pids, *(hidden.pid for hidden in uses.kernel_hidden)}
+    if open_worktree_outputs and unread:
+        pids = ", ".join(map(str, sorted(unread)))
+        print(f"the process scan cannot read {len(unread)} processes, and they keep no folder: pid {pids}")
     for name, pid, how in uses.paths:
         location = Path(name)
         for parent in (location, *location.parents):
@@ -1504,6 +1668,214 @@ def _worktree_work_keep(form: build_folders.FolderForm, workspace: Path) -> chec
     return checkout_safety.checkout_keep_reason(source, read_directories=lambda: checkout_safety.ProcessDirectoriesRead(()))
 
 
+def unused_cutoff(now: float) -> float:
+    """Give the sweep cutoff: a folder unused since this time is old (build_folders.conf folders.unused_days)."""
+    return now - conf.read_or_repository("build_folders").whole("folders.unused_days") * DAY_SECONDS
+
+
+@dataclass(frozen=True)
+class BuildingProgram:
+    """A running program of this user that builds, and the folder where it works."""
+
+    pid: int
+    name: str
+    folder: Path
+
+
+@dataclass(frozen=True)
+class BuildingProgramsUnread:
+    """The process table did not answer, so a program can build in any worktree."""
+
+    reason: str
+
+
+type BuildingPrograms = tuple[BuildingProgram, ...] | BuildingProgramsUnread
+
+
+def building_programs() -> BuildingPrograms:
+    """Find each program of this user that builds. A shell or an agent session is no such program."""
+    from scripts.lint import tmp_sweep
+
+    proc = Path(tmp_sweep.PROC_DIR)
+    try:
+        processes = [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError as error:
+        return BuildingProgramsUnread(f"cannot read the process table: {removal_guard.single_line(error)}")
+    programs: list[BuildingProgram] = []
+    for process in processes:
+        try:
+            argv = [arg.decode(errors="replace") for arg in (process / "cmdline").read_bytes().split(b"\0") if arg]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as error:
+            return BuildingProgramsUnread(
+                f"cannot read the command of pid {process.name}: {removal_guard.single_line(error)}")
+        runner = build_runner(argv)
+        name = runner.value or os.path.basename(argv[0] if argv else "")
+        if runner is BuildRunner.OTHER and name not in BUILDING_PROGRAMS:
+            continue
+        try:
+            status = (process / "status").read_text(errors="replace").splitlines()
+            if str(os.geteuid()) not in next((line.split()[1:3] for line in status if line.startswith("Uid:")), ()):
+                continue
+            programs.append(BuildingProgram(int(process.name), name, (process / "cwd").readlink()))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as error:
+            return BuildingProgramsUnread(
+                f"cannot read the work folder of {name} pid {process.name}: {removal_guard.single_line(error)}")
+    return tuple(programs)
+
+
+def _building_program_use(worktree: Path, programs: BuildingPrograms) -> str:
+    if isinstance(programs, BuildingProgramsUnread):
+        return programs.reason
+    folder = worktree.resolve()
+    return next((f"pid {program.pid} runs {program.name} in {program.folder}" for program in programs
+                 if program.folder.is_relative_to(folder)), "")
+
+
+def _is_profile_folder(entry: os.DirEntry[str]) -> bool:
+    """Recognize a folder of a Cargo profile by its name, a Cargo lock or its fingerprints."""
+    return entry.is_dir(follow_symlinks=False) and (entry.name in CARGO_PROFILES or any(
+        os.path.lexists(os.path.join(entry.path, name)) for name in (*LOCK_NAMES, FINGERPRINT_DIR)))
+
+
+def _is_target_triple(folder: os.DirEntry[str]) -> bool:
+    """Recognize the output folder of a target triple. The name alone can also be the name of a person's folder."""
+    if CARGO_TARGET_TRIPLE.fullmatch(folder.name) is None or unknown_output_names(Path(folder.path)):
+        return False
+    with os.scandir(folder.path) as entries:
+        return any(map(_is_profile_folder, entries))
+
+
+def unknown_output_names(path: Path) -> tuple[str, ...]:
+    """Name each top entry that no build tool here makes. A person can need such an entry."""
+    def known(entry: os.DirEntry[str]) -> bool:
+        if entry.is_file(follow_symlinks=False):
+            return entry.name in CARGO_TARGET_FILES or entry.name == NEXTEST_HANG_WRAPPER
+        if not entry.is_dir(follow_symlinks=False):
+            return False
+        return (entry.name in CARGO_TARGET_DIRS or entry.name == build_folders.TEST_RUNS_NAME
+                or entry.name in CARGO_PROFILES or os.path.isfile(os.path.join(entry.path, LOCK_NAMES[0]))
+                or _is_target_triple(entry))
+
+    with os.scandir(path) as entries:
+        return tuple(sorted(entry.name for entry in entries if not known(entry)))
+
+
+def _use_mark_keep(path: Path, cutoff: float) -> str:
+    try:
+        mark = (path / build_folders.COPY_USE_STAMP).lstat()
+    except OSError as error:
+        return f"cannot read the use mark: {removal_guard.single_line(error)}"
+    if not stat.S_ISREG(mark.st_mode):
+        return "the use mark is not a regular file"
+    return "" if mark.st_mtime <= cutoff else "a build used the output after the cutoff"
+
+
+def unused_output_first_keep(path: Path, root: Path, cutoff: float, programs: BuildingPrograms) -> str:
+    """Give the reason that an unused output stays, from the checks that walk no folder.
+
+    Only the use mark gives the age.
+    """
+    worktrees = open_worktrees(build_folders.parse_resolved_form(path, root))
+    if isinstance(worktrees, str):
+        return worktrees
+    if reason := _use_mark_keep(path, cutoff):
+        return reason
+    if os.path.lexists(build_folders.copy_keep_file(path)):
+        return "a keep file protects the output"
+    try:
+        names = unknown_output_names(path)
+    except OSError as error:
+        return f"cannot read the output: {removal_guard.single_line(error)}"
+    if ".git" in names:
+        return removal_guard.GIT_METADATA
+    if names:
+        return f"no build tool makes these names: {', '.join(names)}"
+    return next(filter(None, (_building_program_use(worktree, programs) for worktree in worktrees)), "")
+
+
+def unused_output_keep(path: Path, root: Path, cutoff: float, programs: BuildingPrograms, *,
+                       staff_use: Callable[[Path], str], check_use: Callable[[Path], str]) -> str:
+    """Give the reason that an unused output stays. The list and the removal both use this complete check.
+
+    The caller holds the folder locks, so the use mark is current.
+    """
+    return unused_output_first_keep(path, root, cutoff, programs) or staff_use(path) or check_use(path)
+
+
+def _person_must_judge(path: Path) -> bool:
+    """Tell whether only a person can decide on this output: it has an unknown name and no keep file."""
+    try:
+        return not os.path.lexists(build_folders.copy_keep_file(path)) and bool(unknown_output_names(path))
+    except OSError:
+        return False
+
+
+def open_worktrees(form: build_folders.ParsedFolder) -> tuple[Path, ...] | str:
+    """Give the open worktrees of an output that the unused output rule accepts, or the reason that it does not.
+
+    A folder without Git is no worktree.
+    """
+    names = build_folders.unused_output_worktrees(form)
+    if isinstance(names, build_folders.NoUnusedOutputForm):
+        return names.value
+    worktrees = tuple(copy_record.worktree_root() / name for name in names)
+    if any(not removal_guard.is_real_directory(worktree) or not os.path.lexists(worktree / ".git") for worktree in worktrees):
+        return "no open worktree has this output"
+    return worktrees
+
+
+@dataclass(frozen=True)
+class UnusedOutputAssessment:
+    """What one assessment of unused outputs reads one time. The removal reads each fact again under the locks."""
+
+    root: Path
+    guard: removal_guard.RemovalGuard
+    cutoff: float
+    programs: BuildingPrograms
+    protected: ProtectedOutputs | str
+    queued: QueuedOutputs
+    runner_uses: Mapping[str, TargetUse]
+
+    @classmethod
+    def read(cls, root: Path, guard: removal_guard.RemovalGuard, cutoff: float,
+             runner_uses: Mapping[str, TargetUse]) -> UnusedOutputAssessment:
+        try:
+            protected = _protected_outputs(
+                root.resolve(), staff_folders.local_folder_sources(), HomeOutputRule.OLD_OUTPUT_GOES)
+        except (OSError, RuntimeError, ValueError) as error:
+            protected = removal_guard.single_line(error)
+        return cls(root, guard, cutoff, building_programs(), protected, queued_outputs(), runner_uses)
+
+    def staff_use(self, path: Path) -> str:
+        if isinstance(self.protected, str):
+            return self.protected
+        return _protected_output_use((path.resolve(),), self.protected)
+
+    def assess(self, path: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
+               on_failure: Callable[[Path, SweepFailure], None]) -> None:
+        """List one output that passes each check. The checks that walk no folder come first."""
+        def check(path: Path, guard: removal_guard.RemovalGuard, uses: Mapping[str, TargetUse] | None) -> str:
+            return unused_output_keep(
+                path, self.root, self.cutoff, self.programs, staff_use=self.staff_use,
+                check_use=lambda path: form_folder_use(
+                    path, guard, uses, platform=sys.platform, process_paths_checked=True,
+                    check_hold=whole_folder_build_held, read_queued=lambda: self.queued))
+
+        if keep := unused_output_first_keep(path, self.root, self.cutoff, self.programs):
+            print(f"kept {str(path)!r}: {keep}")
+        else:
+            assess_whole_folder(self.guard, path, plan, IDLE_WORKTREE_OUTPUT_REASON, self.runner_uses,
+                                check_use=check, on_failure=on_failure)
+        if _person_must_judge(path):
+            print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_manual(removal_guard.Tool.BUILD, path, self.root, 0, "expired build folder")
+
+
 def _numbered_copy_directories() -> checkout_safety.ProcessDirectoriesRead | checkout_safety.ProcessDirectoriesUnreadable:
     # On Linux the shared process scan already checks the working directories.
     if sys.platform == "linux":
@@ -1543,8 +1915,11 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                            on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None] = ignore_kept_checkout,
+                           retired_names: frozenset[str] = NO_RETIRED_NAMES,
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
+
+    The result names the unused outputs of open worktrees. UnusedOutputAssessment assesses them later.
 
     A numbered copy that fails a check gets a "kept" line. With remove_copies, a copy that passes is listed for
     removal only; it gets no manual row.
@@ -1555,8 +1930,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         try:
             for location in locations:
                 # Only a staged checkout shows a started delete; the checkout at its own path gets the Git checks.
-                check_numbered_checkout(path, location, on_kept, delete_started=location != path,
-                                        read_directories=read_directories)
+                _ = check_numbered_checkout(path, location, on_kept, delete_started=location != path,
+                                            read_directories=read_directories)
         except CopyCheckoutKept as error:
             print(f"kept {str(path)!r}: {error}")
             return True
@@ -1571,11 +1946,15 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         forms = tuple(build_folders.repository_folder_forms(root / scope.word)) if units else ()
     # A per-repository folder stays whole, so a folder in it is no worktree output. Only its parts can go.
     fixed = frozenset(fixed_build_folders(root))
-    forms = tuple((path, form) for path, form in forms if path.parent not in fixed)
+    forms = tuple((path, form) for path, form in forms if path.parent not in fixed
+                  and not (isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy))
+                           and form.unit.casefold() in retired_names))
     saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
+            if path.parent.name.casefold() in retired_names:
+                continue
             on_assess(path)
             if record.checkout_stage is None:
                 saved[path] = (path,)
@@ -1600,15 +1979,19 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         if not isinstance(form, build_folders.CiOutput):
             expiry_candidates[path] = form
     old = build_folders.folders_with_old_use(expiry_candidates, cutoff=cutoff)
-    owners = TargetOwnerIndex([str(path) for path in finished])
+    # The Mac process list gives no work folder, so an old output there still waits for a person.
+    idle = [path for path in old if sys.platform == "linux"
+            and isinstance(open_worktrees(expiry_candidates[path]), tuple)]
+    whole_outputs = (*finished, *idle)
+    owners = TargetOwnerIndex([str(path) for path in whole_outputs])
     runner_uses: dict[str, TargetUse] = {}
 
     copy_locations = {location: path for path, locations in saved.items() for location in locations}
     copy_locations.update((path, path) for path in old if isinstance(expiry_candidates[path], build_folders.BuildCopy))
     unused = frozenset(unprotected_output_folders(
-        (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(finished),
-        report_checkouts=copy_locations, ignore_unreadable=True,
-        read_runner_uses=partial(_record_runner_use, owners, runner_uses) if finished else None,
+        (*old, *finished, *sorted(saved_locations)), root, report_use=frozenset(whole_outputs),
+        report_checkouts=copy_locations, open_worktree_outputs=frozenset(idle), ignore_unreadable=True,
+        read_runner_uses=partial(_record_runner_use, owners, runner_uses) if whole_outputs else None,
         on_failure=on_failure, on_listed=on_assess,
     ))
     copy_paths: set[Path] = set()
@@ -1618,8 +2001,9 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             copy_paths.add(path)
             list_copy(plan, path, root, "saved numbered copy removal", remove=remove_copies)
     finished = [path for path in finished if path in unused]
+    idle = [path for path in idle if path in unused]
     for path in old:
-        if path not in unused:
+        if path not in unused or path in idle:
             continue
         if (reason := _worktree_work_keep(expiry_candidates[path], workspace)) is not None:
             print(f"kept {str(path)!r}: {reason.value}")
@@ -1652,7 +2036,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                 )
     whole = {*finished, *copy_paths, *saved, *saved_locations}
     kept = tuple(path for path, _ in forms if path not in whole)
-    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)), kept)
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)),
+                                tuple(idle), kept, runner_uses)
 
 
 def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Path, root: Path, reason: str, *,
@@ -1667,10 +2052,9 @@ def list_copy(plan: removal_guard.RemovalList | removal_guard.ListMode, path: Pa
 
 
 def assess_finished_numbered_copy(row: FinishedNumberedCopy, on_failure: Callable[[Path, SweepFailure], None]) -> None:
-    """Run the removal claim checks without removing the copy."""
+    """Report a guard refusal of the copy. Do not search for Git borrowers and remove nothing."""
     try:
-        with build_copies.claim_unused_build_folder(row.path):
-            pass
+        build_copies.assess_unused_build_folder(row.path)
     except build_copies.BuildFolderGuardRefusal as error:
         on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, removal_guard.single_line(error)))
     except build_copies.BuildFolderInUse:
@@ -1692,40 +2076,58 @@ PERSON_KEEP_REASONS = frozenset({
 def check_numbered_checkout(path: Path, location: Path,
                             on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
                             read_directories: checkout_safety.ProcessDirectoryScan | None = None,
-                            ) -> None:
+                            retired: bool = False) -> checkout_safety.CheckedRetiredHead | None:
     """Keep a copy checkout that Git or the process scan cannot prove safe to remove.
 
     A started delete renamed the checkout to its stage and can have deleted files in it.
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
     the hand command and the unit release save a removal with no Git check.
     """
-    read = read_directories or _numbered_copy_directories
+    read = read_directories or (checkout_safety.process_directories if retired else _numbered_copy_directories)
     if delete_started:
         reason = checkout_safety.checkout_use_reason(location, read_directories=read)
     else:
-        reason = checkout_safety.checkout_keep_reason(
-            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP))
+        reason = checkout_safety.inspect_checkout(
+            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP), retired=retired)
+        if isinstance(reason, checkout_safety.CheckedRetiredHead):
+            return reason
     if reason is not None:
-        if reason in PERSON_KEEP_REASONS:
+        if reason in PERSON_KEEP_REASONS or (retired and reason is not checkout_safety.WorktreeKeepReason.IN_USE):
             on_kept(path, reason)
         raise CopyCheckoutKept(reason.value)
+    return None
 
 
-def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
+def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | Literal["any age"],
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                                   on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
-                                  = ignore_kept_checkout) -> int:
+                                  = ignore_kept_checkout,
+                                  require_saved: Callable[[checkout_safety.CheckedRetiredHead], None] | None = None,
+                                  require_retirement: Callable[[], None] | None = None) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
     checkout_present = os.path.lexists(row.path)
     size = 0
 
     def check_checkout(location: Path, *, delete_started: bool) -> None:
-        check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started)
+        head = check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started,
+                                       retired=require_saved is not None)
+        if require_saved is not None and head is not None and head.outside_main:
+            require_saved(head)
+            current = check_numbered_checkout(row.path, location, on_kept, delete_started=False, retired=True)
+            if current is None or current.commit != head.commit or current.repository != head.repository:
+                reason = checkout_safety.WorktreeKeepReason.HEAD_CHANGED
+                on_kept(row.path, reason)
+                raise CopyCheckoutKept(reason.value)
 
     try:
         size = _folder_file_bytes(path)
-        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+        if require_retirement is None:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+        else:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff,
+                                                  require_owner=lambda fields: require_retirement(),
+                                                  check_checkout=check_checkout)
     except (build_copies.CopyNoLongerExpired, CopyCheckoutKept) as error:
         print(f"kept {path!r}: {error}")
         return 0

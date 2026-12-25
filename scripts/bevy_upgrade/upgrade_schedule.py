@@ -59,10 +59,10 @@ def next_check(staff_id: str) -> datetime | None:
 
 def tell_showrunner(staff_id: str, summary: str, text: str) -> bool:
     row = staff.snapshot().by_id(staff.StaffId(staff_id))
-    address = f"session:{row.current_session}" if row is not None else ""
+    address = f"staff:{row.id}" if row is not None else ""
     outcome = "no showrunner session"
     if address:
-        sender = os.environ.get("BEVY_UPGRADE_SEND", str(session_send.SEND_SCRIPT))
+        sender = os.environ.get("BEVY_UPGRADE_SEND", str(session_send.default_send_script()))
         try:
             result = subprocess.run(session_send.send_argv("--to", address,
                                      "--from", "bevy-upgrade", "--key", instance(staff_id),
@@ -72,7 +72,7 @@ def tell_showrunner(staff_id: str, summary: str, text: str) -> bool:
         except OSError as error:
             outcome = f"FAILED: {error}"
         else:
-            if send_result.delivered_or_kept(result.returncode, result.stdout):
+            if send_result.handed_over(result.returncode, result.stdout):
                 return True
             outcome = failure_detail(result)
     print(f"bevy_upgrade: the showrunner was not told: {outcome}", file=sys.stderr)
@@ -82,10 +82,10 @@ def tell_showrunner(staff_id: str, summary: str, text: str) -> bool:
 def retire_message(staff_id: str) -> None:
     try:
         row = staff.snapshot().by_id(staff.StaffId(staff_id))
-        address = f"session:{row.current_session}" if row is not None else ""
+        address = f"staff:{row.id}" if row is not None else ""
         if not address:
             return
-        sender = os.environ.get("BEVY_UPGRADE_SEND", str(session_send.SEND_SCRIPT))
+        sender = os.environ.get("BEVY_UPGRADE_SEND", str(session_send.default_send_script()))
         result = subprocess.run(session_send.send_argv("retire", "--to", address,
                                  "--from", "bevy-upgrade", "--key", instance(staff_id), send_script=Path(sender),
                                  python_interpreter=session_send.PYTHON_LAUNCHER, urgent=False),

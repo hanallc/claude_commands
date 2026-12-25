@@ -29,7 +29,7 @@ Use `answer --item "<question title>"` to record the user's answer. Use `withdra
 ```
 
 The same question parts and review apply.
-The producer's fixed staff id owns its question folder, status count, and Questions page filter.
+The producer's fixed staff id owns its question folder and status count.
 Answers and follow-ups go to the producer's current session.
 
 `ask: ok` means the question is filed. Add nothing about it to your reply to the user.
@@ -42,11 +42,7 @@ The status count and `/next question` retain their behavior. The queue keeps a f
 
 After the user answers, follow the `answer` relay line. It resolves the asker's current staff row after a rename or transfer.
 
-A follow-up from the Questions page comes to the asker with a `reply` command. Run it with your reply:
-
-```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py reply --production <showrunner name> --item "<question text>" --text "<your reply>"
-```
+A follow-up from the Studio comes to the asker with an answer command. Run the answer command in the message, with your reply as its `--text`.
 
 The question then returns to the user with the follow-up and the reply.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.

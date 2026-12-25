@@ -11,13 +11,14 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Callable, cast
+from typing import Callable, cast, override
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.in_process_test_support import call_main
 from scripts.buildlog.store import host_name
 from scripts.lib import (
@@ -53,6 +54,14 @@ with rename.hold_copy_allocations() if "--same-process" in sys.argv else nullcon
 
 
 class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        tools = self.root / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        self.environment["PATH"] = str(tools) + os.pathsep + self.environment["PATH"]
+
     def test_make_checks_the_callers_current_staff_name(self) -> None:
         self.layout_fixture()
         source = self.migration_main()
@@ -491,6 +500,19 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertIn(f"kept for a manual removal list: {tree} (worktrees, the checkout is selected for removal)",
                       result.stderr)
         self.assertTrue(tree.is_dir())
+
+    def test_remove_keeps_the_checkout_when_release_fails(self) -> None:
+        from scripts.direct.test_phase_reservation import busy_checkout_ledger
+
+        self.layout_fixture()
+        tree = self.make_layout("demo", "probe")
+        self.environment["PATH"] = busy_checkout_ledger(self.root, tree, self.environment)
+        head = self.git(tree, "rev-parse", "HEAD")
+        result = self.command(self.repository, [sys.executable, str(WORKTREES), "remove", str(tree)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fixture-claim: fixture ledger busy", result.stderr)
+        self.assertNotIn("kept for a manual removal list", result.stderr)
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), head)
 
     def test_remove_lists_no_output_folder_that_is_gone(self) -> None:
         self.layout_fixture()
@@ -970,6 +992,104 @@ raise SystemExit(2)
             with move.hold_outputs():
                 leftover.touch()
             self.assertTrue(leftover.is_file())
+
+    @contextmanager
+    def rename_environment(self) -> Generator[None]:
+        with patch.dict(os.environ, self.environment, clear=True):
+            yield
+
+    def rename_fixture(self) -> worktrees.UnitFolderRename:
+        self.layout_fixture()
+        _ = self.make_layout("demo", "probe")
+        # The build paths of the rename read the build root from the environment at each use.
+        self.enterContext(self.rename_environment())
+        source = self.trees / "origin/demo"
+        return worktrees.UnitFolderRename("origin", "demo", "renamed", source, source.with_name("renamed"))
+
+    def run_rename(self, move: worktrees.UnitFolderRename, *, journal: Path | None = None,
+                   before_end: Callable[[], None] = lambda: None) -> str:
+        printed = StringIO()
+        with (redirect_stderr(printed), move.hold_copy_allocations(),
+              move.hold_outputs(journal=journal)):
+            move.finish()
+            before_end()
+        return printed.getvalue()
+
+    def rename_journal(self, move: worktrees.UnitFolderRename) -> Path:
+        journal = self.root / "rename.json"
+        _ = journal.write_text(json.dumps({
+            "kind": "rename", "source": str(move.source / "probe"), "destination": str(move.destination / "probe")}))
+        return journal
+
+    def test_rename_removes_both_empty_old_folders(self) -> None:
+        move = self.rename_fixture()
+        self.assertTrue(move.old_build.is_dir())
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move))
+        self.assertFalse(os.path.lexists(move.source))
+        self.assertFalse(os.path.lexists(move.old_build))
+        self.assertTrue((move.destination / "probe/.git").is_file())
+        self.assertTrue((move.new_build / "probe").is_dir())
+
+    def test_rename_keeps_old_folders_with_one_file(self) -> None:
+        move = self.rename_fixture()
+        leftovers = [folder / "leftover" for folder in (move.source, move.old_build)]
+
+        def add_files() -> None:
+            for leftover in leftovers:
+                leftover.touch()
+
+        printed = self.run_rename(move, before_end=add_files)
+        for leftover in leftovers:
+            self.assertTrue(leftover.is_file())
+            self.assertIn(f"kept for a manual removal list: {leftover.parent} (worktrees, the unit name changed)", printed)
+
+    def test_rename_keeps_empty_folders_that_it_did_not_move(self) -> None:
+        move = self.rename_fixture()
+
+        remove = worktrees.UnitFolderRename._remove_former_folder  # pyright: ignore[reportPrivateUsage]
+
+        def replace_first(folder: Path, moved: worktree_records.FolderIdentity | None) -> None:
+            _ = folder.rename(folder.with_name(folder.name + "-former"))
+            folder.mkdir()
+            remove(folder, moved)
+
+        with patch.object(worktrees.UnitFolderRename, "_remove_former_folder", side_effect=replace_first):
+            printed = self.run_rename(move)
+        for folder in (move.source, move.old_build):
+            self.assertTrue(folder.is_dir())
+            self.assertTrue(folder.with_name(folder.name + "-former").is_dir())
+            self.assertIn(f"kept for a manual removal list: {folder} (worktrees, the unit name changed)", printed)
+
+    def test_rename_retry_removes_the_folders_of_the_first_try(self) -> None:
+        move = self.rename_fixture()
+        journal = self.rename_journal(move)
+
+        def stop() -> None:
+            raise InterruptedError("stop after the move")
+
+        with self.assertRaisesRegex(InterruptedError, "stop after the move"):
+            _ = self.run_rename(move, journal=journal, before_end=stop)
+        self.assertTrue(move.source.is_dir())
+        self.assertTrue(move.old_build.is_dir())
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move, journal=journal))
+        self.assertFalse(os.path.lexists(move.source))
+        self.assertFalse(os.path.lexists(move.old_build))
+        self.assertNotIn("kept for a manual removal list", self.run_rename(move, journal=journal))
+
+    def test_rename_retry_keeps_a_folder_made_after_the_first_try(self) -> None:
+        move = self.rename_fixture()
+        journal = self.rename_journal(move)
+        _ = self.run_rename(move, journal=journal)
+        for folder in (move.source, move.old_build):
+            folder.mkdir()
+            # A new folder can get the inode of the removed folder, so record another one.
+            fields = cast(dict[str, dict[str, list[int]]], json.loads(journal.read_text()))
+            fields["folders"][str(folder)][1] = folder.stat().st_ino + 1
+            _ = journal.write_text(json.dumps(fields))
+        printed = self.run_rename(move, journal=journal)
+        for folder in (move.source, move.old_build):
+            self.assertTrue(folder.is_dir())
+            self.assertIn(f"kept for a manual removal list: {folder} (worktrees, the unit name changed)", printed)
 
     def test_row_124_unit_rename_refuses_a_former_fixed_folder(self) -> None:
         self.layout_fixture()

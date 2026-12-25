@@ -9,7 +9,7 @@ Use `worker.review` for the normal code review of a unit.
 
 1. Save a brief with the caller, document, prior findings, rulings, decisions, and allowed plan paths.
 2. Record an empty list when there are no prior findings or decisions.
-3. For a designer, save the allowed plan paths in a file with one checkout path per line.
+3. For a designer, list one writable checkout path per line in the file for `--paths`.
 4. Choose a request ID for the job.
 5. Run the command for the selected role from the caller's registered session.
 
@@ -29,8 +29,17 @@ Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
 A designer can edit only the canonical plan paths in the saved job.
 A Codex designer reads the checkout through its read-only shell.
 The designer uses `edit_plan` and `write_plan` to edit only its listed plan files.
-A reviewer has read-only access.
-Codex keeps only `plan_write` for designers and `host_diagnostics` for reviewers.
+Codex briefs name these tools for designers and for a producer’s reviewer with writable paths.
+A producer can give a Codex reviewer writable paths with `assign.sh --role reviewer --paths "$plan_paths"`.
+A producer's `/astra_review` job can write `review.md` in the run folder.
+Use `/astra_review --paths <file> <document>` to allow more paths.
+The reviewer can edit the input document only if the file lists it.
+Claude reviewers and reviewers for units and showrunners have read-only access.
+
+Codex designers use `plan_write`. Codex reviewers use `host_diagnostics`.
+A producer's Codex reviewer also uses `plan_write`.
+A producer's Codex jobs can use `send_message` with the staff name or ID of a producer, showrunner or unit.
+If a question blocks work, the producer’s Codex job uses `send_message` and omits the DONE line until the answer arrives.
 Each role’s server runs its tools without approval because a document job cannot approve tool calls.
 At launch, both roles disable all other MCP servers in the account for that job.
 The launcher checks the native permissions before it delivers the brief.
@@ -44,14 +53,16 @@ The launcher checks the native permissions before it delivers the brief.
 The same request ID identifies one fresh job for that caller.
 The job stays pending while launch evidence is uncertain.
 The job checks the content of each input on retry.
-One open designer job can hold each canonical plan path.
-When a turn ends without the completion marker, the job sends one reminder.
+Only one open job can hold each writable path.
+After an incomplete turn, the job sends at most one reminder per launch. The client must be idle and ready.
 The job records an interruption if the transcript stays idle and the job has no final reply.
 An account move restarts the saved brief on the new account.
 Set `document_job_idle_limit_minutes` in `config/production.conf` to change the idle limit.
-The receipt folder keeps the outcome, transcript, and numeric usage receipt.
+The receipt folder keeps the outcome and any available transcript.
+The usage collector saves the usage receipt separately in `document-usage` under its state directory.
 The account home keeps the native transcript.
-Use a new request ID to authorize another job from the saved documents.
+Use a new request ID to authorize another job.
+`assign.sh` reads the current files, not the saved copies of the previous job.
 
 An unregistered caller can use `/astra_review <document path>` for a standalone consultation.
 A standalone consultation waits for the review and prints it.

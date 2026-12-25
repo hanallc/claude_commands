@@ -1,6 +1,12 @@
-# Render the assignment, path, account, model, usage, actions and the adhoc review count.
-# The shell or assignment.py supplies the session fields.
-# Direct callers can supply the input payload through stdin.
+# Render the assignment, path, account, model and usage.
+# statusline.sh supplies the staff file and the shared rows. A direct caller supplies the fields as arguments.
+
+# A draw starts one new read of the shared rows after this many seconds (List 5965).
+def shared_rows_seconds: 5;
+# A Codex footer shows its account label while that read runs. For an older label it waits for the read.
+def shared_rows_limit: 3 * shared_rows_seconds;
+# One draw in this many seconds can start a read, also after a read that failed. It is the time limit of a read.
+def shared_read_seconds: 30;
 
 def trim: gsub("^\\s+|\\s+$"; "");
 
@@ -81,13 +87,17 @@ def user_time($fmt):
         | select(.[0] == ($off | as_z)) | .[1])
   | ($t | strflocaltime($fmt)) + " " + (first // ($t | strflocaltime("%Z")));
 
+# The stored window of this name for this session's account label, or null.
+def label_window($account; $name):
+  ($ARGS.named.labels // [])[0] // {} | .[($account | gsub(" "; ""))] // {} | .[$name] // null;
+
 # The window as agent_notes last read it for this session's account label
 # (~/.local/state/agent-notes/by-label.json), which is the number the quota
 # alerts use. The response's own figure is a different counter and lags it.
 # That reading stands only while it is under 10 minutes old and its window has
 # not reset; otherwise the response's figure does, so the line never goes blank.
-def window($name; $live):
-  (($ARGS.named.labels // [])[0] // {} | .[(($ARGS.named.account // "") | gsub(" "; ""))] // {} | .[$name] // null) as $stored
+def window($account; $name; $live):
+  label_window($account; $name) as $stored
   | if ($stored | type) == "object"
        and ($stored.at | type) == "number" and (now - $stored.at) <= 600
        and (($stored.resets_at | type) != "number" or $stored.resets_at > now)
@@ -96,6 +106,18 @@ def window($name; $live):
     else $live
     end;
 
+# " <N.N>%" for a Fable session, from the last reading of the Fable weekly window of its account (List 1250).
+# The response has no Fable figure. So the reading stands until its window resets, as on the Accounts page.
+def fable_left($config; $account):
+  select(any(.model.display_name?, .model.id?; strings | test("fable"; "i")))
+  | label_window($account; "weekly_fable")
+  | objects
+  | select((.left | type) == "number" and .left >= 0 and .left <= 100
+           and ((.resets_at | type) != "number" or .resets_at > now))
+  | .left as $left
+  | ($left * 10 | round) as $tenths
+  | " " + ("\($tenths / 10 | floor).\($tenths % 10)%" | level_color($config; "left"; $left));
+
 # "<label> <N>% left", then " until <reset time>" when the window carries one.
 def usage($config; $label; $window; $fmt):
   remaining($window) as $left
@@ -103,17 +125,64 @@ def usage($config; $label; $window; $fmt):
   | $label + " " + ("\($left)% left" | level_color($config; "left"; $left))
     + (if ($reset | type) == "number" then " until " + ($reset | user_time($fmt)) else "" end);
 
-($ARGS.named.payload // .)
-| (if $ARGS.named | has("render") then $ARGS.named.render else $ARGS.named end) as $render
-| if ($ARGS.named | has("render")) and
-     ($render | type != "object" or
-      any(.assignment, .role, .branch, .adhoc, .for_you, .rebuild;
-          type != "string" or index("\u0000") != null) or
-      (.for_you | test("\\A(unavailable|[0-9]+)\\z") | not))
-  then error("Invalid session fields") else . end
-| ($ARGS.named.colors // "" | color_config) as $colors
-| (if ($render.codex_account // "" | type) == "string" and ($render.codex_account // "") != "" then
-     $render.codex_account
+# Give the staff rows of this machine. A missing or damaged file has no rows.
+def staff_rows:
+  [try ($ARGS.named.staff | fromjson | .rows[]) catch empty
+   | objects | select(.kind != "producer" and .kind != "test_producer" or (has("retired_producer") | not))];
+
+# Give the assignment text, its color role and the name of the review count file of one session.
+# A staff member that starts again with /clear keeps its row under the old session id until the SessionStart hook ends.
+# "moves" tells that the row of the session before this one in the pane can still change to this session.
+def session_fields($id):
+  staff_rows as $rows
+  | first(($rows[] | select(.current_session == $id)), null) as $row
+  | if $row == null then
+      ($ARGS.named.previous // "") as $previous
+      | {assignment: "unassigned", role: "unassigned", count_file: $id,
+         moves: ($previous != "" and $id != "" and any($rows[]; .current_session == $previous))}
+    else
+      ($row.name + " " + $row.kind) as $named
+      | first(($rows[] | select(.id == $row.parent) | " for " + .name), "") as $parent
+      | (if $row.kind | startswith("test_") then [$named, $row.kind]
+         elif $row.kind == "showrunner" then [$named, "showrunner"]
+         elif $row.kind == "worker" then ["worker", "worker"]
+         elif $row.kind == "producer" then [$row.name + " the producer", "producer"]
+         else [$row.name + " unit" + $parent, "unit-director"] end) as [$assignment, $role]
+      | {$assignment, $role, count_file: $row.id}
+    end;
+
+# Give the fields of this session, with the state that statusline.sh acts on.
+def shared_fields:
+  .session_id as $id
+  | ($ENV.STATUSLINE_CODEX_HOME // "") as $codex_home
+  | ($ARGS.named.shared | try fromjson catch null) as $shared
+  | (if ($shared | type) == "object" and ($shared.at | type) == "number" and ($shared.codex_accounts | type) == "object"
+     then now - $shared.at else -1 end) as $age
+  | ($age >= 0 and $age <= shared_rows_seconds) as $new
+  | session_fields($id | strings // "") as $fields
+  | "start \(now / shared_read_seconds | floor)" as $start
+  | (if $codex_home == "" then
+       # A Claude line needs the read only for the comparison refresh.
+       if $fields.moves and $ARGS.named.last == "" then "wait staff"
+       elif $new or ($age >= 0 and now < ($shared.comparison_due | numbers // 0)) then "use"
+       else $start end
+     elif $ARGS.named.last == "" and ($age < 0 or $age > shared_rows_limit or ($shared.codex_accounts | has($codex_home) | not))
+     then "wait rows"
+     elif $age < 0 or $age > shared_rows_limit then "none"
+     elif $new then "use"
+     else $start end) as $state
+  | {$state,
+     fields: ($fields + {codex_account: ($shared.codex_accounts[$codex_home]? // "")})};
+
+(if type == "object" then . else error("Expected one status payload") end)
+| ($ARGS.named | has("shared")) as $from_shell
+| (if $from_shell then shared_fields else {state: "use", fields: $ARGS.named} end) as {$state, fields: $render}
+| (.session_id? | strings // "" | if test("\\A[A-Za-z0-9_-]+\\z") then . else "" end) as $session
+| if $state | startswith("wait ") then "\($state)\n\($session)\n" + tojson else
+($ARGS.named.colors // "" | color_config) as $colors
+| (if ($ENV.STATUSLINE_CODEX_HOME // "") != "" then
+     # The label of the Claude config home never names a Codex account.
+     ($render.codex_account | strings // "")
    elif ($ARGS.named.legacy_home // "") == "1" then
      ($ARGS.named.home_config // "" | try (fromjson | .oauthAccount.emailAddress // "") catch "") as $login
      | if ($login | type) == "string" and $login != "" then ($ARGS.named.account // "") else "" end
@@ -138,7 +207,7 @@ def usage($config; $label; $window; $fmt):
      (if $account == "" or ($account | contains("@")) then empty
       elif ($account | test("^claude [0-9]+$")) then $account | sub(" "; "")
       else $account end | . as $label | color($colors; "account." + $label)),
-     ($m | select(. != "")),
+     (. as $payload | $m | select(. != "") | . + (first($payload | fable_left($colors; $account)) // "")),
      # Tokens show once the response carries a count.
      (.context_window as $context
       | select(($context.total_input_tokens? | type) == "number")
@@ -148,23 +217,18 @@ def usage($config; $label; $window; $fmt):
         then level_color($colors; "tokens"; $context.total_input_tokens * 100 / $context.context_window_size)
         else . end),
      # The 5-hour window shows only when under 10% of it is left (user, 2026-10-18).
-     (window("five_hour"; .rate_limits.five_hour?) as $five_hour
+     (window($account; "five_hour"; .rate_limits.five_hour?) as $five_hour
       | select((remaining($five_hour) // 100) < 10)
       | usage($colors; "5-hour"; $five_hour; "%H:%M")),
-     usage($colors; "weekly"; window("weekly"; .rate_limits.seven_day?); "%a %H:%M")
+     usage($colors; "weekly"; window($account; "weekly"; .rate_limits.seven_day?); "%a %H:%M")
    ] | join(" | ")) as $second_line
-# List 1096 (nate, 2026-12-01): the Review row shows only the adhoc review items.
-| ($render.adhoc // ""
-   | if . == "" then ""
-     else "Review: " + (sub("(?<count>[0-9]+) (?<word>adhoc items?)";
-                            "\u001b[1m\(.count)\u001b[22m \(.word)" | color($colors; "counts.adhoc_items")))
-     end) as $review_row
-| ($render.for_you // "") as $actions
-| ([($render.rebuild // ""),
-    (if $actions == "unavailable" then "Unavailable"
-     elif ($actions | test("\\A([1-9][0-9]*|[0-9]+\\+)\\z")) then
-       "\u001b[1m" + $actions + "\u001b[22m" + (if $actions == "1" then " action" else " actions" end)
-     else "" end)]
-   | map(select(. != ""))
-   | if length == 0 then "" else "For you: " + join(", ") end) as $action_row
-| [$first_line, $second_line, $action_row, $review_row] | map(select(. != "")) | join("\n")
+| [$first_line, $second_line] | map(select(. != "")) | join("\n")
+| if $from_shell then
+    # The shell adds the branch of a unit's folder to the end of the first row, and the review count as the last row.
+    "\($state)\n\($session)\n"
+    + ($render.count_file | if test("\\A[A-Za-z0-9_-]+\\z") then . else "" end) + "\n"
+    + (" " | color($colors; "counts.adhoc_items") | .[:index(" ")]) + "\n"
+    + (if ($render.role | . == "unit-director" or . == "test_unit") and ($d | contains("\n") | not) then $d else "" end)
+    + "\n" + .
+  else . end
+end

@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -20,7 +20,7 @@ from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, remote, restart, restart_support, shutdown_record, stop_resume
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, build_folders, models_registry
+from scripts.lib import atomic_file, build_folders, models_registry, session_move
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import broadcast, staff
@@ -31,6 +31,8 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 TEMPLATE = REPOSITORY / "templates/producer/README.md"
 AGENTS_PROGRAM = REPOSITORY / "scripts/agents/shutdown.py"
 RETIRE_SOURCE = "agents retire"
+# Only these standard files can go with a retired test producer.
+TEST_PRODUCER_FILES = frozenset({"README.md", ".gitignore", "handoff.md"})
 
 
 def _path(operation: str, key: str) -> Path:
@@ -124,7 +126,10 @@ def _print_started(row: staff.StaffRow, account: str, tab: str) -> None:
 
 
 def tell_list_producer(row: staff.StaffRow, job: str) -> None:
-    """Tell the List producer the new name, staff ID and job; the key stops a second notice on a repeat."""
+    """Tell the List producer about a regular producer once per staff ID."""
+    if is_test_kind(row.kind):
+        print(f"{row.name}: test producers send no notice to the List producer.")
+        return
     try:
         keeper = staff.list_keeper_id()
     except staff.ListKeeperUnset as error:
@@ -227,6 +232,13 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
         with staff.slot_operation("producer-first-" + name, name):
             if producer_creation.read_record(path).get("staff") == row.id:
                 path.unlink(missing_ok=True)
+            journal = producer_creation.cast_path(name)
+            if not journal.exists():
+                continue
+            saved = producer_creation.read_record(journal)
+            if (saved.get("staff") == row.id
+                    or (saved.get("stage") == "started" and saved.get("identity") == row.current_session)):
+                journal.unlink(missing_ok=True)
 
 
 def _list_keeper_id(record: staff.StaffSnapshot, action: str) -> staff.StaffId:
@@ -265,7 +277,7 @@ def _require_no_admission(name: str) -> None:
 
 
 def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], bool], *, journal_reference: str) -> int:
-    """Move the document folder and the conversation to the new name, then rename the row.
+    """Move the document folder and the conversation to the new name, rename the row, and correct the vault paths.
 
     The journal keeps each step, so a rerun after an interruption continues from the first step not done.
     """
@@ -329,6 +341,9 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
             if not hand_off:
                 row = _move_and_rename(row, path, saved, destination, repair_displays)
                 _notify_rename(row, path, saved, previous, destination)
+                if destination != folder:
+                    _require_no_old_path(folder, destination, f"agents rename {old} {new}")
+                    print(f"{new}: {saved.get('rewritten', 0)} vault lines have the new folder path")
                 path.unlink(missing_ok=True)
     if hand_off:
         # The locks are free now, so the detached process can take them.
@@ -348,7 +363,10 @@ def _runs_in(row: staff.StaffRow) -> bool:
 
 def _move_and_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], destination: Path,
                      repair_displays: Callable[[staff.StaffRow, str], bool]) -> staff.StaffRow:
-    """Stop the session, move its folders, publish the paths, rename, and start the same conversation."""
+    """Stop the session, move its folders, publish the paths, rename, and start the same conversation.
+
+    The vault lines change while the session is stopped, so it starts with the new paths.
+    """
     folder = Path(_text(saved, "folder"))
     previous = _text(saved, "old")
     client = herdr.Herdr(herdr.shared_session())
@@ -372,6 +390,10 @@ def _move_and_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], 
     if row.name != _text(saved, "name"):
         row = staff.rename(row.id, _text(saved, "name"))
     _ = repair_displays(row, previous)
+    if destination != folder and (lines := rewrite_old_paths(folder, destination)):
+        earlier = saved.get("rewritten")
+        saved["rewritten"] = lines + (earlier if isinstance(earlier, int) else 0)
+        _write(path, saved)
     if saved.get("live") is True and not restart.live_members([row], staff.snapshot()):
         _ = restart.start_row(row, staff.snapshot(), client)
     return row
@@ -384,34 +406,105 @@ def _current(row: staff.StaffRow) -> staff.StaffRow:
     return current
 
 
+def _git_grep(directory: Path, *options: str) -> str:
+    result = subprocess.run(["git", "-C", str(directory), "grep", "-l", "--no-color", "--no-full-name",
+                             "--no-recurse-submodules", *options],
+                            check=False, capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise ValueError(f"{directory}: git grep failed: {result.stderr.strip()}")
+    return result.stdout
+
+
 def old_name_files(name: str) -> tuple[str, ...]:
     """List the tracked files that hold the name as a whole word."""
-    result = subprocess.run(["git", "-C", str(REPOSITORY), "grep", "-l", "-w", "-F", "-e", name],
-                            check=False, capture_output=True, text=True)
-    if result.returncode not in (0, 1):
-        raise ValueError(f"{REPOSITORY}: git grep failed: {result.stderr.strip()}")
-    return tuple(result.stdout.splitlines())
-
-
-def old_folder_files(folder: Path, destination: Path) -> tuple[str, ...]:
-    """List the tracked vault files that link to the old document folder, by its full or vault path."""
-    top = subprocess.run(["git", "-C", str(destination.parent), "rev-parse", "--show-toplevel"],
-                         check=False, capture_output=True, text=True)
-    if top.returncode:
-        return ()
-    vault = Path(top.stdout.strip())
-    paths = [str(folder)]
-    if folder.is_relative_to(vault):
-        paths.append(folder.relative_to(vault).as_posix())
-    patterns = [arg for text in paths for arg in ("-e", r"(^|[^[:alnum:]_.-])" + _ERE_SPECIAL.sub(r"\\\g<0>", text) + "/")]
-    result = subprocess.run(["git", "-C", str(vault), "grep", "-l", "-E", *patterns],
-                            check=False, capture_output=True, text=True)
-    if result.returncode not in (0, 1):
-        raise ValueError(f"{vault}: git grep failed: {result.stderr.strip()}")
-    return tuple(str(vault / line) for line in result.stdout.splitlines())
+    return tuple(_git_grep(REPOSITORY, "-w", "-F", "-e", name).splitlines())
 
 
 _ERE_SPECIAL = re.compile(r"[.\[\]()*+?{}|^$\\]")
+
+
+def _vault(directory: Path) -> Path | None:
+    top = subprocess.run(["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+                         check=False, capture_output=True, text=True)
+    return None if top.returncode else Path(top.stdout.strip())
+
+
+def _text_files(directory: Path, pattern: str, *options: str) -> tuple[Path, ...]:
+    names = _git_grep(directory, "-z", "-I", *options, "-E", "-e", pattern)
+    return tuple(directory / name for name in names.split("\0") if name)
+
+
+def _vault_files(vault: Path, text: str, *options: str) -> tuple[Path, ...]:
+    """List the vault files that hold the text at the start of a path part."""
+    pattern = r"(^|[^[:alnum:]_.-])" + _ERE_SPECIAL.sub(r"\\\g<0>", text)
+    return _text_files(vault, pattern, *options)
+
+
+def _document_files(destination: Path, previous: str) -> tuple[Path, ...]:
+    """Find the whole name only in the producer's document folder."""
+    if _vault(destination) is None:
+        return ()
+    name = _ERE_SPECIAL.sub(r"\\\g<0>", previous)
+    return _text_files(destination, rf"(^|[^[:alnum:]_-]){name}([^[:alnum:]_-]|$)", "--untracked")
+
+
+def old_folder_files(folder: Path, destination: Path) -> tuple[str, ...]:
+    """List the tracked vault files that link to the old document folder by its vault path."""
+    vault = _vault(destination.parent)
+    if vault is None or not folder.is_relative_to(vault):
+        return ()
+    return tuple(map(str, _vault_files(vault, folder.relative_to(vault).as_posix() + "/")))
+
+
+def _full_path_text(folder: Path) -> str:
+    """Give the part that each full spelling of the folder path has, for example hanadocs/NAME/."""
+    return f"{folder.parent.name}/{folder.name}/"
+
+
+def _old_path_files(folder: Path, destination: Path) -> tuple[Path, ...]:
+    vault = _vault(destination.parent)
+    return () if vault is None else _vault_files(vault, _full_path_text(folder), "--untracked")
+
+
+class _FileChanged(Exception):
+    """Another program wrote the file after this program read it."""
+
+
+def _rewrite_file(path: Path, pattern: re.Pattern[bytes], new: bytes) -> int:
+    """Replace the old path in one file, and return the number of changed lines."""
+    while True:
+        before = path.read_bytes()
+        lines = before.splitlines(keepends=True)
+        after = [pattern.sub(lambda _match: new, line) for line in lines]
+
+        def require_unchanged(expected: bytes = before) -> None:
+            if path.read_bytes() != expected:
+                raise _FileChanged
+
+        try:
+            atomic_file.write_bytes_atomic(path, b"".join(after), before_replace=require_unchanged)
+        except _FileChanged:
+            continue
+        return sum(old_line != new_line for old_line, new_line in zip(lines, after, strict=True))
+
+
+def rewrite_old_paths(folder: Path, destination: Path) -> int:
+    """Change each vault line that has the full path of the old folder. Never change the bare name."""
+    pattern = re.compile(rb"(?<![\w.-])" + re.escape(_full_path_text(folder).encode()))
+    changed = 0
+    for path in _old_path_files(folder, destination):
+        try:
+            changed += _rewrite_file(path, pattern, _full_path_text(destination).encode())
+        except OSError as error:
+            # The producer must start again. The check at the end of the rename reports this file.
+            print(f"{path}: the old folder path stays: {error}", file=sys.stderr)
+    return changed
+
+
+def _require_no_old_path(folder: Path, destination: Path, command: str) -> None:
+    if remaining := _old_path_files(folder, destination):
+        raise ValueError("\n".join((f"These vault files still have {_full_path_text(folder)}:", *map(str, remaining),
+                                    f"Run {command} again.")))
 
 
 def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:
@@ -420,12 +513,19 @@ def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], pr
     if saved.get("listed") is not True:
         folder = Path(_text(saved, "folder"))
         files = old_name_files(previous)
-        links = old_folder_files(folder, destination) if folder != destination else ()
-        lines = ([f"These tracked files still name {previous}:", *files] if files else []) + (
-            [f"These tracked vault files link to {folder}/:", *links] if links else [])
+        documents = _document_files(destination, previous)
+        lines = [f"These tracked files still name {previous}:", *files] if files else []
+        if documents:
+            lines.append(f"These files in {destination} still name {previous}:")
+            lines.extend(str(file.relative_to(destination)) for file in documents)
+        if folder != destination:
+            listed = set(map(str, documents))
+            links = [link for link in old_folder_files(folder, destination) if link not in listed]
+            if links:
+                lines.extend((f"These tracked vault files link to {folder}/:", *links))
         if lines:
             _send(_address(row), "\n".join((f"{previous} is now {row.name}. {lines[0]}", *lines[1:],
-                                            "Correct them in your own commit.")),
+                                            "Correct them in your own commit. Do not change a file that records history.")),
                   f"producer-rename-files:{notice}", summary="producer rename")
         saved["listed"] = True
         _write(path, saved)
@@ -469,13 +569,48 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
+def _remove_test_documents(row: staff.StaffRow) -> None:
+    if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        return
+    folder = row.doc.path
+    try:
+        if row.doc.machine != remote.local_machine():
+            raise session_move.MoveRefused(f"documents belong to {row.doc.machine}")
+        if folder.parent != stop_resume.producer_folder(row.name).parent or folder.name == "..":
+            raise session_move.MoveRefused("the folder is outside the first level of the producer root")
+        with staff.slot_operation("producer-first-" + folder.name, folder.name):
+            record = staff.authority_snapshot()
+            if record.completeness is not staff.StaffCompleteness.COMPLETE:
+                raise ValueError("incomplete staff record")
+            if record.by_id(row.id) is not None:
+                raise ValueError("the producer still has a staff row")
+            for other in record.all_rows:
+                if isinstance(other.clone_of, staff.ProducerClone) and other.clone_of.source == row.id:
+                    raise session_move.MoveRefused(f"{other.name} is a clone of this producer")
+                for location in (other.doc, other.worktree):
+                    if (isinstance(location, (staff.LiveDoc, staff.WrappedDoc, staff.PresentWorktree, staff.RemovedWorktree))
+                            and (location.path.is_relative_to(folder) or location.path.resolve().is_relative_to(folder))):
+                        raise session_move.MoveRefused(f"{other.name} uses this folder")
+            if (pending_admission(folder.name) or producer_creation.record_path(folder.name).exists()
+                    or producer_creation.cast_path(folder.name).exists()):
+                raise session_move.MoveRefused("a producer start is pending")
+            session_move.remove_retired_folder(folder.parent, folder.name, allowed=TEST_PRODUCER_FILES,
+                                               before_remove=lambda: print(f"Removing {folder}", flush=True))
+    except session_move.MoveRefused as error:
+        print(f"Keeping {folder}. {error}")
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        raise ValueError(f"{folder}: {error}. Run agents retire {row.name} again.") from error
+
+
 def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path,
                                  cleanup_profile: Callable[[staff.StaffRow], None] | None) -> None:
     pane_record.forget_retired_producer(row)
     _forget_producer_creation(row)
-    staff.forget_retired_producer_state(row)
-    if is_test_kind(row.kind) and cleanup_profile is not None:
+    if cleanup_profile is not None:
         cleanup_profile(row)
+    if row.kind == "test_producer":
+        _remove_test_documents(row)
+    staff.forget_retired_producer_state(row)
     _clear_retirement_state(row.id)
     receipt.unlink(missing_ok=True)
     print(f"{row.name}: retired")
@@ -531,12 +666,13 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     if not restart.stop_row(row, client):
         raise ValueError(f"{row.name}: the conversation did not stop")
     for pane, terminal in terminals.items():
+        client.wait_for_shell_after_stop(pane)
         if not client.close_tab_confirmed(pane, target=row.current_session, terminal=terminal):
             raise ValueError(f"{row.name}: the tab did not close")
     shutdown_record.remove_started([row.id])
 
 
-def retire(reference: str, *, to: str | None, duty_to: str | None = None,
+def retire(reference: str, *, to: str | None, duty_to: Sequence[str] = (),
            cleanup_profile: Callable[[staff.StaffRow], None] | None = None) -> int:
     """Record each required handoff before removing the producer."""
     with staff.slot_operation("producer-lifecycle", reference):
@@ -561,7 +697,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
             if staff.hand_over_retirement_duties(record, row, duty_to, list_to=to):
-                row = replace(row, duties=())
+                row = staff.without_duties(row)
                 record = staff.authority_snapshot()
             if row.awaits_legacy_removal:
                 _machinery_stop(row)
@@ -574,7 +710,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
 
 def requires_handoff(row: staff.StaffRow) -> bool:
     """Check if retirement needs a handoff document."""
-    return not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
+    return row.kind != "test_producer" and not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
 
 
 def _record_and_remove_producer(row: staff.StaffRow) -> None:

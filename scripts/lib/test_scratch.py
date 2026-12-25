@@ -39,6 +39,7 @@ from scripts.lint import sweep
 
 from scripts.lib import conf
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import sessions
 from scripts.production import staff
@@ -86,7 +87,12 @@ class ScratchTests(unittest.TestCase):
             scratch.HOLDS_ENV: str(self.base / "holds.json"), copy_record.COPIES_ENV: str(self.base / "copies"),
             "CODEX_THREAD_ID": MAKER_ID, "STAFF_FILE": str(self.base / "staff.json"),
             # An absent session root: a run without the test-run folder must not reach the live root.
-            session_folder.ROOT_ENV: str(self.base / "session")}, clear=True))
+            session_folder.ROOT_ENV: str(self.base / "session"),
+            session_folder.FORMER_ROOT_ENV: str(self.base / "former-session")}, clear=True))
+        tools = self.base / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
         _ = staff.ensure("showrunner", name="maker", runtime_id=MAKER_ID)
         def registered_plan(unit: str) -> Path:
             return self.base / "registered-plans" / f"{unit}.md"
@@ -444,6 +450,90 @@ class ScratchTests(unittest.TestCase):
         self.assertIn("refs/tags/published^{}", subprocess.check_output(
             ["git", "ls-remote", str(backup)], text=True))
 
+    def test_removal_checks_local_refs_without_a_head_commit_or_a_dot_git_directory(self) -> None:
+        for case in ("empty", "damaged", "branch", "tag", "stash", "published", "separate", "linked"):
+            with self.subTest(case=case):
+                task = f"gate:refs-{case}"
+                if case in ("empty", "damaged"):
+                    path = self.copy(name=case, task=task)
+                    if case == "empty":
+                        self.assertIsNone(scratch.repo_problem(path))
+                    else:
+                        self.git(path, "symbolic-ref", "HEAD", "refs/heads/broken")
+                        _ = (path / ".git/refs/heads/broken").write_text("damaged\n")
+                        self.assertIsNotNone(scratch.repo_problem(path))
+                    continue
+
+                path, origin = self.copy_with_published_head(case, task)
+                self.git(path, "commit", "-qm", "Local work", "--allow-empty")
+                if case == "linked":
+                    linked = self.base / "linked-checkout"
+                    self.git(path, "worktree", "add", "--detach", "-q", str(linked))
+                    self.assertIsNone(scratch.repo_problem(linked))
+                    continue
+                if case == "separate":
+                    self.git(path, "init", "-q", "--separate-git-dir", str(self.base / "metadata"))
+                else:
+                    if case in ("tag", "stash"):
+                        ref = "refs/tags/local" if case == "tag" else "refs/stash"
+                        self.git(path, "update-ref", ref, "HEAD")
+                        self.git(path, "reset", "--hard", "-q", "HEAD^")
+                    if case == "published":
+                        self.git(path, "push", "-q", str(origin), "HEAD:refs/heads/saved")
+                    self.git(path, "checkout", "--orphan", "next", "-q")
+                if case == "stash":
+                    self.assertEqual(scratch.repo_problem(path), "it has a stash")
+                    continue
+                self.assertEqual(scratch.repo_problem(path), "a remote check is needed to verify publication")
+                with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+                    result = self.removal_attempt(path, task)
+                if case == "published":
+                    self.assertIsInstance(result, scratch.RemovedCopy)
+                else:
+                    self.assertEqual(result, scratch.RemoteKeptFolder(path, f"{path}: it has commits that are on no remote"))
+
+    def test_missing_objects_keep_local_work_and_cannot_prove_publication(self) -> None:
+        for packed in (False, True):
+            for kind in ("remote", "branch", "tag", "head", "linked", "only", "published"):
+                with self.subTest(packed=packed, kind=kind):
+                    name = f"missing-{kind}-{packed}"
+                    task = f"gate:{name}"
+                    path, origin = self.copy_with_published_head(name, task)
+                    if kind in ("only", "published"):
+                        self.git(path, "commit", "-qm", "Local work", "--allow-empty")
+                        if kind == "published":
+                            self.git(path, "push", "-q", str(origin), "HEAD:refs/heads/saved")
+                    self.git(path, "checkout", "--detach", "-q")
+                    self.git(path, "commit", "-qm", "Lost tip", "--allow-empty")
+                    oid = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+                    if kind not in ("branch", "tag", "head", "linked"):
+                        self.git(path, "update-ref", "refs/remotes/origin/gone", oid)
+                    if kind in ("branch", "linked"):
+                        self.git(path, "branch", "lost", oid)
+                    if kind == "tag":
+                        self.git(path, "tag", "lost", oid)
+                    if kind != "head":
+                        self.git(path, "checkout", "--detach", "-q", "HEAD^")
+                    if packed:
+                        self.git(path, "pack-refs", "--all")
+                    repo = path
+                    if kind == "linked":
+                        repo = self.base / name
+                        self.git(path, "worktree", "add", "--detach", "-q", str(repo))
+                    (path / ".git/objects" / oid[:2] / oid[2:]).unlink()
+                    if kind in ("remote", "linked"):
+                        self.assertIsNone(scratch.repo_problem(repo))
+                    elif kind in ("only", "published"):
+                        with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+                            result = self.removal_attempt(path, task)
+                        if kind == "published":
+                            self.assertIsInstance(result, scratch.RemovedCopy)
+                        else:
+                            self.assertEqual(result, scratch.RemoteKeptFolder(
+                                path, f"{path}: it has commits that are on no remote"))
+                    else:
+                        self.assertIn("HEAD" if kind == "head" else "lost", scratch.repo_problem(repo) or "")
+
     def test_removal_keeps_a_head_below_a_remote_tip_that_is_absent_locally(self) -> None:
         task = "gate:missing-remote-tip"
         path, origin = self.copy_with_published_head("missing-remote-tip", task)
@@ -549,6 +639,111 @@ class ScratchTests(unittest.TestCase):
                 self.assertEqual(len(result.reason.splitlines()), 1)
                 self.assertTrue(path.is_dir())
                 self.assertFalse(scratch.removal_mark(root).exists())
+
+    def mutual_clones(self, root: Path) -> tuple[Path, Path]:
+        root.mkdir()
+        first, second = root / "first", root / "second"
+        self.git(root, "init", "-q", "-b", "main", str(first))
+        self.git(first, "commit", "--allow-empty", "-qm", "Base")
+        self.git(root, "clone", "-q", str(first), str(second))
+        self.git(first, "remote", "add", "origin", str(second))
+        for repo in (first, second):
+            self.git(repo, "commit", "--allow-empty", "-qm", repo.name)
+        for repo in (first, second):
+            self.git(repo, "fetch", "origin")
+            self.git(repo, "branch", "peer", "origin/main")
+        for repo in (first, second):
+            self.git(repo, "fetch", "origin")
+        return first, second
+
+    def test_mutual_clones_need_independent_storage(self) -> None:
+        root = self.base / "task"
+        _ = self.mutual_clones(root)
+        reason = scratch.unsaved_work(root)
+        result = scratch.remove_folder(root)
+        self.assertIsNotNone(reason)
+        self.assertIsInstance(result, scratch.RemoteInsideRemovalTree)
+        self.assertTrue(root.is_dir())
+
+    def test_storage_for_task_and_expired_folders(self) -> None:
+        for case in ("pair", "bare", "linked", "linked-saved", "alternate", "nested", "outside", "network",
+                     "absent", "unreadable", "custom", "push", "second-fetch", "inside-child", "outside-child"):
+            with self.subTest(case=case):
+                root = self.base / case
+                outside = self.base / f"{case}.git"
+                inside = root / "source.git"
+                if case in ("pair", "outside"):
+                    pair = self.mutual_clones(root)
+                    if case == "outside":
+                        self.git(self.base, "init", "--bare", "-q", str(outside))
+                        for repo in pair:
+                            self.git(repo, "remote", "add", "backup", str(outside))
+                            self.git(repo, "push", "backup", "main:" + repo.name)
+                        for repo in pair:
+                            self.git(repo, "fetch", "backup")
+                else:
+                    root.mkdir()
+                    repo = root / "checkout"
+                    source = inside if case in ("bare", "nested", "linked", "linked-saved", "alternate") else outside
+                    self.git(root, "init", "--bare", "-q", "-b", "main", str(source))
+                    seed = self.base / f"{case}-seed"
+                    self.git(root, "clone", "-q", str(source), str(seed))
+                    self.git(seed, "commit", "--allow-empty", "-qm", "Local")
+                    branch = "feature/x" if case == "nested" else "main"
+                    self.git(seed, "push", "origin", "HEAD:" + branch)
+                    if case in ("linked", "linked-saved"):
+                        self.git(seed, "clone", "--bare", str(seed), str(outside))
+                        self.git(source, "remote", "add", "backup", str(outside))
+                        self.git(source, "fetch", "backup")
+                        self.git(source, "worktree", "add", "--detach", str(repo), "main")
+                        if case == "linked":
+                            self.git(repo, "switch", "-c", "private")
+                            self.git(repo, "commit", "--allow-empty", "-qm", "Private")
+                            self.git(repo, "switch", "--detach", "main")
+                    elif case == "alternate":
+                        self.git(root, "clone", "--shared", str(source), str(repo))
+                        self.git(repo, "remote", "remove", "origin")
+                    else:
+                        self.git(root, "clone", "-b", branch, str(source), str(repo))
+                        if case == "bare":
+                            self.git(repo, "commit", "--allow-empty", "-qm", "Only here")
+                            self.git(repo, "push", "origin", "main")
+                            self.git(repo, "fetch", "origin")
+                        elif case in ("network", "push", "second-fetch", "custom", "inside-child", "outside-child"):
+                            if case != "network":
+                                self.git(repo, "clone", "--bare", str(seed), str(inside))
+                            self.git(repo, "remote", "set-url", "origin", "ssh://example.invalid/repo")
+                            if case == "push":
+                                self.git(repo, "remote", "set-url", "--add", "--push", "origin", str(outside))
+                                self.git(repo, "remote", "set-url", "--add", "--push", "origin", str(inside))
+                            elif case == "second-fetch":
+                                self.git(repo, "remote", "set-url", "--add", "origin", str(inside))
+                            elif case == "custom":
+                                self.git(repo, "remote", "add", "backup", str(inside))
+                                self.git(repo, "config", "remote.backup.fetch", "+refs/heads/*:refs/remotes/origin/*")
+                            elif case in ("inside-child", "outside-child"):
+                                self.git(repo, "remote", "rename", "origin", "team/backup")
+                                self.git(repo, "config", "remote.team.url", str(inside))
+                                if case == "inside-child":
+                                    self.git(repo, "remote", "set-url", "team", "ssh://example.invalid/team")
+                                    self.git(repo, "remote", "set-url", "team/backup", str(inside))
+                        elif case == "absent":
+                            _ = outside.rename(self.base / "moved")
+                        elif case == "unreadable":
+                            os.mkfifo(outside / "objects/info/alternates")
+                saved = case in ("network", "outside", "linked-saved")
+                reason = scratch.unsaved_work(root)
+                result = scratch.remove_folder(root, scratch.ExpiredFolderRemoval(time.time()))
+                self.assertEqual(reason is None, saved or case == "absent", reason)
+                self.assertEqual(isinstance(result, scratch.RemovedCopy), saved, result)
+                self.assertEqual(root.exists(), not saved)
+
+    def test_remote_storage_timeout_keeps_the_folder(self) -> None:
+        repo, remote = self.copy_with_published_head("storage-timeout")
+        with mock.patch.object(scratch, "_run_git", side_effect=subprocess.TimeoutExpired("git", 2)):
+            result = scratch.remote_storage(repo, repo, "origin", str(remote), time.monotonic() + 2)
+        assert isinstance(result, scratch.RemoteStorageUnproven)
+        self.assertIn("timed out (limit 2 s)", result.reason)
 
     def test_local_remote_storage_must_survive_removal(self) -> None:
         for dependency in ("git directory", "common directory", "alternate", "nested alternate", "unreadable alternate",
@@ -855,6 +1050,18 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         self.assertNotIn("built-in: git ls-remote ", trace.read_text())
         query.assert_not_called()
         self.assertTrue(path.is_dir())
+
+    def test_release_failure_keeps_the_worktree_and_registration(self) -> None:
+        from scripts.direct.test_phase_reservation import busy_checkout_ledger
+
+        source, _ = self.copy_with_published_head("linked-source")
+        tree = self.base / "linked"
+        self.git(source, "worktree", "add", "--detach", "-q", str(tree))
+        path = busy_checkout_ledger(self.base, tree, dict(os.environ))
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            result = scratch.remove_folder(tree)
+        self.assertEqual(result, scratch.KeptFolder(tree, "reservation fixture-claim: fixture ledger busy"))
+        self.git(tree, "rev-parse", "--verify", "HEAD")
 
     def test_worktree_registration_cleanup_holds_the_transient_lease(self) -> None:
         source, _ = self.copy_with_published_head("linked-source")
@@ -1381,7 +1588,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
             checkout = copies.clone(source, "gate:hana-view", "camera")
         initialize.assert_called_once_with(checkout, source.resolve())
 
-        self.assertTrue(checkout.is_relative_to(self.base / "scratch"))
+        self.assertEqual(checkout.parent, self.base / "build")
         self.assertEqual((checkout / "asset").read_text(), "saved source")
         self.assertTrue((checkout / ".git").is_dir())
         self.assertFalse((checkout / scratch.BUSY).exists())
@@ -1393,6 +1600,11 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         target = checkout / "target"
         target.mkdir()
         _ = (target / "build").write_text("disposable build output")
+        debug = target / "debug"
+        debug.mkdir()
+        self.assertTrue(copy_record.in_build_clone(debug))
+        self.assertEqual(sweep.mac_repository_build_outputs(checkout, checkout.parent), [])
+        self.assertFalse(scratch.protected_build_path(checkout))
         self.assertEqual([entry.path for entry in scratch.end("gate:hana-view")], [checkout])
         self.assertTrue(checkout.is_dir())
         self.assertEqual((source / "asset").read_text(), "saved source")
@@ -1418,6 +1630,11 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertEqual([entry.path for entry in scratch.end("gate:clone-failure")], paths)
         self.assertTrue(paths[0].is_dir())
 
+    def legacy_session_clone(self, source: Path, session: Path, task: str, word: str) -> Path:
+        spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=session, suffix_length=0, suffix=word)
+        with mock.patch.object(scratch, "task_spec", return_value=spec):
+            return copies.clone(source, task, word)
+
     def test_main_ends_a_session_clone_and_reports_each_retained_clone(self) -> None:
         from scripts.accounts import accounts
 
@@ -1427,13 +1644,17 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.git(source, "commit", "--allow-empty", "-qm", "source")
         session = self.base / "session" / "maker"
         (session / session_folder.RUN).mkdir(parents=True)
-        for state in ("clean", "unsaved", "busy", "until"):
+        self.assertEqual(scratch.new("gate:ordinary", "notes").parent, session)
+        for state in ("clean", "unsaved", "busy", "until", "legacy"):
             with self.subTest(state=state):
                 task = "until:2000-01-01T0000Z" if state == "until" else f"gate:session-{state}"
                 with (mock.patch.object(accounts, "source_has_claude_trust", return_value=True),
                       mock.patch.object(accounts, "set_claude_folder_trust") as trust):
-                    checkout = copies.clone(source, task, state)
-                    self.assertEqual(checkout.parent, session)
+                    checkout = (self.legacy_session_clone(source, session, task, state) if state == "legacy"
+                                else copies.clone(source, task, state))
+                    self.assertEqual(checkout.parent, session if state == "legacy" else self.base / "build")
+                    self.assertEqual(copy_record.record_path(checkout), checkout / copy_record.RECORD)
+                    self.assertEqual(scratch.holds()[str(checkout)]["task"], task)
                     sidecars = [checkout.with_name(checkout.name + suffix) for suffix in (".lease.json", ".lock")]
                     self.assertTrue(all(path.is_file() for path in sidecars))
                     other = checkout.with_name(checkout.name + ".lease.json.0123456789abcdef.tmp")
@@ -1455,6 +1676,9 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                     if state != "until":
                         self.assertIn(f"kept for a manual removal list: {checkout} (scratch, task {task} ended)", error.getvalue())
                         self.assertGreater(scratch.holds()[str(checkout)]["ended"], 0)
+                        ended = scratch.task_of(checkout)
+                        assert isinstance(ended, copy_record.Registered)
+                        self.assertEqual(ended.fields["ended_task"], task)
                     self.assertEqual(trust.call_args_list, [mock.call(checkout, trusted=True)])
                     self.assertEqual(other.read_text(), "keep this file")
 
@@ -1478,6 +1702,83 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertTrue(clone.with_name(clone.name + ".lock").is_file())
         self.assertTrue(clone.with_name(clone.name + ".lease.json").is_file())
         self.git(worktree, "cat-file", "-e", "HEAD^{commit}")
+
+    def source_clone(self, name: str = "bf", task: str = "gate:upstream") -> Path:
+        source = self.base / "source"
+        if not source.exists():
+            source.mkdir()
+            self.git(source, "init", "-q")
+            self.git(source, "commit", "--allow-empty", "-qm", "source")
+        return copies.clone(source, task, name)
+
+    def test_old_clone_without_a_borrow_record_keeps_its_source(self) -> None:
+        clone = self.source_clone()
+        # The task of the old clone ended, its record names no source, and its name is not a copy name.
+        old = self.base / "session/typesafe/clone-typesafe.nov19"
+        old.parent.mkdir(parents=True)
+        self.git(clone, "clone", "--shared", "-q", str(clone), str(old))
+        _ = (old / copy_record.RECORD).write_text(json.dumps({
+            "task": "until:2000-01-01T0000Z", "source_path": str(clone), "source_commit": "a" * 40, "ended": 1.0}))
+
+        self.assertEqual(self.removal_attempt(clone, "gate:upstream"),
+                         scratch.KeptFolder(clone, f"borrowed: {old} still uses its git objects"))
+        self.git(old, "cat-file", "-e", "HEAD^{commit}")
+
+    def test_unrecorded_separate_git_directory_keeps_its_folder(self) -> None:
+        clone = self.source_clone()
+        checkout = self.base / "session/unit/deep/er/checkout"
+        checkout.parent.mkdir(parents=True)
+        self.git(clone, "init", "-q", "--separate-git-dir", str(clone / "other.git"), str(checkout))
+        self.assertEqual(scratch.borrower_reason(clone),
+                         f"borrowed: {checkout} still uses its git objects")
+
+    def test_unreadable_folder_in_a_temporary_root_keeps_a_source(self) -> None:
+        clone = self.source_clone()
+        closed = self.base / "session/unit/closed"
+        (closed / "child").mkdir(parents=True)
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        result = self.removal_attempt(clone, "gate:upstream")
+        assert isinstance(result, scratch.KeptFolder)
+        self.assertIn(f"cannot rule out a borrower of Git objects in {clone}: {closed}: ", result.reason)
+        self.assertTrue(clone.is_dir())
+
+    def test_borrower_scan_past_its_time_limit_keeps_a_source(self) -> None:
+        clone = self.source_clone()
+        (self.base / "session").mkdir()
+        walk = scratch._walk_repositories  # pyright: ignore[reportPrivateUsage]
+
+        def late(roots: tuple[Path, ...], _deadline: float) -> scratch.TemporaryRepositories:
+            return walk(roots, time.monotonic())
+
+        with mock.patch.object(scratch, "_walk_repositories", side_effect=late):
+            result = self.removal_attempt(clone, "gate:upstream")
+        assert isinstance(result, scratch.KeptFolder)
+        self.assertIn("the search for Git borrowers passed its time limit", result.reason)
+        self.assertTrue(clone.is_dir())
+
+    def test_folders_that_git_cannot_open_do_not_keep_a_source(self) -> None:
+        clone = self.source_clone()
+        root = self.base / "session/unit"
+        (root / "no-objects/.git").mkdir(parents=True)
+        for name, text in (("no-pointer", ""), ("lost-worktree", f"gitdir: {self.base / 'absent'}\n")):
+            (root / name).mkdir()
+            _ = (root / name / ".git").write_text(text)
+        closed = root / "closed"
+        closed.mkdir()
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        if closed.stat().st_nlink == 2:
+            self.assertEqual(scratch.borrower_reason(clone), "")
+
+    def test_one_borrower_walk_serves_each_copy_of_a_command(self) -> None:
+        (self.base / "session").mkdir()
+        clones = {task: self.source_clone(task[-3:], task) for task in ("gate:one", "gate:two")}
+        with mock.patch.object(scratch, "_walk_repositories",
+                               wraps=scratch._walk_repositories) as walk:  # pyright: ignore[reportPrivateUsage]
+            for task, clone in clones.items():
+                self.assertEqual(self.removal_attempt(clone, task), scratch.RemovedCopy())
+        walk.assert_called_once()
 
     def test_removal_completes_when_a_sidecar_unlink_fails(self) -> None:
         source = self.base / "source"
@@ -1518,7 +1819,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.git(source, "commit", "--allow-empty", "-qm", "source")
         session = self.base / "session" / "maker"
         (session / session_folder.RUN).mkdir(parents=True)
-        child = copies.clone(source, "gate:descendant", "child")
+        child = self.legacy_session_clone(source, session, "gate:descendant", "child")
         self.assertEqual(child.parent, session)
         task = "gate:container"
         scratch.write_holds({**scratch.holds(), str(session): scratch.Hold(
@@ -2942,12 +3243,13 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
         def restore_during_lock(
             path: Path, parent: int, stack: ExitStack, layout: build_folders.FixedFolderRemovalLayout, *,
             wait: bool, repair_access: bool = False, legacy_stage: bool = True, probe_fds: list[int] | None = None,
+            inspect: Callable[[Path, set[str], set[str]], None] | None = None,
         ) -> build_folders.RefusedRemovalLease | None:
             if path == staged:
                 (missing / "info").mkdir(parents=True)
                 _ = (missing / "info/alternates").write_text(f"{source / '.git/objects'}\n")
             return hold(path, parent, stack, layout, wait=wait, repair_access=repair_access,
-                        legacy_stage=legacy_stage, probe_fds=probe_fds)
+                        legacy_stage=legacy_stage, probe_fds=probe_fds, inspect=inspect)
 
         with (mock.patch.object(build_folders, "hold_child_leases_at", restore_during_lock),
               self.assertRaisesRegex(scratch.ScratchError, f"borrowed: {borrower}")):
@@ -3668,6 +3970,28 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                     self.assertFalse(scratch.ended(record.task, 1_000_020.0 + lifetime - 1))
                     self.assertTrue(scratch.ended(record.task, 1_000_020.0 + lifetime))
 
+    def test_removal_keeps_unsaved_work_five_levels_down(self) -> None:
+        loose = self.base / "loose"
+        _ = loose.write_text("scratch")
+        with self.subTest(check="loose file"):
+            self.assertIsNone(scratch.unsaved_work(loose))
+        root = self.base / "deep"
+        repo = root / "a/b/c/d/repo"
+        repo.mkdir(parents=True)
+        self.git(repo, "init", "-q")
+        _ = (repo / "edit").write_text("local work")
+        settings = conf.read("scratch")
+        with self.subTest(check="unsaved_work"):
+            self.assertEqual(scratch.unsaved_work(root), f"{repo}: it has uncommitted changes")
+        for held in (False, True):
+            with self.subTest(held=held), ExitStack() as locks:
+                if held:
+                    self.assertTrue(locks.enter_context(scratch.removal_lock(root)))
+                result = scratch.check_removal_work(
+                    root, scratch.ExpiredFolderRemoval(time.time()), settings,
+                    publication=scratch.RemoteInspection.LOCAL_ONLY, check=scratch.RemovalWorkCheck.STANDARD)
+                self.assertEqual(result, scratch.KeptFolder(root, "it holds unsaved git work"))
+
     def test_repository_scan_reads_each_setting_once_across_recursive_folders(self) -> None:
         root = self.base / "repos"
         repositories = [root / name / "nested" for name in ("first", "second")]
@@ -3970,6 +4294,8 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
         with build_copies.take_copy(source, "HEAD", showrunner="maker", unit="demo", work="test",
                                    purpose="test lease") as copy:
             pass
+        lease = build_folders.lease_path(copy.path)
+        saved = lease.read_bytes()
         staged = copy.path.with_name(".removing-staged")
         with ExitStack() as held:
             # A remover holds the lock and has moved the folder away; the lease goes last.
@@ -3989,6 +4315,16 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
             self.assertIsInstance(unknown, scratch.Unknown)
             assert isinstance(unknown, scratch.Unknown)
             self.assertIn("cannot check numbered copy source", unknown.reason)
+
+        _ = lease.write_bytes(saved)
+        record = build_folders.numbered_copy_record(copy.path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(copy.path):
+            build_folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(copy.path)
+        self.assertTrue(record.git_directory.is_dir())
+        self.assertEqual(scratch.numbered_source_lifetime(source),
+                         scratch.Live(f"borrowed: {copy.path} still uses its Git source"))
 
     def test_task_end_keeps_a_managed_checkout(self) -> None:
         workspace = build_folders.worktree_path("hana", "demo", "edit")

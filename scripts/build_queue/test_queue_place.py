@@ -29,6 +29,7 @@ from unittest import mock
 from scripts.build_queue import queue_place as queue, admission_client as client, admission_service as service, admission_protocol as wire
 from scripts.build_queue.admission_test_support import AdmissionFixture, FakeClock
 from scripts.build_queue.program_start_test_support import FixtureChildPidPipe, PrivateScopeGuard
+from scripts.build_queue.program_stop_test_support import killed_programs_end, wait_for_empty_scope
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.python_startup.sitecustomize import startup_environment
@@ -43,6 +44,8 @@ from scripts.lint.memory_test_support import commit_config_fixture, fake_memory_
 from scripts.build_queue.queue_fixture import write_memory_config
 
 GIB = records.GIB
+# Only a program that ignores SIGTERM, or one that never publishes, uses this whole time.
+SHORT_STOP_SECONDS = "0.2"
 CHILD = "import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.exit(int(sys.argv[1]))"
 LIFELINE_WAIT = "os.read(int(os.environ['QUEUE_TEST_LIFELINE']), 1)"
 BLOCKING_CHILD = "import os,sys; print('ready', flush=True); " + LIFELINE_WAIT
@@ -300,9 +303,8 @@ class QueuePlaceFixture(ExitStack):
         self.proc: Path = self.root / "proc"
         self.proc.mkdir()
         self.config: Path = self.root / "build_admission.conf"
-        # A short stop grace and sample interval: a test waits seconds on each with the live values.
-        write_memory_config(self.config, program_stop_seconds="0.2", program_sample_seconds="0.1",
-                            **{"program_first_peak_gib.rust-analyzer": "18"})
+        self.set_stop_seconds(str(TEST_HANG_GUARD_SECS))
+        self.enter_context(killed_programs_end())
         # The startup hook gives the bare interpreter starts the dataclass code cache, as scripts/lib/py does.
         self.enter_context(mock.patch.dict(os.environ, startup_environment({
             **gate_isolation_environment(self.root), **fake_memory_readings(self.root),
@@ -346,6 +348,11 @@ class QueuePlaceFixture(ExitStack):
         _ = self.enter_context(mock.patch.object(subprocess, "Popen", side_effect=start))
         _ = self.callback(self.stop_children)
 
+    def set_stop_seconds(self, seconds: str, *, sample_seconds: str = "0.1") -> None:
+        """Set how long a program gets to end after SIGTERM."""
+        write_memory_config(self.config, program_stop_seconds=seconds, program_sample_seconds=sample_seconds,
+                            **{"program_first_peak_gib.rust-analyzer": "18"})
+
     @functools.cached_property
     def private_scopes(self) -> PrivateScopeGuard:
         return PrivateScopeGuard(self.root, self.private_slice)
@@ -363,17 +370,25 @@ class QueuePlaceFixture(ExitStack):
         scopes = self.private_scopes
         stop_scope = queue.stop_scope
 
-        def stop_private_scope(scope: Path, deadline: float, sample_seconds: float) -> None:
+        def stop_private_scope(scope: Path, timing: queue.StopTiming) -> None:
             expected = scopes.expected_identity(scope)
             try:
                 status = scope.stat()
             except FileNotFoundError:
                 return
             scopes.check_identity(scope, status, expected)
-            stop_scope(scope, deadline, sample_seconds)
+            stop_scope(scope, timing)
 
         _ = self.enter_context(mock.patch.object(queue, "stop_scope", side_effect=stop_private_scope))
-        _ = self.enter_context(mock.patch.object(Path, "write_text", autospec=True, side_effect=scopes.guarded_write))
+
+        def write_in_scope(path: Path, data: str, encoding: str | None = None, errors: str | None = None,
+                           newline: str | None = None) -> int:
+            written = scopes.guarded_write(path, data, encoding, errors, newline)
+            if path.name == "cgroup.kill":
+                wait_for_empty_scope(path.parent)
+            return written
+
+        _ = self.enter_context(mock.patch.object(Path, "write_text", autospec=True, side_effect=write_in_scope))
         holder_scope = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
                             if line.startswith("0::"))
         if self.private_slice not in Path(holder_scope).parts:
@@ -527,6 +542,28 @@ class QueuePlaceTests(unittest.TestCase):
                 self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
             first = "queue: all targets excluded · mac: repository lane is closed · natedev: the fixture lane on natedev is 0"
             self.assertEqual(log.getvalue().splitlines(), [first, first.replace(placement.LANE_CLOSED, "the target is off"), first])
+
+    def test_placement_log_ends_with_full_cloud_slots_and_not_with_the_spending_check(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            destination = replace(request.constraints.candidates[0].destination, provider="scaler", target="claude-aws")
+            aws = placement.CandidateEligibility(destination, placement.TemporaryExclusion(placement.AWS_SPENDING_CHECK_WAIT))
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.TemporaryExclusion("AWS is on"))
+            check = wire.PlacementWait(request.episode, request.since, 1, (aws, local))
+            slots_full = replace(aws, eligibility=placement.TemporaryExclusion(placement.CLOUD_SLOTS_FULL_REASON))
+            full = replace(check, eligibility=(slots_full, local))
+            free_natedev = replace(check, eligibility=(slots_full, replace(local, eligibility=placement.AllowedHost())))
+            answers = [check, full, check, full, free_natedev, client.LeftQueue()]
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=answers),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            self.assertEqual(log.getvalue().splitlines(),
+                             ["queue: all targets excluded · claude-aws: cloud slots full · natedev: AWS is on"])
 
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
@@ -986,8 +1023,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
         with QueuePlaceFixture(private_slice=private_slice) as fixture:
             fixture.use_private_scope()
             fixture.supply_scope_memory(3 * GIB)
-            write_memory_config(fixture.config, program_stop_seconds="0.1",
-                                **{"program_first_peak_gib.rust-analyzer": "18"})
+            fixture.set_stop_seconds(SHORT_STOP_SECONDS)
             sampler_started = threading.Event()
             fork_read, fork_write = os.pipe()
             exit_read, exit_write = os.pipe()
@@ -1180,6 +1216,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
 
     def test_term_resistant_program_is_killed_before_release(self) -> None:
         with QueuePlaceFixture() as fixture:
+            fixture.set_stop_seconds(SHORT_STOP_SECONDS)
             with queue.queue_place("rust-analyzer", fixture.root) as place:
                 child = place.popen([sys.executable, "-c",
                     TERM_RESISTANT_CHILD],
@@ -1193,10 +1230,54 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             self.assertEqual(child.returncode, -signal.SIGKILL)
             fixture.assert_released(self, reservation_id)
 
+    def test_term_ends_the_wait_for_a_program_that_does_not_publish(self) -> None:
+        start_sampler = cancellation.start_masked_thread
+
+        def start_and_stop(sampler: threading.Thread) -> None:
+            start_sampler(sampler)
+            # popen blocks the signal, so it is pending while popen waits for the record.
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+
+        with QueuePlaceFixture() as fixture:
+            fixture.set_stop_seconds(SHORT_STOP_SECONDS)
+            command = fixture.root / "never.json", [sys.executable, "-c", BLOCKING_CHILD]
+            reservation_id = ""
+            with (mock.patch.object(queue.QueuePlace, "program_command", return_value=command),
+                  mock.patch.object(cancellation, "start_masked_thread", side_effect=start_and_stop),
+                  self.assertRaises(SystemExit) as stopped, cancellation.exit_on_signal(),
+                  queue.queue_place("rust-analyzer", fixture.root) as place):
+                reservation_id = str(fixture.reservation()[1].get("reservation_id", ""))
+                _ = place.popen([sys.executable, "-c", BLOCKING_CHILD])
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            self.assertIsNotNone(fixture.children[-1].returncode, "the program still runs")
+            fixture.assert_released(self, reservation_id, status=128 + signal.SIGTERM)
+
+    def test_a_program_that_outlives_the_kill_changes_no_status_and_keeps_its_record(self) -> None:
+        for ending, status in ((SystemExit(128 + signal.SIGTERM), 128 + signal.SIGTERM), (RuntimeError("holder failed"), 1)):
+            with self.subTest(ending=ending), QueuePlaceFixture() as fixture:
+                fixture.set_stop_seconds(SHORT_STOP_SECONDS, sample_seconds="0.02")
+                errors = io.StringIO()
+                reservation_id = ""
+                # No signal reaches the program, as when the kernel holds it after SIGKILL.
+                with (mock.patch.object(queue, "signal_tree"), redirect_stderr(errors),
+                      self.assertRaises(type(ending)) as raised,
+                      queue.queue_place("rust-analyzer", fixture.root) as place):
+                    _ = fixture.start_blocked(place)
+                    reservation_id = str(fixture.reservation()[1].get("reservation_id", ""))
+                    raise ending
+                child = fixture.children[-1]
+                self.assertIs(raised.exception, ending)
+                self.assertIn(f"[{child.pid}] still run {SHORT_STOP_SECONDS} s after SIGKILL", errors.getvalue())
+                assert isinstance(place.program, queue.StartedProgram)
+                self.assertTrue(place.program.record.exists(), "a later start cannot stop the program")
+                place.program.record.unlink()
+                child.kill()
+                _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
+                fixture.assert_released(self, reservation_id, status=status)
+
     def assert_descendant_stopped_before_release(self, *, leader_exits: bool, descendant_detaches: bool = False) -> None:
         with QueuePlaceFixture() as fixture:
-            write_memory_config(fixture.config, program_stop_seconds="0.1", program_sample_seconds="0.02",
-                                **{"program_first_peak_gib.rust-analyzer": "18"})
+            fixture.set_stop_seconds(SHORT_STOP_SECONDS, sample_seconds="0.02")
             release = client.release
             observe = queue.QueuePlace.observe
             sampled = threading.Event()
@@ -1490,6 +1571,7 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
         for checkpoint in ("popen-return", "on-started"):
             for number in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
                 with self.subTest(checkpoint=checkpoint, signal=number), QueuePlaceFixture() as fixture:
+                    fixture.set_stop_seconds(SHORT_STOP_SECONDS)
                     ready = FixtureChildPidPipe()
                     ready_read, ready_write = ready.reader, ready.writer
                     resume_read, resume_write = os.pipe()

@@ -1,5 +1,6 @@
 """Shared fixtures for the review page and HTTP server."""
 from __future__ import annotations
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, delivery_state, investigation,
@@ -43,7 +44,7 @@ from types import SimpleNamespace
 from scripts.review_links.test_page_question import question_outcome
 from unittest.mock import ANY, Mock, ThreadingMock, patch
 from typing import IO, BinaryIO, ClassVar, Literal, NamedTuple, TextIO, TypedDict, cast, override
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from scripts.aws_target import admin_secrets, aws_page, aws_target, config as aws_config, ledger_test_support, test_aws_page
@@ -53,25 +54,28 @@ from scripts.alerts import aws_reads
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_files
-from scripts.message import send_result, session_send
+from scripts.message import review_hold, send, send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
-    firefox_test_environment, shared_firefox,
+    firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
+    USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.review_links.setting_controls_test_support import (
     MODEL_CONFIG_FIXTURE, write_accounts_console_config, write_model_config_fixture,
 )
 from scripts.production.issues import Issue
 from scripts.review_links import (
     test_change_page, for_you_page, go_ledger, new_item_dialog, page_frame, record_table, reply_proofs,
-    reply_tokens, review_link, review_submissions, studio_cache, accounts_page, alerts_page, answer_sources,
+    reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
-    review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
-    settings_page, studio_page, staff_names,
+    decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
+    pasted_image, settings_page, studio_page, staff_names,
 )
-from scripts.lib import atomic_file, conf, models_registry, conf_reads
+from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
+from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
+from scripts.list_stop import admission
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
@@ -92,6 +96,11 @@ ROLE_COLOR_CONFIG = (
     "role.producer=#90fe42\n"
     "role.worker=#ff0404\n"
 )
+
+
+def old_review_place(key: str) -> str:
+    """Return the address that older messages used for one Review record."""
+    return review_page.PAGE_PATH + "?" + urlencode({"type": "for-you", "show": "open", "item": key})
 
 
 def console_probe(actions: bytes) -> bytes:
@@ -195,7 +204,6 @@ def write_server_config(configuration: Path) -> dict[str, str]:
     _ = write_config_fixture(configuration / "change_review.conf")
     _ = write_config_fixture(configuration / "review_links.conf",
         "code_check_seconds=5\ntailscale_check_seconds=60\nsnapshot_sweep_seconds=3600\n"
-        + "# whole: 1..40000\nnew_item.max_words_chars=40000\n"
         + "# whole: 1..4\nnew_item.max_images=4\n"
         + "# whole: 1..5242880\nnew_item.max_image_bytes=5242880\n"
         + "# whole: 1..12582912\nnew_item.max_total_image_bytes=12582912\n"
@@ -210,9 +218,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "undo_seconds.remove=5\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
-        "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
-        + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-        + "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
+        "page.studio.items=python:scripts.review_links.list_page:waiting_updates\n"
         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
     _ = write_config_fixture(configuration / "scratch.conf", "record_lock_attempts=3\n")
     _ = write_config_fixture(configuration / "the_list.conf", "# whole: 1..\nmax_tags=3\n")
@@ -236,7 +242,7 @@ def setUpModule() -> None:
 @contextmanager
 def capture_sender(name: str) -> Generator[ThreadingMock]:
     """Capture the recipient, sender, and message of a keyed send."""
-    send = ThreadingMock()
+    send = ThreadingMock(timeout=TEST_HANG_GUARD_SECS)
 
     def capture(recipient: str, sender: str, message: str, **_options: str) -> None:
         _ = cast(object, send(recipient, sender, message))
@@ -269,7 +275,7 @@ from pathlib import Path
 
 options = sys.argv[1:]
 rows = sorted(path.stem for path in Path({str(list_records.folder(keeper))!r}).glob("L*.md"))
-notice = dict(address=options[options.index("--to") + 1], words=options[options.index("--text") + 1], rows=rows,
+notice = dict(address=options[options.index("--to") + 1], words=sys.stdin.read(), rows=rows,
               urgent="--urgent" in options)
 with Path({str(log)!r}).open("a") as stream:
     print(json.dumps(notice), file=stream)
@@ -278,7 +284,7 @@ print("SENT: recorded by the fixture")
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
                     recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
-                    ) -> Literal["skipped", "pending", "kept"] | None:
+                    ) -> change_page.DeliveryUnconfirmed | Literal["skipped", "pending", "kept"] | None:
         try:
             return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
@@ -321,6 +327,16 @@ class HandlerCalls:
             return self._changed.wait_for(lambda: self._running == 0, TEST_HANG_GUARD_SECS)
 
 
+def set_at_end[**P, R](call: Callable[P, R], ended: threading.Event) -> Callable[P, R]:
+    """Set the event when the real call ends, so a wrong call fails at once and no test waits for it."""
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return call(*args, **kwargs)
+        finally:
+            ended.set()
+    return run
+
+
 class FailedHoldDelivery(NamedTuple):
     """Keep one failed delivery that two attempts on one Undo hold share."""
 
@@ -331,7 +347,6 @@ class FailedHoldDelivery(NamedTuple):
     attempts: list[str]
     hold_id: str
     original_key: str
-    retry: str
 
 
 class ReviewLinksServerFixture(unittest.TestCase):
@@ -355,9 +370,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
         super().__init__(methodName)
         self.save_alerts: list[str] = []
         self.review_posts: HandlerCalls = HandlerCalls()
+        self.change_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
+        self.go_posts: HandlerCalls = HandlerCalls()
+        self.held_replies: HandlerCalls = HandlerCalls()
+        self.test_ended: threading.Event = threading.Event()
         self.new_item_deliveries: list[threading.Thread] = []
+        self.held_new_items: dict[bytes, str] = {}
 
     @property
     def server(self) -> serve.ReviewLinksServer:
@@ -368,8 +388,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
         """Finish each write that can reach the state folders, so none reaches the live folders after the test."""
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         self.assertTrue(self.review_posts.wait_until_none_run(), "A Review POST did not finish.")
+        self.assertTrue(self.change_posts.wait_until_none_run(), "A POST of a change or question page did not finish.")
         self.assertTrue(self.list_posts.wait_until_none_run(), "A List POST did not finish.")
         self.assertTrue(self.new_item_posts.wait_until_none_run(), "A New item POST did not finish.")
+        self.assertTrue(self.go_posts.wait_until_none_run(), "A Go POST did not finish.")
         for delivery in self.new_item_deliveries:
             delivery.join(TEST_HANG_GUARD_SECS)
             self.assertFalse(delivery.is_alive(), "A New item delivery did not finish.")
@@ -401,6 +423,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "test_served_accounts_form_retries_pending_removal_after_reload",
             "test_accounts_http_shows_the_test_pin_cleanup_failure",
             "test_accounts_http_saves_and_cancels_a_queued_profile",
+            "test_accounts_http_queues_a_role_move_outside_the_pilot_registry",
             "test_accounts_http_preserves_pilot_data_when_the_queue_host_lacks_profile_read",
         )
         if worker_move or profile_form or self._testMethodName in (
@@ -408,7 +431,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "test_accounts_http_profile_actions_use_current_registry_after_reload",
             "test_accounts_http_recovers_the_published_family_switch_on_a_second_listener",
             "test_accounts_http_recovers_the_published_profile_on_a_second_listener",
-            "test_accounts_role_defaults_require_the_configured_pilot_registry",
+            "test_accounts_role_defaults_are_editable_on_both_registries",
             "test_accounts_capacity_preselects_the_picker_fallback",
             "test_accounts_retries_a_published_switch_before_fencing",
         ):
@@ -426,7 +449,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
                         + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
                         + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
                 with (configuration / "review_links.conf").open("a", encoding="utf-8") as settings:
-                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n")
+                    _ = settings.write("# range: 0..\nframe_retry_seconds=2\n"
+                                       + "# whole: 1..\nconsole_down.after_seconds=10\n"
+                                       + "# whole: 1..\nconsole_down.no_answer_seconds=60\n"
+                                       + "# whole: 1..\nconsole_down.ask_minutes=15\n")
             if worker_move:
                 with (configuration / "accounts.conf").open("a", encoding="utf-8") as settings:
                     _ = settings.write("# whole: 1..\nremote_group_registration_expiry_seconds=600\n"
@@ -447,6 +473,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
+            "REVIEW_LINKS_ROOT": str(self.root),
             "MODELS_CONFIG_FILE": str(configuration / "models.conf"),
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
@@ -455,8 +482,17 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "REBUILD_NEEDS_DIR": str(temporary / "rebuild-needs"),
             "XDG_STATE_HOME": str(temporary / "key-state"),
             "STAFF_FILE": str(staff_file)})))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
+        # A browser can post after the test end, also while the server closes. The holds have stopped, so no send comes.
+        # Such a post gets its answer at once, not after half the page limit.
+        result_wait = send_hold.result_wait
+
+        def wait_during_the_test(page_limit_seconds: float | None = None) -> float:
+            return 0 if self.test_ended.is_set() else result_wait(page_limit_seconds)
+
+        _ = self.enterContext(patch.object(send_hold, "result_wait", wait_during_the_test))
         # The startup tests exercise code scans and recovery separately.
         with (patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(change_page, "recover_pending"),
@@ -467,9 +503,13 @@ class ReviewLinksServerFixture(unittest.TestCase):
         # Handler threads and held sends can outlive the test body. They finish before the state folders are restored.
         self.addCleanup(self.finish_background_writes)
         review_posts = self.review_posts
+        change_posts = self.change_posts
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
+        go_posts = self.go_posts
+        held_replies = self.held_replies
         self.new_item_deliveries.clear()
+        self.held_new_items.clear()
         start_delivery = server.start_new_item_delivery
 
         def track_delivery(deliver: Callable[[], object], *,
@@ -483,6 +523,15 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         class ReviewFixtureHandler(serve.ReviewLinksHandler):
             @override
+            def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
+                # The next save of an item runs in its own request only after this call ends.
+                posts = (review_posts if route.path in serve.CARD_SAVE_PATHS else
+                         list_posts if route.path in serve.LIST_ACTION_PATHS else
+                         go_posts if route.path == go_ledger.GO_PATH else HandlerCalls())
+                with posts.running():
+                    super().store_direct(route, apply, received)
+
+            @override
             def review_post(self) -> None:
                 with review_posts.running():
                     super().review_post()
@@ -495,9 +544,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
                     super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
 
             @override
-            def review_delivery_retry_post(self, query: str) -> None:
-                with review_posts.running():
-                    super().review_delivery_retry_post(query)
+            def browser_answer(self, browser: change_browser.ReviewBrowser) -> None:
+                # The handler sends the message after its reply.
+                with change_posts.running():
+                    super().browser_answer(browser)
 
             @override
             def list_post(self, received: bytes | None = None) -> None:
@@ -509,6 +559,21 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 with new_item_posts.running():
                     super().new_item_post()
 
+            @override
+            def go_post(self) -> None:
+                with go_posts.running():
+                    super().go_post()
+
+            @override
+            def saved_reply(self, held: send_hold.HeldFields, *, stopped: bool = False) -> None:
+                with held_replies.running():
+                    super().saved_reply(held, stopped=stopped)
+
+            @override
+            def hold_result(self, hold_id: str) -> None:
+                with held_replies.running():
+                    super().hold_result(hold_id)
+
         server.RequestHandlerClass = ReviewFixtureHandler
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -518,6 +583,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     @override
     def tearDown(self) -> None:
+        # A held send goes through this server, so each one finishes before the server stops, as in the live server.
+        self.test_ended.set()
+        # A reply that began before the test end waits for its send. A stop first would keep that send unsent.
+        self.assertTrue(self.held_replies.wait_until_none_run(), "A reply to a held send did not finish.")
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         # Finish writes before test cleanups restore the state folders.
         self.server.shutdown()
         self.finish_background_writes()
@@ -591,6 +661,67 @@ class ReviewLinksServerFixture(unittest.TestCase):
             if finished:
                 self.finish_new_item_posts()
 
+    def failed_new_item(self, body: bytes) -> HttpReply:
+        """Send an item that the server cannot save now. Return the failure that the server keeps from the page.
+
+        The page gets "held". The save waits for repeat_new_item, so a test can read the state between the two.
+        """
+        holds = self.server.send_holds
+        failures: list[send_hold.HeldResponse] = []
+        defer = send_hold.DirectSave.defer_reply
+
+        def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+            failures.append(response)
+            return defer(save, response)
+
+        with patch.object(send_hold.DirectSave, "defer_reply", record), self.new_item_repeats_wait():
+            status, header, held = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
+        self.assertEqual((status, header, set(held)), (202, "held", {"hold", "seconds"}))
+        hold = str(held["hold"])
+        self.assertIn(hold, holds.open_saves())
+        self.held_new_items[body] = hold
+        failure, = failures
+        return HttpReply(failure.status, failure.content_type, failure.body)
+
+    def repeat_new_item(self, body: bytes) -> HttpReply:
+        """Let the server repeat the kept save of failed_new_item one time, and return the answer of that repeat."""
+        holds = self.server.send_holds
+        hold = self.held_new_items[body]
+        answers: list[send_hold.HoldReplayOutcome] = []
+        repeated = threading.Event()
+        replay = holds._replay  # pyright: ignore[reportPrivateUsage]
+        finish = holds._finish_release  # pyright: ignore[reportPrivateUsage]
+
+        def record(path: str, headers: Mapping[str, str], data: bytes) -> send_hold.HoldReplayOutcome:
+            answers.append(replay(path, headers, data))
+            return answers[-1]
+
+        def finish_and_report(key: str) -> None:
+            finish(key)
+            if key == hold:
+                repeated.set()
+
+        with (patch.object(holds, "_replay", record), patch.object(holds, "_finish_release", finish_and_report),
+              self.new_item_repeats_wait()):
+            self.assertTrue(holds.send_now(hold))
+            self.assertTrue(repeated.wait(TEST_HANG_GUARD_SECS), "The server did not repeat the save.")
+        self.finish_new_item_posts()
+        answer = answers[-1] if hold in holds.open_saves() else holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(answer, send_hold.HeldResponse)
+        return HttpReply(answer.status, answer.content_type, answer.body)
+
+    @contextmanager
+    def new_item_repeats_wait(self) -> Generator[None]:
+        """Give each new timer of a held save a time that a test does not reach."""
+        holds = self.server.send_holds
+        start = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def start_late(hold: str, _seconds: float) -> None:
+            start(hold, 3600)
+
+        with patch.object(holds, "_start_timer", start_late):
+            yield
+
     def finish_new_item_posts(self) -> None:
         self.assertTrue(self.new_item_posts.wait_until_none_run())
         for thread in self.new_item_deliveries:
@@ -626,18 +757,27 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "".join(f"{owner} = {keeper.id}\n" for owner in owners), encoding="utf-8")
         return keeper
 
+    def lose_reply(self, active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        """Record the result as the server does, then close the connection before the page gets it."""
+        active.close_connection = True
+        if active.direct_save is not None:
+            active.direct_save.result = send_hold.HeldResponse(
+                status, "application/json; charset=utf-8", json.dumps(fields).encode())
+            active.direct_save.reply_started = True
+
     @contextmanager
     def lose_list_send_response(self) -> Generator[list[Mapping[str, object]]]:
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         respond = handler.json_response
         saved: list[Mapping[str, object]] = []
 
-        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                       hold: send_hold.HoldHeader | None = None) -> None:
             if active.path == review_page.NEW_ITEM_PATH and status == 200 and not saved:
                 saved.append(fields)
-                active.close_connection = True
+                self.lose_reply(active, status, fields)
             else:
-                respond(active, status, fields)
+                respond(active, status, fields, hold=hold)
 
         with patch.object(handler, "json_response", lose_first):
             yield saved
@@ -658,6 +798,31 @@ class ReviewLinksServerFixture(unittest.TestCase):
         finally:
             connection.close()
             self.finish_new_item_posts()
+
+    def held_result(self, path: str) -> tuple[int, str, dict[str, object]]:
+        """Read the result of a held send again until the server has finished the send."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (reply := self.held_http("GET", path))[0] == 202:
+            self.assertLess(time.monotonic(), deadline, "The server did not finish the held send.")
+        return reply
+
+    @contextmanager
+    def list_stop(self) -> Generator[None]:
+        """Keep the List stopped until the block ends. As in a real stop, each operation in flight ends first."""
+        folder = state_root()
+        admission.prepare()
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        # The server is in this process. If this process took the admission lock, each server operation would be part of it.
+        with file_lock.exclusive_within(folder / admission.GATE_LOCK, TEST_HANG_GUARD_SECS) as gate:
+            self.assertIs(gate, file_lock.LockResult.ACQUIRED)
+            while admission.holders(folder):
+                self.assertLess(time.monotonic(), deadline, "An operation in flight did not end.")
+                time.sleep(0.01)
+            admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
+        try:
+            yield
+        finally:
+            admission.write(admission.StopRecord("test", admission.StopState.RELEASED, folder / "backup"))
 
     def hold_states(self) -> list[str]:
         """Return the state of each saved hold file."""
@@ -728,11 +893,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
     def check_new_item_command(
         self, *, fail_retry: bool = False, change_mapping: bool = False, kind: new_item.ItemType = new_item.ItemType.BUG,
         review_type: review_items.ReviewType = review_items.ReviewType.BUG,
-        words_for_limit: Callable[[int], str] = lambda _limit: "The frame time graph has a gap.", prefix: str = "",
+        words: str = "The frame time graph has a gap.", prefix: str = "",
         legacy_notice: bool = False,
     ) -> list_records.ListItem:
         case = self.review_fixture()
-        words = words_for_limit(conf.read("review_links").whole("new_item.max_words_chars"))
         filed_words = prefix + words
         owner = case.ready_submission_recipient()
         unit = case.fixture.unit
@@ -805,6 +969,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(self.server, "delivery_status", case.status),
               patch.object(for_you, "console_address", return_value=for_you.ConsoleAddress("127.0.0.1", self.port)),
               patch("platform.system", return_value="Linux"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(new_item, "exchange", post),
               patch.object(case.status, "locked", track_delivery_lock),
               patch.object(record_store.NumberedRecords, "locked", track_list_lock),
@@ -812,11 +977,13 @@ class ReviewLinksServerFixture(unittest.TestCase):
               new_item_notice_log(self.root, morty.id) as log, redirect_stdout(output), redirect_stderr(errors)):
             arguments = [kind, unit.name, words, "--session", "another-session"]
             # A manual retry needs both a lost reply and an unreadable receipt.
+            saves = self.server.studio_cache.readers.saves
             with patch.object(review_submissions, "filed_list_submission", side_effect=OSError("Receipt unavailable.")):
                 code = new_item.main(arguments)
+            self.assertEqual(self.server.studio_cache.readers.saves, saves, "The command must name itself as an agent.")
             self.finish_new_item_posts()
             if fail_retry:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("The automatic retry could not connect.", errors.getvalue())
                 self.assertEqual(len(the_list.records(morty.id)), 1)
@@ -824,7 +991,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 if change_mapping:
                     _ = conf.path("producer_map").write_text("", encoding="utf-8")
             else:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("Pick a producer.", errors.getvalue())
                 self.assertEqual(investigation.records(owner.id), [])
@@ -847,11 +1014,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
         item, = the_list.records(morty.id, include_closed=True)
         notice, copy = read_new_item_notices(log)
         self.assertEqual(copy["rows"], [item.id])
-        self.assertEqual(copy["address"], f"session:{unit.current_session}")
+        self.assertEqual(copy["address"], f"staff:{unit.id}")
         self.assertIn(words, copy["words"])
         self.assertNotIn("answer-question --item", copy["words"])
         self.assertEqual(notice["rows"], [item.id])
-        self.assertEqual(notice["address"], f"session:{producer.current_session}")
+        self.assertEqual(notice["address"], f"staff:{producer.id}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         reference = f"List item {item.number}"
@@ -1108,7 +1275,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 # Keep coverage for a filing staged before investigations moved to List reports.
                 _ = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
             with stop:
-                response = self.new_item_http(body, finished=True)
+                response = self.failed_new_item(body) if stop_before_row else self.new_item_http(body, finished=True)
             self.assertEqual(response.status, 503 if stop_before_row else 200, response.body)
             before = the_list.records(morty.id, include_closed=True)
             if not stop_before_row:
@@ -1147,7 +1314,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                       patch.object(restarted, "locked", wraps=restarted.locked) as delivery_lock):
                     review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
                 read_staff.assert_called_once_with()
-                self.assertEqual(delivery_lock.call_count, int(answered_marker))
+                # The failed marker takes no claim. The check of its alert reads the state one time.
+                self.assertEqual(delivery_lock.call_count, int(answered_marker) + 1)
                 self.assertIn(str(failure), errors.getvalue())
                 self.assertEqual([item.address.request_id for item in
                                   review_submissions.pending_initial_deliveries(case.root)], [pending_request_id])
@@ -1162,6 +1330,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
             notice, = read_new_item_notices(log)
             self.assertEqual(notice["rows"], [row.id for row in rows])
             self.assertIn(request.words, notice["words"])
+            if stop_before_row:
+                self.assertIn(self.repeat_new_item(body).status, (200, 409))
+                self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
+                self.assertEqual(read_new_item_notices(log), [notice])
 
             if retire_producer:
                 _ = legacy_producer_fixture(owner.id, "")
@@ -1245,7 +1417,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         def on_mac(ssh: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(ssh[:4], ["ssh", "-o", "BatchMode=yes", "mac"])
-            forwarded = shlex.split(ssh[4])[2:]
+            command = shlex.split(ssh[4])
+            forwarded = command[3:command.index(")")]
             self.assertEqual(forwarded[0], "answer-question")
             self.assertNotIn("--machine", forwarded)
             output = StringIO()
@@ -1253,7 +1426,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                   patch.object(reply_tokens, "path", return_value=case.root / "absent-reply-token.key"),
                   patch.object(record_store, "local_machine", return_value=mac), redirect_stdout(output)):
                 status = change_page.main(forwarded)
-            return subprocess.CompletedProcess(ssh, status, output.getvalue(), "")
+            # SSH to the Mac ends with 0 for each command.
+            return subprocess.CompletedProcess(ssh, 0, output.getvalue() + f"\nrc={status}\n", "")
 
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(natedev / "review"),
                                     "SHOWRUNNER_STATE_DIR": str(natedev / "state")}),
@@ -1459,6 +1633,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 source.unlink()
             return read_note(path)
 
+        # Without the fact, the server moves the proofs before it binds its socket.
+        review_submissions.proof_move_fact_path().unlink(missing_ok=True)
         with (patch.object(record_store, "_review_scan_entries", side_effect=scan),
               patch.object(review_submissions, "_proof_move_header", side_effect=read_header),
               patch.object(record_store, "read_note_for_proof_move", side_effect=read_under_lock),
@@ -1560,7 +1736,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 saved['hold'] = hold_id = cast(str, self.held_http(
                     'POST', review_page.PAGE_PATH, form.encode(), headers=headers)[2]['hold'])
                 self.assertTrue(self.server.send_holds.send_now(hold_id))
-                self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+                self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
             else:
                 self.assertEqual(self.post(review_page.PAGE_PATH, form,
                                            headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
@@ -1722,6 +1898,58 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                  (200, {'outcome': 'saved', 'words_saved': True}))
         self.assertEqual(self.save_alerts, [])
 
+    def assert_pending_response(self, reply: dict[str, object]) -> None:
+        self.assertIs(reply.get("words_saved"), True, reply)
+        self.assertIs(reply.get("delivery_pending"), True)
+        self.assertIs(reply.get("detail_closed"), True)
+        self.assertTrue({"send_failure", "retry_delivery", "save_fault"}.isdisjoint(reply))
+
+    def release_pending_response(self, hold_id: str) -> None:
+        holds = self.server.send_holds
+        scheduled = threading.Event()
+        start = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def schedule(key: str, seconds: float) -> None:
+            start(key, seconds)
+            if key == hold_id:
+                scheduled.set()
+
+        with patch.object(holds, "_start_timer", side_effect=schedule):
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(scheduled.wait(TEST_HANG_GUARD_SECS))
+        status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}",
+                                          headers={send_hold.REQUEST_HEADER: hold_id})
+        self.assertEqual(status, 202, reply)
+        self.assert_pending_response(reply)
+
+    def restart_response(self, hold_id: str) -> None:
+        """Recover a Response from disk and let the hold timer send the message."""
+        server = self.server
+        self.assertTrue(server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        _ = self.enterContext(patch.object(review_link, "review_root", return_value=server.store_folder))
+        server.review_attempts = serve.ReviewSaveAttempts(server.review_attempts.folder)
+        server.send_holds = serve.StudioSendHolds(server.root / send_hold.HOLD_FOLDER,
+            send_hold.replay_to(server.bound_address, self.port), attempts=server.review_attempts)
+        server.send_holds.recover()
+        self.assertIsInstance(server.send_holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+        self.assert_response_saved(hold_id)
+
+    def finish_response(self, hold_id: str) -> None:
+        holds = self.server.send_holds
+        with holds._lock:  # pyright: ignore[reportPrivateUsage]
+            self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
+                lambda: hold_id not in holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(holds.send_now(hold_id), holds.result(hold_id, wait=0))
+        self.assert_response_saved(hold_id)
+
+    def assert_response_saved(self, hold_id: str) -> None:
+        status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
+        self.assertEqual(status, 200, reply)
+        self.assertIs(reply.get("words_saved"), True)
+        self.assertFalse(reply.get("delivery_pending"))
+        self.assertNotIn("send_failure", reply)
+        self.assertTrue(self.review_posts.wait_until_none_run())
+
     def failed_delivery_on_one_hold(self) -> FailedHoldDelivery:
         morty, case, cache = self.review_save_fault_fixture()
         key, owner, snapshot = self.answered_review_submission(case, cache)
@@ -1736,13 +1964,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[:2],
                              (202, 'held'))
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')) as send:
-            self.assertTrue(self.server.send_holds.send_now(hold_id))
-            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.release_pending_response(hold_id)
             self.assertTrue(self.review_posts.wait_until_none_run())
             original_key = next(cast(str, call.kwargs['key']) for call in send.call_args_list if call.args[0] == owner.id)
-        fields = review_page.review_fields(form)
-        retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempts[1]})
-        return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key, retry)
+        return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key)
 
     def filed_studio_team_question(self, *, changes: int = 0) -> tuple[ReviewPageFixture, str, list_page.ListRecord]:
         case = self.review_fixture(changes=changes)
@@ -1773,6 +1998,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
         recipient, sender, message = cast(tuple[str, str, str], send.call_args.args)
         self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
         self.assertIn(words, message)
+
+    def assert_closed_studio_question(self, arguments: tuple[object, ...], row: list_page.ListRecord, words: str) -> None:
+        """The owner gets the words of a question that closed before its delivery."""
+        recipient, sender, message = cast(tuple[str, str, str], arguments)
+        self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
+        self.assertIn(words, message)
+        self.assertIn("This question no longer accepts a reply.", message)
+        self.assertNotIn("answer-question", message)
 
     def save_studio_question_for_recovery(self, case: ReviewPageFixture, key: str,
                                           row: list_page.ListRecord, action: Literal["question", "answer"],
@@ -1825,7 +2058,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             restarted = change_page.DeliveryStatus(case.status.root)
             if mode == "new-alert":
                 change_page.recover_question_answers(restarted)
-                sent.assert_not_called()
+                sent.assert_called_once()
+                self.assert_closed_studio_question(sent.call_args.args, row, first_words)
                 alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
                 self.assertIn(first_words, alert["message"])
                 self.assertIn("This question no longer accepts a reply.", alert["message"])
@@ -1835,17 +2069,23 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 team = fixture_member("showrunner", name="alert-team")
                 with patch.object(change_page, "studio_alert_targets", return_value=(team.id,)):
                     change_page.recover_pending(restarted)
-                sent.assert_called_once()
-                self.assertEqual(sent.call_args.args[:2], (team.id, change_page.SENDER))
-                self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
-                message = cast(str, sent.call_args.args[2])
+                alert_call, question_call = sent.call_args_list
+                self.assert_closed_studio_question(question_call.args, row, first_words)
+                self.assertEqual(alert_call.args[:2], (team.id, change_page.SENDER))
+                self.assertEqual(alert_call.kwargs["purpose"], "alert")
+                message = cast(str, alert_call.args[2])
                 self.assertIn(first_words, message)
                 self.assertIn("This question no longer accepts a reply.", message)
                 self.assertNotIn("answer-question", message)
                 return
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        sent.assert_not_called()
+        # The first Ask had no receipt, so recovery sends it again one time with the same key.
+        sent.assert_called_once()
+        self.assertEqual((sent.call_args.args[0], sent.call_args.kwargs), (pending.call_args.args[0], pending.call_args.kwargs))
+        self.assertIn(first_words, cast(str, sent.call_args.args[2]))
+        self.assertIn("A newer question superseded this question.", cast(str, sent.call_args.args[2]))
+        self.assertEqual(cast(str, sent.call_args.args[2]).splitlines()[-1], cast(str, pending.call_args.args[2]).splitlines()[-1])
         command = cast(str, pending.call_args.args[2]).splitlines()[-1]
         arguments = shlex.split(command)[2:]
         answer = "Yes, it fits."
@@ -1904,8 +2144,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             with reply_lock:
                 self.assertTrue(original_holds.stop_if_idle())
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
-        guard = send_hold.released_file(send_hold.REPLAY_GUARD_RESPONSE)
-        atomic_file.write_text_atomic(folder / f'{held["hold"]}.json', json.dumps(guard))
+        legacy = send_hold.failed("The send may have left. Check before you send again.")
+        atomic_file.write_text_atomic(folder / f'{held["hold"]}.json', json.dumps(send_hold.released_file(legacy)))
         if list_saved:
             with capture_sender("send_to_staff") as send:
                 status, result = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
@@ -1915,7 +2155,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         attempts_folder = self.server.review_attempts.folder
         reopened = serve.ReviewSaveAttempts(attempts_folder)
         replay = Mock()
-        holds = send_hold.Holds(folder, replay, record_replay=reopened.record_hold_replay)
+        holds = serve.StudioSendHolds(folder, replay, attempts=reopened)
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         replay.assert_not_called()
@@ -1952,26 +2192,63 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def assert_stale_review_actions(self, case: ReviewPageFixture,
                                     scenarios: tuple[tuple[str, str], ...]) -> None:
+        for key in dict.fromkeys(key for key, _ in scenarios):
+            review_actions.record_action(review_items.read_reply_target(case.root, key, staff.snapshot()), 'Earlier words.')
         for key, outcome in scenarios:
             with self.subTest(key=key, outcome=outcome):
                 cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
                 try:
-                    self.assert_conflict_after_a_new_later_time(case, cache, key, outcome)
+                    self.assert_kept_after_a_new_later_time(case, cache, key, outcome)
                 finally:
                     cache.close()
                     review_later.path().unlink(missing_ok=True)
 
-    def assert_conflict_after_a_new_later_time(self, case: ReviewPageFixture,
-                                               cache: review_page.ReviewSnapshotCache, key: str, outcome: str) -> None:
+    def source_without_log(self, item: review_items.ReviewItem) -> tuple[object, tuple[review_events.ReviewLog, ...]]:
+        """Return all other saved data of the source, and its log."""
+        path = review_items.source_path(item)
+        text = path.read_text()
+        if isinstance(item.source, review_items.EfficiencySource):
+            reviews = efficiency_reviews.stored_reviews(efficiency_reviews.path(path))
+            review = cast(dict[str, object], reviews[decision_store.efficiency_identity(item)])
+            return (text, reviews), review_events.from_rows(cast(list[review_events.StoredReviewLog], review.pop('log')))
+        saved, = cast(list[str], re.findall(r'"\[\{\\"time\\": (?:[^"\\]|\\.)*"|\[\{"time": .*\}\]', text))
+        log = cast(str, json.loads(saved)) if saved.startswith('"') else saved
+        return text.replace(saved, ''), review_events.decode(log)
+
+    def assert_only_the_words_are_new(self, item: review_items.ReviewItem, note: unapplied_saves.Note,
+                                      source: tuple[object, tuple[review_events.ReviewLog, ...]],
+                                      listed: list_records.ListItem | investigation.NoListDestination) -> None:
+        fields, log = self.source_without_log(item)
+        self.assertEqual(fields, source[0])
+        if not note.keeper:
+            self.assertEqual(log[:-1], source[1])
+            self.assertTrue(note.reason)
+            message = (f'nate pressed {note.action} on {note.identity}. The action was not applied.\n'
+                       + f'Reason: {note.reason}\n{note.words}')
+            self.assertEqual((log[-1].who, log[-1].words, log[-1].feedback_request_id), ('nate', message, ''))
+            return
+        self.assertEqual(log, source[1])
+        current = list_records.load(note.keeper, note.identity)
+        sent = note.feedback()
+        self.assertEqual(current.log[-1].what, replace(
+            sent, state='sent', confirmed_recipients=(sent.recipient_id(note.keeper),)))
+        if isinstance(listed, list_records.ListItem):
+            self.assertEqual(replace(current, updated=listed.updated, log=current.log[:-1]), listed)
+
+    def assert_kept_after_a_new_later_time(self, case: ReviewPageFixture,
+                                           cache: review_page.ReviewSnapshotCache, key: str, outcome: str) -> None:
         read = review_items.read_current
         until = datetime.fromisoformat('2031-12-01T18:30:00-05:00')
         snapshot = cache.get()
-        request = case.card_body(snapshot, key, outcome, 'These words must stay unsaved.')
+        words = 'These words stay on the item.'
+        request = case.card_body(snapshot, key, outcome, words)
         if outcome == 'later':
             request += '&later=2099-01-01T12%3A00'
+        source = self.source_without_log(snapshot.records[key])
+        listed = review_actions.review_destination(snapshot.records[key])
+        if isinstance(listed, list_destination.ListDestination):
+            listed = list_records.load(listed.keeper, f'L{listed.number}')
         changed = False
-        path = review_items.source_path(snapshot.records[key])
-        before = path.read_bytes()
 
         def insert_later_after_read(root: Path, item: review_items.ReviewItem,
                                     members: staff.StaffSnapshot, *, include_filed: bool = False,
@@ -1984,15 +2261,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return current
 
         with patch.object(self.server, 'review_cache', cache), patch.object(
-                self.server, 'delivery_status', case.status), patch.object(change_page, 'send_to_staff') as sent, patch.object(
+                self.server, 'delivery_status', case.status), patch.object(
                 review_items, 'read_current', side_effect=insert_later_after_read):
-            status, reply = self.post(review_page.PAGE_PATH, request)
-            if status == 200:
-                self.assertTrue(case.fixture.delivery_done.wait(TEST_HANG_GUARD_SECS))
-            self.assertEqual(status, 409, reply)
-            sent.assert_not_called()
+            label = unapplied_saves.button_name(review_page.PAGE_PATH, parse_qs(request))
+            note = self.post_kept(review_page.PAGE_PATH, request, label, words)
         self.assertTrue(changed)
-        self.assertEqual(path.read_bytes(), before)
+        self.assert_only_the_words_are_new(snapshot.records[key], note, source, listed)
         self.assertEqual(review_later.times().get(key), until)
         self.assertEqual(cache.get().records[key].state, snapshot.records[key].state)
 
@@ -2005,6 +2279,40 @@ class ReviewLinksServerFixture(unittest.TestCase):
         finally:
             connection.close()
 
+    def post_kept(self, path: str, form: str, label: str, words: str, *, attempt: str = "") -> unapplied_saves.Note:
+        """Check the reply, the saved words and the one message to the producer."""
+        hold = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: hold}
+        if attempt:
+            headers[review_page.SAVE_ATTEMPT_HEADER] = attempt
+        server = self.server
+        root = server.review_cache.root if path in serve.CARD_SAVE_PATHS else server.store_folder
+        with (patch.object(server, "store_folder", root), patch.object(review_link, "review_root", return_value=root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            status, body = self.post(path, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+            if status == 202:
+                # The page reads the result of a Not fixed save from its hold.
+                saved = server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(saved, send_hold.HeldResponse), saved
+                status, body = saved.status, saved.body
+            self.assertEqual(status, 200, body[:400])
+            result = cast(dict[str, object], json.loads(body))
+            self.assertIs(result.get("applied"), False, result)
+            self.assertEqual(result["action"], label)
+            note = unapplied_saves.find(root, hold)
+            assert isinstance(note, unapplied_saves.Note)
+            self.assertEqual(note.words, words)
+            sent.assert_called_once()
+            recipient, _, message = cast(tuple[str, str, str], sent.call_args.args)
+            self.assertEqual(recipient, note.producer)
+            self.assertIn(label, message)
+            self.assertIn(words, message)
+            if note.keeper:
+                item = list_records.load(note.keeper, note.identity)
+                feedback = the_list.feedback_requests(item)[note.request]
+                self.assertEqual((feedback.action, feedback.form_words, feedback.state), ("not-applied", words, "sent"))
+            return note
+
     def post(self, path: str, body: str, *, origin: str = "", headers: Mapping[str, str] | None = None,
              wait_for_delivery: bool = True) -> tuple[int, bytes]:
         review_post = path in serve.CARD_SAVE_PATHS
@@ -2016,8 +2324,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             connection.request("POST", path, body, {**sent, **(headers or {})})
             response = connection.getresponse()
             content = response.read()
-            if review_post and wait_for_delivery:
-                self.assertTrue(self.review_posts.wait_until_none_run())
+            if wait_for_delivery:
+                posts = self.review_posts if review_post else self.change_posts
+                self.assertTrue(posts.wait_until_none_run())
             return response.status, content
         finally:
             connection.close()
@@ -2072,7 +2381,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD, "Content-Type": "application/x-www-form-urlencoded"})
 
     def open_for_you_browser(self, *, from_navigation: bool = False) -> Callable[[str], None]:
-        """Open the For you frame and return a browser assertion runner."""
+        """Open the Needs me rows of the Studio and return a browser assertion runner."""
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         _ = self.enterContext(patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""}))
         browser = shared_chrome(self)
@@ -2081,26 +2390,31 @@ class ReviewLinksServerFixture(unittest.TestCase):
             reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, browser.session)
             self.assertNotIn("exceptionDetails", reply, reply)
 
-        browser.navigate(f"http://127.0.0.1:{self.port}/console/?page={'settings' if from_navigation else 'for-you'}")
+        place = "?page=settings" if from_navigation else FOR_YOU_QUERY
+        browser.navigate(f"http://127.0.0.1:{self.port}/console/{place}")
         evaluate(r"""
 (async()=>{
-window.entry=document.querySelector('[data-page=for-you]');
+window.entry=document.querySelector('[data-page=studio]');
+window.badge=entry.querySelector('[data-studio-count]');
+window.badgeCount=()=>badge.hidden ? '0' : badge.textContent;
 window.check=(ok,message)=>{if(!ok) throw new Error(message);};
-window.until=async predicate=>{
- const end=performance.now()+5000;
+window.until=async(predicate,ms=5000)=>{
+ const end=performance.now()+ms;
  while(!predicate()){
   check(performance.now()<end,'The frame did not update.');
   await new Promise(resolve=>requestAnimationFrame(resolve));
  }
 };
-if(!document.querySelector('[data-console-page=for-you]')){
- await until(()=>!entry.hidden);
- window.previousBadgeLabel=entry.getAttribute('aria-label');
- entry.click();
+if(!document.querySelector('[data-console-page=studio]:not([hidden])')){
+ await until(()=>!badge.hidden);
+ window.previousBadgeStale=entry.hasAttribute('data-stale');
+ // The Needs me link opens the Studio at its Needs me rows.
+ document.querySelector('[data-mobile-page=studio]').click();
 }
-window.actionFrame=document.querySelector('[data-console-page=for-you]');
+window.actionFrame=document.querySelector('[data-console-page=studio]');
 window.page=()=>actionFrame.contentDocument;
-await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readyState==='complete');
+window.stops=()=>page().querySelector('[data-stops-now]');
+await until(()=>page()?.readyState==='complete' && page().querySelector('[data-stops-now]'),15000);
 })();
 """)
         return evaluate
@@ -2108,7 +2422,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
     @staticmethod
     def for_you_fixture_row(key: str = "action/fixture", reason: str = "The release is waiting.") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore access", "github-warmup", "mac", "/fixture", "release",
-                                 reason, "The release", "", "open", "manual", "")
+                                 reason, "The release", "", "open", "manual")
 
     def check_for_you_refusal_answer_reads(self, *, legacy: bool) -> None:
         case = self.review_fixture()
@@ -2170,8 +2484,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
 
         def check_routes(message: bytes, count: int, *, expect_partial: bool = False,
                          measure_index: bool = False) -> None:
-            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console",
-                          "/console/for-you.json?view=count"):
+            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console"):
                 reads: dict[str, int] = {}
                 index_reads: dict[str, int] = {}
                 with self.subTest(route=route, count=count), ExitStack() as probes:
@@ -2212,17 +2525,9 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
                         self.assertIn(message, reply.body)
                     else:
                         result = cast(dict[str, object], json.loads(reply.body))
-                        if route.endswith("view=console"):
-                            parts = cast(list[str], result.get("kept_parts", []))
-                            self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
-                            self.assertEqual(result["count"], count)
-                        elif expect_partial:
-                            self.assertIs(result.get("partial"), True)
-                            self.assertIs(result["available"], False)
-                            self.assertEqual(result["other_count"], count)
-                        else:
-                            self.assertIs(result["available"], True)
-                            self.assertEqual(result["count"], count)
+                        parts = cast(list[str], result.get("kept_parts", []))
+                        self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
+                        self.assertEqual(result["count"], count)
 
         rebuild = rebuild_row.RebuildAnswer((), False, needs=())
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(case.root)}),
@@ -2233,12 +2538,12 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
                 check_routes(b"Sending answer.", 1, expect_partial=True)
                 with (patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as repair,
                       redirect_stderr(StringIO()) as log):
-                    index.maintain()
+                    self.assertFalse(index.maintain())
                 self.assertEqual([call.args[0] for call in repair.call_args_list], [damaged, unreadable])
                 self.assertIn("recursion", log.getvalue().lower())
                 check_routes(b"Sending answer.", 1, expect_partial=True)
                 _ = damaged.write_text("{}")
-                index.maintain()
+                _ = index.maintain()
             check_routes(b"Sending answer.", 1)
             error = "The owner is offline. " + 'é"\\' * 50_000 + "End of the error."
             with status.locked():
@@ -2264,14 +2569,14 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             good_closeout = closeout.read_bytes()
             _ = closeout.write_text(json.dumps({"failed_delivery": {"attempt": attempt, "last_error": "Bad record."}}))
             with redirect_stderr(StringIO()) as log:
-                index.maintain()
+                self.assertFalse(index.maintain())
             self.assertIn("Invalid delivery field review_list", log.getvalue())
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
             with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as read_stale:
                 self.assertEqual(self.request(detail_route).status, 404)
             read_stale.assert_not_called()
             _ = closeout.write_bytes(good_closeout)
-            index.maintain()
+            _ = index.maintain()
             check_routes(failed_notice, 1)
 
             # Restore a completed delivery at the same path, with its original modification time.
@@ -2282,27 +2587,27 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
-            index.maintain()
+            _ = index.maintain()
             check_routes(b'data-count="0"', 0)
 
             # Restore the pending record after maintenance removes the index entry.
             _ = restored.write_bytes(pending_delivery)
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
-            index.maintain()
+            _ = index.maintain()
             check_routes(failed_notice, 1)
             with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as unchanged:
-                index.maintain()
+                _ = index.maintain()
             unchanged.assert_not_called()
 
             entry, = refusal_answer_index.entries(case.root, question.path, [])
             entry.unlink()
             with status.locked(), ThreadPoolExecutor(1) as worker, redirect_stderr(StringIO()) as log:
-                worker.submit(index.maintain).result(TEST_HANG_GUARD_SECS)
+                self.assertFalse(worker.submit(index.maintain).result(TEST_HANG_GUARD_SECS))
                 self.assertFalse(entry.exists())
             self.assertIn("A delivery write is in progress.", log.getvalue())
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
-            index.maintain()
+            _ = index.maintain()
             self.assertTrue(entry.is_file())
             check_routes(failed_notice, 1, measure_index=True)
 
@@ -2449,26 +2754,19 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
     def post_go(self, body: str, *, client: str = "127.0.0.1",
                 send_error: Exception | Callable[..., change_page.DeliveryOutcome | None] | None = None
                 ) -> tuple[int, bytes, Mock]:
-        """Post one Go and wait until its delivery ends."""
-        delivered = threading.Event()
-        deliver = list_page.deliver_go
+        """Post one Go and wait until its delivery and its save end, so the next Go of the item runs in its own request."""
         go_post = serve.ReviewLinksHandler.go_post
 
         def post_from_client(handler: serve.ReviewLinksHandler) -> None:
             handler.client_address = (client, handler.client_address[1])
             go_post(handler)
 
-        def deliver_and_finish(ledger: Path, go_id: str) -> None:
-            try:
-                _ = deliver(ledger, go_id)
-            finally:
-                delivered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send_error) as delivery,
-              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client),
-              patch.object(list_page, "deliver_go", side_effect=deliver_and_finish)):
+              patch.object(list_page, "deliver_go", wraps=list_page.deliver_go) as deliver,
+              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client)):
             code, reply = self.post(go_ledger.GO_PATH, body)
-            if code == 200:
-                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(self.go_posts.wait_until_none_run(), "The Go POST did not finish.")
+            self.assertEqual(deliver.called, code == 200, "A Go with code 200 starts its delivery.")
         return code, reply, delivery
 
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:
@@ -2478,43 +2776,48 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             messages.setdefault(cast(str, sent_call.args[0]), []).append(cast(str, sent_call.args[2]))
         return messages
 
+    @contextmanager
+    def restarted_server(self) -> Generator[serve.ReviewLinksServer]:
+        """Start a second server on the same root that answers requests, because a recovery sends each held action to it.
+
+        Its periodic work stays off, so only the recovery changes the records."""
+        replay_to = send_hold.replay_to
+        def replay_from_the_new_port(address: str, port: int) -> send_hold.Replay:
+            # The live server starts again on its old port. This one has a new port, so each stored origin must name it.
+            replay = replay_to(address, port)
+            return lambda path, headers, data: replay(path, {
+                name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
+        with (patch.object(send_hold, "replay_to", replay_from_the_new_port),
+              ReviewLinksTestServer(("127.0.0.1", 0), self.root) as restarted):
+            answering = threading.Thread(target=restarted.serve_forever, daemon=True)
+            answering.start()
+            try:
+                yield restarted
+            finally:
+                restarted.shutdown()
+                answering.join(TEST_HANG_GUARD_SECS)
+                self.assertFalse(answering.is_alive(), "The second server did not stop.")
+
     def restart_and_recover_all(self, send: Callable[..., None] | None = None) -> list[tuple[str, str]]:
         """Start a second server that runs the Go and List Tell recoveries; return each send and its message."""
         recovered = threading.Event()
-        recover = list_page.recover_pending
-        def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                               stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"),
-              patch.object(list_page, "recover_pending", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+              self.restarted_server()):
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [(cast(str, sent_call.args[0]), cast(str, sent_call.args[2])) for sent_call in delivery.call_args_list]
 
     def restart_and_recover_goes(self, send: Callable[..., None] | None = None) -> list[str]:
         """Start a second server on the same root and return the recipients of its Go resend."""
         recovered = threading.Event()
-        recover = list_page.recover_goes
-        def recover_and_finish(ledger: Path, *, stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, stopping=stopping)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
-              patch.object(list_page, "recover_goes", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_goes", side_effect=set_at_end(list_page.recover_goes, recovered)),
+              self.restarted_server() as restarted):
+            for hold in restarted.send_holds.open_saves():
+                self.assertIsInstance(restarted.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list]
 
     def post_sequence_hold(self, keeper: staff.StaffId, item: list_records.ListItem, number: int, *,
@@ -2564,11 +2867,23 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
                 + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"
             )
 
-    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None,
+                           server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
+        """Post an Accounts move. For a submitted move, wait for its end and give its result."""
+        status, reply = self.accounts_move_start(fields, port=port)
+        if status != 200 or fields["action"] != "submit" or "when" in fields:
+            return status, reply
+        run = (server or self.server).profile_moves.find(str(fields["request_id"]))
+        assert run is not None
+        return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
+
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None,
+                            press: str = "") -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
-                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"})
+                               {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                                **({send_hold.REQUEST_HEADER: press} if press else {})})
             response = connection.getresponse()
             return response.status, cast(dict[str, object], json.loads(response.read()))
 
@@ -2762,10 +3077,10 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
                     self.assertEqual((member(recovered)["profile"], member(recovered)["revision"]), (new, member(state)["revision"]))
                     self.assertEqual(recovered["receipts"], [])
 
-                    status, refused = self.accounts_move_post(stale, port=port)
+                    status, refused = self.accounts_move_post(stale, port=port, server=reader)
                     self.assertEqual((status, refused["state"]), (409, "refused"), refused)
                     self.assertEqual(self.accounts_move_data(port)["receipts"], [])
-                    status, unconfirmed = self.accounts_move_post(submission, port=port)
+                    status, unconfirmed = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, unconfirmed["state"], unconfirmed["operation_id"]),
                                      (200, "pending", pending["operation_id"]), unconfirmed)
                     self.assertIn("the live profile does not match", str(unconfirmed["reason"]))
@@ -2782,14 +3097,14 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
                     assert stored is not None
                     self.assertEqual(stored.operation_id, pending["operation_id"])
                     effort = "medium"
-                    status, saved = self.accounts_move_post(submission, port=port)
+                    status, saved = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, saved["state"], saved["operation_id"]),
                                      (200, "saved", unconfirmed["operation_id"]), saved)
                     [proved] = cast(list[dict[str, object]], self.accounts_move_data(port)["receipts"])
                     expected_profile = "codex:gpt-6.2-sol:medium" if family_switch else new
                     self.assertEqual((proved["state"], proved["proof"]), ("proved", {
                         "profile": expected_profile, "account": destination, "revision": member(recovered)["revision"]}))
-                    self.assertEqual(self.accounts_move_post(submission, port=port), (200, saved))
+                    self.assertEqual(self.accounts_move_post(submission, port=port, server=reader), (200, saved))
                     if family_switch:
                         self.assertEqual(switched, [destination])
                         update.assert_not_called()
@@ -2845,7 +3160,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
         record = kill_action.SavedKillAction("a" * 32, run, saved, staff.StaffId("fixture"), "fixture",
                                               kill_action.FinishedStop(1000), kill_action.OutsideCommandTree())
         folder = self.root / ".review-link-build-kill"
-        folder.mkdir()
+        folder.mkdir(exist_ok=True)
         _ = (folder / f"{run.reference}.json").write_text(admission_wire.encode_record(record))
         self.publish_kill_rows(run.reference)
         actions = kill_action.KillActions(self.root)
@@ -2854,6 +3169,8 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
               patch.object(serve, "builds_operator", return_value=True),
               patch.object(self.server, "kill_actions", actions),
               patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_merge_targets", return_value={}),
+              patch.object(kill_action, "live_ci_targets", return_value={}),
               patch.object(time, "time", return_value=1000) as clock):
             if read_before_expiry:
                 self.assertEqual(json.loads(self.request(kill_action.PATH).body)["results"], [saved])
@@ -2909,8 +3226,6 @@ def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
             entry['waitingWhy'] = why
         if len(row) > 13 and row[13] is True:
             entry['type'] = review_items.ReviewType.RESPONSE
-        if len(row) > 14 and isinstance(action_status := row[14], str):
-            entry['actionStatus'] = action_status
         if len(row) > 15 and row[15] is True:
             entry['unreadAnswer'] = True
         if len(row) > 16 and row[16] is True:
@@ -3207,9 +3522,18 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
                 self._stop.set()
             return False
 
-        with patch.object(self._wake, 'wait', side_effect=wait):
+        with patch.object(self.readers.review.ready, 'wait', side_effect=wait):
             self._update()
         self._stop.clear()
+
+
+@dataclass(frozen=True)
+class ReviewFirefox:
+    send: Callable[..., object]
+    page_load_strategy: str
+
+    def __call__(self, name: str, **parameters: object) -> object:
+        return self.send(name, **parameters)
 
 
 class ReviewPageFixture(unittest.TestCase):
@@ -3317,10 +3641,7 @@ class ReviewPageFixture(unittest.TestCase):
         _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
-            "page.review.url=python:scripts.review_links.review_page:page_url\n"
-            + "page.review.items=python:scripts.review_links.review_page:waiting_items\n"
-            + "page.review.icon=inbox\npage.review.title=Review\n"
-            + "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
+            "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
             + "status.reading_delay_seconds=1\nstatus.review.age_limit_seconds=45\n")
         _ = write_config_fixture(config / "review_links.conf",
             "review_words_rows=4\nlater_soon_minutes=60\nlater_morning=09:00\n"
@@ -3351,29 +3672,32 @@ class ReviewPageFixture(unittest.TestCase):
     def check_response_delivery_failure(self, *, lost: bool) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        receipt = serve.SavedReviewAttempt(
+            words_saved=True, hold_id='a'*24,
+            response_delivery=serve.ResponseFeedbackDeliveryTarget(sent.key, sent.path, 'Thank you for the answer.'),
+            delivery_outcome=serve.ReviewDeliveryInProgress('a'*24))
+        pending = {'pending': True, **receipt.reply_fields()}
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),heldFetch=window.fetch,failures=[];
- const content=document.querySelector('[data-review]'),message='Delivery failed: The owner is offline.';
- const retryFailure='Delivery failed: The relay stopped.';
- const lost=LOST;
- let report,reported,retried,retries=0;
+ const content=document.querySelector('[data-review]'),lost=LOST;
  const row=()=>content.querySelector('[data-list-item][data-type="response"]');
  const empty={version:'after-save',index:{n:[],r:[]},facts:pageRefreshFacts()};
+ const key=row().dataset.key;
+ let reads=0,finish;
  window.fetch=(url,options)=>{
-  if(url===reviewSaveFailurePath) return new Promise(resolve=>{report=resolve;reported=new URLSearchParams(options.body);});
-  if(url==='/console/review-delivery-retry'){
-   retried=new URLSearchParams(options.body);
-   if(++retries===1) return Promise.resolve(Response.json({outcome:'saved',words_saved:true,
-    send_failure:retryFailure,retry_delivery:true}));
-   return Promise.resolve(Response.json({outcome:'saved',words_saved:true}));
+  if(url===reviewSaveFailurePath) failures.push('A saved Response needs no report from the page.');
+  if(String(url).endsWith('/'+'a'.repeat(24))){
+   reads++;
+   if(lost && reads===1) return Promise.reject(new TypeError('Lost reply.'));
+   if(reads===(lost ? 2 : 1)) return Promise.resolve(Response.json(PENDING_REPLY,
+    {status:202,headers:{'X-Send-Hold':'pending'}}));
+   return new Promise(resolve=>{finish=resolve;});
   }
-  if(String(url).endsWith('/'+'a'.repeat(24)))
-   return lost ? Promise.resolve(Response.json({hold_state:'missing'},{status:404})) :
-    Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,send_failure:message}));
   const query=new URL(url,location.href).searchParams;
   if(query.get('version')==='1' || query.has('index')) return Promise.resolve(Response.json(empty));
   return heldFetch(url,options);
@@ -3387,53 +3711,17 @@ class ReviewPageFixture(unittest.TestCase):
   await until(()=>toast()?.getAnimations().length,'The Undo toast did not show.');
   toast().getAnimations()[0].finish();
   await until(()=>content.dataset.version===empty.version,'The refreshed index did not arrive.');
-  await until(()=>report,'Review did not check the delivery failure.');
-  report(Response.json({outcome:'saved',words_saved:true,send_failure:message,hold:'a'.repeat(24),
-   retry_delivery:true,save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
-  await until(()=>!reviewSaveReports.active,'The outcome check did not finish.');
-  const entry=document.querySelector('[data-draft-list-key]');
-  if(!entry?.textContent.includes('Save failed at 7:30')) failures.push('Show the alert for the failed delivery.');
-  if(lost){
-   if(entry?.querySelector('textarea').value!==words || entry?.querySelector('p').textContent!=='Save failed at 7:30 AM; sent to save-holder' ||
-    entry?.querySelector('button').textContent!=='Got it')
-    failures.push('The receipt keeps the words, the delivery failure, and Got it in Not saved.');
-  }
-  const current=row() && recordDetails(row()).querySelector('[data-review-form]');
-  if(!current?.isConnected || !recordIsOpen(row()) || current.elements.feedback.value!==words ||
-   current.querySelector('[data-send-status]').textContent!==message)
-   failures.push('A failed delivery keeps the Response, the words, and the failure after refresh.');
-  if(lost){
-   document.querySelector('[data-review-draft-toggle]').click();
-   const button=entry.querySelector('button');
-   if(button.disabled) failures.push('Got it remains enabled for the closed Response.');
-   row().querySelector('.list-toggle').click();
-   await until(()=>!row() || !recordIsOpen(row()),'The Response stayed open.');
-   const originalReport=reported;
-   report=null;
-   button.click();
-   if(!button.disabled || !entry.querySelector('p').hidden || entry.getAttribute('aria-busy')!=='true')
-    failures.push('Got it must hide the old failure while delivery starts.');
-   await until(()=>retried,'Got it did not retry delivery.');
-   if(retried.get('row')!==originalReport.get('row') || retried.get('token')!==originalReport.get('token') ||
-    retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
-    failures.push('Got it retries the signed delivery without submitting the feedback again.');
-   await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!==retryFailure ||
-      entry.querySelector('textarea').value!==words)
-    failures.push('Show the new failure and keep the words before the report arrives.');
-   report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
-    retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));
-   await until(()=>!reviewSaveReports.active,'The retry report did not finish.');
-   if(!entry.textContent.includes('Save failed at 7:31') || entry.textContent.includes('Save failed at 7:30') ||
-    entry.querySelector('p').textContent!=='Save failed at 7:31 AM; sent to save-holder')
-    failures.push('Show the alert from the latest failed retry.');
-   button.click();
-   await until(()=>!document.querySelector('[data-draft-list-key]'),'A successful retry did not clear Not saved.');
-  }
+  await until(()=>finish,'The server did not receive the next result read.');
+  if(reviewDraftWords(key)) failures.push('The draft stayed after the save.');
+  if(row() && recordIsOpen(row())) failures.push('The card stayed open after the save.');
+  if(content.querySelector('.review-drafts') || /Delivery failed|Save failed|Got it/.test(content.innerText))
+   failures.push('A pending message needs no action on the page.');
+  finish(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true},{headers:{'X-Send-Hold-Outcome':'result'}}));
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        markup = browser_markup(self.root).replace('</body>', probe.replace('LOST', json.dumps(lost))+'</body>')
+        probe = probe.replace('PENDING_REPLY', json.dumps(pending)).replace('LOST', json.dumps(lost))
+        markup = browser_markup(self.root).replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     def check_response_refusal_notice(self, *, retry: bool) -> None:
@@ -3454,9 +3742,11 @@ class ReviewPageFixture(unittest.TestCase):
  let refused=false;
  window.fetch=(url,options)=>{
   if(String(url).endsWith('/'+'a'.repeat(24))){
-   if(refused) return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'}));
+   const headers={'X-Send-Hold-Outcome':'result'};
+   if(refused) return Promise.resolve(Response.json(
+    {answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'},{headers}));
    refused=true;
-   return Promise.resolve(Response.json({reason},{status:409}));
+   return Promise.resolve(Response.json({reason},{status:409,headers}));
   }
   const query=new URL(url,location.href).searchParams;
   if(refused && (query.has('index') || query.get('version')==='1')) return Promise.resolve(Response.json(fresh));
@@ -3466,6 +3756,7 @@ class ReviewPageFixture(unittest.TestCase):
   first.querySelector('.list-toggle').click();
   const form=await readyReviewCard(first),words='These words belong to the Response.';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>toast()?.getAnimations().length,'The Undo toast did not show.');
   other().querySelector('.list-toggle').click();
@@ -3502,7 +3793,8 @@ class ReviewPageFixture(unittest.TestCase):
     def long_review_with_response(self) -> str:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=0\n')
         owner = self.ready_submission_recipient()
-        sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        with legacy_question_store():
+            sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         # Exercise the Review response before a List migration.
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
@@ -3531,6 +3823,7 @@ class ReviewPageFixture(unittest.TestCase):
  const check=(ok,message)=>{if(!ok) failures.push(message);};
  const requests=[],filings=[];
  window.fetch=(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
   if(url===reviewSaveFailurePath)
    return new Promise(respond=>filings.push({respond,body:new URLSearchParams(options.body)}));
   if(options?.method==='POST') return new Promise(resolve=>requests.push(resolve));
@@ -3544,10 +3837,11 @@ class ReviewPageFixture(unittest.TestCase):
   row.querySelector('.list-toggle').click();
   return readyReviewCard(row);
  };
- const draftButton=document.querySelector('[data-review-draft-toggle]');
- const list=document.querySelector('#review-draft-list');
  const inline=key=>content.querySelector('[data-unsaved-review-key="'+CSS.escape(key)+'"]');
- const entry=key=>list.querySelector('[data-draft-list-key="'+CSS.escape(key)+'"]');
+ const entry=key=>reviewDrafts.get(key);
+ const noAlert=()=>!/(Save failed at|save-holder)/.test(content.innerText);
+ const visibleReason=reason=>content.innerText.includes(reason);
+ const currentForm=key=>recordDetails(row(key))?.querySelector('[data-review-form]');
  try{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
@@ -3577,6 +3871,7 @@ class ReviewPageFixture(unittest.TestCase):
         setup = r"""
   const fetchSnapshot=window.fetch,posts=[],replies=[];
   window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(options?.method!=='POST') return fetchSnapshot(url,options);
    posts.push(new URLSearchParams(options.body));
    return new Promise(resolve=>replies.push(resolve));
@@ -3587,17 +3882,13 @@ class ReviewPageFixture(unittest.TestCase):
    row.querySelector('.list-toggle').click();
    return readyReviewCard(row);
   };
-  const list=document.querySelector('#review-draft-list');
   const refuse=async key=>{
    await until(()=>posts.length===1,'the first POST');
    await open(OTHER_KEY);
    shown='fresh';
    replies[0](Response.json({reason:'this item changed while Review was open.'},{status:409}));
    await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the refreshed index');
-   document.querySelector('[data-review-draft-toggle]').click();
-   const entry=list.querySelector('[data-draft-list-key="'+CSS.escape(key)+'"]');
-   await until(()=>entry && !entry.querySelector('button').disabled,'the list action');
-   return entry;
+   return open(key);
   };
 """.replace('OTHER_KEY', json.dumps(other_key))
         self.assertEqual(firefox_probe_results(snapshot_probe_page(
@@ -3640,7 +3931,6 @@ class ReviewPageFixture(unittest.TestCase):
         with self.subTest(key=key, boundary='table'):
             self.assertNotIn(key, {entry['key'] for entry in snapshot.entries})
             self.assertNotIn(key.encode(), snapshot.full_index.body)
-            self.assertNotIn(key.encode(), snapshot.legacy_index.body)
         with self.subTest(key=key, boundary='body'):
             with self.assertRaises(review_page.OpenStudioReport) as body:
                 _ = snapshot.body(key)
@@ -3839,7 +4129,7 @@ STEPS
 </script>"""
         probe = probe.replace("WAIT_FOR_BROWSER_STATE", WAIT_FOR_BROWSER_STATE).replace("STEPS", steps)
         probe = probe.replace("FRESH_CARD", json.dumps(fresh.decode()).replace('</', '<\\/'))
-        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=card), [[]])
+        self.assertEqual(self.firefox_probe_results(probe.encode(), reload_page=pasted_image.with_assets(card)), [[]])
 
     def long_log_records(self, extra: int = 0) -> list[review_items.ReviewItem]:
         """Return three change rows; change-2 has a log of 40 entries plus extra newer entries."""
@@ -4030,7 +4320,7 @@ STEPS
 
     @classmethod
     @contextmanager
-    def start_firefox(cls) -> Generator[Callable[..., object]]:
+    def start_firefox(cls) -> Generator[ReviewFirefox]:
         with tempfile.TemporaryDirectory(prefix='review-firefox-') as temporary:
             profile = Path(temporary)
             _ = (profile / 'user.js').write_text(FIREFOX_TEST_PREFS)
@@ -4049,7 +4339,7 @@ STEPS
 
     @staticmethod
     @contextmanager
-    def marionette_commands(browser: ManagedProcess[bytes]) -> Generator[Callable[..., object]]:
+    def marionette_commands(browser: ManagedProcess[bytes]) -> Generator[ReviewFirefox]:
         output = browser.stdout
         assert output is not None
         descriptor = output.fileno()
@@ -4094,12 +4384,13 @@ STEPS
 
             sequence = 0
 
-            def command(name: str, **parameters: object) -> object:
+            def command(name: str, *, timeout: float = USE_SESSION_TIMEOUT, **parameters: object) -> object:
                 nonlocal sequence
                 sequence += 1
                 payload = json.dumps([0, sequence, name, parameters]).encode()
-                connection.sendall(str(len(payload)).encode() + b':' + payload)
-                message = receive()
+                with marionette_limit(connection, timeout), marionette_command(browser, name):
+                    connection.sendall(str(len(payload)).encode() + b':' + payload)
+                    message = receive()
                 if not isinstance(message, list):
                     raise AssertionError(f'{name}: {message}')
                 fields = cast(list[object], message)
@@ -4108,10 +4399,10 @@ STEPS
                 return fields[3]
 
             _ = receive()
-            _ = command('WebDriver:NewSession', capabilities={})
-            _ = command('WebDriver:SetTimeouts', pageLoad=30000, script=30000)
+            session = cast(dict[str, dict[str, str]], command('WebDriver:NewSession', pageLoadStrategy='none'))
+            _ = command('WebDriver:SetTimeouts', script=30000)
             connection.settimeout(45)
-            yield command
+            yield ReviewFirefox(command, session['capabilities']['pageLoadStrategy'])
 
     @contextmanager
     def firefox_commands(self, url: str) -> Generator[Callable[..., object]]:
@@ -4144,50 +4435,36 @@ STEPS
             send = self.firefox()
             if send is not opened[0]:
                 opened = send, open_tab(send)
+                wait_for_firefox_load(send, url)
             return send(name, **parameters)
 
-        try:
-            yield command
-        finally:
+        def close_tab() -> None:
             send, original = opened
             if self.browser_session is not None and send is self.browser_session[0]:
                 _ = send('WebDriver:CloseWindow')
                 _ = send('WebDriver:SwitchToWindow', handle=original)
 
+        try:
+            yield command
+        except BaseException as error:
+            try:
+                close_tab()
+            except Exception as cleanup_error:
+                error.add_note(f"Firefox tab cleanup failed: {cleanup_error}")
+            raise
+        else:
+            close_tab()
+
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
-        self.run_probe_with_tab(handler, complete, route, self.firefox_commands)
-
-    @staticmethod
-    @contextmanager
-    def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
         browser = shared_firefox()
-        with browser.single_origin_page(destination, 1600, 1100):
-            def command(name: str, **parameters: object) -> object:
-                return browser.command(name, parameters)
-
-            yield command
-
-    def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
-                                route: str) -> None:
-        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab)
-
-    def run_probe_with_tab(
-        self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
-        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]],
-    ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                with browser.single_origin_page(f'http://127.0.0.1:{server.server_port}{route}', 1600, 1100):
                     if not complete.wait(TEST_HANG_GUARD_SECS):
-                        try:
-                            state = command('WebDriver:ExecuteScript', args=[], script=
-                                'return {visibilityState:document.visibilityState, hasFocus:document.hasFocus()};')
-                        except (AssertionError, OSError, RuntimeError) as error:
-                            state = f'unavailable ({error})'
-                        self.fail(f'The browser did not post the probe result. Page state {state!r}.')
+                        self.fail(browser.probe_failure('The browser did not post the probe result.'))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -4196,14 +4473,6 @@ STEPS
     def firefox_probe_results(self, page: bytes, *, width: int | None = None,
                               reload_page: bytes = b'', image: bytes = b'',
                               legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
-        return self.probe_results(self.run_browser_probe, page, width=width, reload_page=reload_page,
-                                  image=image, legacy_pages=legacy_pages)
-
-    def probe_results(
-        self, run_probe: Callable[[type[BaseHTTPRequestHandler], threading.Event, str], None], page: bytes, *,
-        width: int | None = None, reload_page: bytes = b'', image: bytes = b'',
-        legacy_pages: Mapping[str, bytes] | None = None,
-    ) -> list[list[str]]:
         results: list[list[str]] = []
         complete = threading.Event()
         frame = b'<iframe src="/accounts"></iframe>' if width is None else (
@@ -4235,7 +4504,13 @@ STEPS
                 _ = self.wfile.write(body)
 
             def do_POST(self) -> None:
-                payload = self.rfile.read(int(self.headers['Content-Length']))
+                payload = self.rfile.read(int(self.headers['Content-Length'] or 0))
+                if self.path.endswith('/confirm'):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    _ = self.wfile.write(b'{}')
+                    return
                 results.append(cast(list[str], json.loads(payload)))
                 self.send_response(204)
                 self.end_headers()
@@ -4245,7 +4520,7 @@ STEPS
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        run_probe(Probe, complete, '/')
+        self.run_browser_probe(Probe, complete)
         return results
 
     def check_owner_refresh(self, page: str, initial: dict[str, object], fresh: dict[str, object],
@@ -4414,7 +4689,8 @@ STEPS
 
     def file_response(self, owner: staff.StaffId) -> str:
         request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner)
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertTrue(review_submissions.answer(saved.key, 'Use the wide layout.', saved.reply_token))
         return f'question/{owner}/{saved.path.name}'
@@ -4575,11 +4851,12 @@ const selection={owner:fixture.owner,type:fixture.matches?fixture.kind:'question
 history.replaceState(null,'','#'+new URLSearchParams(selection));
 window.fetch=async(url,options={})=>{
  const route=new URL(url,location.href);
+ if(route.pathname.endsWith('/confirm')) return Response.json({});
  if(route.pathname==='/send-hold/'+hold){
   filing.resolve();
   await confirmFiling.promise;
   sent=true;
-  return Response.json(fixture.receipt);
+  return Response.json(fixture.receipt,{headers:{'X-Send-Hold-Outcome':'result'}});
  }
  if(route.pathname==='/console/review/new-item'){
   if(options.method==='POST'){
@@ -4739,6 +5016,7 @@ let postCount=0;
 window.setInterval=()=>0;
 window.fetch=(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
+ if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  postCount++;
  return new Promise(resolve=>posts.set(new URLSearchParams(options.body).get('row'),resolve));
 };

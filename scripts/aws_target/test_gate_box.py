@@ -31,6 +31,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_box, 
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.test_aws_trial import unpack_boot_script as unpack_boot_script
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.build_queue import queue_view
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_stat import process_fields
@@ -45,6 +46,25 @@ TRANSFER_MARKER = 'fixture-transfer-query-marker'
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_module_path_limits_binary_settings_to_style_tests_with_a_pack(self) -> None:
+        environment = {'PATH': '/tools'}
+        links: dict[str, object] = {'style': 'fixture'}
+        request: dict[str, object] = {'style_base_missing': True}
+        root = Path('/box')
+        style = Path('scripts/style/test_reader.py')
+        other = Path('scripts/lib/test_reader.py')
+        self.assertEqual(gate_box.module_path(root, links, request, environment, style, 'base'), environment)
+        self.assertEqual(gate_box.module_path(root, {}, {}, environment, style), environment)
+        self.assertEqual(gate_box.module_path(root, links, request, environment, other), {'PATH': '/box/style:/tools'})
+        self.assertEqual(gate_box.module_path(root, links, {}, environment, other, 'base'), {'PATH': '/box/style:/tools'})
+        self.assertEqual(gate_box.module_path(root, links, request, environment, style), {
+            'PATH': '/box/style:/tools', 'STYLE_READER_BINARY': '/box/style/cargo-style',
+            'STYLE_TEST_FINDING_BINARY': '/box/style/cargo-style'})
+        links['style_base'] = 'base fixture'
+        self.assertEqual(gate_box.module_path(root, links, {}, environment, style, 'base'), {
+            'PATH': '/box/style_base:/tools', 'STYLE_READER_BINARY': '/box/style_base/cargo-style',
+            'STYLE_TEST_FINDING_BINARY': '/box/style_base/cargo-style'})
+
     def test_redaction_handles_large_records_and_matches_across_blocks(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         secrets = root / 'transfer-secrets'
@@ -154,8 +174,8 @@ subprocess.run = check_transfer
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        guest = gate_box.GUEST.replace('        entry(root, links, result)\n',
-                                      '        candidate.log_box_end = lambda root: None\n        entry(root, links, result)\n')
+        guest = gate_box.GUEST.replace('            entry(root, links, result)\n',
+                                      '            candidate.log_box_end = lambda root: None\n            entry(root, links, result)\n')
         with mock.patch.object(gate_box, 'GUEST', guest):
             reply, _ = fixture.guest()
         self.assertEqual(reply['verdict'], 'pass', reply)
@@ -566,6 +586,54 @@ curl() {
         self.assertEqual(uploads, ['box_end cpu_ticks=user=1 nice=2 system=3 idle=4 iowait=5 irq=6 softirq=7 steal=8\n'
                                    + 'box_end swap_total_kib=0\nbox_start ami_hash=fixture\n'])
 
+    def test_the_browser_read_fills_the_cache_and_ends_when_files_are_absent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        command, folder = root / 'bin/chromium', root / 'unwrapped/libexec/chromium'
+        command.parent.mkdir()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, PATH=str(command.parent))))
+
+        def log() -> str:
+            (root / 'boot.log').unlink(missing_ok=True)
+            reader = gate_box.start_browser_read(root)
+            reader.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(reader.is_alive())
+            return (root / 'boot.log').read_text() if (root / 'boot.log').exists() else ''
+
+        with self.subTest('the command is absent'):
+            self.assertEqual(log(), '')
+        for name, text in (('the command names no program file', b'#!/bin/sh\n'), ('the command is a program', b'\x7fELF\xff'),
+                           ('the files are absent', f'#!/bin/sh\nexec "{folder}/chromium"  "$@"\n'.encode())):
+            with self.subTest(name):
+                _ = command.write_bytes(text)
+                command.chmod(0o700)
+                self.assertEqual(log(), '')
+        folder.mkdir(parents=True)
+        for name, size in (('chromium', 20), ('resources.pak', 9), ('icudtl.dat', 1), ('large-unused.pak', 30)):
+            with (folder / name).open('wb') as output:
+                _ = output.truncate(size * 1024 ** 2)
+        with self.subTest('all files are present'):
+            self.assertRegex(log(), r'^\S+Z browser files read: 30 MiB in \d+\.\d s\n$')
+        with self.subTest('the guest ends during a read that never ends'):
+            code = '''import sys, threading
+from pathlib import Path
+from unittest import mock
+from scripts.aws_target import gate_box
+
+def never_ends(path, mode='r', *args, **words):
+    if mode == 'rb':
+        reading.set()
+        threading.Event().wait()
+    return ordinary_open(path, mode, *args, **words)
+
+ordinary_open, reading = Path.open, threading.Event()
+with mock.patch.object(Path, 'open', never_ends):
+    gate_box.start_browser_read(Path(sys.argv[1]))
+    assert reading.wait({guard})
+'''.replace('{guard}', str(TEST_HANG_GUARD_SECS))
+            reply = subprocess.run([sys.executable, '-c', code, str(root)], cwd=ROOT, capture_output=True, text=True,
+                                   timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
+
     def test_production_boot_has_absolute_expiry_and_no_type_package(self) -> None:
         links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size',
                  'guest': 'https://fixture.invalid/requests/attempt.guest.py', 'request': 'https://fixture.invalid/requests/attempt.json',
@@ -575,6 +643,11 @@ curl() {
             script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertLessEqual(len(script.encode()), 16384)
         _, script = unpack_boot_script(script)
+        cargo = gate_box.user_data({**links, 'cargo_source': 'https://fixture.invalid/source/cargo.pack',
+                                    'source_sha256': 'a' * 64, 'cargo_sha256': 'b' * 64, 'image_tools': 'true'},
+                                   'fixture-revision', 20, 5, 1800)
+        self.assertLessEqual(len(cargo.encode()), 16384)
+        self.assertIn('ln -sf "$(command -v id)" /usr/bin/id', unpack_boot_script(cargo)[1])
         self.assertIn('--on-calendar=@1800000000', script)
         self.assertIn('shutdown -h now', script)
         self.assertRegex(script, r'while sleep 5(?:;| &&)')
@@ -587,6 +660,7 @@ curl() {
         self.assertIn('stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial', script)
         objects = {
             'source': 'source/' + 'a' * 64 + '.bundle',
+            'style': 'source/attempt.style.tar.gz',
             'guest': 'requests/attempt.guest.py',
             'request': 'requests/attempt.json',
             'log': 'artifacts/attempt/gate.log',
@@ -603,10 +677,13 @@ curl() {
                 full = {**links, **signed, 'attempt': 'a' * 32, 'region': 'us-west-2', 'mode': 'gate',
                         'commit': 'a' * 40, 'tree': 'b' * 40, 'instance_type': 'c7a.4xlarge',
                         'origin': 'https://example.invalid/team/project.git'}
+                full['style_sha256'] = 'b' * 64
                 parallel = gate_box.user_data(full, 'f' * 40, 20, 5, 1800)
                 self.assertLessEqual(len(parallel.encode()), 16384)
                 _, parallel = unpack_boot_script(parallel)
                 self.assertIn('gate_profile() {', trial_tests.boot_session(parallel))
+                self.assertIn('nix-store --import', parallel)
+                self.assertNotIn('PATH="$box_dir/style:', parallel)
                 self.assertIn('sys.exit(boot_with_source(bootstrap, image_tools=False))', parallel)
                 serial = gate_box.user_data({**full, 'paired': 'true'}, 'f' * 40, 20, 5, 1800)
                 self.assertLessEqual(len(serial.encode()), 16384)
@@ -742,6 +819,7 @@ curl() {
             gate_source.archive(repo, root, (candidate, main))
             archive = root / gate_source.SOURCE_ARCHIVE
             links = {'commit': candidate, 'tree': gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'),
+                     'origin': 'https://example.invalid/team/project.git',
                      'source_sha256': gate_source.archive_sha256(archive)}
             request: dict[str, object] = {'origin_main': main,
                 'origin_main_tree': gate_source.git(repo, 'rev-parse', main + '^{tree}')}
@@ -762,6 +840,36 @@ curl() {
                 input=f'{previous}\n{historical_blob}\n', text=True, capture_output=True, check=True)
             self.assertEqual(lookup.stdout.splitlines(), [f'{previous} missing', f'{historical_blob} missing'])
             self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
+
+            paired = root / 'paired'
+            paired.mkdir()
+            paired_request: dict[str, object] = {
+                **request, 'task': 'paired',
+                'base': {'commit': main, 'tree': request['origin_main_tree']},
+                'changed': {'commit': candidate, 'tree': links['tree']},
+            }
+            changed = gate_box.restore_current_files(paired, links, paired_request, get)
+            # Load the queue reader without starting the Mac process scan.
+            reader: dict[str, object] = {}
+            script = queue_view.mac_build_script().partition('\n')[2]
+            exec(script.partition('print(json.dumps(read_reading()))')[0], reader)
+            repository_name = cast(Callable[[str], str], reader['repository_name'])
+            for worktree in (checkout, paired / 'base', changed):
+                with self.subTest(checkout=worktree.name, reader='queue'):
+                    self.assertEqual(repository_name(str(worktree)), 'project')
+                with self.subTest(checkout=worktree.name, reader='git'):
+                    self.assertEqual(gate_source.git(worktree, 'remote', 'get-url', 'origin'), links['origin'])
+
+            relative = root / 'relative'
+            relative.mkdir()
+            origin = '--cache/project.git'
+            local = gate_box.restore_current_files(relative, {**links, 'origin': origin}, request, get)
+            self.assertEqual(gate_source.git(local, 'remote', 'get-url', 'origin'), origin)
+
+            missing = root / 'missing'
+            missing.mkdir()
+            with self.assertRaises(gate_box.GuestSourceRejected):
+                _ = gate_box.restore_current_files(missing, {k: v for k, v in links.items() if k != 'origin'}, request, get)
 
             for field, diagnostic in (('source_sha256', 'source checksum'),
                                       ('tree', 'commit or tree'), ('origin_main_tree', 'commit or tree')):
@@ -787,12 +895,18 @@ curl() {
         self.assertIn('shell "$@"', script)
         self.assertIn("message='GateToolsUnavailable'", script)
 
-    def test_production_boot_stages_and_errors_with_local_stubs(self) -> None:
-        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
-                                    'source ready', 'tests start', 'result upload', 'overlap', 'overlap bwrap unavailable',
-                                    'overlap version start', 'overlap copy exited', 'overlap signal',
-                                    'overlap timing 503', 'saved guest', 'old summary',
-                                    'image tools', 'image bwrap unavailable', 'image overlap'))
+    def test_production_boot_early_errors_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable'))
+
+    def test_production_boot_later_stages_and_saved_files_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('source ready', 'tests start', 'result upload', 'saved guest', 'old summary'))
+
+    def test_production_boot_overlap_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('overlap', 'overlap bwrap unavailable', 'overlap version start',
+                                    'overlap copy exited', 'overlap signal', 'overlap timing 503'))
+
+    def test_production_boot_prepared_image_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('image tools', 'image bwrap unavailable', 'image overlap'))
 
     def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
         self.production_boot_stubs(('', 'final log upload'), compressed=True)
@@ -932,6 +1046,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + 'SelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
                     + 'def box_type_dirs(requested, checker): return (*requested, checker)\n'
+                    + 'start_gate_job = None\n'
                     + 'def run_suites(*args, **kwargs):\n'
                     + '    if os.environ["FAIL_STAGE"] == "tests start": raise RuntimeError("fixture tests start failure")\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-types", "w") as output: output.write(" ".join(args[1]))\n'
@@ -955,6 +1070,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + f'GUEST_TRANSFERS = {gate_box.GUEST_TRANSFERS!r}\n'
                     + f'PAIRED_GUEST = {gate_box.PAIRED_GUEST!r}\n'
                     + f'CANDIDATE_GUEST = {candidate_guest!r}\n'
+                    + 'import os\nfrom types import SimpleNamespace\nstyle_tools = SimpleNamespace(STYLE="style", BASE="style_base", PROGRAM="cargo-style")\n'
+                    + inspect.getsource(gate_box.module_path)
                     + inspect.getsource(gate_box.run_guest)
                     + '\ndef encode_run(run): return {"passed": run.passed}\n'
                     + 'def completion_record(*args, **kwargs): return {"kind": "gate_run"}\n')
@@ -1132,6 +1249,9 @@ elif name == 'runuser':
                     return (f'if [ "$*" != {shlex.quote(" ".join(words))} ] || [ "$#" != {len(words)} ]; then\n'
                             + '    printf "unexpected arguments: %s\\n" "$*" >&2\n    exit 1\nfi\n')
                 clone_rendezvous = f'''case "$FAIL_STAGE" in
+    '')
+        # The guest does not wait for the browser read, so the clone waits for its log line.
+        until grep -q ' browser files read: ' "$FIXTURE/box/boot.log"; do sleep 0.01; done ;;
     overlap*)
         printf '%s\\n' "$$" > "$FIXTURE/clone-started"
         if [ "$FAIL_STAGE" = 'overlap copy exited' ]; then kill -KILL "$PPID"; exit 1; fi
@@ -1215,6 +1335,16 @@ esac
                 if failure == 'overlap version start':
                     _ = (tools / 'cargo').write_text('#!/no-such-fixture-interpreter\n')
                 (tools / 'python3').symlink_to(sys.executable)
+                if failure:
+                    # A read of this pipe never ends. The guest must not wait for the background browser read.
+                    os.mkfifo(tools / 'chromium', 0o700)
+                else:
+                    browser = root / 'unwrapped/libexec/chromium'
+                    browser.mkdir(parents=True)
+                    for name in ('chromium', 'resources.pak', 'icudtl.dat'):
+                        _ = (browser / name).write_text('fixture')
+                    _ = (tools / 'chromium').write_text(f'#!/bin/sh\nexec "{browser}/chromium" "$@"\n')
+                    (tools / 'chromium').chmod(0o700)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
                          'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': mode.value,
                          'origin': 'https://example.invalid/repo.git', 'guest': 'https://fixture.invalid/requests/attempt.guest.py',
@@ -1287,7 +1417,15 @@ esac
                 boot_script = root / 'boot.sh'
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
-                _ = environment.pop('PYTHONPATH', None)
+                # The guest selects the candidate checkout after the clone. Load only the guard before that step.
+                startup = root / 'startup'
+                startup.mkdir()
+                guard = ROOT / 'scripts/lib/python_startup/message_guard_test_support.py'
+                _ = (startup / 'sitecustomize.py').write_text(
+                    'import runpy\ntry:\n'
+                    + f'    runpy.run_path({str(guard)!r})["install"]()\n'
+                    + 'except Exception as error:\n    raise SystemExit(str(error)) from error\n')
+                environment['PYTHONPATH'] = str(startup)
                 # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
                 # The bash folder holds few tools, so the loop runs with few links.
                 bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent
@@ -1321,6 +1459,7 @@ esac
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
+                self.assertEqual(' browser files read: 0 MiB in ' in log, failure == '')
                 if failure == '' and not candidate_change:
                     self.assertIn('box_start cpu_ticks=', ledger.text(uploads[0], 'body'))
                     final_log = next(ledger.text(row, 'body') for row in reversed(uploads)

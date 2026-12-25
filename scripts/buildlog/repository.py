@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ from typing import Literal, cast
 
 from scripts.buildlog import store
 from scripts.lib import git_files
+from scripts.lib.conf import ConfigurationStamp, UnstampedConfiguration, file_stamp
 from scripts.lib.build_folder_names import (
     BUILD_FOLDER_SIDECAR as BUILD_FOLDER_SIDECAR,
     CLAIM_LOCKS as CLAIM_LOCKS,
@@ -22,6 +24,8 @@ from scripts.lib.build_folder_names import (
 )
 
 GIT_TIMEOUT_S = 5
+# The environment values that select the system and account configuration files of Git.
+_GIT_CONFIG_VARIABLES = ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "HOME", "XDG_CONFIG_HOME")
 MANIFEST_IDENTITY_PREFIX = "manifest-path:"
 LINT_COPY_FOLDER_STEM = "verify-lint-copy"
 LINT_COPY_TREE_NAME = "tree"
@@ -115,10 +119,20 @@ def repository_key(directory: str) -> str:
                 manifest = parent / "Cargo.toml"
                 if manifest.is_file():
                     return MANIFEST_IDENTITY_PREFIX + str(manifest.resolve())
-    remote = output(["git", "-C", directory, "remote", "get-url", "origin"], directory, GIT_TIMEOUT_S)
-    if remote and remote.strip():
-        return remote_identity(remote.strip(), directory)
-    return git_root_key(directory)
+    origin = _origin(directory)
+    if not origin:
+        return git_root_key(directory)
+    # A local clone is the same repository as its source.
+    seen: set[Path] = set()
+    while ((source := _local_origin_checkout(origin, directory)) is not None and source.common_dir not in seen
+           and (upstream := _origin(str(source.toplevel)))):
+        seen.add(source.common_dir)
+        origin, directory = upstream, str(source.toplevel)
+    return remote_identity(origin, directory)
+
+
+def _origin(directory: str) -> str:
+    return (output(["git", "-C", directory, "remote", "get-url", "origin"], directory, GIT_TIMEOUT_S) or "").strip()
 
 
 def git_root_key(directory: str) -> str:
@@ -314,7 +328,53 @@ def _mac_rewrites_without_worktree(common: Path) -> str:
     return result.stdout
 
 
+@dataclass(frozen=True)
+class _GitConfigFiles:
+    """The stamps of the files that Git reads for one repository."""
+
+    files: tuple[tuple[Path, ConfigurationStamp | UnstampedConfiguration], ...]
+
+
+@lru_cache(maxsize=4)
+def _account_git_config_files(_variables: tuple[str | None, ...]) -> tuple[Path, ...]:
+    """Name the system and account files for these environment values."""
+    paths: list[Path] = []
+    for variable in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"):
+        result = subprocess.run(["git", "--git-dir", os.devnull, "var", variable], capture_output=True,
+                                text=True, timeout=GIT_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        if result.returncode != 1:
+            result.check_returncode()
+            paths.extend(map(Path, result.stdout.splitlines()))
+    return tuple(paths)
+
+
 def _mac_origin(common: Path) -> str:
+    """Read the origin again only after a change to a Git configuration file."""
+    paths = (*_account_git_config_files(tuple(map(os.environ.get, _GIT_CONFIG_VARIABLES))),
+             common / "config", common / "config.worktree")
+    # An included file has no stamp here, and a relative path depends on the working directory.
+    if not all(path.is_absolute() for path in paths) or any(map(_includes_git_config, paths)):
+        return _read_mac_origin(common)
+    return _saved_mac_origin(common, _GitConfigFiles(tuple((path, file_stamp(path)) for path in paths)))
+
+
+def _includes_git_config(path: Path) -> bool:
+    return _stamped_includes(path, file_stamp(path))
+
+
+@lru_cache(maxsize=1024)
+def _stamped_includes(path: Path, stamp: ConfigurationStamp | UnstampedConfiguration) -> bool:
+    if isinstance(stamp, UnstampedConfiguration):
+        return False
+    return re.search(r"\[\s*include", path.read_text(errors="replace"), re.IGNORECASE) is not None
+
+
+@lru_cache(maxsize=256)
+def _saved_mac_origin(common: Path, _files: _GitConfigFiles) -> str:
+    return _read_mac_origin(common)
+
+
+def _read_mac_origin(common: Path) -> str:
     urls: list[str] = []
     if (common / "config.worktree").exists():
         # A worktree origin can activate a conditional include in another scope.
@@ -392,7 +452,11 @@ def _local_origin_checkout(origin: str, directory: str) -> git_files.Checkout | 
     url = origin.removeprefix("file://")
     if directory and _relative_local_origin(origin):
         url = os.path.join(directory, url)
-    return _git_checkout(url) if os.path.isabs(url) and os.path.isdir(url) else None
+    checkout = _git_checkout(url) if os.path.isabs(url) and os.path.isdir(url) else None
+    # The search also finds a checkout that only contains the origin, for example around a bare repository.
+    if checkout is None or Path(url).resolve() not in (checkout.toplevel, checkout.git_dir, checkout.common_dir):
+        return None
+    return checkout
 
 
 def _stored_local_origin_git_dir(common: str) -> str | None:

@@ -14,6 +14,7 @@ from scripts.direct import pass_record as pass_recorder
 
 import argparse
 from collections.abc import Callable, Generator, Iterable
+from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, redirect_stderr, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -39,7 +40,8 @@ import sys
 import uuid
 from typing import Literal, Protocol, TextIO, cast, final
 
-from scripts.agents import detached_runs, pane_record, remote, shutdown_record, worker_lifecycle
+from scripts.agents.detached_run_record import stop_committed
+from scripts.agents import detached_runs, pane_record, remote, shutdown_record, stop_results, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
 from scripts.direct import phase_paths, progress_history, recorder_state
@@ -608,6 +610,16 @@ def _pass_done_path(run: Path, row: staff.StaffRow, stage: str) -> Path:
     return run / f".{digest}.pass-done.json"
 
 
+def _pending_answer_path(run: Path, row: staff.StaffRow, instance: str, completion_id: str) -> Path:
+    return run / f".{_answer_digest(json.dumps((row.id, instance, completion_id)))}.pending-answer.json"
+
+
+def forget_session_receipts(row: staff.StaffRow, run: Path, instance: str, completion_id: str) -> None:
+    """Remove the receipts that name a position in the transcript of an old session."""
+    _pass_done_path(run, row, completion_id).unlink(missing_ok=True)
+    _pending_answer_path(run, row, instance, completion_id).unlink(missing_ok=True)
+
+
 def _read_pass_done(path: Path, instance: object, stage: str) -> SavedPassDone | NoMatchingDone:
     saved = worker_lifecycle.read_json_object(path)
     if not saved or saved.get("instance") != instance:
@@ -708,7 +720,7 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
             own = [item for item in live if item.get("pane_dispatch_id", instance) == instance]
             if instance and own:
                 can_park = not stopped and all(item.get("pane_dispatch_id") == instance
-                    and not item.get("stop_pass_requested") and not item.get("self_stop") for item in live)
+                    and not stop_committed(item) for item in live)
                 return DispatchWaitingForRuns(tuple(sorted(item["run_id"] for item in own)), True, reply, can_park=can_park)
     return reply
 
@@ -1461,6 +1473,15 @@ class CompletionNotices(Protocol):
 
 def _completion_notices() -> CompletionNotices:
     return cast(CompletionNotices, cast(object, import_module("scripts.herdr.turn_end")))
+
+
+class ProgramSwitch(Protocol):
+    def resume_worker_program(self, row: staff.StaffRow, record: staff.StaffSnapshot,
+                              hold: worker_panes.WorkerLockHold) -> stop_results.ResumeResult | Enum: ...
+
+
+def _program_switch() -> ProgramSwitch:
+    return cast(ProgramSwitch, cast(object, import_module("scripts.agents.stop_resume")))
 
 
 def _require_review_order(owner: staff.StaffRow, role: WorkerRole | worker_panes.WorkerRoleUnavailable,
@@ -2606,6 +2627,20 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     return _free_name(parent, role, record)
 
 
+def worker_for_name(parent: StaffId, role: WorkerRole, name: str, record: staff.StaffSnapshot, *,
+                    additional_runs: tuple[Path, ...] = ()) -> WorkerName:
+    """Give an existing worker its own work, and map a new name to a free worker or the lowest free number."""
+    named = WorkerName.parse(name)
+    if role.startswith("astra-") or worker_admission.find_worker(record, parent, name) is not None:
+        return named
+    # A worker name is a role and the lowest free number (List 2996).
+    selected = select_worker(parent, role, record, additional_runs=additional_runs)
+    chosen = selected if isinstance(selected, WorkerName) else _free_name(parent, role, record)
+    if chosen.value != name:
+        print(f"{name}: a worker name is a role and a number. {chosen.value} does this work.", file=sys.stderr)
+    return chosen
+
+
 def _first_reusable(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot,
                     reusable: list[worker_panes.WorkerPane], *, runs: unit_runs.LauncherRunDirectories | None,
                     additional_runs: tuple[Path, ...]) -> WorkerName | None:
@@ -2649,12 +2684,14 @@ def launch(target: worker_panes.StaffWorker,
 def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         configuration: models_registry.LaunchModelConfiguration | None = None) -> worker_panes.WorkerStart:
     with staff.row_operation(parent):
-        if not name:
+        record = staff.snapshot()
+        if name:
+            chosen = worker_for_name(parent, role, name, record)
+        else:
             # An idle worker takes the work first; a new name only when none is free (List 2996).
-            record = staff.snapshot()
-            chosen = select_worker(parent, role, record)
-            name = (chosen if isinstance(chosen, WorkerName) else _free_name(parent, role, record)).value
-        return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
+            selected = select_worker(parent, role, record)
+            chosen = selected if isinstance(selected, WorkerName) else _free_name(parent, role, record)
+        return worker_panes.start_or_resume(parent, chosen, role, configuration=configuration)
 
 
 @herdr.pane_evidence_run()
@@ -2749,8 +2786,12 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             record = staff.snapshot()
         runs = unit_runs.LauncherRunDirectories({}, {}) if name else _assignment_runs(
             record, parent, role, additional=(session_dir,))
-        chosen = (WorkerName.parse(name) if name else
-                  select_worker(parent, role, record, runs=runs))
+        if not name:
+            chosen = select_worker(parent, role, record, runs=runs)
+        elif name == _free_name(parent, role, record).value:
+            chosen = WorkerName.parse(name)
+        else:
+            chosen = worker_for_name(parent, role, name, record, additional_runs=(session_dir,))
         if not isinstance(chosen, WorkerName):
             if isinstance(chosen, worker_panes.StartRefused) and chosen.reason is worker_panes.StartRefusal.BUSY_ROLE_CHANGE:
                 print(f"{chosen.reason.value}: {chosen.detail}", file=sys.stderr)
@@ -2978,7 +3019,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
             for run_id in waiting_runs:
                 path = run / detached_runs.DETACHED_RUNS_DIR / f"{run_id}.json"
                 print(f"{name.value}: parked for detached run {run_id}. Wait for the result. "
-                      + "To cancel this run, use the following command.\n"
+                      + "This command stops only the run. The pass stays open.\n"
                       + "~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop "
                       + f"--reason 'Cancel the parked work' {shlex.quote(str(path))}", file=sys.stderr)
             return ExitCode.UNCERTAIN
@@ -2997,8 +3038,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
                 staff.StaffRefused, staff.StaffUnreadable) as error:
             return _refuse_answer(name, str(error))
     blocked_codex = state.status is herdr.AgentStatus.BLOCKED and isinstance(backend, staff.CodexBackend)
-    scope = _answer_digest(json.dumps((row.id, instance, completion_id)))
-    path = run / f".{scope}.pending-answer.json"
+    path = _pending_answer_path(run, row, instance, completion_id)
     request = _answer_request(path, row, backend, state.status, text)
     if isinstance(request, AnswerBlocked):
         code = ExitCode.BUSY if request is AnswerBlocked.PENDING else ExitCode.UNCERTAIN
@@ -3328,37 +3368,146 @@ def end(parent: StaffId, name: WorkerName, *,
                 return ExitCode.KEPT
         if recovery is not CompletionRecovery.RECOVERED:
             # A dead worker sends no DONE: a stopped pane closes when that wait is its only hold.
-            result = worker_panes.close(parent, name, lock=hold, park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
+            with worker_panes.defer_worker_anomalies():
+                result = worker_panes.close(parent, name, lock=hold, park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
             if isinstance(result, worker_panes.Kept):
                 print(_end_refusal(row, record, result.reason), file=sys.stderr)
                 return ExitCode.KEPT
             if isinstance(result, worker_panes.UncertainWorker):
+                print(f"{row.name}: {' '.join(result.reason.splitlines())}", file=sys.stderr)
                 return ExitCode.UNCERTAIN
         if retire:
             _ = staff.retire(row.id)
         return ExitCode.OK
 
 
-def resume_receipt(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, *, run: Path
-                   ) -> DispatchNotSubmitted | DispatchSubmitted | DispatchComplete | DispatchEvidenceUnknown | DispatchAwaitingReply:
+type ResumeReceipt = DispatchNotSubmitted | DispatchSubmitted | DispatchComplete | DispatchEvidenceUnknown | DispatchAwaitingReply
+
+
+@dataclass(frozen=True)
+class FileStamp:
+    device: int
+    inode: int
+    modified: int
+    size: int
+
+    @classmethod
+    def of(cls, info: os.stat_result) -> FileStamp:
+        return cls(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+
+class MoveWorkerReads:
+    """Share complete file reads only within one move. Concurrent misses can read independently."""
+
+    def __init__(self) -> None:
+        self.states: dict[Path, tuple[FileStamp, dict[str, object]]] = {}
+        self.receipts: dict[tuple[Path, str], tuple[FileStamp, ResumeReceipt]] = {}
+        self.stopped: set[StaffId] = set()
+        self.finished: bool = False
+
+    def state(self, run: Path) -> dict[str, object]:
+        path = run / unit_runs.STATE_FILE
+        try:
+            previous = self.states.get(path)
+            if previous is not None and previous[0] == FileStamp.of(path.stat()):
+                # pass_slots replaces the top-level pass field during normalization.
+                return previous[1].copy()
+            with path.open(encoding="utf-8") as stream:
+                stamp = FileStamp.of(os.fstat(stream.fileno()))
+                value = cast(object, json.load(stream))
+            if not isinstance(value, dict):
+                raise ValueError("expected a JSON object")
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            raise worker_lifecycle.WorkerStateUnreadable(path, str(error)) from error
+        state = cast(dict[str, object], value)
+        self.states[path] = stamp, state
+        return state.copy()
+
+    def early_state(self, parent: StaffId, run: Path) -> dict[str, object]:
+        self.check_needed(parent)
+        return self.state(run)
+
+    def check_needed(self, parent: StaffId) -> None:
+        if self.finished or parent in self.stopped:
+            raise CancelledError
+
+    def receipt(self, source: Path, instance: str, *, preparing: StaffId | None = None) -> ResumeReceipt:
+        key = source, instance
+        previous = self.receipts.get(key)
+        if previous is not None and previous[0] == FileStamp.of(source.stat()):
+            return previous[1]
+        with source.open("rb") as stream:
+            stamp = FileStamp.of(os.fstat(stream.fileno()))
+            def checkpoint(_offset: int) -> None:
+                if preparing is not None:
+                    self.check_needed(preparing)
+
+            entries = (item if isinstance(item, worker_admission.TornTranscriptRecord)
+                       else worker_admission.transcript_entry(item, None)
+                       for item in worker_admission.transcript_stream_records(stream, checkpoint=checkpoint if preparing else None))
+            receipt = transcript_receipt(entries, DispatchPrompt(instance, include_stage_two=True), DoneReply(instance)).receipt
+        if not isinstance(receipt, DispatchEvidenceUnknown):
+            self.receipts[key] = stamp, receipt
+        return receipt
+
+    def prepare(self, parents: Iterable[StaffId], record: staff.StaffSnapshot) -> None:
+        for parent in parents:
+            if self.finished:
+                return
+            if parent in self.stopped:
+                continue
+            try:
+                _ = resume_workers(parent, record, reads=self, early=True)
+            except CancelledError:
+                continue
+            except Exception as error:
+                print(f"anomaly: {parent}: early worker read: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+    def prepare_receipt(self, parent: StaffId, row: staff.StaffRow, instance: str) -> None:
+        # Do not query the role authority or start a transcript decoder before the stop.
+        home = row.home.path if isinstance(row.home, staff.SessionHome) else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        for backend in (staff.CodexBackend(home), staff.ClaudeBackend()):
+            try:
+                source = worker_admission.transcript_source(row, backend)
+            except ValueError as error:
+                if str(error) == "no source transcript found":
+                    continue
+                raise
+            if source.suffix != ".zst":
+                _ = self.receipt(source, instance, preparing=parent)
+            return
+
+
+def resume_receipt(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, *, run: Path,
+                   reads: MoveWorkerReads | None = None) -> ResumeReceipt:
     """Read acceptance and closure once before choosing the worker's resume step."""
     backend = staff.backend(row)
     if isinstance(backend, staff.BackendUnavailable):
         return DispatchEvidenceUnknown("worker transcript backend is unavailable")
+    if reads is not None:
+        try:
+            source = worker_admission.transcript_source(row, backend)
+            if source.suffix != ".zst":
+                return reads.receipt(source, dispatch.instance_id)
+        except (OSError, ValueError):
+            # Let the normal reader handle a missing or changing transcript.
+            pass
     receipt = transcript_receipt(worker_admission.conversation_entries(row, backend, set()),
         DispatchPrompt(dispatch.instance_id, include_stage_two=True), DoneReply(dispatch.instance_id)).receipt
     del run
     return receipt
 
 
-def resume_step(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, *, run: Path
+def resume_step(row: staff.StaffRow, dispatch: progress_history.ActiveDispatch, *, run: Path, reads: MoveWorkerReads | None = None
                 ) -> BusyPass | UnsubmittedAssignment | NoOwnPass | DispatchEvidenceUnknown:
     """Use the transcript receipt to select one step for every resume path."""
-    receipt = resume_receipt(row, dispatch, run=run)
+    receipt = resume_receipt(row, dispatch, run=run, reads=reads)
     if isinstance(receipt, DispatchNotSubmitted):
         command = dispatch.launcher_command
         if len(command) > 1 and command[0] == "bash" and Path(command[1]).name == "assign.sh":
-            passed = worker_panes.worker_pass(row, run)
+            passed = worker_panes.worker_pass(row, run, read=reads.state) if reads else worker_panes.worker_pass(row, run)
             if passed.get("instance_id") == dispatch.instance_id and passed.get("dispatch_kind") == "assign":
                 command += ("--retry-pass", dispatch.instance_id, "--session-dir", str(run.absolute()))
         return UnsubmittedAssignment(dispatch.instance_id, command)
@@ -3510,18 +3659,21 @@ def own_pass(row: staff.StaffRow, record: staff.StaffSnapshot, *,
     return NO_OWN_PASS
 
 
-def resume_workers(parent: StaffId, record: staff.StaffSnapshot) -> ResumeWorkers:
+def resume_workers(parent: StaffId, record: staff.StaffSnapshot, *, reads: MoveWorkerReads | None = None,
+                   early: bool = False) -> ResumeWorkers:
     """Supply pane dispatches and legacy Claude child launchers."""
     from scripts.agents.inventory import worker_resumes
 
     holder = record.by_id(parent)
     if holder is None:
         return ResumeWorkers()
+    if early and (reads is None or base_kind(holder.kind) != "unit"):
+        return ResumeWorkers()
     try:
         enrolled = isinstance(worker_panes.enrolled_worker_owner(holder), EnrolledPaths)
     except ProductionPathsError as error:
         raise ValueError(str(error)) from error
-    legacy_launches = [] if enrolled else worker_resumes(holder, record)
+    legacy_launches = [] if enrolled or early else worker_resumes(holder, record)
     results = {staff.StaffId(result.staff_id if isinstance(result, Unavailable) else result.seat["staff_id"]): result
                for result in legacy_launches}
     members = record.children(parent, "worker")
@@ -3530,17 +3682,27 @@ def resume_workers(parent: StaffId, record: staff.StaffSnapshot) -> ResumeWorker
     results = {identity: result for identity, result in results.items()
                if not isinstance(result, Unavailable) or identity in recorded}
     panes: list[PaneWorkerResume] = []
-    runs = [Path(run) for run in unit_runs.held(str(holder.current_session),
-        os.environ.get("ROSTER_RUN_ROOT"), record=record)]
+    read = reads.state if reads is not None else None
+    if early and reads is not None:
+        read = partial(reads.early_state, parent)
+    runs = [Path(run) for run in unit_runs.held(str(holder.current_session), os.environ.get("ROSTER_RUN_ROOT"),
+                                                record=record, read=read or unit_runs.read_run_fields, quiet=early)]
     scanned = {str(holder.current_session): [str(path) for path in runs]}
-    with progress_history.dispatch_reads(record, runs):
+    with progress_history.dispatch_reads(record, runs, read=read):
         for row in members:
+            if early and reads is not None and (reads.finished or parent in reads.stopped):
+                break
             if enrolled:
                 role = worker_panes.dispatch_role(row)
                 if not isinstance(role, str) or role not in worker_panes.REVIEW_ROLES:
                     continue
-            run = worker_panes.worker_run(row, record=record, scanned=scanned)
-            active = progress_history.active_dispatch(row.id, run)
+            run = worker_panes.worker_run(row, record=record, scanned=scanned, read=read, quiet=early)
+            active = (progress_history.active_dispatch(row.id, run, read=read, record=record if early else progress_history.StaffAtCall.READ)
+                      if read is not None else progress_history.active_dispatch(row.id, run))
+            if early and reads is not None:
+                if isinstance(active, progress_history.ActiveDispatch):
+                    reads.prepare_receipt(parent, row, active.instance_id)
+                continue
             if isinstance(active, progress_history.ActiveDispatchUnavailable):
                 print(f"anomaly: {row.name}: {active.reason}", file=sys.stderr)
                 continue
@@ -3555,7 +3717,7 @@ def resume_workers(parent: StaffId, record: staff.StaffSnapshot) -> ResumeWorker
                     except (OSError, ValueError, ProductionPathsError) as error:
                         print(f"anomaly: {row.name}: {error}", file=sys.stderr)
                         continue
-                step = resume_step(row, active, run=run)
+                step = resume_step(row, active, run=run, reads=reads)
                 if isinstance(step, (BusyPass, UnsubmittedAssignment)):
                     panes.append(PaneWorkerResume(row.id, step))
                 elif isinstance(step, DispatchEvidenceUnknown):
@@ -3640,15 +3802,16 @@ def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEve
     return _parked_restore_request.get()
 
 
+@worker_panes.defer_worker_anomalies()
 def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold, *,
-                          request: ParkedRestoreRequest | RestoreFromRunEvent = RestoreFromRunEvent.CURRENT) -> bool:
-    """Restore the pane for a result without repeating its accepted assignment."""
+                          request: ParkedRestoreRequest | RestoreFromRunEvent = RestoreFromRunEvent.CURRENT) -> Literal[True] | str:
+    """Return True for an open pane or the reason that prevents a safe resume."""
     record = staff.snapshot()
     current = record.by_id(row.id)
     holder = record.by_id(parent)
     if (current is None or holder is None or hold.parent != parent or not hold.owns(current)
             or current.name != hold.name.value or current.current_session != row.current_session):
-        return False
+        return "the worker, parent, lock or native session changed"
     herdr.refresh_restore_pane_evidence()
     selection = worker_panes.SelectedWorkerRows(frozenset({current.id}))
     observed = worker_panes.observe_parents([holder], record, selection=selection)
@@ -3656,26 +3819,28 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if isinstance(state, worker_panes.OpenWorker):
         return True
     if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
-        return False
+        return state.reason if state is not None else "the pane scan omitted the worker"
     row = state.row
     run = worker_panes.worker_run(row, record=record)
     passed = worker_panes.worker_pass(row, run, record=record)
     policy = worker_panes.parked_launch_policy(row, passed)
     if isinstance(policy, progress_history.ParkedLaunchUnavailable):
-        return False
+        return "the saved launch settings are missing or do not match the worker session"
     if quota_state.no_worker_mode() and policy.settings.kind == "codex":
-        return False
+        return "worker capacity excludes Codex"
     if request is RestoreFromRunEvent.CURRENT:
         request = current_parked_restore_request()
     restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
     account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
     if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
-        if restore_request is None:
-            print(f"{row.name}: {held.refusal()}", file=sys.stderr)
-        else:
+        if restore_request is not None:
             restore_request.held_workers[row.id] = held
-        return False
+        return held.refusal()
     if restore_request is None:
+        # A run result starts this worker. A restore command starts it on any account.
+        exhausted = accounts.exhausted_start_account(row.id, datetime.now(timezone.utc), worker_family=policy.settings.kind)
+        if isinstance(exhausted, accounts.ExhaustedAccount):
+            return exhausted.reason
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy)
     else:
         result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy,
@@ -3685,7 +3850,8 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
             stage = detached_runs.result_submission_pass(passed)
             if isinstance(stage, detached_runs.ResultSubmissionPass):
                 restore_request.started_passes[row.id] = stage
-    return startup_result(WorkerName.parse(row.name), result) == ExitCode.OK
+    code, reason = _startup_failure(result)
+    return True if code == ExitCode.OK else reason
 
 
 def park_waiting_worker(row: staff.StaffRow, hold: worker_panes.WorkerLockHold, park: worker_panes.ParkWaitingPass,
@@ -3737,6 +3903,7 @@ class RestoreReport:
 
 @herdr.process_action()
 @herdr.restore_pane_evidence_run()
+@worker_panes.defer_worker_anomalies()
 def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             only: frozenset[StaffId] | Literal["all"] = "all", account: str | accounts.AccountSelection = "",
             started_panes: dict[StaffId, str] | Literal["discard"] = "discard",
@@ -3802,10 +3969,19 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         if report is not None:
             report.failures[row.id] = row.name, reason
             report.failure_actions[row.id] = action
-        elif action is RestoreFailureAction.INSPECT_WORKER:
-            print(f"{row.name}: {reason}", file=sys.stderr)
-        elif notice:
-            print(notice, file=sys.stderr)
+        else:
+            message = notice or f"{row.name}: {reason}"
+            print(" ".join(message.splitlines()), file=sys.stderr)
+
+    def failed_scan(state: worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker) -> None:
+        nonlocal outcome
+        evidence = pane_reader.current_pane_evidence.get()
+        if (report is None and isinstance(state, worker_panes.ProcessUnknownWorker)
+                and isinstance(evidence, herdr.RestorePaneEvidenceRun)
+                and (herdr.shared_session(), state.pane, state.reason) in evidence.reported):
+            outcome = ExitCode.UNCERTAIN
+            return
+        failed(state.row, state.reason)
 
     def read_locked_pane(current: staff.StaffRow, current_holder: staff.StaffRow, record: staff.StaffSnapshot,
                          selection: frozenset[StaffId] | worker_panes.SelectedWorkerRows | Literal["all"]
@@ -3858,7 +4034,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                 failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
                 continue
             if isinstance(previous, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
-                failed(previous.row, previous.reason)
+                failed_scan(previous)
                 continue
             resume_sent = False
             try:
@@ -3893,7 +4069,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     state = refreshed_state
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
-                        failed(state.row, state.reason)
+                        failed_scan(state)
                         continue
                     plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
@@ -3946,8 +4122,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         delivery = pass_recorder.dispatch_delivery(passed)
                         park = worker_panes.ParkWaitingPass(run, str(passed["instance_id"]), delivery.completion_id)
                         if waiting_result:
-                            if not restore_parked_worker(current, parent, hold, request=request):
-                                failed(current, "The worker could not resume for its finished run")
+                            restored = restore_parked_worker(current, parent, hold, request=request)
+                            if isinstance(restored, str):
+                                failed(current, restored)
                                 continue
                             if not clear_result_park(current, park):
                                 failed(current, "The worker pass changed before park clearance")
@@ -4062,14 +4239,28 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             reason = held.refusal()
                             failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
                             continue
+                        switched = _program_switch().resume_worker_program(state.row, current_record, hold)
+                        if isinstance(switched, stop_results.ResumeFailed):
+                            failed(state.row, switched.reason)
+                            continue
+                        if isinstance(switched, stop_results.SessionNotFound):
+                            failed(state.row, f"{switched.name} has no session")
+                            continue
+                        if isinstance(switched, stop_results.ClaudeUp):
+                            if isinstance(started_panes, dict):
+                                started_panes[state.row.id] = switched.pane_id
+                            changed = True
+                            worker_panes.wake_worker_results(hold, state.row.id)
+                            if mode is RestoreMode.DIRECT and state.row.id in restart_targets:
+                                shutdown_record.remove_started([str(state.row.id)])
+                            report_restored(state.row)
+                            continue
                         before = rows_before_launch()
                         result = worker_panes.start_or_resume(parent, worker_name, role,
                             account=launch_account, lock=hold, runs=runs, codex=codex, selection=selection)
                         arm_launch_cleanup(cleanup, before, result)
                         if not isinstance(result, worker_panes.OpenWorker):
                             code, reason = _startup_failure(result)
-                            if report is None:
-                                _ = startup_result(WorkerName.parse(name), result)
                             failed(state.row, reason, code)
                             continue
                         if isinstance(started_panes, dict):
@@ -4646,13 +4837,13 @@ def main(arguments: list[str] | None = None) -> int:
     _ = ending.add_argument("--session-dir", default="")
     _ = ending.add_argument("--parent", default="")
     adding = commands.add_parser("add")
-    _ = adding.add_argument("role", choices=staff.WORKER_ROLES)
+    _ = adding.add_argument("role", choices=staff.ORDINARY_WORKER_ROLES)
     _ = adding.add_argument("--name", default="")
     _ = adding.add_argument("--json", action="store_true")
     _ = adding.add_argument("--session-dir", default="")
     assignment = commands.add_parser("assign")
     _ = assignment.add_argument("--parent", default="")
-    _ = assignment.add_argument("role", choices=staff.WORKER_ROLES)
+    _ = assignment.add_argument("role", choices=staff.ORDINARY_WORKER_ROLES)
     _ = assignment.add_argument("prompt")
     for flag in ("session-dir", "slot", "phase", "kind", "lens", "name", "reply", "dispatch-id", "fix-cause", "activity", "early-ready", "model", "effort"):
         aliases = {"name": "--to", "reply": "--reply-file"}
@@ -4678,12 +4869,8 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         configuration: models_registry.LaunchModelConfiguration | None = None
         if args.command in ("add", "assign"):
-            preflight_role = cast(WorkerRole, args.role)
-
             def preflight_kind() -> Literal["claude", "codex"] | None:
                 nonlocal configuration
-                if preflight_role.startswith("astra-"):
-                    return worker_panes.resume_launch_kind(preflight_role, None)
                 try:
                     configuration = models_registry.launch_snapshot()
                 except (OSError, ValueError, subprocess.SubprocessError):
@@ -4704,7 +4891,7 @@ def main(arguments: list[str] | None = None) -> int:
         record = staff.snapshot()
         owner = record.by_id(StaffId(args.parent)) if args.parent else record.by_current_session(staff.runtime_id())
         if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
-            print(f"staff: caller: not opened: caller is not a unit or showrunner. {staff.ASTRA_REVIEW_HELP}", file=sys.stderr)
+            print(f"staff: caller: not opened: caller is not a unit or showrunner. {staff.DOCUMENT_ROLE_HELP}", file=sys.stderr)
             return ExitCode.REFUSED
         named = worker_admission.find_worker(record, owner.id, args.name) if args.name else None
         if named is not None:
@@ -4735,21 +4922,13 @@ def main(arguments: list[str] | None = None) -> int:
                 return ExitCode.OK
             code = startup_result(WorkerName.parse(args.role), result)
         else:
-            policy: worker_panes.UseRolePolicy | worker_panes.LaunchPolicy = worker_panes.UseRolePolicy.CURRENT
-            role = cast(WorkerRole, args.role)
-            model, effort = args.model, args.effort
-            if (model or effort) and role.startswith("astra-"):
-                selected = worker_panes.launch_policy(role, configuration=configuration)
-                policy = replace(selected, settings=selected.settings._replace(
-                    model=model or selected.settings.model, effort=effort or selected.settings.effort))
-                model, effort = "", ""
-            code = assign(owner.id, role, Path(args.prompt), session_dir=Path(args.session_dir),
+            code = assign(owner.id, cast(WorkerRole, args.role), Path(args.prompt), session_dir=Path(args.session_dir),
                 slot=args.slot, phase=args.phase, kind=args.kind, lens=args.lens, name=args.name,
                 reply=Path(args.reply) if args.reply else REPLY_BESIDE_PROMPT, dispatch_id=args.dispatch_id,
                 launcher_command=_launcher_arguments(args.launcher_command), fix_cause=args.fix_cause,
                 fix_pass=args.fix_pass, activity=args.activity,
-                early_ready=Path(args.early_ready) if args.early_ready else SINGLE_STAGE_REVIEW, policy=policy,
-                model=model, effort=effort,
+                early_ready=Path(args.early_ready) if args.early_ready else SINGLE_STAGE_REVIEW,
+                model=args.model, effort=args.effort,
                 completion_actions=pass_recorder.dispatch_delivery({"delivery": {"actions": cast(object, json.loads(args.completion_actions))}}).actions,
                 new_pass_instance_id=args.new_pass_instance_id, configuration=configuration)
         if isinstance(code, DispatchSubmission):

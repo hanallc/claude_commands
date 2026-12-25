@@ -27,7 +27,9 @@ Top-level showrunners are peers. A child showrunner retains its own production, 
 Its staff parent identifies the receiving showrunner. The user can speak directly to either showrunner.
 Each showrunner starts its own workers. The hierarchy has no central worker allocator.
 Directors and showrunners coordinate planned implementation through workers.
-Review assignments use read-only access.
+Unit and showrunner reviews use read-only access.
+A producer's Codex reviewer can send staff messages and edit only the files in the saved job's list of writable paths.
+See `docs/direct/ad_hoc_design_roles.md`.
 
 The [production format](../production_format.md) defines production documents and role contracts.
 The [role and name contract](roles-and-names.md) separates organizational role, assignment role, and displayed job.
@@ -117,7 +119,8 @@ Records and logs live under `<run>/detached_runs/`.
 The command runs in its own session, and the record saves its process group.
 `detached_runs.py stop` signals the command group.
 The supervisor stays alive and delivers the result.
-A worker that stops its own run keeps its pass active and receives the STOPPED result.
+A stop ends only the detached run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
 The supervisor installs no signal handler.
 The orphan reaper finishes a dead supervisor's record and delivers its result during start, restore, or explicit recovery.
 Results return to the worker or its current holder. Callers do not poll.
@@ -231,6 +234,7 @@ A busy repository copy can remain through the separate `copies.py remove` step.
 
 The director creates a model worktree for a parallel phase or trial project.
 The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
+The command releases the checkout's Berth reservations before removal. A release error keeps the checkout.
 Workers use numbered copies for tests and proofs that need source copies.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 Workers use `scratch.py new --worker [--name <word>]` only for downloads and files unrelated to builds, tests, gates, or source copies.

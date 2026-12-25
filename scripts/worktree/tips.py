@@ -4,15 +4,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from functools import partial
+from functools import cached_property, partial
 from hashlib import sha256
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from typing import cast
@@ -21,11 +22,14 @@ from urllib.parse import unquote
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
 
+from scripts.agents import remote
 from scripts.build_queue import admission_client, admission_protocol, admission_records
 from scripts.buildlog import store
 from scripts.lib import build_folders, conf, file_lock, git_files, origin_deletion, step_report
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.process_start import Started, Unreadable, process_start
 from scripts.lib.process_failure import failure_detail
+from scripts.production import development_roles, session_staff
 from scripts.production import checkpoint_gate, land_queue, land_runs, merge_checkpoint, production_doc, staff
 from scripts.worktree import worktree_records, worktrees
 
@@ -260,10 +264,10 @@ def queue_use(unit: str) -> str:
     return ""
 
 
-def batch_use(repository: Path, commit: str) -> str:
+def batch_use(checkout: git_files.Checkout, commit: str) -> str:
     """Check saved batches in the same Git common directory."""
     try:
-        use = merge_checkpoint.saved_batch_use(git_files.at(repository), commit)
+        use = merge_checkpoint.saved_batch_use(checkout, commit)
     except merge_checkpoint.UnreadableBatchRecord as error:
         return str(error)
     if isinstance(use, merge_checkpoint.SavedBatchUsesTip):
@@ -271,35 +275,133 @@ def batch_use(repository: Path, commit: str) -> str:
     return ""
 
 
-def copy_use(repository: Path, tip: Tip) -> str:
-    """Check the copy folders for the tip's repository."""
+def copy_leases(repository: Path, origin: str) -> Iterable[build_folders.HeldFolderLease]:
     names = {build_folders.repo_word(repository)}
     # A local origin can change to a symlink after a copy starts.
-    if Path(tip.origin).is_absolute():
-        names.add(build_folders.build_repository_name(Path(tip.origin).name.removesuffix(".git")))
-    for lease in build_folders.held_folder_leases(repositories=names):
+    if Path(origin).is_absolute():
+        names.add(build_folders.build_repository_name(Path(origin).name.removesuffix(".git")))
+    return build_folders.held_folder_leases(repositories=names)
+
+
+def copy_use(leases: Iterable[build_folders.HeldFolderLease], commit: str) -> str:
+    for lease in leases:
         if isinstance(lease, build_folders.UnknownFolderLease):
             return f"cannot read the copy lease at {lease.path}: {lease.reason}"
-        if lease.commit == tip.commit:
+        if lease.commit == commit:
             return f"numbered copy {lease.path} holds the commit"
     return ""
 
 
-def live_use(repository: Path, tip: Tip, queue_unit: str | None) -> str:
-    """Name a use that needs the tip; a None queue unit skips the queue check."""
-    if reason := copy_use(repository, tip):
-        return reason
-    commit = tip.commit
-    if land_runs.holds(land_runs.running_lands(), commit):
-        return "a running checkpoint names the commit"
-    places = land_queue.places()
-    if not isinstance(places, land_queue.NoLine) and (place := land_queue.place_of(places, commit)):
-        return f"queued checkpoint {place.label} names the commit"
-    return batch_use(repository, commit) or (queue_use(queue_unit) if queue_unit is not None else "")
+@dataclass
+class TipChecks:
+    """Share reads within one list. Each deletion starts fresh checks."""
+    repository: Path
+    origin: Origin
+    listing: bool = False
+    uses: dict[str, str] = field(default_factory=dict, init=False)
+    read_failure: str = field(default="", init=False)
+
+    @cached_property
+    def checkout(self) -> git_files.Checkout:
+        return git_files.at(self.repository)
+
+    @cached_property
+    def protections(self) -> dict[str, str]:
+        try:
+            return list_protections(self.repository, self.origin)
+        except CHECK_ERRORS as error:
+            return {"": f"cannot read branch protections: {error}"}
+
+    @cached_property
+    def leases(self) -> Iterable[build_folders.HeldFolderLease]:
+        leases = copy_leases(self.repository, self.origin.key)
+        return tuple(leases) if self.listing else leases
+
+    @cached_property
+    def running(self) -> set[str]:
+        if not self.listing:
+            return set(land_runs.running_lands())
+        # Never clean stale records or treat unreadable records as absent.
+        try:
+            files = list(land_runs.lands_dir().iterdir())
+        except FileNotFoundError:
+            return set()
+        commits: set[str] = set()
+        for path in files:
+            if path.suffix != ".json":
+                continue
+            record = land_runs._read_land(path)  # pyright: ignore[reportPrivateUsage]
+            if record is None:
+                raise Refused(f"cannot read checkpoint {path}")
+            owner = process_start(record["pid"])
+            if isinstance(owner, Unreadable):
+                raise Refused(f"cannot check checkpoint {path}: {owner.reason}")
+            if owner == Started(record["start"]):
+                commits.update(record["commits"])
+        return commits
+
+    @cached_property
+    def queued(self) -> dict[str, land_queue.Place] | land_queue.NoLine:
+        if not self.listing:
+            return land_queue.places()
+        # places() treats an unreadable queue as empty. The list must keep these branches.
+        items = land_queue.read_items()
+        if isinstance(items, land_queue.NoLine):
+            return items
+        places: dict[str, land_queue.Place] = {}
+        for number, item in enumerate(items, 1):
+            if not isinstance(cast(object, item["commits"]), list) or not isinstance(cast(object, item["label"]), str):
+                raise Refused("invalid checkpoint queue")
+            place = land_queue.Place(number, item["label"], item["label"])
+            for commit in item["commits"]:
+                if not isinstance(cast(object, commit), str) or not commit:
+                    raise Refused("invalid checkpoint commit")
+                _ = places.setdefault(commit, place)
+            if batch := item["batch"]:
+                entries = land_queue.batch_commits(batch, require_all=True)
+                if not entries:
+                    raise Refused(f"cannot read queued batch {batch}")
+                for entry in entries:
+                    _ = places.setdefault(entry.commit, place)
+        return places
+
+    def live_use(self, commit: str, queue_unit: str | None) -> str:
+        if reason := copy_use(self.leases, commit):
+            return reason
+        if land_runs.holds(self.running, commit):
+            return "a running checkpoint names the commit"
+        places = self.queued
+        if not isinstance(places, land_queue.NoLine) and (place := land_queue.place_of(places, commit)):
+            return f"queued checkpoint {place.label} names the commit"
+        return batch_use(self.checkout, commit) or (queue_use(queue_unit) if queue_unit is not None else "")
+
+    def answer(self, branch: str, commit: str, queue_unit: str | None) -> tuple[str, str]:
+        """A protected recorded tip keeps its state. A live use makes it wait."""
+        if self.listing:
+            if branch.startswith("release-"):
+                return "release", ""
+            if branch in self.protections:
+                return "stays", self.protections[branch]
+        elif reason := protection(self.repository, branch, f"refs/heads/{branch}"):
+            raise Refused(reason)
+        if commit not in self.uses and not self.read_failure:
+            try:
+                self.uses[commit] = self.live_use(commit, queue_unit)
+            except CHECK_ERRORS as error:
+                if not self.listing:
+                    raise
+                self.read_failure = f"cannot check live use: {error}"
+        reason = self.uses.get(commit, self.read_failure)
+        if self.listing and not reason:
+            reason = self.protections.get("", "")
+        return ("stays" if reason else "can go"), reason
 
 
-def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_unit: str | None) -> Tip:
-    """End a recorded tip if its branch and uses still allow it."""
+def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_unit: str | None, keeper: str) -> Tip:
+    """End a recorded tip if its branch and uses still allow it.
+
+    A tip that the keeper commit does not contain gets a hidden copy in Git before its branch goes.
+    """
     try:
         ref = branch_ref(repository, tip.branch)
         observed = origin_deletion.exact_tip(partial(git, repository), ref, origin.push_url)
@@ -307,16 +409,19 @@ def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_
             return replace(tip, state=TipState.DELETED, deleted_at=now)
         if observed != tip.commit:
             raise Refused("the origin tip changed")
-        if reason := protection(repository, tip.branch, ref):
-            raise Refused(reason)
-        if reason := live_use(repository, tip, queue_unit):
+        _, reason = TipChecks(repository, origin).answer(tip.branch, tip.commit, queue_unit)
+        if reason:
             step_report.report("branch", "kept", f"{tip.branch}: {WAITS_FOR_USE}: {' '.join(reason.splitlines())}")
             return replace(tip, state=TipState.WAITING)
+        if not (kept := contains(repository, keeper, tip.commit)):
+            worktrees.save_discard_tips(repository, tip.branch, (tip.commit,), origin.push_url)
         result = origin_deletion.delete(repository, "origin", ref, tip.commit, expected_push_url=origin.push_url)
         if isinstance(result, origin_deletion.Kept):
             raise Refused(result.reason)
         if isinstance(result, origin_deletion.Deleted):
             step_report.report("branch", "deleted", f"origin/{tip.branch}")
+            if not kept:
+                step_report.report("branch", "saved", worktrees.restore_line(tip.branch, tip.commit))
         return replace(tip, state=TipState.DELETED, deleted_at=now)
     except (OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused, production_doc.Refusal,
             worktree_records.Refused, checkpoint_gate.Stop) as error:
@@ -324,9 +429,9 @@ def end_tip(repository: Path, origin: Origin, tip: Tip, now: datetime, *, queue_
         return tip
 
 
-def on_main(repository: Path, commit: str, main_tip: str) -> bool:
-    """Tell if origin main holds the commit; a missing object reads as not on main."""
-    return not git(repository, "merge-base", "--is-ancestor", commit, main_tip).returncode
+def contains(repository: Path, keeper: str, commit: str) -> bool:
+    """Tell if the history of the keeper holds the commit; a missing object reads as not held."""
+    return not git(repository, "merge-base", "--is-ancestor", commit, keeper).returncode
 
 
 def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
@@ -339,15 +444,169 @@ def end_landed(repository: Path, ledger: TipLedger, origin: Origin) -> None:
     if not main_tip:
         raise Refused("origin has no main branch")
     with ledger.locked() as rows:
-        landed = [tip for tip in rows if tip.state is not TipState.DELETED and on_main(repository, tip.commit, main_tip)]
+        landed = [tip for tip in rows if tip.state is not TipState.DELETED and contains(repository, main_tip, tip.commit)]
     now = datetime.now(UTC)
-    ended = {tip: end_tip(repository, origin, tip, now, queue_unit=None) for tip in landed}
+    ended = {tip: end_tip(repository, origin, tip, now, queue_unit=None, keeper=main_tip) for tip in landed}
     with ledger.locked() as rows:
         # A row that changed since the first read keeps its newer state.
         ledger.save([ended.get(row, row) for row in rows], now)
 
 
+# Use the installed readers on the other machine, including for worktrees without a staff row.
+REMOTE_BRANCHES = """
+import json, sys
+from pathlib import Path
+from scripts.lib import git_files
+from scripts.worktree import tips, worktrees, worktree_records as records
+from scripts.production import production_doc, staff
+
+repo, key, units, documents = json.load(sys.stdin)
+checkout = records.main_checkout_for_word(repo)
+url = worktrees.single_push_url(worktrees.origin_push_urls(checkout))
+if tips.origin_key(url) != key:
+    raise ValueError("the peer checkout has a different origin")
+holds = {}
+for document in documents:
+    row = staff.StaffRow.from_json(document)
+    result = production_doc._registered_branch_protection(row)
+    if isinstance(result, production_doc.UnresolvedOriginProtection):
+        raise ValueError(result.reason)
+    for name in result.names:
+        holds.setdefault(name, f"{row.name} uses this production merge branch")
+for owner, folder, unit in units:
+    path = Path(folder)
+    branch = records.git(path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if not branch:
+        raise ValueError(f"{owner}: owner branch is unreadable")
+    holds.setdefault(branch, f"{owner} has a present worktree on this branch")
+    if unit and (saved := records.checkout_record(path)) and saved.branch:
+        holds.setdefault(saved.branch, f"{owner} uses this unit branch")
+for path, branch in records.worktree_branches(checkout).items():
+    holds.setdefault(branch, f"worktree {path} uses this branch")
+for branch, reason in worktrees.operation_branches(git_files.at(checkout).common_dir):
+    holds.setdefault(branch, reason)
+print(json.dumps(holds))
+"""
+
+
+def staff_machine(name: str) -> str:
+    host = production_doc._protection_host(name)  # pyright: ignore[reportPrivateUsage]
+    return host.alias if isinstance(host, remote.MachineAlias) else remote.local_machine()
+
+
+def listing_row(row: staff.StaffRow) -> staff.StaffRow:
+    """Use the local host name and the SSH alias for the peer."""
+    if isinstance(row.worktree, staff.PresentWorktree) and development_roles.base_kind(row.kind) != "producer":
+        row = replace(row, worktree=replace(row.worktree, machine=staff_machine(row.worktree.machine)))
+    if row.kind == "showrunner" and isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        row = replace(row, doc=replace(row.doc, machine=staff_machine(row.doc.machine)))
+    return row
+
+
+def remote_holds(machine: str, repository: Path, origin: Origin, snapshot: staff.StaffSnapshot) -> dict[str, str]:
+    resolver = session_staff.RowResolver(snapshot)
+    local = remote.local_machine()
+    units: list[tuple[str, str, bool]] = []
+    for row in snapshot.rows:
+        kind = development_roles.base_kind(row.kind)
+        if kind == "producer" or not isinstance(row.worktree, staff.PresentWorktree):
+            continue
+        tree = resolver.unit_worktree(row)
+        if isinstance(tree, staff.PresentWorktree) and tree.machine != local:
+            if tree.machine != machine:
+                raise Refused(f"machine {tree.machine} has no configured connection")
+            units.append((row.name, str(tree.path), kind == "unit"))
+    documents = [row.to_json() for row in snapshot.find(kind="showrunner")
+                 if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) and row.doc.machine == machine]
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(REMOTE_BRANCHES)],
+        input=json.dumps([build_folders.repo_word(repository), origin.key, units, documents]),
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    reply = cast(object, json.loads(good(result)))
+    if not isinstance(reply, dict) or not all(isinstance(reason, str) and reason
+                                             for reason in cast(dict[str, object], reply).values()):
+        raise Refused("invalid worktree reply")
+    return cast(dict[str, str], reply)
+
+
+def list_protections(repository: Path, origin: Origin) -> dict[str, str]:
+    """Use the first reason for each branch. An empty key keeps all remaining branches."""
+    snapshot = staff.authority_snapshot()
+    snapshot = replace(snapshot, rows=tuple(listing_row(row) for row in snapshot.rows))
+    machine = remote.other_machine()
+    reasons: dict[str, str] = {}
+    for row in snapshot.find(kind="showrunner"):
+        if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)) or row.doc.machine == machine:
+            continue
+        result = production_doc._registered_branch_protection(row)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(result, production_doc.UnresolvedOriginProtection):
+            reasons[""] = result.reason
+            return reasons
+        for name in result.names:
+            _ = reasons.setdefault(name, f"{row.name} uses this production merge branch")
+    for name, reason in worktrees.branch_holds(repository, snapshot, local_only=True):
+        _ = reasons.setdefault(name, reason)
+        if not name:
+            return reasons
+    try:
+        for name, reason in remote_holds(machine, repository, origin, snapshot).items():
+            _ = reasons.setdefault(name, reason)
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+        reasons[""] = f"{machine}: cannot read worktrees: {error}"
+    return reasons
+
+
+CHECK_ERRORS = (OSError, ValueError, subprocess.SubprocessError, staff.StaffRefused, production_doc.Refusal,
+                worktree_records.Refused, checkpoint_gate.Stop, KeyError, TypeError, OverflowError)
+
+
+def list_landed(repository: Path, origin: Origin) -> None:
+    heads: dict[str, str] = {}
+    for line in good(git(repository, "ls-remote", "--heads", "--", origin.push_url)).split("\n"):
+        commit, _, ref = line.partition("\t")
+        branch = ref.removeprefix("refs/heads/")
+        if (not COMMIT.fullmatch(commit) or not ref.startswith("refs/heads/") or not branch
+                or any(ord(character) <= 32 for character in branch) or branch in heads):
+            raise Refused("invalid origin branch list")
+        heads[branch] = commit
+    if "main" not in heads:
+        raise Refused("origin has no main branch")
+    main = heads["main"]
+    if any(len(commit) != len(main) for commit in heads.values()):
+        raise Refused("inconsistent origin commit lengths")
+    _ = good(origin_deletion.fetch_without_refs(partial(git, repository), origin.push_url, main))
+    if good(git(repository, "rev-parse", "--is-shallow-repository")) != "false":
+        raise Refused("cannot read the full history of main in a shallow repository")
+    wanted = set(heads.values())
+    dates: dict[str, str] = {}
+    for line in good(git(repository, "rev-list", "--timestamp", main)).split("\n"):
+        stamp, _, commit = line.partition(" ")
+        if not stamp.isdecimal() or not COMMIT.fullmatch(commit) or len(commit) != len(main):
+            raise Refused("invalid main history")
+        if commit in wanted:
+            try:
+                dates[commit] = datetime.fromtimestamp(int(stamp), UTC).date().isoformat()
+            except OverflowError as error:
+                raise Refused("invalid commit time") from error
+    if main not in dates:
+        raise Refused("main history lacks the origin tip")
+    checks = TipChecks(repository, origin, listing=True)
+    rows: list[tuple[str, str, str, str, str]] = []
+    for branch, commit in heads.items():
+        if branch == "main" or commit not in dates:
+            continue
+        answer, reason = checks.answer(branch, commit, None)
+        rows.append((answer, branch, commit, dates[commit], " ".join(reason.split())))
+    counts = [row[0] for row in rows]
+    print(f"{origin.key}: {len(heads)} branches, {len(rows)} finished, {counts.count('can go')} can go, "
+          + f"{counts.count('stays')} stay, {counts.count('release')} release")
+    for row in sorted(rows):
+        print(*row, sep="\t")
+
+
 class Arguments(argparse.Namespace):
+    list_only: bool = False
     verb: str = ""
     commit: str = ""
     item: str = ""
@@ -379,7 +638,7 @@ def push(repository: Path, ledger: TipLedger, owner: staff.StaffRow, origin: Ori
                     or (older.item != item and older.kind is not TipKind.REPLACED
                         and older.state is not TipState.WAITING)):
                 continue
-            rows[index] = end_tip(repository, origin, older, now, queue_unit=owner.name)
+            rows[index] = end_tip(repository, origin, older, now, queue_unit=owner.name, keeper=commit)
         ledger.save([*rows, tip], now)
     print(name)
 
@@ -419,11 +678,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = pushing.add_argument("commit")
     naming = verbs.add_parser("name")
     _ = naming.add_argument("--replaced", nargs="+", required=True)
-    _ = verbs.add_parser("landed", help="delete the round branches whose commit is on origin main")
+    landed = verbs.add_parser("landed", help="delete the round branches whose commit is on origin main")
+    _ = landed.add_argument("--list", dest="list_only", action="store_true", help="list all finished origin branches")
     args = parser.parse_args(argv, namespace=Arguments())
     try:
         repository = git_files.locate(Path.cwd()).toplevel
         origin = read_origin(repository)
+        if args.list_only:
+            list_landed(repository, origin)
+            return 0
         ledger = TipLedger.for_origin(origin)
         if args.verb == "landed":
             end_landed(repository, ledger, origin)

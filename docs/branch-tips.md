@@ -17,6 +17,8 @@ The design gives a tip three possible end events.
 3. The named run or batch ends.
 
 This command handles the first event. It keeps a branch if its origin tip changed or a live use may need it.
+If the new commit does not contain the older tip, the command first saves the older tip under a hidden ref and prints the restore command.
+[Saved commits](as-built/worktrees.md#saved-commits) describes the ref. If the save fails, the branch stays.
 Queue steps of the same unit and steps with no recorded unit can keep a tip.
 The command checks saved batch records in the common Git directory and the Git directories of its worktrees.
 It keeps the tip if a record names its commit or cannot be read.
@@ -32,6 +34,27 @@ A live worktree, a held copy, a running or queued checkpoint, or a batch record 
 The queue check does not apply: main holds the commit, so a queue run can still read it.
 The deletions run outside the ledger lock, so a unit push does not wait for them.
 The run end will handle the third event in a later phase.
+
+## List finished branches
+
+Run `scripts/lib/py scripts/worktree/tips.py landed --list` in the repository.
+The command reads all branches at the push URL of origin, including branches without a tip record.
+It fetches the objects for origin main without changing refs or the ledger.
+A branch qualifies when the history of origin main contains its exact tip commit.
+The total includes main. The finished count excludes main.
+
+The list groups branches by answer and sorts each group by branch name.
+Each row gives the answer, branch, commit, UTC commit date and reason, separated by tabs.
+
+- `can go` means that no check found a reason to keep the branch.
+- `release` identifies a branch whose name starts with `release-`. These branches stay.
+- `stays` gives the reason. The checks cover production branches, staff, worktrees on both machines, copies, checkpoints and saved batches.
+
+If the other machine cannot report its worktrees, the list keeps each remaining branch.
+The command refuses an unreadable origin or incomplete main history.
+Plain `tips.py landed` still processes only recorded tips.
+
+## Record replacements
 
 Use `tips.py name --replaced <branch>...` to record old branches for the unit's next push.
 This command records their current origin tips. Protected branches stay outside the replacement list.

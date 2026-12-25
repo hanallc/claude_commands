@@ -174,6 +174,21 @@ def park_settings(settings: conf.ConfigRead) -> dict[str, int]:
             'step': settings.whole('park_time_step_minutes')}
 
 
+DATE_TIME_FIELDS = (
+    '<div class="schedule-date-row"><button type="button" data-schedule-date aria-label="Start date" aria-expanded="false" hidden></button>'
+    '<div data-calendar><div class="later-month-header"><strong data-later-month aria-live="polite"></strong><div>'
+    '<button type="button" tabindex="-1" data-later-month-step="-1" aria-label="Previous month">‹</button>'
+    '<button type="button" tabindex="-1" data-later-month-step="1" aria-label="Next month">›</button></div></div>'
+    '<div role="grid" aria-label="Choose a day" data-later-grid></div></div>'
+    # Keep Enter in the time field from submitting the first form action.
+    '<div class="later-time"><label><span>Time</span><input type="text" inputmode="numeric" autocomplete="off" form="" '
+    'role="combobox" aria-expanded="false" data-later-time></label>'
+    '<button type="button" tabindex="-1" aria-label="Show suggested times" data-later-time-choices>▾</button>'
+    '<div role="listbox" aria-label="Suggested times" data-later-times hidden></div></div>'
+    '<span data-schedule-zone hidden></span></div>'
+)
+
+
 def park_control(label: str, *, field: str, action: str, value: str, identity: str = '',
                  allow_delivery: bool = False) -> str:
     """Render the park menu and date picker."""
@@ -193,15 +208,7 @@ def park_control(label: str, *, field: str, action: str, value: str, identity: s
             + '<button type="button" role="menuitem" tabindex="-1" data-later-choose><span>Pick a date…</span></button>'
             + '<div class="later-custom" data-later-custom hidden>'
             +f'<input type="hidden" name="{html.escape(field, quote=True)}">'
-            +'<div class="later-month-header"><strong data-later-month aria-live="polite"></strong><div>'
-            +'<button type="button" tabindex="-1" data-later-month-step="-1" aria-label="Previous month">‹</button>'
-            +'<button type="button" tabindex="-1" data-later-month-step="1" aria-label="Next month">›</button></div></div>'
-            +'<div role="grid" aria-label="Choose a day" data-later-grid></div>'
-            # Keep Enter in the time field from submitting the first form action.
-            +'<div class="later-time"><label>Time<input type="text" inputmode="numeric" autocomplete="off" form="" '
-            +'role="combobox" aria-expanded="false" data-later-time></label>'
-            +'<button type="button" tabindex="-1" aria-label="Show suggested times" data-later-time-choices>▾</button>'
-            +'<div role="listbox" aria-label="Suggested times" data-later-times hidden></div></div>'
+            + DATE_TIME_FIELDS
             +'<div class="later-save"><span data-later-summary aria-live="polite"></span>'
             +f'<button class="primary" name="{action}" value="{html.escape(value, quote=True)}">Save</button>'
             +'</div></div></div></div>')
@@ -305,7 +312,7 @@ min-height:44px;width:100%;text-align:left;border-radius:0}
 .list-table .record-id{white-space:nowrap;overflow-wrap:normal;width:1%}
 .list-toggle{white-space:nowrap}
 .list-table tbody:last-child td{border-bottom:0}.list-row{cursor:pointer}.list-row:hover,.list-row.open{background:var(--hover)}
-.list-table td:nth-child(2),.list-table td:nth-child(5),.list-table td:nth-child(6){color:var(--ink-2)}
+.list-table td:nth-child(2),.list-table td:nth-child(5 of :where(:not([data-list-rank]))),.list-table td:nth-child(6 of :where(:not([data-list-rank]))){color:var(--ink-2)}
 .list-table small{display:block;color:var(--ink-3);font-size:12px;margin-top:4px}
 .list-toggle{display:flex;gap:4px;align-items:center;padding:0!important;background:none;border:0;color:var(--ink-2);
 font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
@@ -367,8 +374,8 @@ border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var
 .list-row{display:grid;grid-template-columns:72px minmax(0,1fr)}.list-table .list-row td{border:0;padding:5px 14px}
 .list-table .list-row td:first-child{grid-column:1;grid-row:1;padding-top:14px}
 .list-table .list-row td:nth-child(2){grid-column:2;grid-row:1;padding-top:14px;text-align:right}
-.list-table .list-row td:nth-child(n+3){grid-column:1/-1}.list-table .list-row td:nth-child(3){font-size:17px}
-.list-table .list-row td:nth-child(5)::before,.list-table .list-row td:nth-child(6)::before{content:attr(data-label) ': ';color:var(--ink-3)}
+.list-table .list-row td:nth-child(n+3){grid-column:1/-1}.list-table .list-row td:nth-child(3 of :where(:not([data-list-rank]))){font-size:17px}
+.list-table .list-row td:nth-child(5 of :where(:not([data-list-rank])))::before,.list-table .list-row td:nth-child(6 of :where(:not([data-list-rank])))::before{content:attr(data-label) ': ';color:var(--ink-3)}
 .list-table .list-row td:last-child{text-align:left;padding-bottom:14px}.list-table .list-row td:last-child::before{content:'Update: ';color:var(--ink-3)}
 [data-detail]{display:block}[data-detail]>td{display:block}.list-panel{grid-template-columns:1fr;padding:0 14px 16px;gap:4px}
 .list-log-panel{contain:none}.list-log-scroll{max-height:var(--list-log-max-height)}
@@ -399,6 +406,7 @@ background:var(--card);color:var(--ink)}[data-later-menu] .primary{background:va
 [data-later-menu] [data-later-grid] button:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
 [data-later-menu] .later-time{position:relative;margin:0 0 10px}
 [data-later-menu] .later-time label{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:400}
+[data-schedule-picker] .schedule-date-row .later-time label{font-size:inherit}
 [data-later-menu] .later-time input{font:inherit;min-height:32px;width:120px;max-width:100%;box-sizing:border-box;padding:3px 28px 3px 8px;
 border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);color-scheme:light dark}
 [data-later-menu] .later-time input[aria-invalid=true]{border-color:var(--error);color:var(--error)}
@@ -415,6 +423,7 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 [data-later-menu] hr{border:0;border-top:1px solid var(--line);margin:5px 4px}
 [data-later-menu][data-choosing]>:is([role=menuitem],hr){display:none}
 .later-save [data-later-summary]{font-size:11px;white-space:nowrap;color:var(--ink-3)}
+.later-save [data-later-summary][data-problem]{white-space:normal}
 [data-later-menu] .later-save button{min-height:32px;padding:4px 10px;font-size:12px;flex-shrink:0}
 [data-later-menu] .later-save button:disabled{opacity:.4}
 </style>'''
@@ -461,7 +470,7 @@ function openRecordOverlay(item,close){
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
 function actionNoticeStatus(item,questionKey){
  const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
-  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status],[data-agent-reply="'+CSS.escape(questionKey)+'"] [role=alert]';
  return recordDetails(item)?.querySelector(selector);
 }
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}
@@ -472,12 +481,14 @@ function recordFromDetail(element){
 
 
 PLACE_SCRIPT = 'const listQueryFields=' + json.dumps(LIST_QUERY_FIELDS) + r''';
-function recordPlaceParams({expandFilters}={}, {search,hash}=location){
+function recordPlaceParams({expandFilters,actionPlace}={}, {search,hash}=location){
  const params=new URLSearchParams(search);
+ const fragment=new URLSearchParams(hash.slice(1));
+ const action=actionPlace && [params,fragment].find(actionPlace);
+ if(action) return action;
  expandFilters?.(params);
  const preferred=new Set(listQueryFields.filter(key=>params.has(key)));
  // The server cannot see the fragment, so its values apply after load.
- const fragment=new URLSearchParams(hash.slice(1));
  expandFilters?.(fragment);
  for(const key of new Set(fragment.keys())) if(!preferred.has(key)) params.delete(key);
  for(const [key,value] of fragment) if(!preferred.has(key)) params.append(key,value);
@@ -773,7 +784,7 @@ let openItem=null,openNeedsRecord=false,focusShowOnClose=false;
 // Changes when a row opens or closes; never on a remount, a snapshot or a link to the open row.
 let openSession=0;
 let shownRevision,statusError='',savedDisplayFailed=false;
-let linkedReadError='',missingLinkNotice='';
+let missingLinkNotice='';
 let itemRequest=null;
 const measured=new Map(),mounted=new Map(),windowGaps=[];
 const resize=typeof ResizeObserver==='function' ? new ResizeObserver(()=>scheduleWindow()) : null;
@@ -936,7 +947,7 @@ function updateItemDetail(item,update){
  if(at>=0 && !field.isConnected){
   const next=detail.querySelectorAll(selector)[at];
   (next ?? detailFocus()).focus({preventScroll:true});
-  if(typeof start==='number' && next?.setSelectionRange) next.setSelectionRange(start,end,direction);
+  if(typeof start==='number' && typeof next?.selectionStart==='number') next.setSelectionRange(start,end,direction);
  }
 }
 function drawDetailStatus(){
@@ -946,10 +957,6 @@ function drawDetailStatus(){
  detailError.textContent=error;
 }
 function itemError(message){statusError=message;drawDetailStatus();}
-function itemLinkError(message){
- linkedReadError=message;
- if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
-}
 function queueItemUpdate(item,update){
  if(item!==openItem){update?.(item,recordDetails(item));return;}
  if(update){
@@ -1021,7 +1028,6 @@ function returnItemDetail(){
  itemRequest=null;
  savedDisplayFailed=false;
  statusError='';
- linkedReadError='';
  missingLinkNotice='';
  delete openItem.openDetails;
  recordDetails(openItem).replaceChildren(...viewDetail.childNodes);
@@ -1044,7 +1050,7 @@ function syncOpenItem(){
   returnItemDetail();
   if(restoreFocus){
    const row=options.mount ? mounted.get(previous) : itemWithKey(previous);
-   const target=row && !row.hidden ? row.querySelector('.list-toggle') : showChip || words();
+   const target=row && !row.hidden ? options.rowControl?.(row) ?? row.querySelector('.list-toggle') : showChip || words();
    target.focus({preventScroll:true});
   }
   return;
@@ -1357,12 +1363,13 @@ function showHiddenActionResults(items){
    content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
   return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
  };
- const messages=[];
+ // The last action can also have a hidden message. Show each reason once.
+ const messages=new Set();
  for(const {key,questionKey,hiddenMessage} of actionNotices.values())
-  if(hiddenMessage && hidden(key,questionKey)) messages.push(hiddenMessage);
+  if(hiddenMessage && hidden(key,questionKey)) messages.add(hiddenMessage);
  if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
-  messages.push(latestActionFailure.message);
- showActionFailure(status,messages.join(' '));
+  messages.add(latestActionFailure.message);
+ showActionFailure(status,[...messages].join(' '));
 }
 /** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
 function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
@@ -1382,11 +1389,12 @@ function canRevealLinked(item,selection){
  return item.dataset.key===revealedLinkedItem || options.revealLinked?.(item.dataset,selection);
 }
 function matches(item,selection,counts){
- if(selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
+ const keep=options.keepVisible?.(item) ?? false;
+ if(!keep && selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
  const data=item.dataset;
- if(options.visible) return options.visible(data,selection);
+ if(options.visible) return keep || options.visible(data,selection);
  const chip=options.eligibleChip(data,selection.query,selection);
- if(!chip) return false;
+ if(!chip) return keep;
  let excluded=0;
  const fieldValue=field=>field==='chip' ? chip : data[field];
  for(const [name,field,bit] of options.filterFacets){
@@ -1403,7 +1411,7 @@ function matches(item,selection,counts){
   const value=filterChipValue(name,fieldValue(field));
   if(value!=='all') values[value]=(values[value] ?? 0)+1;
  }
- return !excluded;
+ return keep || !excluded;
 }
 const normalizeWords=value=>options.normalizeWords?.(value) ?? value.trim().toLowerCase();
 function currentSelection(overrides={}){
@@ -1461,8 +1469,19 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   return (transition?.sortValues ?? sortValues(item.dataset))[column];
  };
  const compareOrder=(a,b)=>compare(Number(a.dataset.order),Number(b.dataset.order));
- const items=[...rows,...departingRows].sort((a,b)=>column<0 ? compareOrder(a,b) :
-  (compare(sortValue(a),sortValue(b)) || compareOrder(a,b))*(direction==='desc' ? -1 : 1));
+ const priority=options.rowPriority?.(active,rows);
+ const sign=direction==='desc' ? -1 : 1;
+ function compareRows(a,b){
+  const first=priority?.(a,b);
+  if(first || column<0) return first || compareOrder(a,b);
+  const left=sortValue(a),right=sortValue(b);
+  // Empty values stay last. A secondary value keeps its own order.
+  if(left===null || right===null) return Number(left===null)-Number(right===null) || compareOrder(a,b);
+  if(left?.secondary!==undefined) return compare(left.value,right.value)*sign ||
+   compare(left.secondary,right.secondary) || compareOrder(a,b);
+  return (compare(left,right) || compareOrder(a,b))*sign;
+ }
+ const items=[...rows,...departingRows].sort(compareRows);
  const table=content.querySelector('table');let count=0,closedHiddenItem=false;
  if(options.mount){
   const visibleKeys=new Set(rows.filter(item=>matches(item,active,counts)).map(item=>item.dataset.key));
@@ -1563,11 +1582,11 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   const inside=openItem && message;
   showActionFailure(missingItem,inside ? '' : message);
   missingLinkNotice=inside || '';
-  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
+  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice);
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
- const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key) || options.keepVisible?.(item));
  // A page can count rows that it has not read yet; they show when they arrive.
  if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
@@ -1822,7 +1841,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,itemLinkError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);
@@ -1851,6 +1870,8 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
   const submission=++latestSubmission;
   latestActionFailure=null;
   actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  // A new action on an item ends each reason above the rows for that item.
+  for(const notice of actionNotices.values()) if(notice.key===item.dataset.key) delete notice.hiddenMessage;
   const status=actionNoticeStatus(item,questionKey);
   if(status) showActionFailure(status);
   if(redraw) apply(false,{animate:true});
@@ -1859,6 +1880,13 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
  },
  showActionResult,
  actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
+ /** End this reason of a question. A different reason stays. */
+ clearQuestionNotice(item,questionKey,message){
+  if(this.actionNotice(item,questionKey)!==message) return;
+  actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  if(latestActionFailure?.questionKey===questionKey) latestActionFailure=null;
+  showHiddenActionResults();
+ },
  applyAction(){apply(false,{animate:true});},
  rowFading(key){return [...rowMotion.keys()].some(item=>item.dataset.key===key);},
  async rowSettled(item){while(rowMotion.has(item)) await rowMotion.get(item).finished;},
@@ -1887,21 +1915,26 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
 ''')
 
 
-DATE_TIME_SCRIPT = r'''
+DATE_TIME_FIELDS_SCRIPT = r'''
 function zoneParts(zone,epoch){
  const parts=Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:zone,hourCycle:'h23',
   year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'numeric',second:'numeric'})
   .formatToParts(epoch).map(part=>[part.type,Number(part.value)]));
  return parts;
 }
-function zoneEpoch(zone,year,month,day,minutes){
- // Use both offsets near the wall time. Choose the earlier repeat or advance through a skipped hour.
+function zoneEpochs(zone,year,month,day,minutes){
+ // Use both offsets near the wall time. A repeated time has two exact epochs and a skipped time has none.
  const wall=Date.UTC(year,month-1,day,0,minutes);
  const shownWall=epoch=>{const shown=zoneParts(zone,epoch);
   return Date.UTC(shown.year,shown.month-1,shown.day,shown.hour,shown.minute,shown.second);};
  const offsets=new Set([-86400000,0,86400000].map(delta=>shownWall(wall+delta)-(wall+delta)));
- const candidates=[...offsets].map(offset=>wall-offset),exact=candidates.filter(epoch=>shownWall(epoch)===wall);
- return exact.length ? Math.min(...exact) : Math.max(...candidates);
+ const candidates=[...offsets].map(offset=>wall-offset);
+ return {candidates,exact:candidates.filter(epoch=>shownWall(epoch)===wall)};
+}
+function zoneEpoch(zone,year,month,day,minutes,requireExact=false){
+ // Choose the earlier repeat or advance through a skipped hour.
+ const {candidates,exact}=zoneEpochs(zone,year,month,day,minutes);
+ return exact.length ? Math.min(...exact) : requireExact ? NaN : Math.max(...candidates);
 }
 function parseDateTimeDraft(wall){
  const match=/^(\d{4}-\d{2}-\d{2})T([^T]+)$/.exec(wall);
@@ -1912,8 +1945,11 @@ function parseDateTimeDraft(wall){
  if(!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10)!==day) return null;
  return {date,minutes};
 }
-function dateTimeEpoch(zone,date,minutes){
- return zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes);
+function dateTimeEpoch(zone,date,minutes,requireExact=false){
+ return zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes,requireExact);
+}
+function dateTimeOccursTwice(zone,date,minutes){
+ return zoneEpochs(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes).exact.length>1;
 }
 function dateTimeMinutes(value){
  const text=value.trim(),match=/^(\d{1,2}):(\d{2})$/.exec(text) || /^(\d{2})(\d{2})$/.exec(text);
@@ -1924,10 +1960,271 @@ function dateTimeMinutes(value){
 function dateTimeClock(minutes){
  return String(Math.floor(minutes/60)).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0');
 }
-function dateTimeDraftEpoch(zone,wall){
+function dateTimeDraftEpoch(zone,wall,requireExact=false){
  const draft=parseDateTimeDraft(wall);
- return draft ? dateTimeEpoch(zone,draft.date,draft.minutes) : NaN;
+ return draft ? dateTimeEpoch(zone,draft.date,draft.minutes,requireExact) : NaN;
 }
+let parkTimeListId=0;
+function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSummary,retryTime=()=>NaN}){
+ const currentZone=typeof zone==='function' ? zone : ()=>zone;
+ const grid=custom.querySelector('[data-later-grid]'),time=custom.querySelector('[data-later-time]');
+ const times=custom.querySelector('[data-later-times]'),timeChoices=custom.querySelector('[data-later-time-choices]');
+ times.id='park-times-'+(++parkTimeListId);time.setAttribute('aria-controls',times.id);
+ const focusCalendar=()=> (grid.querySelector('[tabindex="0"]') ?? time).focus();
+ const save=custom.querySelector('.later-save button'),month=custom.querySelector('[data-later-month]');
+ const previousMonth=custom.querySelector('[data-later-month-step="-1"]');
+ const dateBox=custom.querySelector('[data-schedule-date]'),calendar=custom.querySelector('[data-calendar]');
+ const zoneLabel=custom.querySelector('[data-schedule-zone]');
+ const compact=()=>!dateBox.hidden;
+ const dateLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'short',day:'numeric',year:'numeric'});
+ const dayText=date=>date.toISOString().slice(0,10);
+ const monthText=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'long',year:'numeric'});
+ const dayLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',dateStyle:'full'});
+ let selected=new Date(),display=new Date();
+ const today=zone=>{const now=zoneParts(zone,Date.now());return new Date(Date.UTC(now.year,now.month-1,now.day));};
+ const problem=()=>{
+  if(!selected) return 'Select a date and a time.';
+  const minutes=dateTimeMinutes(time.value);
+  if(!Number.isFinite(minutes)) return 'Type a 24-hour time, for example 09:00.';
+  const epoch=dateTimeEpoch(currentZone(),selected,minutes,compact());
+  if(!Number.isFinite(epoch)) return 'This time does not exist on this date.';
+  return epoch>Date.now() ? '' : 'Select a time in the future.';
+ };
+ const update=(normalize=false,edited=false)=>{
+  const zone=currentZone();
+  const minutes=dateTimeMinutes(time.value),valid=Number.isFinite(minutes);
+  const clock=valid ? dateTimeClock(minutes) : '';
+  const epoch=selected && valid ? dateTimeEpoch(zone,selected,minutes,compact()) : NaN;
+  const missing=Boolean(selected && valid && !Number.isFinite(epoch));
+  time.setAttribute('aria-invalid',String(!valid || missing));
+  if(valid && normalize) time.value=clock;
+  field.value=selected && valid ? dayText(selected)+'T'+clock : '';
+  field.toggleAttribute('data-missing-time',missing);
+  field.dispatchEvent(new CustomEvent('input',{bubbles:Boolean(save),detail:{edited}}));
+  dateBox.textContent=selected ? dateLabel.format(selected) : '';
+  const offset=new Intl.DateTimeFormat('en-US',{timeZone:zone,timeZoneName:'longOffset'})
+   .formatToParts(Number.isFinite(epoch) ? epoch : Date.now()).find(part=>part.type==='timeZoneName').value;
+  const twice=compact() && Number.isFinite(epoch) && dateTimeOccursTwice(zone,selected,minutes);
+  zoneLabel.textContent=missing ? '' : (offset==='GMT' ? 'GMT+00' : offset.replace(/:00$/,''))
+   +(twice ? ' (this time occurs twice; the first is used)' : '');
+  if(!save) return;
+  const retry=retryTime();
+  const at=Number.isFinite(retry) ? retry : epoch,reason=Number.isFinite(retry) ? '' : problem();
+  const summary=custom.querySelector('[data-later-summary]');
+  // The schedule status gives the reason for a missing time.
+  summary.textContent=missing && reason ? 'Choose a time'
+   : reason || summaryPrefix+(formatSummary ? formatSummary(at) : pickerSummary(zone,at));
+  summary.toggleAttribute('data-problem',Boolean(reason));
+  save.disabled=Boolean(reason);
+ };
+ const place=(box,popup)=>{
+  const rect=box.getBoundingClientRect();
+  const below=innerHeight-rect.bottom-10,above=rect.top-10;
+  popup.style.maxHeight=Math.max(0,Math.min(popup===times ? 250 : Infinity,Math.max(below,above)))+'px';
+  popup.style.left=Math.max(6,Math.min(rect.left,innerWidth-popup.offsetWidth-6))+'px';
+  popup.style.top=(below>=popup.offsetHeight || below>=above ? rect.bottom+4 : rect.top-popup.offsetHeight-4)+'px';
+ };
+ const closeCalendar=()=>{
+  if(calendar.matches(':popover-open')) calendar.hidePopover();
+  dateBox.setAttribute('aria-expanded','false');
+ };
+ const openCalendar=()=>{
+  display=new Date(selected<today(currentZone()) ? today(currentZone()) : selected);
+  calendar.showPopover();
+  draw();
+  dateBox.setAttribute('aria-expanded','true');
+  focusCalendar();
+ };
+ dateBox.onclick=event=>{
+  event.preventDefault();
+  if(calendar.matches(':popover-open')) closeCalendar();
+  else openCalendar();
+ };
+ calendar.addEventListener('toggle',()=>dateBox.setAttribute('aria-expanded',String(calendar.matches(':popover-open'))));
+ calendar.addEventListener('keydown',event=>{
+  if(!compact()) return;
+  if(event.key==='Escape'){
+   event.preventDefault();closeCalendar();dateBox.focus();
+  }
+  event.stopPropagation();
+ });
+ const activeTime=()=>times.querySelector('[aria-selected="true"]');
+ const showTimes=open=>{
+  if(compact()){
+   if(open && !times.matches(':popover-open')){
+    times.hidden=false;
+    times.showPopover();
+    place(time,times);
+    const index=Math.round(dateTimeMinutes(time.value)/settings().step);
+    const option=times.children[Math.min(index,times.children.length-1)] ?? times.firstElementChild;
+    option.setAttribute('aria-selected','true');
+    time.setAttribute('aria-activedescendant',option.id);
+    times.scrollTop=option.offsetTop-2*option.offsetHeight;
+   }else if(!open && times.matches(':popover-open')) times.hidePopover();
+  }
+  times.hidden=!open;
+  time.setAttribute('aria-expanded',String(open));
+  if(!open){
+   activeTime()?.setAttribute('aria-selected','false');
+   time.removeAttribute('aria-activedescendant');
+  }
+ };
+ times.addEventListener('toggle',()=>{
+  if(compact() && !times.matches(':popover-open')) showTimes(false);
+ });
+ time.addEventListener('click',()=>{if(compact()) showTimes(times.hidden);});
+ const acceptTime=option=>{
+  time.value=option.textContent;
+  showTimes(false);
+  update(false,true);
+ };
+ timeChoices.addEventListener('mousedown',event=>event.preventDefault());
+ timeChoices.addEventListener('click',()=>{
+  time.focus({preventScroll:true});showTimes(times.hidden);
+ });
+ times.addEventListener('mousedown',event=>{
+  if(event.target.closest('[role=option]')) event.preventDefault();
+ });
+ times.addEventListener('click',event=>{
+  const option=event.target.closest('[role=option]');
+  if(option) acceptTime(option);
+ });
+ time.addEventListener('keydown',event=>{
+  if(event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if(event.key==='ArrowDown' || event.key==='ArrowUp'){
+   if(!times.firstElementChild) return;
+   event.preventDefault();
+   showTimes(true);
+   const active=activeTime();
+   const down=event.key==='ArrowDown';
+   const next=down ? active?.nextElementSibling : active?.previousElementSibling;
+   const option=next ?? active ?? (down ? times.firstElementChild : times.lastElementChild);
+   active?.setAttribute('aria-selected','false');
+   option.setAttribute('aria-selected','true');
+   time.setAttribute('aria-activedescendant',option.id);
+   option.scrollIntoView({block:'nearest'});
+  }else if(!times.hidden && (event.key==='Enter' || event.key==='Escape')){
+   event.preventDefault();
+   event.stopPropagation();
+   const option=activeTime();
+   if(event.key==='Enter' && option) acceptTime(option);
+   else showTimes(false);
+  }
+ });
+ const draw=(edited=false)=>{
+  const zone=currentZone();
+  const current=today(zone),currentText=dayText(current),selectedText=selected ? dayText(selected) : '';
+  const step=settings().step,now=zoneParts(zone,Date.now());
+  const firstTime=compact() ? 0 : (Math.floor((now.hour*60+now.minute)/step)+1)*step;
+  const clockValues=[];
+  for(let minutes=firstTime;minutes<1440;minutes+=step) clockValues.push(minutes);
+  if(selected>current) for(let minutes=0;minutes<Math.min(firstTime,1440);minutes+=step) clockValues.push(minutes);
+  showTimes(false);
+  times.replaceChildren(...clockValues.map(minutes=>{
+   const option=document.createElement('div');
+   option.id=times.id+'-'+minutes;
+   option.setAttribute('role','option');
+   option.setAttribute('aria-selected','false');
+   option.textContent=dateTimeClock(minutes);
+   return option;
+  }));
+  timeChoices.disabled=!clockValues.length;
+  month.textContent=monthText.format(display);grid.replaceChildren();
+  grid.setAttribute('aria-label',month.textContent);
+  const header=document.createElement('div');header.setAttribute('role','row');
+  ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].forEach(day=>{
+   const cell=document.createElement('span');cell.setAttribute('role','columnheader');cell.setAttribute('aria-label',day);
+   cell.textContent=day[0];header.append(cell);
+  });grid.append(header);
+  const first=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),1));
+  const count=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+1,0)).getUTCDate();
+  const last=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),count));
+  const firstEnabled=first>current ? first : current;
+  const tabDate=selected>=firstEnabled && selected<=last ? selectedText : dayText(firstEnabled);
+  previousMonth.disabled=first<=current;
+  let row;
+  for(let cell=0;cell<first.getUTCDay()+count;cell++){
+   if(cell%7===0){row=document.createElement('div');row.setAttribute('role','row');grid.append(row);}
+   const day=cell-first.getUTCDay()+1;
+   if(day<1){const blank=document.createElement('span');blank.setAttribute('role','gridcell');row.append(blank);continue;}
+   const date=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),day)),button=document.createElement('button');
+   button.type='button';button.setAttribute('role','gridcell');button.textContent=day;
+   button.dataset.date=dayText(date);button.setAttribute('aria-label',dayLabel.format(date));
+   button.setAttribute('aria-selected',String(button.dataset.date===selectedText));
+   button.tabIndex=button.dataset.date===tabDate ? 0 : -1;button.disabled=date<current;
+   if(button.dataset.date===currentText) button.setAttribute('aria-current','date');
+   button.addEventListener('click',()=>{selected=date;draw(true);
+    if(compact()){closeCalendar();dateBox.focus();}else focusCalendar();});row.append(button);
+  }
+  update(false,edited);
+  if(compact() && calendar.matches(':popover-open')) place(dateBox,calendar);
+ };
+ custom.querySelectorAll('[data-later-month-step]').forEach(button=>button.addEventListener('click',()=>{
+  const hadFocus=document.activeElement===button;
+  display=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+Number(button.dataset.laterMonthStep),1));
+  draw();
+  if(hadFocus && button.disabled) focusCalendar();
+ }));
+ time.addEventListener('input',()=>{showTimes(false);update(false,true);});
+ time.addEventListener('blur',()=>{showTimes(false);update(true);});
+ grid.addEventListener('keydown',event=>{
+  const days={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[event.key];
+  const day=event.target.dataset.date;
+  if(days===undefined || !day) return;
+  event.preventDefault();
+  const date=new Date(day+'T00:00:00Z');
+  date.setUTCDate(date.getUTCDate()+days);
+  if(date<today(currentZone())) return;
+  if(compact()){
+   display=new Date(date);draw();
+   const next=grid.querySelector('[data-date="'+dayText(date)+'"]');
+   grid.querySelector('[tabindex="0"]').tabIndex=-1;next.tabIndex=0;next.focus();
+  }else{selected=date;display=new Date(date);draw(true);focusCalendar();}
+ });
+ function reset(unfinished){
+  const zone=currentZone(),draft=parseDateTimeDraft(field.value);
+  if(unfinished){
+   selected=unfinished.day ? new Date(unfinished.day+'T00:00:00Z') : null;
+   time.value=unfinished.time;
+  }else if(draft && (compact() || Number.isFinite(retryTime()) || dateTimeEpoch(zone,draft.date,draft.minutes)>Date.now())){
+   selected=draft.date;time.value=dateTimeClock(draft.minutes);
+  }else{
+   selected=today(zone);selected.setUTCDate(selected.getUTCDate()+1);
+   time.value=dateTimeClock(settings().morning);
+  }
+  const current=today(zone);
+  display=new Date(selected<current ? current : selected);
+  draw();
+ }
+ function setCompact(enabled){
+  if(compact()===enabled) return;
+  closeCalendar();showTimes(false);
+  dateBox.hidden=zoneLabel.hidden=!enabled;
+  timeChoices.hidden=enabled;
+  // The date button controls the popover, so a press on it does not dismiss the calendar before the click.
+  dateBox.popoverTargetElement=enabled ? calendar : null;
+  // The compact layout hides the Time label.
+  if(enabled) time.setAttribute('aria-label','Start time');
+  else time.removeAttribute('aria-label');
+  for(const popup of [calendar,times]){
+   if(enabled) popup.setAttribute('popover','auto');
+   else{
+    popup.removeAttribute('popover');
+    for(const key of ['left','top','maxHeight']) popup.style[key]='';
+   }
+  }
+  custom.toggleAttribute('data-schedule-picker',enabled);
+  for(const button of calendar.querySelectorAll('[data-later-month-step]')) button.tabIndex=enabled ? 0 : -1;
+  if(time.value && field.value) reset();
+ }
+ const unfinished=()=>field.value ? undefined : {day:selected ? dayText(selected) : '',time:time.value};
+ return {reset,unfinished,problem,setCompact,openCalendar,refresh:()=>draw(),focus:()=>compact() ? dateBox.focus() : focusCalendar(),
+  close:()=>{closeCalendar();showTimes(false);},normalize:()=>update(true)};
+}
+'''
+
+
+PARK_SCRIPT = r'''
 function parkPresetTime(preset,now,zone,settings){
  if(preset==='soon') return now+settings.soon*60000;
  const today=zoneParts(zone,now);
@@ -1970,10 +2267,8 @@ function pickerSummary(zone,at){
  const {hour,minute}=zoneParts(zone,at);
  return date.format(at)+' '+dateTimeClock(hour*60+minute);
 }
-let parkTimeListId=0;
 function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retryTime=()=>NaN,
                                   prepareMenu=()=>{},openCustom=false}){
- const currentZone=typeof zone==='function' ? zone : ()=>zone;
  const toggle=form.querySelector('[data-later-toggle]'),menu=form.querySelector('[data-later-menu]');
  const custom=menu.querySelector('[data-later-custom]'),chooseItem=menu.querySelector('[data-later-choose]');
  const items=()=>[...menu.querySelectorAll('[role=menuitem]')];
@@ -1984,146 +2279,13 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   if(openCustom) choose();
   else items()[0].focus();
  });
- const grid=custom.querySelector('[data-later-grid]'),time=custom.querySelector('[data-later-time]');
- const times=custom.querySelector('[data-later-times]'),timeChoices=custom.querySelector('[data-later-time-choices]');
- times.id='park-times-'+(++parkTimeListId);time.setAttribute('aria-controls',times.id);
- const focusCalendar=()=> (grid.querySelector('[tabindex="0"]') ?? time).focus();
- const save=custom.querySelector('.later-save button'),month=custom.querySelector('[data-later-month]');
- const previousMonth=custom.querySelector('[data-later-month-step="-1"]');
- const field=custom.querySelector('input[type="hidden"]');
- const dayText=date=>date.toISOString().slice(0,10);
- const monthText=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'long',year:'numeric'});
- const dayLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',dateStyle:'full'});
- let selected=new Date(),display=new Date();
- const today=zone=>{const now=zoneParts(zone,Date.now());return new Date(Date.UTC(now.year,now.month-1,now.day));};
- const update=(normalize=false,edited=false)=>{
-  const zone=currentZone();
-  const minutes=dateTimeMinutes(time.value),valid=Number.isFinite(minutes);
-  const clock=valid ? dateTimeClock(minutes) : '';
-  time.setAttribute('aria-invalid',String(!valid));
-  if(valid && normalize) time.value=clock;
-  field.value=valid ? dayText(selected)+'T'+clock : '';
-  field.dispatchEvent(new CustomEvent('input',{bubbles:true,detail:{edited}}));
-  const retry=retryTime();
-  const at=Number.isFinite(retry) ? retry : valid ? dateTimeEpoch(zone,selected,minutes) : NaN;
-  custom.querySelector('[data-later-summary]').textContent=Number.isFinite(at)
-   ? summaryPrefix+(formatSummary ? formatSummary(at) : pickerSummary(zone,at)) : 'Choose a time';
-  save.disabled=!Number.isFinite(retry) && !(at>Date.now());
- };
- const activeTime=()=>times.querySelector('[aria-selected="true"]');
- const showTimes=open=>{
-  times.hidden=!open;
-  time.setAttribute('aria-expanded',String(open));
-  if(!open){
-   activeTime()?.setAttribute('aria-selected','false');
-   time.removeAttribute('aria-activedescendant');
-  }
- };
- const acceptTime=option=>{
-  time.value=option.textContent;
-  showTimes(false);
-  update(false,true);
- };
- timeChoices.addEventListener('mousedown',event=>event.preventDefault());
- timeChoices.addEventListener('click',()=>{
-  time.focus({preventScroll:true});showTimes(times.hidden);
- });
- times.addEventListener('mousedown',event=>{
-  if(event.target.closest('[role=option]')) event.preventDefault();
- });
- times.addEventListener('click',event=>{
-  const option=event.target.closest('[role=option]');
-  if(option) acceptTime(option);
- });
- time.addEventListener('keydown',event=>{
-  if(event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  if(event.key==='ArrowDown' || event.key==='ArrowUp'){
-   if(!times.firstElementChild) return;
-   event.preventDefault();
-   showTimes(true);
-   const active=activeTime();
-   const down=event.key==='ArrowDown';
-   const next=down ? active?.nextElementSibling : active?.previousElementSibling;
-   const option=next ?? active ?? (down ? times.firstElementChild : times.lastElementChild);
-   active?.setAttribute('aria-selected','false');
-   option.setAttribute('aria-selected','true');
-   time.setAttribute('aria-activedescendant',option.id);
-   option.scrollIntoView({block:'nearest'});
-  }else if(!times.hidden && (event.key==='Enter' || event.key==='Escape')){
-   event.preventDefault();
-   const option=activeTime();
-   if(event.key==='Enter' && option) acceptTime(option);
-   else showTimes(false);
-  }
- });
- const draw=(edited=false)=>{
-  const zone=currentZone();
-  const current=today(zone),currentText=dayText(current),selectedText=dayText(selected);
-  const step=settings().step,now=zoneParts(zone,Date.now());
-  const firstTime=(Math.floor((now.hour*60+now.minute)/step)+1)*step;
-  const clockValues=[];
-  for(let minutes=firstTime;minutes<1440;minutes+=step) clockValues.push(minutes);
-  if(selected>current) for(let minutes=0;minutes<Math.min(firstTime,1440);minutes+=step) clockValues.push(minutes);
-  showTimes(false);
-  times.replaceChildren(...clockValues.map(minutes=>{
-   const option=document.createElement('div');
-   option.id=times.id+'-'+minutes;
-   option.setAttribute('role','option');
-   option.setAttribute('aria-selected','false');
-   option.textContent=dateTimeClock(minutes);
-   return option;
-  }));
-  timeChoices.disabled=!clockValues.length;
-  month.textContent=monthText.format(display);grid.replaceChildren();
-  grid.setAttribute('aria-label',month.textContent);
-  const header=document.createElement('div');header.setAttribute('role','row');
-  ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].forEach(day=>{
-   const cell=document.createElement('span');cell.setAttribute('role','columnheader');cell.setAttribute('aria-label',day);
-   cell.textContent=day[0];header.append(cell);
-  });grid.append(header);
-  const first=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),1));
-  const count=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+1,0)).getUTCDate();
-  const last=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),count));
-  const firstEnabled=first>current ? first : current;
-  const tabDate=selected>=firstEnabled && selected<=last ? selectedText : dayText(firstEnabled);
-  previousMonth.disabled=first<=current;
-  let row;
-  for(let cell=0;cell<first.getUTCDay()+count;cell++){
-   if(cell%7===0){row=document.createElement('div');row.setAttribute('role','row');grid.append(row);}
-   const day=cell-first.getUTCDay()+1;
-   if(day<1){const blank=document.createElement('span');blank.setAttribute('role','gridcell');row.append(blank);continue;}
-   const date=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth(),day)),button=document.createElement('button');
-   button.type='button';button.setAttribute('role','gridcell');button.textContent=day;
-   button.dataset.date=dayText(date);button.setAttribute('aria-label',dayLabel.format(date));
-   button.setAttribute('aria-selected',String(button.dataset.date===selectedText));
-   button.tabIndex=button.dataset.date===tabDate ? 0 : -1;button.disabled=date<current;
-   if(button.dataset.date===currentText) button.setAttribute('aria-current','date');
-   button.addEventListener('click',()=>{selected=date;draw(true);focusCalendar();});row.append(button);
-  }
-  update(false,edited);
- };
+ const field=custom.querySelector('input[type="hidden"]'),save=custom.querySelector('.later-save button');
+ const time=custom.querySelector('[data-later-time]'),grid=custom.querySelector('[data-later-grid]');
+ const picker=bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSummary,retryTime});
  function choose(){
-  const zone=currentZone(),draft=parseDateTimeDraft(field.value);
-  if(draft && (Number.isFinite(retryTime()) || dateTimeEpoch(zone,draft.date,draft.minutes)>Date.now())){
-   selected=draft.date;time.value=dateTimeClock(draft.minutes);
-  }else{
-   selected=today(zone);selected.setUTCDate(selected.getUTCDate()+1);
-   time.value=dateTimeClock(settings().morning);
-  }
-  const current=today(zone);
-  display=new Date(selected<current ? current : selected);
-  custom.hidden=false;menu.dataset.choosing='true';prepareMenu();draw();
-  focusCalendar();
+  custom.hidden=false;menu.dataset.choosing='true';prepareMenu(picker);picker.reset();picker.focus();
  }
  chooseItem.addEventListener('click',choose);
- custom.querySelectorAll('[data-later-month-step]').forEach(button=>button.addEventListener('click',()=>{
-  const hadFocus=document.activeElement===button;
-  display=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+Number(button.dataset.laterMonthStep),1));
-  draw();
-  if(hadFocus && button.disabled) focusCalendar();
- }));
- time.addEventListener('input',()=>{showTimes(false);update(false,true);});
- time.addEventListener('blur',()=>{showTimes(false);update(true);});
  toggle.parentElement.addEventListener('focusout',event=>{
   if(menu.hidden) return;
   const control=toggle.parentElement;
@@ -2136,16 +2298,6 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
    });
   }
  });
- grid.addEventListener('keydown',event=>{
-  const days={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[event.key];
-  const day=event.target.dataset.date;
-  if(days===undefined || !day) return;
-  event.preventDefault();
-  const date=new Date(day+'T00:00:00Z');
-  date.setUTCDate(date.getUTCDate()+days);
-  if(date<today(currentZone())) return;
-  selected=date;display=new Date(date);draw(true);focusCalendar();
- });
  menu.addEventListener('keydown',event=>{
   if(event.defaultPrevented || event.isComposing) return;
   if(event.target===time &&
@@ -2153,7 +2305,7 @@ function bindDateTimePicker(form,{zone,settings,summaryPrefix,formatSummary,retr
   if(event.key==='Escape'){event.preventDefault();closeDateTimePicker(menu,true);return;}
   if(custom.contains(event.target)){
    if(event.key==='Enter' && (event.target===time || grid.contains(event.target))){
-    event.preventDefault();update(true);if(!save.disabled) form.requestSubmit(save);
+    event.preventDefault();picker.normalize();if(!save.disabled) form.requestSubmit(save);
    }
    return;
   }
@@ -2173,3 +2325,6 @@ function dateTimePickerOpen(content){
  return [...content.querySelectorAll('[data-later-menu]:not([hidden])')].some(menu=>menu.getClientRects().length);
 }
 '''
+
+
+DATE_TIME_SCRIPT = DATE_TIME_FIELDS_SCRIPT + PARK_SCRIPT

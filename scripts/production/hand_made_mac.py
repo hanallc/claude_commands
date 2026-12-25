@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -117,14 +117,13 @@ def copied_checkout(repo: Path, assignment: PlacementAssignment) -> Generator[Ma
                 raise MachineFailed("the Mac checkout claim is unavailable")
             _ = lease.callback(offload.finish_offload_claim, controller, target,
                                deadline=command_capture.CommandTimeLimit(config.leftover_timeout_s))
-            request = replace(request, slot=claim.slot)
             folder = lease.enter_context(offload.remote_fixed_folder(controller, config, request, repository))
 
             def confirm_stop() -> None:
                 controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
 
             confirm_stop()
-            if not isinstance(offload.probe_mac(controller, config, repository, target, claim.slot), offload.ProbeSnapshot):
+            if not isinstance(offload.probe_mac(controller, config, repository, target), offload.ProbeSnapshot):
                 raise MachineFailed("the Mac checkout probe failed")
             with offload.interrupt_handlers(controller), controller.own_captures():
                 if not offload.copy_tree(controller, config, request, repository):
@@ -282,7 +281,7 @@ def check_block() -> None:
     paths = claim_state.state_paths()
     session = owning_session()
     try:
-        block = mac_test.blocking_claim_block(paths, session)
+        block = mac_test.blocking_claim_block(paths, session, claim_state.local_lineage(os.getpid()))
         if not isinstance(block, claim_state.NoMacBlock):
             block = mac_test.lift_expired_claim_block(paths, session, block)
     except (OSError, claim_state.StateReadError) as error:

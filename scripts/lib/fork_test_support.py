@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import multiprocessing
 import os
 from pathlib import Path
@@ -193,6 +194,7 @@ class GroupStreams:
     stdout: TextIO
     stderr: TextIO
     pass_fds: tuple[int, ...]
+    start_new_session: bool = False
 
 
 @dataclass(frozen=True)
@@ -200,6 +202,50 @@ class _Capture:
     timeout: float
     output: tuple[int, int]
     errors: tuple[int, int]
+
+
+def _fork_session(folder: Path) -> int:
+    """Return the child PID after the child starts its session and enters the folder."""
+    reader, writer = os.pipe()
+    try:
+        pid = os.fork()
+    except BaseException:
+        os.close(reader)
+        os.close(writer)
+        raise
+    if pid == 0:
+        try:
+            os.close(reader)
+            try:
+                os.setsid()
+                os.chdir(folder)
+            except OSError as error:
+                _ = os.write(writer, str(error.errno or errno.EIO).encode())
+                os._exit(1)
+            _ = os.write(writer, b"0")
+            os.close(writer)
+        except BaseException:
+            os._exit(1)
+        return 0
+    try:
+        os.close(writer)
+        writer = -1
+        status = os.read(reader, 32)
+        os.close(reader)
+        reader = -1
+        if status != b"0":
+            number = int(status) if status else errno.EIO
+            raise OSError(number, os.strerror(number))
+        return pid
+    except BaseException:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        _ = os.waitpid(pid, 0)
+        for descriptor in (writer, reader):
+            if descriptor >= 0:
+                with suppress(OSError):
+                    os.close(descriptor)
+        raise
 
 
 @overload
@@ -224,6 +270,7 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
 
     With group streams, return the unreaped leader. The caller must enforce the deadline and call stop_process_group.
     The child keeps the lock descriptors and uses the caller's files for its standard streams.
+    With GroupStreams.start_new_session, the child owns its session before the caller receives the leader.
 
     Otherwise the child has its own pid, only the standard streams, the default signal handlers of a new
     interpreter, and the given environment, folder and argv. Locks and process checks see a
@@ -242,8 +289,9 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
         raise TypeError("A synchronous call requires a timeout.")
     _ = sys.stdout.flush()
     _ = sys.stderr.flush()
+    start_new_session = group is not None and group.start_new_session
     with fork_guard if fork_guard is not None else nullcontext():
-        pid = os.fork()
+        pid = _fork_session(folder) if start_new_session else os.fork()
     if pid == 0:
         code: int | None = 1
         try:
@@ -252,7 +300,8 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
                 _ = os.dup2(streams.output[1], 1)
                 _ = os.dup2(streams.output[1] if combined_output else streams.errors[1], 2)
             else:
-                os.setpgid(0, 0)
+                if not start_new_session:
+                    os.setpgid(0, 0)
                 for target, stream in enumerate((streams.stdin, streams.stdout, streams.stderr)):
                     _ = os.dup2(stream.fileno(), target)
                 for fd in sorted(set(streams.pass_fds)):
@@ -276,7 +325,8 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
             warnings.resetwarnings()
             # The filters are a list at run time; the type stubs give a Sequence.
             cast(list[object], warnings.filters).extend(STARTUP_WARNING_FILTERS)
-            os.chdir(folder)
+            if not start_new_session:
+                os.chdir(folder)
             sys.argv = list(argv)
             if prepare is not None:
                 prepare()
@@ -297,6 +347,8 @@ def forked_main(main: Callable[[], int | None], argv: Sequence[str], environment
                 _ = sys.stderr.flush()
             os._exit(code or 0)
     if isinstance(streams, GroupStreams):
+        if start_new_session:
+            return ForkLeader(pid, list(argv))
         # Both sides set the group so the caller can signal it as soon as this function returns.
         try:
             os.setpgid(pid, pid)

@@ -17,7 +17,7 @@ from unittest import mock
 
 from scripts.lib import finished_output, removal_approval, removal_guard, target_leftovers
 from scripts.lib.removal_approval import ApprovalPlace, RemovalKind
-from scripts.lint import session_sweep, sweep
+from scripts.lint import session_sweep, sweep, tmp_sweep
 
 DIGEST = "a" * 64
 
@@ -129,6 +129,13 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("total: 2 rows, 1.00 GiB measured", out)
         digest = hashlib.sha256("".join(f"{line}\n" for line in old).encode()).hexdigest()
         self.assertIn(f"first_run_sha256: {digest}", out)
+        retired = row("/build/proof/gone/work", finished_output.RETIRED_BUILD_REASON, 1)
+        write_full_report(self.lists / "sweep-2a.jsonl", [retired])
+        for platform, kind in (("linux", RemovalKind.RETIRED_UNIT_BUILD), ("darwin", RemovalKind.MAC)):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                code, out = self.first_run(kind.value)
+                self.assertEqual(code, 0, out)
+                self.assertIn("/build/proof/gone/work\t", out)
 
     def test_the_newest_full_list_is_read(self) -> None:
         older, newer = self.lists / "sweep-1.jsonl", self.lists / "sweep-2.jsonl"
@@ -146,31 +153,44 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(self.first_run("session")[0], 1)
         self.assertEqual(self.first_run("outside")[0], 1)
 
-    def test_the_scratch_kinds_read_the_tmp_sweep_list_and_cannot_be_approved(self) -> None:
-        def tmp_row(tool: removal_guard.Tool, path: str) -> str:
+    def test_first_run_lists_only_ended_scratch_and_requires_its_proof(self) -> None:
+        def tmp_row(tool: removal_guard.Tool, path: str, reason: str = "idle entry") -> str:
             return removal_guard.ListedEntry(tool, Path(path), Path(path).parent, 1,
-                                             removal_guard.UnknownMaker.NO_EVIDENCE, "idle entry", "", 1).line()
+                                             removal_guard.UnknownMaker.NO_EVIDENCE, reason, "", 1).line()
 
-        scratch_row = tmp_row(removal_guard.Tool.TEMPORARY, "/tmp/claude/shots")
+        folder = "/tmp/claude/session/66666666-7777-8888-9999-000000000000"
+        scratch_row = tmp_row(removal_guard.Tool.TEMPORARY, folder, tmp_sweep.ENDED_SCRATCH_REASON)
+        idle_row = tmp_row(removal_guard.Tool.TEMPORARY, "/tmp/claude/shots")
         code_row = tmp_row(removal_guard.Tool.DATACLASS, "/var/tmp/dataclass-code-1000/cpython-313/a.py")
-        _ = (self.lists / "tmp_sweep-1a.jsonl").write_text(f"{scratch_row}\n{code_row}\n")
+        _ = (self.lists / "tmp_sweep-1a.jsonl").write_text(f"{scratch_row}\n{idle_row}\n{code_row}\n")
         _ = (self.lists / "sweep-1a.jsonl").write_text(row("/session/s1", session_sweep.ENDED_REASON, 5) + "\n")
         code, out = self.first_run("scratch")
         self.assertEqual(code, 0)
-        self.assertIn("/tmp/claude/shots\t", out)
+        self.assertIn(f"{folder}\t", out)
+        self.assertNotIn("/tmp/claude/shots", out)
         self.assertNotIn("dataclass-code-1000", out)
         code, out = self.first_run("dataclass-code")
         self.assertEqual(code, 0)
         self.assertIn("dataclass-code-1000/cpython-313/a.py\t", out)
         self.assertNotIn("/session/s1", out)
-        for kind in (RemovalKind.SCRATCH, RemovalKind.DATACLASS_CODE):
-            self.assertEqual(sweep.proof_state(kind), ("none: no removal exists for this kind yet", False))
+        self.assertEqual(sweep.proof_state(RemovalKind.DATACLASS_CODE),
+                         ("none: no removal exists for this kind yet", False))
+        with mock.patch.dict(os.environ, {"LINT_SWEEP_STATE_DIR": str(self.lists.parent)}):
+            self.assertEqual(sweep.proof_state(RemovalKind.SCRATCH),
+                             (str(self.lists.parent / "scratch-removal-proof.json"), False))
 
     def test_a_row_of_an_unknown_reason_has_no_kind(self) -> None:
         line = row("/build/a/target/debug/x", "a new class of row", 1)
         self.assertIsNone(sweep.row_kind(removal_guard.ListedEntry.parse(line)))
-        self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(
-            row("/build/a/target", finished_output.FINISHED_REASON, 1))), RemovalKind.BUILD_OUTPUT)
+        for reason, kind in ((finished_output.FINISHED_REASON, RemovalKind.BUILD_OUTPUT),
+                             (finished_output.IDLE_WORKTREE_OUTPUT_REASON, RemovalKind.IDLE_WORKTREE_OUTPUT),
+                             (finished_output.FINISHED_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (finished_output.IDLE_BERTH_REASON, RemovalKind.CARGO_BERTH_OUTPUT),
+                             (sweep.BERTH_STAGE_REASON, RemovalKind.CARGO_BERTH_OUTPUT)):
+            with self.subTest(reason=reason), mock.patch.object(sys, "platform", "linux"):
+                self.assertIs(sweep.row_kind(removal_guard.ListedEntry.parse(row("/build/a/target", reason, 1))), kind)
+        # nate approved build-output for its reasons only.
+        self.assertNotIn(finished_output.IDLE_WORKTREE_OUTPUT_REASON, sweep.BUILD_OUTPUT_REASONS)
 
 
 class ApproveTests(unittest.TestCase):
@@ -233,10 +253,12 @@ class ApproveTests(unittest.TestCase):
         self.assertFalse(self.place.folder.exists())
 
     def test_build_output_without_a_proof_record_cannot_be_approved(self) -> None:
-        status, out = self.approve("build-output")
-        self.assertEqual(status, 1)
-        self.assertIn("proof record: none (missing)", out)
-        self.assertFalse(self.place.folder.exists())
+        for kind in ("build-output", "idle-worktree-output", "cargo-berth-output"):
+            with self.subTest(kind=kind):
+                status, out = self.approve(kind)
+                self.assertEqual(status, 1)
+                self.assertIn(f"/{kind}-removal-proof.json (missing)", out)
+                self.assertFalse(self.place.folder.exists())
 
     def test_without_sudo_nothing_is_asked_or_written(self) -> None:
         with mock.patch.object(os, "geteuid", return_value=1000):

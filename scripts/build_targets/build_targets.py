@@ -35,7 +35,8 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import local_command_eligibility
-from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
+from scripts.build_targets.execution_transport import BoxTransport, CargoNextestTransport, HanaGpuNextestTransport, SshCommandTransport, is_box_target
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
 from scripts.lib.process_lineage import (
@@ -163,6 +164,8 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument(REGION_FLAG, dest="region", default="", help=argparse.SUPPRESS)
     _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
+    cargo_result = commands.add_parser("recover-cargo-result")
+    _ = cargo_result.add_argument("--assignment-file", required=True)
     stop_gpu = commands.add_parser("stop-hana-gpu")
     _ = stop_gpu.add_argument("--assignment-file", required=True)
     gpu_cost = commands.add_parser("hana-gpu-cost")
@@ -264,7 +267,7 @@ def target_state(target: LocalTarget | SshTarget) -> TargetState:
         if isinstance(transport, HanaGpuNextestTransport):
             from scripts.build_targets.targets import Unreachable
 
-            setup = hana_placement.gpu_setup(transport)
+            setup = hana_placement.open_setup(transport)
             if isinstance(setup, hana_placement.HanaStepRefused):
                 return Unreachable(setup.reason)
     return read_target_state(target)
@@ -336,6 +339,8 @@ def format_state(name: str, state: TargetState,
         line += f" release expected {local_time(state.end.when)}"
     elif isinstance(state.end, ReleaseOverdue):
         line += f" release overdue since {local_time(state.end.when)}"
+    if state.waiting:
+        line += f", {state.waiting}"
     reason = display_field(state.reason)
     return (f"{line} — {reason}" if reason else line) + kept_claims_suffix(state.kept_claims, labels)
 
@@ -518,7 +523,11 @@ def fixed_placement_constraints(
     candidates: list[placement.PlacementCandidate] = []
     selected = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     with conf.report_key_changes():
-        for target in read_targets(selected=selected, purpose=RegistryRead.PLACEMENT):
+        targets = read_targets(selected=selected, purpose=RegistryRead.PLACEMENT)
+        if not selected:
+            # A routed Hana step can also take the pinned-only Hana GPU target, last in the order (List 132).
+            targets += routed_gpu_targets()
+        for target in targets:
             if gpu_test_targets and target.name not in gpu_test_targets:
                 continue
             if isinstance(target, LocalTarget):
@@ -535,6 +544,23 @@ def fixed_placement_constraints(
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
         command_kind=kind)
+
+
+def routed_gpu_targets() -> tuple[SshTarget, ...]:
+    """Read the pinned-only targets that run Hana steps on the AWS box (List 132)."""
+    from scripts.build_targets import target_config
+
+    def runs_hana(target: SshTarget) -> bool:
+        try:
+            return isinstance(target_config.read_execution_transport(target), HanaGpuNextestTransport)
+        except conf.Unusable:
+            # A routed step skips an unreadable box; a pinned step reports the reason.
+            return False
+
+    registry = target_config.read_registry()
+    return tuple(target for name in target_config.pinned_target_names(registry)
+                 for target in read_targets(selected=name, purpose=RegistryRead.PLACEMENT, configuration=registry)
+                 if isinstance(target, SshTarget) and runs_hana(target))
 
 
 def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
@@ -591,19 +617,33 @@ def fixed_remote_candidates(
     try:
         configuration = conf.read(target.settings)
         transport = target_config.read_execution_transport(target, configuration=configuration)
-        if isinstance(transport, HanaGpuNextestTransport):
+        if isinstance(transport, BoxTransport):
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            if isinstance(rule, NatedevOnly):
+            key = repository.key if isinstance(repository, eligibility.KnownRepository) else ''
+            # The adapter loads the Hana box module, so only a box target imports it.
+            from scripts.aws_target import hana_placement_adapter
+            if isinstance(transport, CargoNextestTransport):
+                from scripts.aws_target.cargo_placement import cargo_policy
+
+                policy = (placement.FixedExclusion(rule.reason) if isinstance(rule, NatedevOnly)
+                          else cargo_policy(repository, kind, command))
+            elif not isinstance(selection, Pinned):
+                # A routed step gets the Hana GPU place only when it can use it (List 132). An excluded place would
+                # make the step's route local, and a producer's later hana-gpu pin would then refuse the step.
+                if isinstance(rule, NatedevOnly) or hana_placement_adapter.routed_gpu_refusal(kind):
+                    return ()
+                policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
+                                                               configuration=configuration)
+                if not isinstance(policy, placement.AllowedHost):
+                    return ()
+            elif isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
-            elif not isinstance(selection, Pinned) or selection.target != target.name:
-                policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
+            elif selection.target != target.name:
+                policy = placement.FixedExclusion(hana_placement_adapter.GPU_PIN_REQUIRED)
             else:
-                # The adapter loads the Hana box module, so only a Hana target imports it.
-                from scripts.aws_target import hana_placement_adapter
-                policy = hana_placement_adapter.fixed_gpu_step(transport,
-                    repository.key if isinstance(repository, eligibility.KnownRepository) else '',
-                    package, kind, command, configuration=configuration)
+                policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
+                                                               configuration=configuration)
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
 
@@ -952,15 +992,14 @@ def command_recover_probe(args: CliArguments) -> int:
                         if saved.mirror_name != repository.name:
                             return 0
                         repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
-                        selected = replace(request, slot=claim.slot)
-                        with offload.remote_fixed_folder(controller, config, selected, repository):
+                        with offload.remote_fixed_folder(controller, config, request, repository):
                             try:
                                 if not offload.copy_tracked_scripts(controller, config):
                                     return 0
-                                copied = offload.copy_tree_with_key(controller, config, selected, repository)
+                                copied = offload.copy_tree_with_key(controller, config, request, repository)
                                 if isinstance(copied, offload.TreeCopyFailed):
                                     return 0
-                                _ = offload.probe_mac(controller, config, repository, target.name, claim.slot)
+                                _ = offload.probe_mac(controller, config, repository, target.name)
                             finally:
                                 controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
                     finally:
@@ -1081,6 +1120,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
                            answer: mac_test.FreeNowAnswer | CapacityNotRead = CAPACITY_NOT_READ,
                            configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
                            session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
+                           lineage: CallerLineage | claim_state.CallingSession = claim_state.CALLING_SESSION,
                            mac_scope: claim_state.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
                            recover_mac_backoff: bool = False,
                            request_disk_recovery: RequestMacDiskRecovery | None = None,
@@ -1103,7 +1143,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
                   else eligibility.read_config())
         if isinstance(answer, CapacityNotRead):
             settings = config.source if isinstance(config, eligibility.OffloadConfig) else config.configuration.source
-            answer = mac_test.free_now(mac_test.state_paths(name), settings, repo_root, session=session,
+            answer = mac_test.free_now(mac_test.state_paths(name), settings, repo_root, session=session, lineage=lineage,
                                       configuration=configuration, mac_scope=mac_scope,
                                       recover_mac_backoff=recover_mac_backoff)
     except (OSError, UnicodeError, ValueError) as error:
@@ -1124,8 +1164,6 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
     try:
         controller = offload.ProcessController()
         probe = offload.probe_mac(controller, config, repository, name)
-        if isinstance(probe, offload.UnresolvedSlotStartup):
-            return ExcludedTarget(target, "busy")
         if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
             return ExcludedTarget(target, "backoff")
         if isinstance(probe, offload.UnavailableProbe):
@@ -1154,6 +1192,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
                            kind: StepKind, routing: Routing, *, selection: TargetSelection = ROUTED, new_step: bool = False,
                            configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
                            session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
+                           lineage: CallerLineage | claim_state.CallingSession = claim_state.CALLING_SESSION,
                            mac_scope: claim_state.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
                            recover_mac_backoff: bool = False,
                            request_disk_recovery: RequestMacDiskRecovery | None = None,
@@ -1167,13 +1206,16 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
     transport = target_config.read_execution_transport(target, configuration=settings)
+    if isinstance(transport, CargoNextestTransport):
+        return ExcludedTarget(target, "This target requires a direct cargo-liner nextest run")
     if isinstance(transport, HanaGpuNextestTransport):
         from scripts.build_queue.placement import FixedExclusion
 
         if isinstance(routing, LocalRequired):
             return ExcludedTarget(target, routing.reason)
         if not isinstance(selection, Pinned) or selection.target != target.name:
-            return ExcludedTarget(target, "This target requires a producer's hana-gpu permission")
+            from scripts.aws_target.hana_placement_adapter import GPU_PIN_REQUIRED
+            return ExcludedTarget(target, GPU_PIN_REQUIRED)
         identity = eligibility.repository_identity(repo_root)
         # The adapter loads the Hana box module, so only a Hana target imports it.
         from scripts.aws_target import hana_placement_adapter
@@ -1184,7 +1226,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
     if target.platform != "macos":
         reason = routing.reason if isinstance(routing, LocalRequired) else eligibility.LINUX_SSH_OFFLOAD_REFUSED
         return ExcludedTarget(target, reason)
-    answer = mac_test.free_now(mac_test.state_paths(target.name), target.settings, repo_root, session=session,
+    answer = mac_test.free_now(mac_test.state_paths(target.name), target.settings, repo_root, session=session, lineage=lineage,
                              configuration=configuration, mac_scope=mac_scope,
                              recover_mac_backoff=recover_mac_backoff)
     if new_step and not recover_mac_backoff and not isinstance(selection, Pinned) and answer == "bad":
@@ -1203,7 +1245,7 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
 
     if target_config.is_gate_guest(target):
         return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')
-    if isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport):
+    if isinstance(hana_placement.read_execution_transport(target), BoxTransport):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
     return eligibility.read_config(target.settings, target=target.name)
@@ -1250,7 +1292,7 @@ def wait_claim_identity(paths: mac_test.StatePaths, repo_root: str, pid: int, *,
         return claim_state.NO_CLAIM_IDENTITY
     try:
         worktree = claim_state.claim_worktree_path(repo_root)
-        block = mac_test.blocking_claim_block(paths, session)
+        block = mac_test.blocking_claim_block(paths, session, read_caller_lineage(PROC_ROOT, pid, start.start))
         claims = [claim for claim in mac_test.read_claims(paths)
                   if claim.record["pid"] == pid and claim.record["proc_start"] == start.start
                   and "wait_released" not in claim.record
@@ -1300,14 +1342,14 @@ def _still_owns_cleanup_claim(path: Path, record: claim_state.RemoteJobClaim) ->
 def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: SubmittingSession) -> None:
     """Recover retained cleanup ownership without granting permission to execute."""
 
-    from scripts.copies import copies, remote_copy_records
+    from scripts.copies import copies
     from scripts.lib import conf, process_start as process_identity
-    from scripts.mac_test import eligibility, mac_test, offload
+    from scripts.mac_test import eligibility, mac_test, offload, offload_folder_record
 
     paths = mac_test.state_paths(target.name)
-    scope = mac_test.target_claim_scope(paths, args.repo_root)
-    if paths.platform == "linux" and not isinstance(scope, mac_test.RepositoryScope):
+    if paths.platform != "macos":
         return
+    scope = mac_test.target_claim_scope(paths, args.repo_root)
     start = process_identity.process_start(args.pid)
     if not isinstance(start, process_identity.Started):
         return
@@ -1331,22 +1373,11 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
         record = claim.record
         if "remote_host" not in record:
             continue
-        saved_folder: offload.SavedOffloadFolder | offload.NoFixedOffloadFolder = offload.NO_FIXED_OFFLOAD_FOLDER
-        if paths.platform == "macos":
-            mirror_number = 1
-            saved = claim_state.saved_mac_repository(record)
-            lease = offload.mac_cleanup_lease(saved, record["remote_host"], target.name)
-            mirror = offload.mac_cleanup_scope(saved)
-            saved_folder = offload.fixed_folder_record(claim_state.claim_identity(record), target.name,
-                claim_state.claim_fence_scope_key(claim.path, record))
-        else:
-            cleanup_scope = claim.scope if isinstance(claim.scope, claim_state.RepositoryScope) else scope
-            if not isinstance(cleanup_scope, claim_state.RepositoryScope):
-                continue
-            _, mirror_number = claim_state.legacy_linux_claim_name(claim.path)
-            mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)
-            lease = copies.remote_lease(remote_copy_records.RemoteMirror("", copies.SelectedRepository(mirror.name),
-                record["remote_host"], offload.remote_mirror(mirror, target.name, mirror_number), ""))
+        saved = claim_state.saved_mac_repository(record)
+        lease = offload.mac_cleanup_lease(saved, record["remote_host"], target.name)
+        mirror = offload.mac_cleanup_scope(saved)
+        saved_folder = offload.fixed_folder_record(claim_state.claim_identity(record), target.name,
+            claim_state.claim_fence_scope_key(claim.path, record))
         release = mac_test.CliArguments()
         release.pid = args.pid
         release.claim_id = record["claim_id"]
@@ -1373,9 +1404,9 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                     if not isinstance(attempt, mac_test.ClaimFinished) or attempt.status != 13:
                         continue
                     return_claim = True
-                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
+                checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name,
                     saved_folder=saved_folder, identity=claim_state.claim_identity(record))
-                if isinstance(checked, offload.LeftoversEnded):
+                if isinstance(checked, offload_folder_record.LeftoversEnded):
                     return_claim = mac_test.command_release(release, paths) != 0
             except copies.BusyRemoteMirror:
                 pass
@@ -1819,9 +1850,7 @@ def blocking_hold(holds: build_hold.HomeHolds, own_key: str,
                   caller_lineage: CallerLineage) -> build_hold.Holder | NoBlockingHold:
     """Choose the oldest hold that applies to the caller, other than the hold of its own session."""
     for holder in holds.in_force:
-        kept = (isinstance(caller_lineage, ConfirmedCallerLineage)
-                and bool(caller_lineage.processes.intersection(holder.keep)))
-        if holder.key != own_key and not kept:
+        if holder.key != own_key and not claim_state.kept_caller(holder.keep, caller_lineage):
             return holder
     return NoBlockingHold()
 
@@ -2091,13 +2120,27 @@ def main() -> int:
                            for episode, attempt in args.gpu_assignments)
             print(assigned_gpu_cost(trials, completed=args.gpu_completed))
             return 0
+        if args.command == "recover-cargo-result":
+            from scripts.aws_target import cargo_placement
+            from scripts.build_queue import admission_wire as wire
+
+            saved = wire.read_assignment(Path(args.assignment_file))
+            if isinstance(saved, wire.Assignment) and (code := cargo_placement.saved_exit(saved.assignment)) is not None:
+                print(code)
+                return 0
+            return 1
         if args.command == "stop-hana-gpu":
             from importlib import import_module
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
-            if not isinstance(saved, wire.Assignment) or saved.assignment.destination.target != "hana-gpu":
+            if not isinstance(saved, wire.Assignment) or not is_box_target(saved.assignment.destination.target):
                 raise ValueError("A Hana GPU assignment is required to stop its service")
+            if saved.assignment.destination.target == "cargo-aws":
+                from scripts.aws_target import cargo_placement, gpu_trial_records
+
+                trial = execution_identity.assigned_claim_id(saved.assignment.episode, saved.assignment.attempt)
+                return gpu_trial_records.stop_box_unit(cargo_placement.controller_unit(trial))
             stop_service = cast(Callable[[str], int], getattr(
                 import_module("scripts.aws_target.gpu_size_trial"), "stop_assigned_gpu_service"))
             return stop_service(execution_identity.assigned_claim_id(saved.assignment.episode, saved.assignment.attempt))

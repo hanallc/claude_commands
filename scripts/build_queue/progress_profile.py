@@ -11,13 +11,16 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import BinaryIO, cast
+from typing import BinaryIO, Final, cast
 
 from scripts.lib.atomic_file import atomic_sample
 from scripts.lib import conf
 from scripts.lib.proc_text import read_proc_text as _read_proc_text
 from scripts.buildlog import parse
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, snapshot_value
+
+# The (suite, module) of the gate job that only checks types.
+TYPE_CHECK_JOB: Final = ("types", "basedpyright")
 
 
 @dataclass(frozen=True)
@@ -433,9 +436,11 @@ class RecordedProfile:
 def save_profile(path: Path, profile: ProgressProfile, at: float, *,
                  reading_source: ReadingSource = READING_SOURCE_NOT_RECORDED,
                  peak_processes: PeakProcesses | PeakProcessesNotRecorded = PEAK_PROCESSES_NOT_RECORDED) -> None:
-    """Publish attributed anonymous samples in the tagged record format."""
+    """Publish attributed anonymous samples in the tagged record format; the modification time is the record's time."""
     atomic_sample(path, json.dumps({"measurement": "attributed_anonymous",
         "record": snapshot_value(RecordedProfile(profile, at, reading_source, peak_processes))}, separators=(",", ":")))
+    # The history sweep compares this time with the end time of the record.
+    os.utime(path, (at, at))
 
 
 def read_profile_record(path: Path) -> RecordedProfile | NoMatchingProfile:
@@ -457,10 +462,39 @@ class HistoryEntry:
     at: float
 
 
+# save_profile writes the profile and the time before the peak process list, which can hold megabytes.
+_RECORD_START = '{"measurement":"attributed_anonymous","record":{"kind":"RecordedProfile","profile":'
+_RECORD_TIME = ',"at":'
+_RECORD_HEAD_CHARACTERS = 65536
+
+
+def _read_record_head(text: str) -> HistoryEntry | NoMatchingProfile:
+    """Decode the profile and the time from the start of a record; a different layout gives no match."""
+    if not text.startswith(_RECORD_START):
+        return NoMatchingProfile()
+    decoder = json.JSONDecoder()
+    try:
+        profile, end = cast(tuple[object, int], decoder.raw_decode(text, len(_RECORD_START)))
+        if not text.startswith(_RECORD_TIME, end):
+            return NoMatchingProfile()
+        at, end = cast(tuple[object, int], decoder.raw_decode(text, end + len(_RECORD_TIME)))
+        # A number at the end of the text can be incomplete.
+        if end == len(text):
+            return NoMatchingProfile()
+        return HistoryEntry(cast(ProgressProfile, parse_snapshot_value(profile, ProgressProfile)),
+                            cast(float, parse_snapshot_value(at, float)))
+    except (ValueError, TypeError):
+        return NoMatchingProfile()
+
+
 def read_history_entry(path: Path) -> HistoryEntry | NoMatchingProfile:
     """Read a record's profile and time without the peak process list."""
     try:
-        raw = cast(object, json.loads(path.read_text()))
+        with path.open() as source:
+            text = source.read(_RECORD_HEAD_CHARACTERS)
+            if isinstance(head := _read_record_head(text), HistoryEntry):
+                return head
+            raw = cast(object, json.loads(text + source.read()))
         if isinstance(raw, dict):
             envelope = cast(dict[str, object], raw)
             record = envelope.get("record")
@@ -745,6 +779,11 @@ class ProfileHistory:
     recorders: dict[tuple[str, str], PendingProfile] = field(default_factory=dict)
     cached: dict[Path, HistoryEntry | NoMatchingProfile] = field(default_factory=dict)
     merged: dict[str, MergedHistory] = field(default_factory=dict)
+    # A time that is not after the oldest file of each key folder; the sweep skips a folder until this time ends.
+    oldest_files: dict[str, float] = field(default_factory=dict)
+    # The key folders of the last list, and the change time of the root before that list.
+    folders: list[Path] = field(default_factory=list)
+    folders_changed_at: int = -1
     # The .active files from an earlier service, by episode; finish reads no folder (one read here at start).
     leftover_active: dict[str, set[Path]] = field(init=False)
 
@@ -783,19 +822,42 @@ class ProfileHistory:
         self.merged[key] = history
         return history
 
-    def prune(self, cutoff: float, sweep_seconds: float, *, rank: int | ConfiguredProfileRank = CONFIGURED_PROFILE_RANK,
-              share_percent: int | ConfiguredPeakShare = CONFIGURED_PEAK_SHARE) -> None:
-        """Refresh stale histories until the sweep time ends; a restart reads all records over several passes."""
-        selected_rank = profile_rank(rank)
-        selected_share = peak_share_percent(share_percent)
+    def prune(self, cutoff: float, sweep_seconds: float) -> None:
+        """Remove expired files by their modification time until the sweep time ends; the sweep reads no record."""
         deadline = time.monotonic() + sweep_seconds
-        for directory in _key_folders(self.root):
-            history = self.merged.get(directory.name)
-            if (history is None or history.oldest < cutoff or history.rank != selected_rank
-                    or history.share_percent != selected_share):
-                _ = self._history(directory.name, cutoff, selected_rank, selected_share)
+        for directory in self._current_folders():
+            if self.oldest_files.get(directory.name, -math.inf) < cutoff:
+                self._remove_expired(directory, cutoff)
                 if time.monotonic() >= deadline:
                     return
+
+    def _current_folders(self) -> list[Path]:
+        """List the key folders again only after a folder was added to the root or removed from it."""
+        try:
+            changed_at = self.root.stat().st_mtime_ns
+        except FileNotFoundError:
+            changed_at = -1
+        if changed_at != self.folders_changed_at:
+            self.folders, self.folders_changed_at = _key_folders(self.root), changed_at
+        return self.folders
+
+    def _remove_expired(self, directory: Path, cutoff: float) -> None:
+        oldest = math.inf
+        try:
+            with os.scandir(directory) as entries:
+                saved = [(Path(entry.path), entry.stat(follow_symlinks=False).st_mtime) for entry in entries
+                         if entry.name.endswith((".json", ".active"))]
+        except FileNotFoundError:
+            return
+        for path, modified in saved:
+            if modified >= cutoff:
+                oldest = min(oldest, modified)
+                continue
+            path.unlink(missing_ok=True)
+            _ = self.cached.pop(path, None)
+            # The next placement that needs this key merges the files that remain.
+            _ = self.merged.pop(directory.name, None)
+        self.oldest_files[directory.name] = oldest
 
     def matching(self, key: str, cutoff: float, *, rank: int | ConfiguredProfileRank = CONFIGURED_PROFILE_RANK,
                  share_percent: int | ConfiguredPeakShare = CONFIGURED_PEAK_SHARE
@@ -840,6 +902,8 @@ class ProfileHistory:
                 reading_source=pending.reading_source, peak_processes=pending.peak_processes)
             pending.dirty = False
             _ = self.cached.pop(pending.path, None)
+            if key in self.oldest_files:
+                self.oldest_files[key] = min(self.oldest_files[key], at)
             history = self.merged.get(key)
             if history is not None:
                 self.merged[key] = MergedHistory(history.profile, min(history.oldest, at), history.rank, history.share_percent)

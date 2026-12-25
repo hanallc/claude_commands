@@ -629,7 +629,7 @@ class HoursGapPolicyTests(CostFixture):
         cases = (
             ('2026-11-30', 'c7a.8xlarge', 'ap-southeast-1', 1796075814, 1945, '0.337501', 1215, '', False),
             ('2026-12-02', 'g4dn.2xlarge', 'eu-west-3', 1796252489, 994, '0.164167', 591, '', False),
-            # The guest reported boot at 04:50:48 UTC. The first-hour interruption accounts for the zero-hour bill.
+            # The first-hour interruption accounts for the zero-hour bill.
             ('2026-12-03', 'g4dn.2xlarge', 'eu-north-1', 1796274937, 1510, '0', 1489, 'Server.SpotInstanceTermination', False),
             ('2026-12-03', 'g4dn.2xlarge', 'eu-south-1', 1796332431, 16876, '1.807222', 6506, '', False),
             ('2026-12-03', 'g4dn.2xlarge', 'eu-west-3', 1796334171, 17132, '2.225555', 8012, '', False),
@@ -645,8 +645,8 @@ class HoursGapPolicyTests(CostFixture):
                     evidence.gate_reservations.append(ledger.GateReservation(
                         'fixture', stopped - elapsed, stopped, Decimal(1), Decimal(0),
                         ledger.GateTerminated(stopped, 'i-fixture'), instance_type=size, region=region,
-                        running_started_at=stopped - running).with_runtime_observation(
-                            ledger.GateRuntimeObservation(stopped, 'terminated', reason)))
+                        guest_boot_at=stopped - elapsed).with_runtime_observation(
+                            ledger.GateRuntimeObservation(stopped - elapsed + running, 'terminated', reason)))
                 start = instant(day + 'T00:00:00Z')
                 end = start + 86400
                 code = ledger.REGION_USAGE_PREFIXES[region][-1]
@@ -1425,11 +1425,16 @@ class TurnOnPriceReadTests(CostFixture):
         self.assertEqual(self.starts, [(self.settings, self.state)])
 
     def test_the_tick_refreshes_the_account_with_only_hana_gpu_on(self) -> None:
-        self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\nenabled.hana-gpu=on')
-        with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
-            self.tick()
-        self.assertEqual(self.starts, [(self.settings, self.state)])
-        charges.assert_called_once()
+        for target in ('hana-gpu', 'cargo-aws'):
+            with self.subTest(target=target):
+                self.starts.clear()
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\n'
+                    + f'enabled.hana-gpu={"on" if target == "hana-gpu" else "off"}\n'
+                    + f'enabled.cargo-aws={"on" if target == "cargo-aws" else "off"}')
+                with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
+                    self.tick()
+                self.assertEqual(self.starts, [(self.settings, self.state)])
+                charges.assert_called_once()
 
     def test_the_tick_starts_no_read_while_a_quota_row_is_current(self) -> None:
         _ = (self.state / 'spot-prices.json').write_text(json.dumps({'prices': [], 'regions': [

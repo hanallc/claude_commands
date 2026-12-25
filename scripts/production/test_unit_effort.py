@@ -107,7 +107,7 @@ class UnitEffortTests(unittest.TestCase):
         identities["notes"] = notes.current_session
         fake_unit_host.write(os.environ, units)
         for index, unit in enumerate(units):
-            self.native_target(unit, 991001 + index * 2, 998050 + index,
+            self.native_target(unit, fake_unit_host.FIRST_SHELL + index * 2, 998050 + index,
                                identities.get(unit.session, fixture_runtime_id(unit.session)))
 
     def native_target(self, unit: HostedUnit, shell: int, pid: int, identity: str) -> None:
@@ -147,7 +147,7 @@ class UnitEffortTests(unittest.TestCase):
             "review: would send",
             "trunk: would send",
             "widget: skipped — a draft is in its input line",
-            "registry: production.director would be opus:high (now opus:xhigh)",
+            "registry: unit would be opus:high (now opus:xhigh)",
         ])
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.director_row(), "unit=claude:opus:xhigh")
@@ -162,7 +162,7 @@ class UnitEffortTests(unittest.TestCase):
                 with probe.active(os.environ):
                     code, output, errors = self.run_main("high", "--check")
                 self.assertEqual((code, errors), (0, ""))
-                self.assertIn("registry: production.director would be " + expected, output)
+                self.assertIn("registry: unit would be " + expected, output)
                 self.assertEqual(probe.total(), 1, probe.reads())
         self.assertEqual(self.sent(), [])
 
@@ -189,7 +189,7 @@ class UnitEffortTests(unittest.TestCase):
                 code, out, _ = self.run_main("high")
                 self.assertEqual(code, 0)
                 self.assertEqual(out.splitlines()[-1],
-                                 "registry: production.director is now opus:high (was opus:xhigh)")
+                                 "registry: unit is now opus:high (was opus:xhigh)")
                 self.assertIn("widget: skipped — a draft is in its input line", out)
                 self.assertEqual(self.sent(), [["--session", "review", "agent", "prompt", "w1:p1", "/effort high"],
                                                ["--session", "trunk", "agent", "prompt", "w3:p1", "/effort high"]])
@@ -216,7 +216,7 @@ class UnitEffortTests(unittest.TestCase):
         _ = responses.write_text(json.dumps(replies))
         unit = HostedUnit("native", "w1:p1", {}, screen("❯ \x1b[2mtry this\x1b[22m"))
         fake_unit_host.write(os.environ, [unit])
-        self.native_target(unit, 991001, 998060, identity)
+        self.native_target(unit, fake_unit_host.FIRST_SHELL, 998060, identity)
         with mock.patch.object(unit_lookup, "every_labeled_session", return_value=unit_lookup.LabeledProductions(
                 {"show": {"native": marked}})):
             code, out, err = self.run_main("high")

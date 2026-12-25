@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.whoami import usage_store
-from scripts.whoami import agent_accounts
+from scripts.whoami import agent_accounts, agent_notes, run_out
 from scripts.whoami.agent_accounts import NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome
 
 READ = datetime(2026, 10, 12, 14, 30, tzinfo=timezone.utc)
@@ -38,6 +38,8 @@ class UsageStoreTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         environment: object = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)})))
         del environment
+        for module in (agent_notes, run_out):
+            _ = self.enterContext(patch.object(module, "READINGS_LOG", self.home / "readings.jsonl"))
 
     def test_timer_reuse_keeps_original_time_windows_and_failed_read(self) -> None:
         reports = [Report("Codex", email="timer@example.invalid",
@@ -175,6 +177,16 @@ class UsageStoreTests(unittest.TestCase):
         self.assertIsInstance(usage_store.recent_timer_usage("selection", READ + timedelta(minutes=2), timedelta(minutes=10)),
                               usage_store.TimerUsageDue)
 
+        login = "spare@example.invalid"
+        claim = usage_store.claim_read(login, READ)
+        assert isinstance(claim, agent_accounts.UsageReadClaim)
+        reset = READ + timedelta(seconds=30)
+        usage_store.finish_read(login, claim, Report("Claude", email=login, quotas=[Quota("Weekly", 20, reset)]))
+        for seconds, expected in ((29, agent_accounts.UsageReadHeld), (30, agent_accounts.UsageReadClaim),
+                                  (31, agent_accounts.UsageReadHeld)):
+            with self.subTest(seconds=seconds):
+                self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=seconds)), expected)
+
     def test_save_keeps_both_windows_under_the_login_in_lower_case(self) -> None:
         usage_store.save([Report(
             "Claude", email="Main@Example.invalid",
@@ -193,6 +205,7 @@ class UsageStoreTests(unittest.TestCase):
         usage_store.save([Report(
             "Claude", email="Main@Example.invalid", quotas=[Quota("Weekly", 98.0, RESETS)],
             five_hour=Quota("5-hour", 36.0, READ + timedelta(hours=2)),
+            weekly_fable=Quota("Weekly (Fable)", 13.0, RESETS),
         )], READ, {"claude 2": "main@example.invalid", "claude3": "spare@example.invalid",
                    "main@example.invalid": "main@example.invalid"})
 
@@ -201,6 +214,7 @@ class UsageStoreTests(unittest.TestCase):
             "five_hour": {"left": 64.0, "resets_at": int((READ + timedelta(hours=2)).timestamp()),
                           "at": int(READ.timestamp())},
             "weekly": {"left": 2.0, "resets_at": int(RESETS.timestamp()), "at": int(READ.timestamp())},
+            "weekly_fable": {"left": 87.0, "resets_at": int(RESETS.timestamp()), "at": int(READ.timestamp())},
         }})
         self.assertNotIn("@", text)
         self.assertEqual(usage_store.label_file(), self.home / ".local/state/agent-notes/by-label.json")
@@ -427,23 +441,17 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(stored["main@example.invalid"].get("attempted_at"), READ.isoformat())
         self.assertEqual(stored["main@example.invalid"].get("attempt_outcome"), UsageReadOutcome.RATE_LIMITED_429)
 
-    def test_scoped_read_cadence_preserves_rate_limit_backoff_and_restores_default(self) -> None:
+    def test_a_rate_limit_holds_reads_for_ten_minutes(self) -> None:
         login = "main@example.invalid"
-        with usage_store.read_cadence(45):
-            claim = usage_store.claim_read(login, READ)
-            assert isinstance(claim, agent_accounts.UsageReadClaim)
-            usage_store.finish_read(login, claim, Report("Claude", email=login,
-                usage_read_outcome=UsageReadOutcome.RATE_LIMITED_429))
-            self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=60)),
-                                  agent_accounts.UsageReadHeld)
-            self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=599)),
-                                  agent_accounts.UsageReadHeld)
-            self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=600)),
-                                  agent_accounts.UsageReadClaim)
-        self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=660)),
-                              agent_accounts.UsageReadHeld)
-        self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=690)),
-                              agent_accounts.UsageReadClaim)
+        claim = usage_store.claim_read(login, READ)
+        assert isinstance(claim, agent_accounts.UsageReadClaim)
+        usage_store.finish_read(login, claim, Report("Claude", email=login,
+            usage_read_outcome=UsageReadOutcome.RATE_LIMITED_429))
+        for seconds, expected in ((90, agent_accounts.UsageReadHeld), (599, agent_accounts.UsageReadHeld),
+                                  (600, agent_accounts.UsageReadClaim), (689, agent_accounts.UsageReadHeld),
+                                  (690, agent_accounts.UsageReadClaim)):
+            with self.subTest(seconds=seconds):
+                self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=seconds)), expected)
 
     def test_unavailable_credentials_create_no_failure_or_directory_mapping(self) -> None:
         report = Report("Claude", email="desktop@example.invalid",

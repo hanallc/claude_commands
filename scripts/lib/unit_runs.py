@@ -43,6 +43,8 @@ HEARTBEAT = "heartbeat.log"
 LIVE_HEARTBEAT_SECS = 600
 # Names the run's history, whose first line is the `run_started` event `start-run` writes.
 STATE_FILE = "progress_history_state.json"
+# A unit that has no run level keeps the state of each ended run here, with the run id as its name.
+ENDED_RUNS_DIR = "ended_runs"
 OWNER_FIELD = "owner_staff_id"
 PRIVATE_HELPER_SLOT = "private_helper_slot"
 # Every run's durable history: runs/, review_turns/, archives. The former name is read until
@@ -235,9 +237,26 @@ def session_unit_folders(override: str | Path | None = None, *, strict: bool = F
 
 
 def named_runs(run_id: str, override: str | Path | None = None) -> tuple[Path, ...]:
-    """The folders that can hold this run: one path in each run root and each unit folder that saved the id."""
+    """The folders that can hold this run: one path in each run root and each unit folder that has a record of it."""
     return (*(root / run_id for root in run_roots(override)),
-            *(folder for folder in unit_folders(override) if _saved_run_id(folder) == run_id))
+            *(folder for folder in unit_folders(override)
+              if _saved_run_id(folder) == run_id or _ended_record(folder, run_id).is_file()))
+
+
+def run_record(folder: Path, run_id: str) -> Path:
+    """The state file of this run in its folder. A unit folder can hold the state of a later run beside it."""
+    ended = _ended_record(folder, run_id)
+    return ended if ended.is_file() else folder / STATE_FILE
+
+
+def _ended_record(folder: Path, run_id: str) -> Path:
+    return folder / ENDED_RUNS_DIR / f"{run_id}.json"
+
+
+def present_runs(saved: Path, run_id: str) -> tuple[Path, ...]:
+    """The folders that hold the record of this run now. The history keeps the folder from before a unit move."""
+    folders = (saved, *(named_runs(run_id) if run_id else ()))
+    return tuple(dict.fromkeys(folder for folder in folders if run_record(folder, run_id).is_file()))
 
 
 def _saved_run_id(folder: Path) -> object:
@@ -391,31 +410,29 @@ def report_anomaly(message: str) -> None:
 
 
 def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
-             record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> str:
+             record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL,
+             read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False) -> str:
     """Read the run owner's current session from staff. A retired owner directs no run."""
     from scripts.production import staff
 
     if dependencies is not None:
         dependencies(staff.record_path())
         dependencies(run / STATE_FILE)
-    admission = import_module("scripts.production.worker_admission")
-    missing_owner = cast(type[ValueError], admission.RunOwnerUnavailable)
     try:
         snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
         try:
-            fields = read_run_fields(run)
+            fields = read(run)
         except json.JSONDecodeError as error:
             raise ValueError(f"{run / STATE_FILE}: {error}") from error
-        if isinstance(recorded_run_owner(fields, snapshot), RunOwnerRetired):
-            return ""
-        find_parent = cast(Callable[..., staff.StaffRow], admission.parent)
-        return find_parent(snapshot, run=run).current_session
-    except missing_owner as error:
-        if _has_resumable_workers(run, record=record):
-            report_anomaly(f"anomaly: {run}: {error}")
+        owner = recorded_run_owner(fields, snapshot)
+        if isinstance(owner, staff.StaffRow):
+            return owner.current_session
+        if not quiet and isinstance(owner, RunOwnerUnrecorded) and _has_resumable_workers(run, fields, snapshot):
+            report_anomaly(f"anomaly: {run}: this run has no owner because {STATE_FILE} names no staff row")
         return ""
     except (OSError, ValueError) as error:
-        report_anomaly(f"anomaly: {run}: {error}")
+        if not quiet:
+            report_anomaly(f"anomaly: {run}: {error}")
         return ""
 
 
@@ -439,18 +456,9 @@ def run_folders(root_override: str | Path | None = None, *, strict: bool = False
     return list(folders.values())
 
 
-def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffAtUse) -> bool:
-    from scripts.production import staff
+def _has_resumable_workers(run: Path, state: dict[str, object], snapshot: staff.StaffSnapshot) -> bool:
     from scripts.production.development_roles import base_kind
 
-    def read_record(path: Path) -> dict[str, object]:
-        try:
-            raw = cast(object, json.loads(path.read_text()))
-        except (OSError, UnicodeError, ValueError):
-            return {}
-        return cast(dict[str, object], raw) if isinstance(raw, dict) else {}
-
-    state = read_record(run / STATE_FILE)
     if state.get("status") == "ended":
         return False
     names: set[str] = set()
@@ -461,20 +469,24 @@ def _has_resumable_workers(run: Path, *, record: staff.StaffSnapshot | RunStaffA
         try:
             if path.read_text().strip() in ("implementing", "running"):
                 return True
-        except OSError:
+        except (OSError, UnicodeError):
+            # A saved picture can have "_status" in its name.
             continue
     if not names:
         return False
-    snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
+    def read_state(_path: Path) -> dict[str, object]:
+        return state
+
     recorder = import_module("scripts.direct.progress_history")
-    read_dispatch = cast(Callable[[staff.StaffId, Path], object], recorder.active_dispatch)
+    read_dispatch = cast(Callable[..., object], recorder.active_dispatch)
     active_dispatch_type = cast(type[object], recorder.ActiveDispatch)
-    return any(isinstance(read_dispatch(row.id, run), active_dispatch_type)
+    return any(isinstance(read_dispatch(row.id, run, read=read_state), active_dispatch_type)
                for row in snapshot.rows if base_kind(row.kind) == "worker" and row.name in names)
 
 
 def held_by_session(root_override: str | Path | None = None, *,
                     record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL,
+                    read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False,
                     additional_roots: Sequence[Path] = ()) -> dict[str, list[str]]:
     """Read each run's director once, in root and name order."""
     found: dict[str, list[str]] = {}
@@ -484,23 +496,24 @@ def held_by_session(root_override: str | Path | None = None, *,
             _ = folders.setdefault(folder.resolve(), folder)
     for folder in folders.values():
         if (folder / STATE_FILE).is_file():
-            found.setdefault(director(folder, record=record), []).append(str(folder))
+            found.setdefault(director(folder, record=record, read=read, quiet=quiet), []).append(str(folder))
     return found
 
 
 def held(session_id: str, root_override: str | Path | None = None,
          *,
+         read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False,
          scanned: dict[str, list[str]] | None = None,
          record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> list[str]:
     """List directed folders with the verified open run first."""
     if not session_id:
         return []
-    folders = held_by_session(root_override, record=record) if scanned is None else scanned
+    folders = held_by_session(root_override, record=record, read=read, quiet=quiet) if scanned is None else scanned
     @cache
     def resolve(path: str) -> Path:
         return Path(path).resolve()
     return _held(session_id, folders, record, resolve, lambda target: next(
-        (owner for owner, paths in folders.items() if any(resolve(path) == target for path in paths)), None))
+        (owner for owner, paths in folders.items() if any(resolve(path) == target for path in paths)), None), read=read, quiet=quiet)
 
 
 def held_lookup(folders: dict[str, list[str]], *,
@@ -524,7 +537,8 @@ def held_lookup(folders: dict[str, list[str]], *,
 
 
 def _held(session_id: str, folders: dict[str, list[str]], record: staff.StaffSnapshot | RunStaffAtUse,
-          resolve: Callable[[str], Path], find_owner: Callable[[Path], str | None]) -> list[str]:
+          resolve: Callable[[str], Path], find_owner: Callable[[Path], str | None], *,
+          read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False) -> list[str]:
     if not session_id:
         return []
     target = open_run(session_id, record=record)
@@ -532,7 +546,7 @@ def _held(session_id: str, folders: dict[str, list[str]], record: staff.StaffSna
     if target is not None:
         owner = find_owner(resolve(str(target)))
         if owner is None:
-            owner = director(target, record=record)
+            owner = director(target, record=record, read=read, quiet=quiet)
             if owner == session_id:
                 folders.setdefault(owner, []).append(str(target))
         if owner == session_id:

@@ -9,7 +9,7 @@ The caller's native identity selects the parent.
 Use the supplied arguments: `$ARGUMENTS`.
 
 1. Use `list [open|closed|all] [--json] [--all-parents]` to inspect workers. The default shows open panes.
-2. Use `add <role> [--name <name>] [--json]` to get a worker. Without a name, it gives an idle worker of the role first and a new name only when none is free. With a name, it creates or reconciles that worker.
+2. Use `add <role> [--name <name>] [--json]` to get a worker. Without a name, it gives an idle worker of the role first and a new name only when none is free. With the name of an existing worker, it opens that worker. A new name becomes the idle worker or the lowest free number of the role, and one line says so.
 3. Use `end <name>` to close a worker and remove its row after confirmed closure.
 4. Use `restore` to reopen only workers with active dispatches on their recorded native sessions.
 5. Use `check` to list workers without running or resumable evidence.
@@ -47,6 +47,10 @@ Retire, wrap, and promote retain worker threads. Idle workers stay closed until 
 When the stop budget is unusable, `worker.py end` prints the configuration refusal and exits 7.
 The worker row stays.
 Correct the named configuration and run `end <name>` again.
+
+The command `detached_runs.py stop` ends only the run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
+The sender restores a parked worker for delivery.
 
 When the last turn of a pass ended with no DONE, for any reason, `end` stops the pass.
 It saves what the turn left in the reply file: the reply text, the error line, or "The turn left no reply.", and any finished run results.

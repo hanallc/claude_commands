@@ -46,6 +46,18 @@ def _inherited_fds() -> dict[str, int]:
     return _inherited
 
 
+def take_inherited_fds() -> None:
+    """Read the inherited descriptors now, so that no child of this process reads them again."""
+    _ = _inherited_fds()
+    _ = os.environ.pop(HELD_FDS_ENV, None)
+
+
+def inherits(path: Path) -> bool:
+    """Return True when an inherited descriptor that nothing has adopted yet holds the lock of the path."""
+    inherited = _inherited_fds()
+    return bool(inherited) and path.exists() and device_key(path) in inherited
+
+
 def _adopted(path: Path) -> int | None:
     inherited = _inherited_fds()
     if inherited and path.exists() and (descriptor := inherited.pop(device_key(path), None)) is not None:
@@ -88,8 +100,8 @@ def held_fds_value() -> str:
     return " ".join(entries)
 
 
-# The monotonic time at which a waiting exclusive() gives up; None waits with no limit.
-_wait_deadline: ContextVar[float | None] = ContextVar("file_lock_wait_deadline", default=None)
+# The seconds after which each waiting exclusive() gives up; None waits with no limit.
+_wait_seconds: ContextVar[float | None] = ContextVar("file_lock_wait_seconds", default=None)
 
 
 class LockWaitExpired(TimeoutError):
@@ -98,15 +110,16 @@ class LockWaitExpired(TimeoutError):
 
 @contextmanager
 def wait_limit(seconds: float) -> Generator[None]:
-    """Each waiting exclusive() in this context gives up after seconds from now and raises LockWaitExpired.
+    """Each waiting exclusive() in this context gives up after seconds from its start and raises LockWaitExpired.
 
+    The limit starts again at each wait, so work between the waits does not use it.
     The limit applies only at the lock waits, so it never stops a write halfway. A new thread starts with no limit.
     """
-    token = _wait_deadline.set(time.monotonic() + seconds)
+    token = _wait_seconds.set(seconds)
     try:
         yield
     finally:
-        _wait_deadline.reset(token)
+        _wait_seconds.reset(token)
 
 
 class LockResult(Enum):
@@ -173,7 +186,8 @@ def take_exclusive(path: Path) -> ExclusiveLock | Literal[LockResult.BUSY]:
 @contextmanager
 def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
     """Release an acquired lock when the operation ends."""
-    deadline = _wait_deadline.get() if wait else None
+    seconds = _wait_seconds.get() if wait else None
+    deadline = None if seconds is None else time.monotonic() + seconds
     while True:
         with open_lock_file(path) as stream:
             try:

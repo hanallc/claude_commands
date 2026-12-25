@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import io
 import os
+import pwd
 import shutil
 import signal
 import socket
@@ -17,9 +18,11 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.lib import peer_reach
 from scripts.lib.process_group import signal_descendant
 from scripts.agents import remote
-from scripts.production import staff
+from scripts.mac_test.mac_ssh_test_support import answer, printed
+from scripts.production import courier_index, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
 copy_to_mac = cast(Callable[..., None], getattr(staff, "_copy_to_mac"))
@@ -41,7 +44,7 @@ with (patch.object(remote, "local_machine", return_value="natedev"),
     staff._copy_to_mac(detached=False)
 """
 
-FAKE_SSH = """
+FAKE_SSH = f"""
 import os
 import signal
 import socket
@@ -64,6 +67,7 @@ destination = Path(os.environ["COPY_DESTINATION"])
 temporary = destination.with_suffix(".tmp")
 temporary.write_bytes(payload)
 temporary.replace(destination)
+print({printed(0)!r}, end="")
 """
 
 FLOCK_OBSERVER = """
@@ -95,7 +99,7 @@ class CopyRunner:
     launches: list[dict[str, object]] = field(default_factory=list)
     sends: list[list[str]] = field(default_factory=list)
     on_launch: Callable[[], None] = lambda: None
-    result: subprocess.CompletedProcess[str] = field(default_factory=lambda: subprocess.CompletedProcess([], 0, "", ""))
+    result: subprocess.CompletedProcess[str] = field(default_factory=lambda: answer(0))
 
     def launch(self, _command: list[str], **options: object) -> None:
         self.launches.append(options)
@@ -113,6 +117,7 @@ class MacCopyTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.runner = CopyRunner()
+        _ = self.enterContext(mock.patch.object(courier_index, "refresh"))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", self.runner.launch))
         _ = self.enterContext(mock.patch.object(subprocess, "run", self.runner.send))
 
@@ -174,15 +179,27 @@ class MacCopyTests(StaffTestCase):
         self.assertIn(row.id, path.read_text())
         self.assertEqual(errors.getvalue(), "staff: Mac copy failed: link failed more detail\n")
 
+    def test_failure_on_the_mac_behind_an_ssh_exit_of_zero_is_reported(self) -> None:
+        _ = use_default()
+        cases = ((answer(1, stderr="the record reached the Mac incomplete\n"), "the record reached the Mac incomplete"),
+                 (answer(7), "ssh exited 7"),
+                 (subprocess.CompletedProcess([], 0, "", ""), peer_reach.NO_EXIT_CODE))
+        for result, reason in cases:
+            with self.subTest(reason=reason):
+                self.runner.result = result
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    copy_to_mac(detached=False)
+                self.assertEqual(errors.getvalue(), f"staff: Mac copy failed: {reason}\n")
+
     def test_remote_command_uses_a_same_folder_temporary_and_atomic_rename(self) -> None:
         path = use_default()
         _ = staff.ensure("showrunner", name="atomic", runtime_id="019b3a40-4250-7000-8000-000000000003")
         copy_to_mac(detached=False)
         arguments, = self.runner.sends
         self.assertEqual(arguments[:4], ["flock", str(path.with_name("mac-copy.lock")), "sh", "-c"])
-        self.assertEqual(arguments[5:8], ["sh", str(remote.STANDARD_TIME_LIMIT["seconds"]), "mac"])
-        self.assertEqual(arguments[-1], str(path))
-        command = arguments[-2]
+        self.assertEqual(arguments[5:-1], ["sh", str(remote.STANDARD_TIME_LIMIT["seconds"]), str(path), "mac"])
+        command = arguments[-1]
         self.assertIn('directory="$HOME/.local/state/staff"', command)
         self.assertIn('mktemp "$directory/staff.json.mac-copy.XXXXXXXX"', command)
         self.assertLess(command.index('cat > "$temporary"'), command.index('mv -f'))
@@ -193,25 +210,39 @@ class MacCopyTests(StaffTestCase):
         _ = use_default()
         _ = staff.ensure("showrunner", name="whole", runtime_id="019b3a40-4250-7000-8000-000000000004")
         copy_to_mac(detached=False)
-        command = self.runner.sends[0][-2]
+        command = self.runner.sends[0][-1]
         home = self.root / "mac-home"
         record = home / ".local/state/staff/staff.json"
         record.parent.mkdir(parents=True)
         _ = record.write_text('{"rows": []}\n')
+        # A cargo-courier of this machine must not run. The system folders have the tools of the command.
+        login = pwd.getpwuid(os.getuid()).pw_dir
+        path = os.pathsep.join(folder for folder in os.get_exec_path() if not Path(folder).is_relative_to(login))
+        self.assertIsNone(shutil.which("cargo-courier", path=path))
 
         def receive(payload: str) -> subprocess.CompletedProcess[str]:
             with mock.patch.object(subprocess, "Popen", START_PROCESS):
                 return START_RUN(["sh", "-c", command], input=payload, capture_output=True, text=True, check=False,
-                                 env={**os.environ, "HOME": str(home)})
+                                 env={**os.environ, "HOME": str(home), "PATH": path})
 
         cut = receive('{"rows": [{"kind": "showrunner", "na')
-        self.assertEqual(cut.returncode, 1)
+        self.assertEqual(cut.stdout, printed(1))
         self.assertEqual(cut.stderr, "the record reached the Mac incomplete; the Mac keeps its old record\n")
         self.assertEqual(record.read_text(), '{"rows": []}\n')
         self.assertEqual(sorted(path.name for path in record.parent.iterdir()), ["staff.json"])
         whole = receive('{"rows": [{"kind": "showrunner"}]}\n')
-        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertEqual(whole.stdout, printed(0), whole.stderr)
         self.assertEqual(record.read_text(), '{"rows": [{"kind": "showrunner"}]}\n')
+        courier = home / ".cargo/bin/cargo-courier"
+        courier.parent.mkdir(parents=True)
+        for code, errors in ((0, ""), (2, "the Mac has the new record, but no new cargo-courier index\n")):
+            with self.subTest(code=code):
+                _ = courier.write_text(f'#!/bin/sh\necho "$@" > "$HOME/arguments"\nexit {code}\n')
+                courier.chmod(0o700)
+                indexed = receive(f'{{"rows": [], "code": {code}}}\n')
+                self.assertEqual((indexed.stdout, indexed.stderr), (printed(1 if code else 0), errors))
+                self.assertEqual((home / "arguments").read_text(), f"staff-index build --staff {record}\n")
+                self.assertEqual(record.read_text(), f'{{"rows": [], "code": {code}}}\n')
 
 
 class MacCopyOrderTests(StaffTestCase):

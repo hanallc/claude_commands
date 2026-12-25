@@ -13,6 +13,7 @@ from typing import cast, override
 from unittest.mock import call, patch
 
 from scripts.lib import atomic_file, process_start
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.production import delivery_state, staff
 from scripts.review_links import change_page, image_store, page_question, question_path, question_record
@@ -56,6 +57,9 @@ class FixtureStore:
                                  for question in questions)
 
 
+real_send_question = change_page.send_question
+
+
 class PageQuestionTests(unittest.TestCase):
     root: Path = Path()
     store: FixtureStore = FixtureStore()
@@ -67,6 +71,7 @@ class PageQuestionTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='page-question-')))
         config = self.root / 'config'
         config.mkdir()
+        _ = write_config_fixture(config / "send.conf")
         _ = (config / 'review_links.conf').write_text(
             '# range: 0..60\npage_typing_quiet_seconds=2\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
@@ -256,7 +261,51 @@ class PageQuestionTests(unittest.TestCase):
         change_page.deliver(retry, self.status)
         self.assertEqual(len(self.sent), 1)
 
-    def test_recovery_skips_a_started_send_with_or_without_a_receipt(self) -> None:
+    def test_question_resend_waits_for_arrival_after_a_held_copy_fails(self) -> None:
+        store = image_store.ImageQuestionStore(self.status.root / image_store.IMAGES_FOLDER)
+        folder = store.root / "000000000001"
+        folder.mkdir(parents=True)
+        image: image_store.ImageRecord = {"id": folder.name, "file": "gate.png", "title": "The gate", "look_for": [],
+            "owner": "fixture-owner", "subject": "Test", "registered_at": "2026-11-20T12:00:00+00:00"}
+        image_store.write_record(folder, image)
+        target = change_page.image_question_target(folder / image_store.RECORD, image)
+        delivery = page_question.ask(store, target, "Which check passed?", self.status)
+        member = staff.StaffRow(staff.StaffId("fixture-owner"), "producer", "Owner", staff.StaffRoot(),
+                                current_session=staff.StaffId("recipient"))
+        replies = [
+            "KEPT: waiting\nSEND_HANDOFF: queued",
+            "RETRY: wait\nSEND_NOT_ARRIVED: copy limit",
+            "KEPT: retry\nSEND_HANDOFF: queued\nSEND_NOT_ARRIVED: copy limit",
+            "SENT: delivered",
+        ]
+        key = self.attempt(delivery).message_id
+        reasons: list[str] = []
+
+        def send(recipient: staff.StaffId, message: str, message_id: str) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            outcome, error = real_send_question(recipient, message, message_id)
+            if isinstance(outcome, send_result.ConfirmedSendOutcome):
+                reasons.append(outcome.header.not_arrived)
+            return outcome, error
+
+        with (patch.object(change_page, "send_question", side_effect=send),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
+              patch.object(change_page, "alert_delivery_failures"),
+              patch.object(subprocess, "run") as process):
+            for index, answer in enumerate(replies):
+                process.return_value = subprocess.CompletedProcess([], 6 if index == 1 else 0, answer, "")
+                if index:
+                    change_page.resend_questions(self.status)
+                else:
+                    change_page.deliver(delivery, self.status)
+                self.assertEqual(process.call_count, index + 1)
+                self.assertIn(key, cast(list[str], process.call_args.args[0]))
+                state = delivery_state.QuestionSendState
+                self.assertEqual(self.attempt(delivery).state, state.SENT if index == 3 else state.UNKNOWN)
+            change_page.resend_questions(self.status)
+            self.assertEqual(process.call_count, 4)
+            self.assertEqual(reasons, ["copy limit", ""])
+
+    def test_recovery_sends_a_started_question_again_with_the_same_message_id(self) -> None:
         store = image_store.ImageQuestionStore(self.status.root / image_store.IMAGES_FOLDER)
         for number, accepted in enumerate((False, True)):
             with self.subTest(accepted=accepted):
@@ -282,9 +331,9 @@ class PageQuestionTests(unittest.TestCase):
                 with patch.object(change_page, "send_question", return_value=outcome) as send:
                     change_page.recover_review_messages(self.status)
                     change_page.recover_review_messages(self.status)
-                send.assert_not_called()
-                self.assertEqual(self.attempt(first), started)
-                self.assertEqual(self.effective(first), delivery_state.QuestionSendState.UNKNOWN)
+                send.assert_called_once_with(started.recipient_id, started.message, started.message_id)
+                self.assertEqual(self.attempt(first).attempt_id, started.attempt_id)
+                self.assertEqual(self.effective(first), delivery_state.QuestionSendState.SENT)
                 self.assertEqual([question.question_id for question in store.questions(item)], ["Q1"])
 
     def test_stale_job_cannot_replace_the_new_result(self) -> None:

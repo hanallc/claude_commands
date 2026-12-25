@@ -554,6 +554,41 @@ class ActionTests(unittest.TestCase):
         saved, = self.store.list()
         self.assertEqual(saved.decision, action.WordDecision(revised, AFTER_GO, IF_NOTHING))
 
+    def test_a_fixed_rule_refusal_of_a_card_is_its_one_refusal(self) -> None:
+        """List 2237: the first refusal also gives the review, and then each sentence can change."""
+        def cli_add(approves: str, after_go: str) -> tuple[int, str]:
+            return self.cli("add", "--title", "Restore access", "--command", "go", "--machine", "natedev",
+                            "--cwd", "/fixture/repo", "--requested-by", self.requester.id, "--reason", "User access",
+                            "--waits", "Release", "--concerns", "console", "--dedupe-key", "access",
+                            "--you-approve", approves, "--after-go", after_go, "--if-nothing", IF_NOTHING,
+                            runner=unused_runner)
+
+        def unused_runner(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("Use the fixture verdict")
+
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words == AFTER_GO:
+                return review.QuestionAccepted(words)
+            return review.QuestionReviewFailed(words, ("Name what the user approves.",))
+
+        with (staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))),
+              patch.object(action, "card_url", return_value="http://fixture/review"),
+              patch.object(review, "rewrite_console_text", return_value="no rewrite"),
+              patch.object(review, "review_question", side_effect=answer) as reader,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(cli_add("You approve the access in /tmp/access.toml.", AFTER_GO)[0], 2)
+            self.assertIn("--you-approve: omit-file-path: /tmp/access.toml", errors.getvalue())
+            self.assertIn("--you-approve: Name what the user approves.", errors.getvalue())
+            self.assertEqual(reader.call_count, 3)
+            revised = "You approve access for the release."
+            self.assertEqual(cli_add(revised, "Read /tmp/access.toml.")[0], 2)
+            self.assertIn("--after-go: ", errors.getvalue())
+            after_go = "The release starts and uses your access."
+            self.assertEqual(cli_add(revised, after_go)[0], 0, errors.getvalue())
+            self.assertEqual(reader.call_count, 3)
+        saved, = self.store.list()
+        self.assertEqual(saved.decision, action.WordDecision(revised, after_go, IF_NOTHING))
+
     def test_the_showrunner_word_wait_in_produce_md_files_and_withdraws_an_action(self) -> None:
         words = {"name": "hana", "exact words": "yes", "host": "natedev", "cwd": "/fixture/repo",
                  "staff id": self.requester.id, "why only the user": "Auto mode refused the resume.",
@@ -611,13 +646,13 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(run_documented("withdraw").strip(), key)
         self.assertEqual(self.store.get(key).status, "withdrawn")
 
-    def test_card_url_uses_existing_origin_and_opens_for_you(self) -> None:
+    def test_card_url_uses_existing_origin_and_opens_needs_me(self) -> None:
         from scripts.review_links import review_link
 
         with patch.object(review_link, "review_root", return_value=self.folder), \
                 patch.dict(os.environ, {"REVIEW_LINKS_HOST": "fixture.invalid"}):
             url = action.card_url()
-        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=for-you$")
+        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=studio&at\.studio=%2Fconsole%2Fstudio\.html%23show%3Dneeds-me$")
         self.assertFalse(self.folder.exists())
 
 

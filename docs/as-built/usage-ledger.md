@@ -203,7 +203,7 @@ The first match must meet all three conditions.
 
 A match sets `mapping` to `mapped`. Otherwise, the collector stores `unmapped` with NULL machine, run ID and phase instance ID.
 
-**Readings.** Each number is stored with its state: `not_reported` (key absent or null), `read` (finite, in range: `remaining` 0 to 100, `credits` 0 or more), `unreadable`; the number column is NULL unless `read`. In Python: `AmountNotReported | AmountRead | AmountUnreadable`. A live reading replaces a baseline reading with the same machine, account and time in either read order; a baseline reading never replaces a stored row.
+**Readings.** Each number is stored with its state: `not_reported` (key absent or null), `read` (finite, in range: `remaining` 0 to 100, `credits` 0 or more), `unreadable`; the number column is NULL unless `read`. In Python: `AmountNotReported | AmountRead | AmountUnreadable`. A live reading replaces a baseline reading with the same machine, account and time in either read order; a baseline reading never replaces a stored row. The import skips the usage refusal records in `readings.jsonl`.
 
 ### Role attribution
 
@@ -618,6 +618,13 @@ Active hooks, `production/worker_admission.py`, and worker lifecycle readers ret
 Recent worker transcripts stay plain through the age rule.
 `message/sessions.py` and `message/rca.py` locate active sessions and do not parse historical transcripts.
 `shot_report/transcripts.py` retains `rg` only for plain-file candidate selection; its archive selection and parsing use the shared reader.
+It keeps one state file and one SQLite `.events` file for each conversation.
+The `scripts` table in the `.events` file has the text of each script that the conversation wrote or edited.
+The state file has the path and the classification of each script, but not its text.
+A scan reads a text only when a command runs or edits the script, and writes a text only when it changes.
+A scan writes the `.events` file, then the state file, then the index. The index has the size and change time of both files.
+If they do not match the index, the next scan reads that transcript again from its start.
+An older state file has the texts. The first scan that finds new lines in its transcript moves them to the table.
 The remaining `rg` subprocesses in `production/waiting.py` and `style/candidate_generators.py` inspect checkout files rather than transcripts.
 
 Claude Code 2.1.319's `nt` cleanup keeps subagent folders while the parent transcript remains in the project's file set.

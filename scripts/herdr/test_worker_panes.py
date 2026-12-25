@@ -123,6 +123,12 @@ def live_detached_run(run: Path, row: staff.StaffRow) -> Generator[None]:
 
 
 CODEX_EMPTY_INPUT_SCREEN = "› \n"
+CODEX_RECAP = """  Your 2026 Codex Recap
+
+› Watch now
+  Don’t ask again for 2026
+
+  ↑↓ choose · enter select · esc dismiss · type to continue"""
 
 
 @final
@@ -716,7 +722,7 @@ class WorkerPaneTests(StaffTestCase):
                   patch.object(moves, "test_member_account") as unbound):
                 launch = worker_panes._configured_worker_profile(worker, settings)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(launch.account, pin)
-                read.assert_called_once_with(identity, "workers", test_pin=test)
+                read.assert_called_once_with(identity, "workers", test_member=test)
                 unbound.assert_not_called()
 
     def test_worker_admission_checks_the_resolved_profile_in_the_launch_receipt(self) -> None:
@@ -2449,6 +2455,7 @@ worker.{row.id}=320000
 
     def test_fresh_codex_publishes_the_first_turn_report_and_sends_no_second_turn(self) -> None:
         cases = (("current", "OpenWorker", "none", "yes"),
+                 ("recap", "OpenWorker", "none", "yes"),
                  ("cached", "OpenWorker", "none", "yes"),
                  ("starting", "ClosedWorker", "starting", "no"),
                  ("stopped", "StoppedWorker", "none", "yes"),
@@ -2513,6 +2520,9 @@ worker.{row.id}=320000
                     launched = launch(session, destination, prepared, kind, arguments, opening, timeout_ms,
                                       agent=agent, reported_unknown=reported_unknown, agent_name=agent_name,
                                       configured=configured)
+                    if mode == "recap":
+                        self.world.screens[launched.pane] = (
+                            CODEX_RECAP + "\n\n\n› Ask Codex to do anything\n\n  unassigned | ~/rust/project")
                     if mode == "cached":
                         _ = scope.enter_context(herdr.observation_snapshot())
                     return launched
@@ -2612,6 +2622,25 @@ worker.{row.id}=320000
         self.assertEqual(self.prompts()[:len(prompts)], prompts)
         self.assertEqual(len(self.prompts()), len(prompts) + 1)
         self.assertEqual(len(self.world.launches), 2)
+
+    def test_codex_recap_without_an_input_line_blocks_the_first_turn(self) -> None:
+        self.world.screens["w1:p1"] = CODEX_RECAP
+        path = self.root / "conf/direct.conf"
+        write_text_atomic(path, path.read_text().replace("worker_first_turn_seconds=120", "worker_first_turn_seconds=1"))
+        elapsed = 0.0
+
+        def advance(seconds: float) -> None:
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              patch.object(time, "sleep", side_effect=advance)):
+            result = self.start("reviewer", "review")
+        self.assertEqual(self.prompts(), [])
+        self.assertIsInstance(result, worker_panes.UnpublishedWorker)
+        assert isinstance(result, worker_panes.UnpublishedWorker)
+        self.assertIn(CODEX_RECAP, result.cause)
+        self.assertIn(f"{self.world.binary} --session agents pane list", result.cause)
 
     def test_first_turn_timeout_closes_the_unpublished_codex_pane(self) -> None:
         self.world.first_turn_timeout = True
@@ -4105,12 +4134,13 @@ worker.{row.id}=320000
         self.assertEqual(self.staff_state(), before)
         self.assertEqual(self.world.launches, [])
 
-    def test_unknown_role_cli_names_the_cause_without_creating_a_backend(self) -> None:
-        with patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}):
-            code, output, errors = self.command("start-or-resume", "new", "--role", "missing-role")
-        self.assertEqual((code, output), (worker_panes.ExitCode.REFUSED, ""))
-        self.assertIn("unknown role", errors)
-        self.assertIn("missing-role", errors)
+    def test_cli_refuses_an_unknown_role_and_the_old_design_roles(self) -> None:
+        for role in ("missing-role", "astra-designer", "astra-reviewer"):
+            with self.subTest(role=role), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as stopped:
+                    _ = worker_panes.main(["start-or-resume", "new", "--role", role])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(f"argument --role: invalid choice: '{role}'", errors.getvalue())
         self.assertEqual(self.world.launches, [])
 
     def test_worker_caller_cannot_admit_another_worker(self) -> None:
@@ -5274,6 +5304,8 @@ worker.{row.id}=320000
         self.assertIsInstance(found[absent.id], worker_panes.UncertainWorker)
 
     def test_starting_pane_keeps_worker_absence_unproved_without_a_warning(self) -> None:
+        from scripts.production import worker
+
         row = self.worker(family="codex")
         pane = "w1:p9"
         self.world.add(row, pane, live=False, family="codex", label="starting")
@@ -5290,13 +5322,31 @@ worker.{row.id}=320000
                 row, f"{pane}: Codex has no current session identity; absence is unproved"))
             self.assertEqual(errors.getvalue(), "")
 
+            with redirect_stderr(io.StringIO()) as direct:
+                self.assertEqual(worker.restore(self.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(len(direct.getvalue().splitlines()), 1)
+            self.assertIn("Codex has no current session identity", direct.getvalue())
+
             self.world.add(self.parent, "w1:p8", live=False, label="unreadable")
             self.world.unknown["w1:p8"] = "process permission denied"
             self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+            incomplete = self.observation(row)
+            assert isinstance(incomplete, worker_panes.UncertainWorker)
+            self.assertFalse(detached_runs.retry_pane_change(incomplete.reason, time.monotonic()))
             self.assertIn("pane evidence is unknown: process permission denied", errors.getvalue())
             self.assertIn("pane evidence is incomplete; absence is unproved", errors.getvalue())
 
-        self.world.remove_pane("w1:p8")
+            self.world.remove_pane("w1:p8")
+            self.world.record(row, pane, family="codex")
+            starting = self.observation(row)
+            assert isinstance(starting, worker_panes.ProcessUnknownWorker)
+            self.assertTrue(detached_runs.retry_pane_change(starting.reason, time.monotonic()))
+            self.world.unknown[pane] = "process permission denied"
+            with redirect_stderr(io.StringIO()) as unreadable:
+                self.assertEqual(worker.restore(self.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(unreadable.getvalue().count("process permission denied"), 1)
+            del self.world.unknown[pane]
+
         self.world.processes[pid] = process
         with redirect_stderr(io.StringIO()) as errors:
             self.assertIsInstance(self.observation(row), worker_panes.OpenWorker)

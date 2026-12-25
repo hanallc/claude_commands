@@ -11,10 +11,11 @@ import subprocess
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
-from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from textwrap import wrap
 from types import SimpleNamespace
@@ -22,22 +23,23 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts.accounts import accounts, moves, role_map, test_accounts, unit_watchdog, worker_names
+from scripts.accounts import accounts, moves, next_moves, role_map, test_accounts, unit_watchdog, worker_names
 from scripts.accounts.test_role_map import set_fixture_test_route as set_fixture_test_route
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import pane_reader, herdr, herdr_types
-from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer
+from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import LIVE_DIRECTOR_KINDS, fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.statusline import codex_footer
+from scripts.whoami import note_file, quota_alert
 
 REGISTRY = """[roles]
 producer=claude:fable:high
@@ -46,6 +48,9 @@ showrunner=claude:opus:medium
 worker=codex:gpt-6.1-sol:medium
 designer=codex:astra:medium
 design_reviewer=codex:astra:medium
+[code_mode]
+unit=false
+showrunner=false
 [codex.agents]
 gpt-6.1-sol=medium,high
 gpt-6.2-sol=medium,high
@@ -96,6 +101,7 @@ class FakePane:
     final_status: str | None = None
     conversation: str = ""
     next_conversation: str = ""
+    account_home: Path | None = None
     scrolled_up: bool = False
 
     def screen(self) -> str:
@@ -131,6 +137,8 @@ class FakeHerdr(herdr.Herdr):
     def result(self, *arguments: str, deadline: float = math.inf) -> dict[str, object]:
         del deadline
         match arguments:
+            case ["pane", "list"]:
+                return {"panes": [self.pane_row(pane) for pane in self.fixtures]}
             case ["agent", "get", pane]:
                 return {"agent": {"agent_status": self.fixtures[pane].agent_status, "interactive_ready": True}}
             case _:
@@ -283,7 +291,7 @@ unit.director=flex
         identity = fixture.conversation or f"native-{pane}"
         home_key = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
         return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start",
-                                        {home_key: str(self.root)})
+                                        {home_key: str(fixture.account_home or self.root)})
 
     def write_catalog(self, directory: Path, opus: str) -> None:
         catalog = directory / "cache/model-catalog/fixture-cc.json"
@@ -489,7 +497,7 @@ unit.director=flex
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, "brain: unconfirmed\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/model gpt-6.2-sol --reasoning=high")])
 
-    def test_account_preview_proves_the_codex_profile_in_a_cut_footer(self) -> None:
+    def test_account_preview_proves_the_codex_profile_without_a_shown_model(self) -> None:
         pane = "i1716-pilot-director"
         identity = f"native-{pane}"
         fixture = FakePane("codex", "• ready")
@@ -506,10 +514,10 @@ unit.director=flex
 
         payload = codex_footer.footer_payload(snapshot)
         rendered = subprocess.run(
-            ["jq", "-nr", "--argjson", "payload", json.dumps(payload), "--arg", "pwd", payload["cwd"],
+            ["jq", "-r", "--arg", "pwd", payload["cwd"],
              "--arg", "account", "codex2", *(argument for name, value in fields.items() for argument in ("--arg", name, value)),
              "-f", str(Path(codex_footer.__file__).with_name("statusline.jq"))],
-            env={**os.environ, "TZ": "America/New_York"}, capture_output=True, text=True, check=True,
+            env={**os.environ, "TZ": "America/New_York"}, input=json.dumps(payload), capture_output=True, text=True, check=True,
         )
         lines = [line for row in rendered.stdout.rstrip("\n").split("\n") for line in wrap(codex_footer.SGR.sub("", row), 68)]
         self.assertGreater(len(lines), 3)
@@ -541,8 +549,8 @@ unit.director=flex
                 ("settings", (settings_row,), cut_footer, True),
                 ("turn", (current_turn,), cut_footer, True),
                 ("stale", (), cut_footer, False),
-                ("unmarked footer", (current_turn,), "long assignment", False),
-                ("no footer", (current_turn,), "", False),
+                ("unmarked footer", (current_turn,), "long assignment", True),
+                ("no footer", (current_turn,), "", True),
             ):
                 with self.subTest(evidence=label):
                     fixture.status = status
@@ -562,19 +570,19 @@ unit.director=flex
                         self.assertIn("the Codex profile is unproved", error)
         self.assertEqual(FakeHerdr.calls, [])
 
-    def test_codex_receipt_confirms_the_change_when_the_footer_is_cut(self) -> None:
-        pane = self.row("brain", FakePane("codex", "Fixture history", status="gpt-6.1-sol medium",
-                                          final_status="long assignment | long folder…"))
+    def test_codex_receipt_confirms_the_change_when_the_footer_shows_no_model(self) -> None:
         profile = {session_footer.ScreenModel("gpt-6.2-sol", "high")}
-        with patch.object(accounts, "codex_pane_models", return_value=profile) as model:
-            self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
-        model.assert_called_once()
+        for footer in ("long assignment | long folder…", "Status line unavailable", ""):
+            pane = self.row("brain", FakePane("codex", "Fixture history", status="gpt-6.1-sol medium", final_status=footer))
+            with (self.subTest(footer=footer),
+                  patch.object(accounts, "codex_pane_models", return_value=profile) as model):
+                self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
+                model.assert_called_once()
 
     def test_codex_receipt_requires_the_new_footer_before_the_pane_deadline(self) -> None:
         command_footer = FakeHerdr.command_footer
         mismatch = "the footer did not confirm the model and effort"
         for footer, read_reaches_deadline, problem in (
-            ("", False, mismatch),
             ("gpt-6.1-sol high", False, mismatch),
             ("gpt-6.2-sol medium", False, mismatch),
             ("gpt-6.2-sol high", True, "unconfirmed"),
@@ -1020,10 +1028,10 @@ unit.director=flex
                                                 members=members)
                 self.assertEqual((producer["account"], producer["eligible"]), ("claude2", True))
                 self.assertEqual(saved_state(), before)
-                arguments = ("units", "sol", "high", "--account", "codex2")
+                arguments = ("producers", "sol", "high", "--account", "codex2")
                 request = (*arguments, "--request-id", PROFILE_FIXTURE + "request", "--dry-run")
                 preview = self.profile_preview(*request, members=members)
-                self.assertEqual((preview["role"], preview["key"]), ("unit", "unit"))
+                self.assertEqual((preview["role"], preview["key"]), ("producer", "producer"))
                 self.assertEqual((preview["account"], preview["request_id"], preview["profile"]),
                                  ("codex2", PROFILE_FIXTURE + "request", dry["profile"]))
                 self.assertEqual(saved_state(), before)
@@ -1046,7 +1054,7 @@ unit.director=flex
             cache.parent.mkdir(parents=True)
             _ = cache.write_text('{"at":"2026-12-06T23:00:00Z","map":{"groups":{},"workers":"codex9"}}\n')
             authority = role_map.encode_role_map(role_map.RoleMap(role_map.StoredGroupSelections(), "codex3"))
-            group_target = ("units", "sol", "high")
+            group_target = ("producers", "sol", "high")
 
             def cached_state() -> tuple[bytes, int] | None:
                 return (cache.read_bytes(), cache.stat().st_mtime_ns) if cache.exists() else None
@@ -1059,7 +1067,7 @@ unit.director=flex
                     ("", True, "codex3", ""),
                     ("", False, "", "fixture authority unreachable"),
                     ("codex3", True, "codex3", ""),
-                    ("codex999999", True, "", "the selected codex account is codex3"),
+                    ("codex999999", True, "", "codex999999: no capacity for gpt-6.1-sol"),
                 ):
                     arguments = (*group_target, "--account", requested) if requested else group_target
                     with (self.subTest(cache=present, authority=reached, account=requested), ExitStack() as effects):
@@ -1071,6 +1079,8 @@ unit.director=flex
                             return authority
 
                         _ = effects.enter_context(patch.object(role_map, "ssh_role_map", side_effect=transport))
+                        _ = effects.enter_context(patch.object(
+                            accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())))
                         for module, name in (
                             (role_map, "_atomic_write"), (models_registry, "_sync_catalog"),
                             (models_registry, "save_registry"), (staff, "row_operation"),
@@ -1078,7 +1088,7 @@ unit.director=flex
                         ):
                             _ = effects.enter_context(patch.object(module, name, side_effect=AssertionError(name)))
                         preview = self.profile_preview(*arguments, "--dry-run", members=members)
-                        self.assertEqual(preview["account"], selected)
+                        self.assertEqual(preview["account"], requested or selected)
                         self.assertEqual(preview["account_verified"], bool(selected))
                         self.assertEqual(preview["eligible"], bool(selected))
                         self.assertEqual(cached_state(), before)
@@ -1140,16 +1150,657 @@ unit.director=flex
                 self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "codex:sol:medium")
                 self.assertEqual(FakeHerdr.calls, [(name, f"native-{name}", "/model gpt-6.1-sol --reasoning=medium")])
 
-    def test_live_uuid_submission_uses_base_member_validation(self) -> None:
+    def test_live_member_moves_and_returns_to_the_role_profile(self) -> None:
+        from scripts.accounts import pane_moves
+        from scripts.agents import stop_results
+
+        east = self.member("east", "showrunner")
+        west = self.member("west", "showrunner")
+        unit = replace(self.member("same", "unit"), parent=staff.ReportsTo(east.id))
+        other = replace(self.member("second", "unit"), name=unit.name, parent=staff.ReportsTo(west.id))
+        worker = replace(self.member("writer", "worker"), parent=staff.ReportsTo(unit.id), role=staff.KnownWorkerRole("impl"))
+        producer = self.member("producer-one")
+        rows = tuple(replace(row, home=staff.SessionHome(self.root / ".claude1"))
+                     for row in (producer, east, west, unit, other, worker))
+        record = staff.StaffSnapshot(rows)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude1", units="claude1",
+                                                                  showrunners="claude1"), "codex1")
+        destination = accounts.NamedAccount("claude2", self.root / ".claude2")
+        self.write_catalog(destination.dir, OPUS_ID)
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        capacity = accounts.ProfileAccountCapacity("claude2", (choice,))
+        with (patch.dict(os.environ, {"HOME": str(self.root)}), staff.supplied_snapshot(record),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(accounts, "profile_account_capacity", return_value=capacity),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(accounts, "check_profile_switch_account", return_value=destination),
+              patch.object(pane_moves, "finish_worker_authority_claim", return_value=True),
+              patch.object(pane_moves, "run_for_worker", return_value=self.root)):
+            for row, selector, key in (
+                    (producer, producer.name, "producer.producer-one"), (producer, producer.id, "producer.producer-one"),
+                    (east, east.id, "showrunner.east"), (unit, unit.id, "unit.east/same"),
+                    (worker, worker.id, f"worker.{worker.id}")):
+                with self.subTest(selector=selector):
+                    _ = self.registry.write_text(REGISTRY.replace("worker=codex:gpt-6.1-sol", "worker=claude:opus"))
+                    before = self.registry.read_bytes()
+                    scope = moves.ProfileMoveScope(row.kind, selector)
+                    request = uuid4().hex
+                    account = moves.ProfileMoveTarget(account="claude2")
+                    preview = accounts.preview_move(scope, account, request, pilot=True)
+                    self.assertEqual((preview.get("owner"), preview["account"]), (row.id, "claude2"), preview)
+                    moved = stop_results.ClaudeUp(row.id, "w1:p1", "claude2")
+                    with (patch.object(set_model, "_account_process_home", return_value=destination.dir),
+                          patch.object(stop_resume, "move_sessions", return_value=[moved]),
+                          patch.object(pane_moves, "move_worker", return_value=moved),
+                          patch.object(set_model, "_account_pane_profile", return_value=preview["actual_profile"])):
+                        result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=account, pilot=True)
+                    self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
+                    self.assertEqual(self.registry.read_bytes(), before)
+                    request = uuid4().hex
+                    model = "opus" if row == producer else "fable"
+                    arguments = (row.kind, model, "high", "--member", selector, "--request-id", request, "--account", "claude2")
+                    dry = self.profile_preview(*arguments, "--dry-run", members=rows)
+                    self.assertEqual(self.registry.read_bytes(), before)
+                    current = record.by_id(row.id)
+                    assert current is not None
+                    fixture = FakePane("claude", "Fixture history", status="Fable 5.2 high" if row == producer else "Opus 5.5 medium",
+                                       account_home=destination.dir)
+                    pane = self.row(row.name, fixture, member=current)
+                    code, output, error = self.invoke(*arguments, "--preview-id", dry["preview_id"], panes=(pane,),
+                                                     absent=tuple(item for item in rows if item.id != row.id))
+                    self.assertEqual(code, 0, error or output)
+                    roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+                    self.assertEqual(roles[key], f"claude:{model}:high")
+                    self.assertEqual(fixture.status, "Opus 5.5 high" if row == producer else "Fable 5.2 high")
+                    self.assertIn('"observed_account": "claude2"', output)
+                    if row == unit:
+                        self.assertNotIn("unit.same", roles)
+                        self.assertNotIn("unit.west/same", roles)
+                    request = uuid4().hex
+                    removal = moves.ProfileMoveTarget(remove_override=True)
+                    preview = accounts.preview_move(scope, removal, request, pilot=True)
+                    with patch.object(remote, "run_remote", return_value=(0, json.dumps({row.id: ["absent", ""]}))):
+                        result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=removal, pilot=True)
+                    self.assertEqual(result.exit_code, 0, result)
+                    self.assertNotIn(key, models_registry.parse_registry(self.registry.read_text())["roles"])
+
+    def test_idle_worker_keeps_the_account_and_uses_the_new_model_at_start(self) -> None:
+        for family, model, paused in (("claude", "fable", False), ("codex", "gpt-6-astra", False), ("codex", "gpt-6-astra", True)):
+            with self.subTest(family=family, paused=paused):
+                self.check_worker_keeps_account(family, model, paused)
+
+    def check_worker_keeps_account(self, family: str, model: str, paused: bool) -> None:
+        current = f"{family}1"
+        worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
+                         home=staff.SessionHome(self.root / f".{current}"))
+        if paused:
+            worker = replace(worker, paused=staff.Paused(datetime.now(timezone.utc).isoformat(), "", "Fixture pause."))
+        _ = self.registry.write_text(REGISTRY.replace("worker=codex:gpt-6.1-sol:medium",
+            "worker=codex:gpt-6.1-sol:medium, claude:opus:medium"))
+        scope = moves.ProfileMoveScope("worker", worker.id)
+        target = moves.ProfileMoveTarget(model, "high", current)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude2"), "codex2")
+        choice = accounts.PickReason(current, accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with (staff.supplied_snapshot(staff.StaffSnapshot((worker,))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(role_map, "read_role_map", return_value=routes),
+              patch.object(accounts, "codex_home_label", return_value=current),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(current, (choice,))),
+              patch.object(accounts, "check_profile_switch_account", return_value=accounts.NamedAccount(current, self.root / f".{current}")),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(remote, "run_remote", return_value=(0, json.dumps({worker.id: ["absent", ""]}))),
+              patch.object(moves, "pin_member", side_effect=AssertionError("Keep changed a pin.")),
+              patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup())):
+            # Without its own setting, the worker gets the role default, which is a Codex model.
+            for selection, expected in ((target, (family, model)),
+                                        (moves.ProfileMoveTarget(remove_override=True), ("codex", "gpt-6.1-sol"))):
+                request = uuid4().hex
+                preview = accounts.preview_move(scope, selection, request, pilot=True)
+                self.assertEqual((preview["profile"]["family"], preview["profile"]["model"]), expected)
+                self.assertTrue(preview["eligible"], preview)
+                result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=selection, pilot=True)
+                self.assertEqual(result.report.get("status"), "scheduled", result)
+                if selection == target and not paused:
+                    self.assertEqual(result.report["account"], f"{family}2")
+                    self.assertEqual(result.report.get("members", [])[0]["account"], f"{family}2")
+                roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+                self.assertEqual(f"worker.{worker.id}" in roles, selection == target)
+
+    @contextmanager
+    def live_role(self, *members: tuple[staff.StaffRow, unit_lookup.LabeledSession], label: str = "claude1",
+                  workers: str = "codex1", ready: str = "claude2") -> Generator[None]:
+        """Supply the live sessions of a role and the accounts that they use."""
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(producers=label, units=label, showrunners=label), workers)
+        choice = accounts.PickReason(ready, accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with (staff.supplied_snapshot(staff.StaffSnapshot(tuple(row for row, _ in members))),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity(ready, (choice,))),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(
+                  tuple(pane for _, pane in members)))):
+            yield
+
+    def live_producer(self, name: str, status: str = "Fable 5.2 high") -> tuple[staff.StaffRow, unit_lookup.LabeledSession]:
+        home = self.root / ".claude1"
+        self.write_catalog(home, OPUS_ID)
+        self.write_catalog(self.root / ".claude2", OPUS_ID)
+        row = replace(self.member(name), home=staff.SessionHome(home))
+        return self.row(name, FakePane("claude", "Fixture history", status=status, account_home=home), member=row)
+
+    def test_role_default_restarts_each_live_session_that_uses_it(self) -> None:
+        from scripts.agents import stop_results
+
+        _ = self.registry.write_text(REGISTRY.replace("[roles]\n", "[roles]\nproducer.iris=claude:fable:medium\n"))
+        desk, brain, iris = (self.live_producer(name) for name in ("desk", "brain", "iris"))
+        FakeHerdr.fixtures["iris"].status = "Fable 5.2 medium"
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude2")
+        request, order = uuid4().hex, list[str]()
+
+        def select(group: str, account: str, **_options: object) -> None:
+            self.assertEqual(self.saved_profile(), "claude:opus:high")
+            order.append(f"{group}:{account}")
+
+        def restart_sessions(ids: tuple[str, ...], account: str, **options: object) -> tuple[stop_results.ClaudeUp, ...]:
+            self.assertTrue(options["restart"])
+            order.append(account)
+            for identity in ids:
+                fixture = FakeHerdr.fixtures[identity.removeprefix("staff-")]
+                fixture.status, fixture.account_home = "Opus 5.5 high", self.root / ".claude2"
+            return tuple(stop_results.ClaudeUp(identity, "w1:p1", account) for identity in ids)
+
+        with (self.live_role(desk, brain, iris),
+              patch.object(accounts, "set_group_account", side_effect=select),
+              patch.object(moves, "pin_member", return_value=True) as pin,
+              patch.object(accounts, "move_sessions", side_effect=restart_sessions) as restarted):
+            preview = accounts.preview_move(scope, target, request, pilot=True)
+            self.assertEqual([item["member"] for item in preview.get("members", [])], ["brain", "desk"])
+            self.assertTrue(preview["eligible"], preview)
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+            repeated = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+        self.assertEqual((result.exit_code, result.report.get("status")), (0, "confirmed"), result)
+        self.assertEqual(repeated, result)
+        self.assertEqual(order, ["producers:claude2", "claude2"])
+        self.assertEqual(restarted.call_args.args[0], ("staff-brain", "staff-desk"))
+        self.assertEqual(models_registry.parse_registry(self.registry.read_text())["roles"]["producer.iris"], "claude:fable:medium")
+        pin.assert_called_once_with("staff-iris", "producers", "claude1", test_member=False)
+        self.assertEqual(moves.read_moves(), [])
+
+    def test_role_default_keeps_a_finished_restart_when_another_one_continues(self) -> None:
+        from scripts.agents import stop_results
+
+        desk, brain = self.live_producer("desk"), self.live_producer("brain")
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude1")
+        request, calls = uuid4().hex, list[tuple[str, ...]]()
+
+        def restart_sessions(ids: tuple[str, ...], account: str, **_options: object) -> tuple[accounts.SessionMoveOutcome, ...]:
+            calls.append(ids)
+            FakeHerdr.fixtures["brain"].status = "Opus 5.5 high"
+            return tuple(stop_results.ClaudeUp(identity, "w1:p1", account) if identity == "staff-brain"
+                         else accounts.SessionMoveRefused(identity, "The stop failed.") if len(calls) > 1
+                         else stop_results.ResumePending(identity, account, "The resume waits.") for identity in ids)
+
+        with (self.live_role(desk, brain, ready=""),
+              patch.object(accounts, "set_group_account", side_effect=AssertionError("The account did not change.")),
+              patch.object(accounts, "move_sessions", side_effect=restart_sessions)):
+            preview = accounts.preview_move(scope, target, request, pilot=True)
+            first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+            self.assertEqual((first.exit_code, first.report.get("status")), (1, "pending"), first)
+            _ = self.registry.write_text(self.registry.read_text() + "# A later edit.\n")
+            second = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+        self.assertEqual(calls, [("staff-brain", "staff-desk"), ("staff-desk",)])
+        self.assertEqual([(item["member"], item["status"], item["reason"]) for item in second.report.get("members", [])],
+                         [("brain", "confirmed", ""), ("desk", "rolled back", "The stop failed.")])
+        self.assertEqual(second.report["reason"], "desk: The stop failed.")
+
+    def test_a_repeated_role_command_continues_the_open_move(self) -> None:
+        from scripts.agents import stop_results
+
+        desk, brain = self.live_producer("desk"), self.live_producer("brain")
+        calls = list[tuple[str, ...]]()
+
+        def restart_sessions(ids: tuple[str, ...], account: str, **_options: object) -> tuple[accounts.SessionMoveOutcome, ...]:
+            calls.append(ids)
+            return tuple(stop_results.ClaudeUp(identity, "w1:p1", account) if identity == "staff-brain"
+                         else stop_results.ResumePending(identity, account, "The resume waits.") for identity in ids)
+
+        def command(*options: str) -> dict[str, object]:
+            with redirect_stdout(io.StringIO()) as output:
+                _ = shutdown.main(["set-model", "producers", "opus", "high", "--account", "claude1", *options])
+            return cast(dict[str, object], json.loads(output.getvalue()))
+
+        with self.live_role(desk, brain, ready=""), patch.object(accounts, "move_sessions", side_effect=restart_sessions):
+            first = command()
+            self.assertEqual(first["status"], "pending", first)
+            # The settings of brain show late. Only the proof of brain repeats.
+            repeated = command()
+            named = command("--request-id", str(first["request_id"]))
+            for name in ("brain", "desk"):
+                FakeHerdr.fixtures[name].status = "Opus 5.5 high"
+            ended = command()
+            _ = command()
+        self.assertEqual(calls[:3], [("staff-brain", "staff-desk"), ("staff-desk",), ("staff-desk",)])
+        self.assertEqual({repeated["operation_id"], named["operation_id"], ended["operation_id"]}, {first["operation_id"]})
+        self.assertEqual(ended["status"], "confirmed")
+        # The Move ended, so the last command is a new Move.
+        self.assertEqual(calls[3:], [("staff-brain", "staff-desk")])
+
+    def test_save_restarts_each_live_session_that_uses_the_role_default_at_save(self) -> None:
+        from scripts.agents import stop_results
+
+        desk, brain, morty, bob = (self.live_producer(name) for name in ("desk", "brain", "morty", "bob"))
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude2")
+
+        def restart_sessions(ids: tuple[str, ...], account: str, **_options: object) -> tuple[stop_results.ClaudeUp, ...]:
+            for identity in ids:
+                fixture = FakeHerdr.fixtures[identity.removeprefix("staff-")]
+                fixture.status, fixture.account_home = "Opus 5.5 high", self.root / ".claude2"
+            return tuple(stop_results.ClaudeUp(identity, "w1:p1", account) for identity in ids)
+
+        with self.live_role(desk, brain, morty):
+            preview = accounts.preview_move(scope, target, "window", pilot=True)
+        self.assertEqual({item["member"] for item in preview.get("members", [])}, {"desk", "brain", "morty"})
+        # The window is open. Brain ends, morty gets its own setting and bob starts.
+        _ = self.registry.write_text(self.registry.read_text().replace(
+            "[roles]\n", "[roles]\nproducer.morty=claude:fable:high\n"))
+        with (self.live_role(desk, morty, bob), patch.object(accounts, "set_group_account"),
+              patch.object(moves, "pin_member", return_value=True) as pin,
+              patch.object(accounts, "move_sessions", side_effect=restart_sessions) as restarted):
+            result = accounts.apply_move(moves.profile_preview_digest(preview["preview_id"]), "window", scope=scope,
+                                         target=target, digest=True, pilot=True)
+        self.assertEqual((result.exit_code, result.report.get("status"), result.report["reason"]), (0, "confirmed", ""))
+        self.assertEqual(self.saved_profile(), "claude:opus:high")
+        self.assertEqual([call.args[0] for call in restarted.call_args_list], [("staff-bob", "staff-desk")])
+        self.assertEqual([item["member"] for item in result.report.get("members", [])], ["bob", "desk"])
+        pin.assert_called_once_with("staff-morty", "producers", "claude1", test_member=False)
+        self.assertEqual(moves.read_moves(), [])
+
+    def test_save_refuses_an_account_that_is_not_valid_any_more(self) -> None:
+        desk = self.live_producer("desk")
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude2")
+        with self.live_role(desk):
+            preview = accounts.preview_move(scope, target, "window", pilot=True)
+        with (self.live_role(desk, ready=""), patch.object(accounts, "move_sessions", side_effect=AssertionError("No restart.")),
+              self.assertRaises(ValueError)):
+            _ = accounts.apply_move(preview["preview_id"], "window", scope=scope, target=target, pilot=True)
+        self.assertEqual(self.saved_profile(), "claude:fable:high")
+
+    def test_a_session_with_its_own_account_restarts_on_that_account(self) -> None:
+        desk, brain = self.live_producer("desk"), self.live_producer("brain")
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude1")
+        pinned = note_file.parse_account_label("claude2")
+        assert isinstance(pinned, note_file.NumberedAccountLabel)
+        calls = list[tuple[tuple[str, ...], str]]()
+
+        def restart_sessions(ids: tuple[str, ...], account: str, **_options: object) -> tuple[accounts.SessionMoveOutcome, ...]:
+            calls.append((ids, account))
+            return tuple(accounts.SessionMoveRefused(identity, "The stop failed.") for identity in ids)
+
+        def pin(member: staff.StaffId, _group: str, **_options: object) -> note_file.NumberedAccountLabel | moves.FollowMemberGroup:
+            return pinned if member == desk[0].id else moves.FollowMemberGroup()
+
+        with (self.live_role(desk, brain), patch.object(moves, "member_pin", side_effect=pin),
+              patch.object(accounts, "move_sessions", side_effect=restart_sessions)):
+            preview = accounts.preview_move(scope, target, "own-account", pilot=True)
+            self.assertEqual([(item["member"], item["account"]) for item in preview.get("members", [])],
+                             [("brain", "claude1"), ("desk", "claude2")])
+            result = accounts.apply_move(preview["preview_id"], "own-account", scope=scope, target=target, pilot=True)
+        self.assertEqual(calls, [(("staff-brain",), "claude1"), (("staff-desk",), "claude2")])
+        self.assertEqual(result.report["reason"], "brain: The stop failed.; desk: The stop failed.")
+
+    def move_role(self, model: str, account: str, request: str) -> set_model.ProfileMoveResult:
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget(model, "high", account)
+        preview = accounts.preview_move(scope, target, request, pilot=True)
+        return accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+
+    def test_a_queued_role_move_ends_with_the_open_move_that_it_continues(self) -> None:
+        from scripts.agents import stop_results
+
+        desk, brain = self.live_producer("desk"), self.live_producer("brain")
+        calls = list[tuple[str, ...]]()
+
+        def restart_sessions(ids: tuple[str, ...], account: str, **_options: object) -> tuple[accounts.SessionMoveOutcome, ...]:
+            calls.append(ids)
+            waits = len(calls) == 1
+            for identity in ids:
+                if not waits or identity == "staff-brain":
+                    FakeHerdr.fixtures[identity.removeprefix("staff-")].status = "Opus 5.5 high"
+            return tuple(stop_results.ResumePending(identity, account, "The resume waits.") if waits and identity == "staff-desk"
+                         else stop_results.ClaudeUp(identity, "w1:p1", account) for identity in ids)
+
+        queued = next_moves.ProfileNextMove(
+            "timed-move", self.registry.resolve(), moves.ProfileMoveScope("producer"),
+            moves.ProfileMoveTarget("opus", "high", "claude1"), "claude",
+            next_moves.ProfilePercent("claude1", 5, next_moves.QuotaMeasure.ALL_MODELS), datetime.now(timezone.utc),
+            registry_host="fixture")
+        with (self.live_role(desk, brain, ready="claude1"), patch.object(accounts, "move_sessions", side_effect=restart_sessions),
+              patch.object(accounts, "scheduled_profile_destination"),
+              patch.object(next_moves, "profile_queue_admission", return_value=nullcontext())):
+            self.assertEqual(self.move_role("opus", "claude1", "page").report.get("status"), "pending")
+            self.assertTrue(accounts._apply_queued_profile_move(queued))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(calls, [("staff-brain", "staff-desk"), ("staff-desk",)])
+
+    def test_a_session_that_gets_its_own_setting_leaves_the_open_move(self) -> None:
+        from scripts.agents import stop_results
+
+        desk = self.live_producer("desk")
+        with (self.live_role(desk, ready=""), patch.object(accounts, "move_sessions", return_value=(
+                stop_results.ClaudeUp("staff-desk", "w1:p1", "claude1"),)) as restarted):
+            self.assertEqual(self.move_role("opus", "claude1", "first").report.get("status"), "pending")
+            _ = self.registry.write_text(self.registry.read_text().replace(
+                "[roles]\n", "[roles]\nproducer.desk=claude:fable:high\n"))
+            self.assertEqual(self.move_role("opus", "claude1", "second").report.get("status"), "scheduled")
+        restarted.assert_called_once()
+
+    def test_a_repeat_after_a_stop_pins_the_session_with_its_own_setting(self) -> None:
+        from scripts.agents import stop_results
+
+        _ = self.registry.write_text(REGISTRY.replace("[roles]\n", "[roles]\nproducer.iris=claude:fable:medium\n"))
+        desk, iris = self.live_producer("desk"), self.live_producer("iris")
+        changed = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude2", units="claude1", showrunners="claude1"),
+                                   "codex1")
+        with (self.live_role(desk, iris), patch.object(accounts, "set_group_account"),
+              patch.object(accounts, "move_sessions", return_value=(
+                  stop_results.ResumePending("staff-desk", "claude2", "The resume waits."),))):
+            with patch.object(moves, "pin_member", side_effect=SystemExit), self.assertRaises(SystemExit):
+                _ = self.move_role("opus", "claude2", "stopped")
+            with (patch.object(accounts, "read_authoritative_role_map", return_value=changed),
+                  patch.object(moves, "pin_member", return_value=True) as pin):
+                _ = self.move_role("opus", "claude2", "repeated")
+        pin.assert_called_once_with("staff-iris", "producers", "claude1", test_member=False)
+
+    def test_an_open_program_change_of_a_role_continues_and_is_not_only_proved(self) -> None:
+        desk = self.live_producer("desk")
+        operations = list[str]()
+
+        def switch(row: staff.StaffRow, _record: object, _settings: object, _account: str, operation: str,
+                   *_values: object, **_options: object) -> stop_resume.ProfileSwitchResult:
+            operations.append(operation)
+            return (stop_resume.ProfileSwitchPending("The start waits.") if len(operations) == 1
+                    else stop_resume.ProfileSwitchRolledBack(row, "Codex did not start."))
+
+        with (self.live_role(desk), patch.object(stop_resume, "switch_profile", side_effect=switch),
+              patch.object(set_model, "_profile_account_proof", return_value=set_model.SessionResult(
+                  set_model.SessionState.CONFIRMED, account="codex1")),
+              patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup())):
+            statuses = [self.move_role("gpt-6.1-sol", "codex1", request).report.get("status") for request in ("one", "two")]
+        self.assertEqual(statuses, ["pending", "rolled back"])
+        self.assertEqual((len(operations), len(set(operations))), (2, 1))
+
+    def test_a_role_move_reports_a_session_that_is_not_found(self) -> None:
+        from scripts.agents import inventory, stop_results
+
+        desk, brain = self.live_producer("desk"), self.live_producer("brain")
+        with (self.live_role(desk, brain, ready=""), patch.object(inventory, "listing", return_value=[]), patch.object(stop_resume, "move_sessions", return_value=[
+                stop_results.SessionNotFound("staff-brain"), stop_results.SessionNotFound("staff-desk")])):
+            result = self.move_role("opus", "claude1", "absent")
+        self.assertEqual(result.report["reason"], "brain: no saved session was found; desk: no saved session was found")
+
+    def test_role_default_without_live_sessions_is_saved_for_new_sessions(self) -> None:
+        scope, target = moves.ProfileMoveScope("showrunner"), moves.ProfileMoveTarget("fable", "high", "claude1")
+        request = uuid4().hex
+        with self.live_role(), patch.object(accounts, "move_sessions", side_effect=AssertionError("No session runs.")):
+            preview = accounts.preview_move(scope, target, request, pilot=True)
+            self.assertEqual((preview["eligible"], preview.get("members")), (True, []))
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(shutdown.main(["set-model", "showrunners", "fable", "high", "--account", "claude1"]), 0)
+        self.assertEqual((result.exit_code, result.report.get("status")), (0, "scheduled"), result)
+        self.assertEqual(json.loads(output.getvalue())["status"], "scheduled")
+        self.assertIn("claude:fable:high", models_registry.parse_registry(self.registry.read_text())["roles"]["showrunner"])
+
+    def test_failed_program_change_of_a_role_keeps_the_old_setting_of_the_session(self) -> None:
+        desk = self.live_producer("desk")
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("gpt-6.1-sol", "high", "codex1")
+        request = uuid4().hex
+
+        def switch(row: staff.StaffRow, _record: object, settings: models_registry.LaunchSettings, account: str, *_values: object,
+                   publish_profile: Callable[[], object], verify_profile: Callable[[], None],
+                   restore_profile: Callable[[], None], pin_account: bool) -> stop_resume.ProfileSwitchResult:
+            self.assertEqual((settings.kind, account, pin_account), ("codex", "codex1", False))
+            _ = publish_profile()
+            verify_profile()
+            self.assertTrue(self.saved_profile().startswith("codex:gpt-6.1-sol:high"))
+            restore_profile()
+            return stop_resume.ProfileSwitchRolledBack(row, "Codex did not start.")
+
+        with (self.live_role(desk), patch.object(stop_resume, "switch_profile", side_effect=switch),
+              patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((desk[0],))),
+              patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup())):
+            preview = accounts.preview_move(scope, target, request, pilot=True)
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+        self.assertEqual((result.report.get("status"), result.report["reason"]), ("rolled back", "desk: Codex did not start."), result)
+        roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+        self.assertEqual(roles["producer.desk"], "claude:fable:high")
+        saved = moves.profile_submission_for_request(request)
+        assert saved is not None
+        self.assertEqual(json.loads(saved.progress)["rollback_rows"], {
+            desk[0].id: {"key": "producer.desk", "previous": "producer.desk=claude:fable:high", "published": ""}})
+        self.assertTrue(roles["producer"].startswith("codex:gpt-6.1-sol:high"), roles)
+
+    def test_worker_role_restarts_its_workers_and_changes_the_account_of_all_workers(self) -> None:
+        from scripts.agents import stop_results
+
+        home = staff.SessionHome(self.root / ".codex1")
+        writer = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"), home=home)
+        tester = replace(self.member("tester", "worker"), role=staff.KnownWorkerRole("test"), home=home)
+        scope, target = moves.ProfileMoveScope("impl"), moves.ProfileMoveTarget("astra", "high", "codex2")
+        request, order = uuid4().hex, list[str]()
+
+        def restart_workers(restart: dict[staff.StaffId, str], account: str, **_options: object
+                            ) -> dict[staff.StaffId, accounts.SessionMoveOutcome]:
+            # The other worker moves to the account and keeps its settings.
+            self.assertEqual((account, {row: bool(operation) for row, operation in restart.items()}),
+                             ("codex2", {writer.id: True, tester.id: False}))
+            order.append("moved")
+            return {tester.id: accounts.SessionIdlePaneClosed(tester.id),
+                    writer.id: stop_results.ClaudeUp(writer.id, "w1:p1", account)}
+
+        def swap(role: str, account: str, *, worker_moves: str, **_options: object) -> None:
+            order.append(f"{role}:{account}:{worker_moves}")
+
+        with (self.live_role(ready="codex2"), staff.supplied_snapshot(staff.StaffSnapshot((writer, tester))),
+              patch.object(accounts, "workers_to_restart", return_value=(writer, tester)) as selected,
+              patch.object(accounts, "swap", side_effect=swap), patch.object(accounts, "restart_workers", side_effect=restart_workers),
+              patch.object(set_model, "_profile_account_proof", return_value=set_model.SessionResult(
+                  set_model.SessionState.CONFIRMED, account="codex2"))):
+            preview = accounts.preview_move(scope, target, request, pilot=True)
+            self.assertEqual([call.args[1:] for call in selected.call_args_list], [("codex2", {writer.id})])
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
+        self.assertEqual(order, ["workers:codex2:none", "moved"])
+        self.assertEqual([(item["member"], item["status"]) for item in result.report.get("members", [])],
+                         [("writer", "confirmed"), ("tester", "scheduled")])
+        self.assertEqual([item["profile"]["model"] for item in result.report.get("members", [])],
+                         ["gpt-6-astra", "gpt-6.1-sol"])
+
+    def test_worker_role_on_the_same_account_restarts_only_its_own_workers(self) -> None:
+        home = staff.SessionHome(self.root / ".codex1")
+        writer = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"), home=home)
+        tester = replace(self.member("tester", "worker"), role=staff.KnownWorkerRole("test"), home=home)
+        scope, target = moves.ProfileMoveScope("impl"), moves.ProfileMoveTarget("astra", "high", "codex1")
+        operations = list[str]()
+
+        def restart_workers(restart: dict[staff.StaffId, str], account: str, **_options: object
+                            ) -> dict[staff.StaffId, accounts.SessionMoveOutcome]:
+            self.assertEqual((account, list(restart)), ("codex1", [writer.id]))
+            operations.append(restart[writer.id])
+            return {writer.id: accounts.SessionMoveRefused(writer.id, accounts.UnconfirmedMove.CONTINUATION)}
+
+        with (self.live_role(ready="codex1"), staff.supplied_snapshot(staff.StaffSnapshot((writer, tester))),
+              patch.object(accounts, "workers_to_restart", return_value=(writer, tester)),
+              patch.object(accounts, "swap", side_effect=AssertionError("The account did not change.")),
+              patch.object(accounts, "restart_workers", side_effect=restart_workers),
+              patch.object(set_model, "_profile_account_proof", return_value=set_model.SessionResult(
+                  set_model.SessionState.UNKNOWN))):
+            preview = accounts.preview_move(scope, target, "same-account", pilot=True)
+            self.assertEqual([item["member"] for item in preview.get("members", [])], ["writer"])
+            results = [accounts.apply_move(preview["preview_id"], "same-account", scope=scope, target=target, pilot=True)
+                       for _ in range(2)]
+        self.assertEqual([result.report.get("status") for result in results], ["pending", "pending"])
+        self.assertEqual(len(operations), 2)
+        self.assertEqual(len(set(operations)), 1)
+
+    def test_worker_role_on_the_account_of_the_showrunners_saves_the_account_of_the_workers(self) -> None:
+        _ = self.registry.write_text(REGISTRY.replace("worker=codex:gpt-6.1-sol:medium", "worker=claude:fable:high"))
+        scope, target = moves.ProfileMoveScope("impl"), moves.ProfileMoveTarget("opus", "high", "claude1")
+        with (self.live_role(ready="claude1"), patch.object(accounts, "workers_to_restart", return_value=()),
+              patch.object(role_map, "write_role_map") as written):
+            preview = accounts.preview_move(scope, target, "own-workers-account", pilot=True)
+            self.assertEqual((preview.get("actual_account"), preview["account"]), ("claude1", "claude1"))
+            result = accounts.apply_move(preview["preview_id"], "own-workers-account", scope=scope, target=target, pilot=True)
+        self.assertEqual(result.exit_code, 0, result)
+        # The workers do not follow a later move of the showrunners.
+        [change] = [cast(role_map.WorkersClaudeRouteChange, call.args[0]) for call in written.call_args_list]
+        self.assertEqual(change.account, quota_alert.claude_workers_route("claude1"))
+
+    def test_live_account_preview_requires_the_running_family_and_model_capacity(self) -> None:
+        row = self.member("desk", "showrunner")
+        scope = moves.ProfileMoveScope("showrunner", row.id)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")
+        _ = self.registry.write_text(REGISTRY.replace("showrunner=claude:opus:medium", "showrunner=claude:fable:medium"))
+        with (patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(accounts, "check_profile_switch_account", return_value=accounts.NamedAccount("claude2", self.root)),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            for family in ("claude", "codex"):
+                member = replace(row, home=staff.SessionHome(self.root / f".{family}1"))
+                with self.subTest(family=family), staff.supplied_snapshot(staff.StaffSnapshot((member,))):
+                    target = moves.ProfileMoveTarget(account=f"{family}2")
+                    if family == "codex":
+                        with self.assertRaisesRegex(ValueError, "no configured codex model"):
+                            _ = accounts.preview_move(scope, target, uuid4().hex)
+                    else:
+                        preview = accounts.preview_move(scope, target, uuid4().hex)
+                        self.assertFalse(preview["eligible"])
+                        self.assertIn("no capacity for fable", preview["reason"])
+
+    def test_retry_checks_fable_capacity_before_starting_a_live_move(self) -> None:
+        row = replace(self.member("desk"), home=staff.SessionHome(self.root / ".claude1"))
+        scope = moves.ProfileMoveScope("producer", row.id)
+        target = moves.ProfileMoveTarget(account="claude2")
+        request = uuid4().hex
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(producers="claude1"), "codex1")
+        with (staff.supplied_snapshot(staff.StaffSnapshot((row,))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude2", (choice,))) as capacity,
+              patch.object(accounts, "check_profile_switch_account", return_value=accounts.NamedAccount("claude2", self.root / ".claude2")),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(FakeHerdr, "panes", return_value=[]),
+              patch.object(accounts, "move_profile_account", return_value=accounts.SessionMoveRefused(row.id, "Offline")) as move):
+            preview = accounts.preview_move(scope, target, request)
+            first = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(first.report.get("status"), "pending")
+            capacity.return_value = accounts.ProfileAccountCapacity("", ())
+            retry = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertIn("no capacity for fable", retry.report["reason"])
+            move.assert_called_once()
+
+    def test_account_only_move_uses_the_peer_unit_pane(self) -> None:
+        from scripts.agents import stop_results
+
+        parent = self.member("parent", "showrunner")
+        row = replace(self.member("desk", "unit"), parent=staff.ReportsTo(parent.id),
+                      home=staff.SessionHome(self.root / ".claude1"))
+        fixture = FakePane("claude", "Fixture", status="Opus 5.5 medium", account_home=self.root / ".claude1")
+        _, pane = self.row(row.name, fixture, member=row)
+        destination = accounts.NamedAccount("claude2", self.root / ".claude2")
+        self.write_catalog(destination.dir, OPUS_ID)
+        self.write_catalog(self.root / ".claude1", OPUS_ID)
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex1")
+        choice = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        calls: list[str] = []
+
+        lose_reply = False
+
+        def move(*_args: object, operation: str, **_options: object) -> list[stop_results.ClaudeUp]:
+            calls.append("peer")
+            at = datetime.now(timezone.utc)
+            member = moves.MoveMemberProgress(moves.MoveMember(row.id, row.name),
+                moves.MemberMoved(at, timedelta(), target=destination.label), moves.MoveMemberKind.STAFF)
+            progress = moves.MoveProgress(operation, "units", destination.label, "", moves.MoveInitiator.CONSOLE, at, (member,))
+            moves.write_move_progress(moves.TrackedMove(progress, moves.own_claim_owner(), at, ended=at))
+            fixture.account_home = destination.dir
+            return [stop_results.ClaudeUp(row.id, row.name, destination.label)]
+
+        def peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple[int, str]:
+            del limit
+            output = io.StringIO()
+            with (patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations((pane,))),
+                  patch.object(stop_resume, "move_sessions", side_effect=move), redirect_stdout(output)):
+                code = set_model.on_remote(arguments[1:])
+            if lose_reply and arguments[1] == "move-account":
+                return 1, ""
+            return code, output.getvalue()
+
+        with (staff.supplied_snapshot(staff.StaffSnapshot((parent, row))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("claude2", (choice,))),
+              patch.object(accounts, "check_profile_switch_account", return_value=destination),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError),
+              patch.object(unit_lookup, "observed_session_labels", return_value=session_staff.SessionLabelObservations(())),
+              patch.object(remote, "run_remote", side_effect=peer)):
+            scope = moves.ProfileMoveScope("unit", row.id)
+            target = moves.ProfileMoveTarget(account="claude2")
+            request = uuid4().hex
+            preview = accounts.preview_move(scope, target, request)
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(calls, ["peer"])
+            self.assertEqual((result.exit_code, result.report.get("observed_account")), (0, "claude2"), result)
+            self.assertEqual(result.report.get("observed_profile"), preview["profile"])
+
+            fixture.account_home = self.root / ".claude1"
+            request = uuid4().hex
+            preview = accounts.preview_move(scope, target, request)
+            lose_reply = True
+            lost = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(lost.report.get("status"), "pending")
+            self.assertEqual(calls, ["peer", "peer"])
+            lose_reply = False
+            fixture.account_home = self.root / ".claude3"
+            self.write_catalog(fixture.account_home, OPUS_ID)
+            retry = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(calls, ["peer", "peer"])
+            self.assertEqual(fixture.account_home, self.root / ".claude3")
+            self.assertNotEqual(retry.report.get("observed_account"), "claude2")
+
+    def test_live_worker_refuses_a_timed_move_and_another_codex_account(self) -> None:
+        worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
+                         home=staff.SessionHome(self.root / ".codex1"))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")
+        scope = moves.ProfileMoveScope("worker", worker.id)
+        target = moves.ProfileMoveTarget("sol", "high", "codex2")
+        before = self.registry.read_bytes()
+        with (staff.supplied_snapshot(staff.StaffSnapshot((worker,))),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(set_model, "_observe", return_value={worker.id: set_model.SessionResult(set_model.SessionState.ABSENT)}),
+              patch.object(restart, "session_launch", side_effect=FileNotFoundError)):
+            for choice in (target, moves.ProfileMoveTarget(account="codex2")):
+                with self.subTest(choice=choice):
+                    request = uuid4().hex
+                    with self.assertRaisesRegex(ValueError, "Only test members"):
+                        _ = accounts.preview_move(scope, choice, request, pilot=True, scheduled=True)
+                    preview = accounts.preview_move(scope, choice, request, pilot=True)
+                    self.assertFalse(preview["eligible"])
+                    with self.assertRaisesRegex(ValueError, "configured worker account codex1"):
+                        _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=choice, pilot=True)
+            self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_live_uuid_submission_refuses_a_stale_preview(self) -> None:
         identity = staff.native_id(fixture_runtime_id("live-model-member"))
         member = replace(self.member("live-model-member"), id=identity, name="i1716-live-model-member")
         before = self.registry.read_bytes()
-        with patch.object(moves, "store_file", side_effect=AssertionError("read a saved submission")):
+        with patch.object(accounts, "read_authoritative_role_map", return_value=role_map.RoleMap(
+                role_map.StoredGroupSelections(producers="claude1"), "codex1")):
             code, output, error = self.invoke("producers", "opus", "high", "--member", identity,
                                              "--request-id", "fixture-request", "--preview-id", "fixture-preview",
                                              absent=(member,))
         self.assertEqual((code, output), (2, ""))
-        self.assertEqual(error, "set-model: i1716-live-model-member: --member requires a test role\n")
+        self.assertEqual(error, "set-model: the preview is stale or belongs to a different request\n")
         self.assertEqual(self.registry.read_bytes(), before)
 
     def check_group_submission_conflict(self, member: staff.StaffRow,
@@ -1362,6 +2013,416 @@ unit.director=flex
         self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, "claude", 2))
         self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "claude:fable:high")
 
+    def test_rollback_restores_a_producer_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("producer")
+
+    def test_rollback_restores_a_showrunner_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("showrunner")
+
+    def test_rollback_restores_a_unit_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("unit")
+
+    def test_rollback_restores_a_worker_before_its_source_starts(self) -> None:
+        self.check_rollback_source_start("worker")
+
+    def check_rollback_source_start(self, role: str) -> None:
+        """Run the Accounts start check for a source of each family, then for a second try after a failed start."""
+        for family in ("claude", "codex"):
+            with self.subTest(source=family), ExitStack() as scope:
+                self.check_rollback_source_family(role, family, scope)
+
+    def profile_switch_member(self, role: str, stack: ExitStack) -> tuple[test_stop_resume.StopResumeTests, staff.StaffRow]:
+        """Publish a test member of this role. A worker shares its folder with its unit."""
+        from scripts.direct import pass_record
+        from scripts.lib import unit_runs
+
+        fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
+        _ = stack.enter_context(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
+        _ = set_up_fixture(stack.callback, fixture)
+        machine = remote.local_machine()
+        place = staff.PresentWorktree(machine, fixture.root)
+        document = fixture.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        _ = subprocess.run(["git", "init", "-q", str(fixture.root)], check=True, capture_output=True)
+        fresh = lambda: str(uuid4())
+        if role == "producer":
+            member = fixture_member("test_producer", name="i1716-rollback-producer", worktree=place, runtime_id=fresh())
+        else:
+            member = fixture_member("test_showrunner", name="i1716-rollback-showrunner",
+                                    doc=staff.LiveDoc(machine, document), runtime_id=fresh())
+        if role in ("unit", "worker"):
+            member = fixture_member("test_unit", name="i1716-rollback-director", parent=member.id, worktree=place,
+                                    runtime_id=fresh())
+        if role == "worker":
+            run = fixture.root / "rollback-run"
+            run.mkdir()
+            pass_record.write_state(run, {unit_runs.OWNER_FIELD: member.id, "open_phases": []})
+            _ = staff.set_run(member.id, staff.OpenRun(run))
+            member = fixture_member("test_worker", name="i1716-rollback-worker", parent=member.id, runtime_id=fresh())
+            member = staff.set_worker_role(member.id, staff.KnownWorkerRole("fix"))
+        return fixture, member
+
+    def check_rollback_source_family(self, role: str, family: staff.NativeFamily, stack: ExitStack) -> None:
+        fixture, member = self.profile_switch_member(role, stack)
+        machine = remote.local_machine()
+        homes = {"claude": fixture.root / ".claude3", "codex": fixture.root / ".codex1"}
+        labels = {"claude": "claude3", "codex": "codex1"}
+        profiles = {"claude": ("opus", "high"), "codex": ("sol", "high")}
+        other: staff.NativeFamily = "codex" if family == "claude" else "claude"
+        member = staff.set_home(member.id, staff.SessionHome(homes[family]))
+        member = staff.publish_owner(member, member.current_session, family, machine, started_at=datetime.now(timezone.utc))
+        key = models_registry.resolve_profile_owner(role, member.id, staff.authority_snapshot()).key.removesuffix(".model")
+        source_row = f"{family}:{':'.join(profiles[family])}"
+        _ = write_registry(self.registry, {"roles": {key: source_row}},
+                           base_text=REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES)
+        original = registry_rows.rows(self.registry.read_text())
+        fixture.select_launch_account("workers", "codex1")
+        set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
+        starts: list[str] = []
+
+        def check_account(tool: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+            self.assertEqual(label, labels[tool])
+            return accounts.CodexWorkersAccount(label, homes[tool]) if tool == "codex" else accounts.NamedAccount(label, homes[tool])
+
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            if launch.settings.kind == other:
+                raise restart.ProfileDestinationNotStarted("Fixture destination did not start.")
+            with patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute, self.assertRaises(SystemExit):
+                _ = accounts.exec_prepared_agent(launch.settings.kind, launch.settings.kind, list(launch.arguments),
+                                                 {**os.environ, **launch.environment, "STAFF_ID": member.id})
+            execute.assert_called_once()
+            starts.append(launch.settings.kind)
+            if len(starts) == 1:
+                raise restart.ProfileDestinationNotStarted("Fixture source did not start.")
+            proof = staff.NativeOwnerStart(launch.settings.kind, machine, started_at)
+            return restart.ProvedSwitchDestination(member.current_session, pane, proof)
+
+        for patcher in (
+                patch.object(accounts, "check_profile_switch_account", side_effect=check_account),
+                patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)),
+                patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                patch.object(state_backup_peer, "preflight_for_switch", return_value=None),
+                patch.object(state_backup_peer, "export_for_switch", return_value=None),
+                patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+                patch.object(fixture.client, "command_terminal", side_effect="terminal-{}".format),
+                patch.object(restart, "start_profile_destination", new=start),
+                patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
+            _ = stack.enter_context(patcher)
+        scope = set_model.ProfileMoveScope(role, member=member.id)
+        target = set_model.ProfileMoveTarget(*profiles[other], labels[other])
+        request = member.name + "-request"
+        preview = accounts.preview_move(scope, target, request)
+        self.assertTrue(preview["eligible"], preview)
+        results = [accounts.apply_move(preview["preview_id"], request, scope=scope, target=target) for _ in range(2)]
+        self.assertEqual([result.report.get("status") for result in results], ["pending", "rolled back"],
+                         [result.report for result in results])
+        self.assertIn("Fixture source did not start.", results[0].report.get("reason", ""))
+        self.assertEqual(starts, [family, family])
+        owner = staff.resolve_owner(staff.authority_snapshot(), member.id)
+        assert isinstance(owner, staff.StaffOwner), owner
+        self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, family, 2))
+        self.assertEqual(registry_rows.rows(self.registry.read_text()), original)
+
+    LIVE_PROFILES: ClassVar[dict[staff.NativeFamily, tuple[str, str]]] = {"claude": ("opus", "high"), "codex": ("sol", "high")}
+
+    @contextmanager
+    def live_move_world(self, kind: staff.Kind, family: staff.NativeFamily, *, default: str = ""
+                        ) -> Generator[tuple[test_stop_resume.LiveSwitchWorld, str]]:
+        """Run one live member with its own model row. Give the key of that row too."""
+        with ExitStack() as stack:
+            fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
+            _ = stack.enter_context(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
+            _ = set_up_fixture(stack.callback, fixture)
+            world = test_stop_resume.LiveSwitchWorld(fixture, kind, family, name=f"l2400-move-{kind}")
+            key = models_registry.resolve_profile_owner(kind, world.member.id, staff.authority_snapshot()).key.removesuffix(".model")
+            roles = {key: f"{family}:{':'.join(self.LIVE_PROFILES[family])}"}
+            if default:
+                roles[kind] = default
+            _ = write_registry(self.registry, {"roles": roles},
+                               base_text=REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES)
+            fixture.select_launch_account("workers", "codex1")
+            fixture.select_launch_account(role_map.member_account_role(moves.member_group(world.member), "claude"), "claude3")
+
+            def capacity(tool: staff.NativeFamily, *_: object) -> accounts.ProfileAccountCapacity:
+                label = world.account(tool).label
+                return accounts.ProfileAccountCapacity(
+                    label, (accounts.PickReason(label, accounts.NoWindow(), accounts.NoWindow(), "ready"),))
+
+            _ = stack.enter_context(patch.object(accounts, "profile_account_capacity", side_effect=capacity))
+            _ = stack.enter_context(world.connected())
+            # These cases prove the switch to Codex, which the commands refuse until the hooks run.
+            _ = stack.enter_context(patch.object(set_model, "_refuse_codex_production"))
+            yield world, key
+
+    def model_row(self, key: str) -> str:
+        return models_registry.parse_registry(self.registry.read_text())["roles"].get(key, "")
+
+    def live_command(self, world: test_stop_resume.LiveSwitchWorld, family: staff.NativeFamily, *, account: bool = True,
+                     remove: bool = False, dry_run: bool = False) -> tuple[int, set_model.ModelPreview, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        model, effort = ("", "") if remove else self.LIVE_PROFILES[family]
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = set_model.run(world.member.kind + "s", model, effort, member=world.member.id,
+                                 account=world.account(family).label if account and not remove else "",
+                                 dry_run=dry_run, remove_override=remove)
+        return code, cast(set_model.ModelPreview, json.loads(output.getvalue())), errors.getvalue()
+
+    def assert_live_launch(self, world: test_stop_resume.LiveSwitchWorld, family: staff.NativeFamily) -> None:
+        launch = world.launches[-1]
+        self.assertEqual((launch.settings.kind, launch.settings.effort, launch.home),
+                         (family, "high", staff.SessionHome(world.account(family).home)))
+        self.assertIn(launch.settings.model, " ".join(launch.arguments))
+
+    def test_one_move_changes_the_model_effort_and_account_of_a_live_member(self) -> None:
+        for kind in LIVE_DIRECTOR_KINDS:
+            for source in self.LIVE_PROFILES:
+                with self.subTest(kind=kind, source=source), self.live_move_world(kind, source) as (world, key):
+                    other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+                    # The second Move goes the other way.
+                    for family in (other, source):
+                        code, report, _errors = self.live_command(world, family)
+                        self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+                        world.assert_settled(world.row.current_session, family)
+                        self.assertTrue(self.model_row(key).startswith(f"{family}:{':'.join(self.LIVE_PROFILES[family])}"))
+                        self.assert_live_launch(world, family)
+                        group = role_map.member_account_role(moves.member_group(world.row), family)
+                        pin = moves.member_pin(world.member.id, group, test_member=False)
+                        assert not isinstance(pin, moves.FollowMemberGroup), pin
+                        self.assertEqual(pin.label, world.account(family).label)
+                    self.assertEqual((world.row.id, world.row.name, world.row.parent),
+                                     (world.member.id, world.member.name, world.member.parent))
+                    self.assertEqual(len(world.launches), 2)
+
+    def test_a_model_and_account_command_keeps_the_same_program_and_conversation(self) -> None:
+        from scripts.agents import stop_results
+
+        ready = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        for kind in LIVE_DIRECTOR_KINDS:
+            with self.subTest(kind=kind), self.live_move_world(kind, "claude") as (world, key):
+                selected = ["claude3"]
+
+                def proof(*_: object) -> set_model.SessionResult:
+                    return set_model.SessionResult(set_model.SessionState.CONFIRMED, account=selected[-1])
+
+                def move(row: staff.StaffRow, _record: staff.StaffSnapshot, account: str, *_: object) -> stop_results.ClaudeUp:
+                    selected.append(account)
+                    return stop_results.ClaudeUp(row.current_session, "w1:p1", account)
+
+                output = io.StringIO()
+                destination = accounts.NamedAccount("claude2", world.case.root / ".claude2")
+                with (patch.object(accounts, "profile_account_capacity",
+                                   return_value=accounts.ProfileAccountCapacity("claude2", (ready,))),
+                      patch.object(accounts, "check_profile_switch_account", return_value=destination),
+                      patch.object(accounts, "move_profile_account", side_effect=move),
+                      patch.object(set_model, "_profile_account_proof", side_effect=proof),
+                      patch.object(set_model, "_checks", return_value=set_model.ScreenChecks(0, 30)),
+                      patch.object(set_model, "_update_sessions", return_value={
+                          world.member.id: set_model.SessionResult(set_model.SessionState.CONFIRMED)}),
+                      redirect_stdout(output)):
+                    code = set_model.run(kind + "s", "fable", "high", member=world.member.id, account="claude2")
+                report = cast(set_model.ModelPreview, json.loads(output.getvalue()))
+                self.assertEqual((code, report.get("status"), report.get("observed_account")), (0, "confirmed", "claude2"), report)
+                self.assertEqual(self.model_row(key), "claude:fable:high")
+                self.assertEqual((selected, world.launches, world.stopped), (["claude3", "claude2"], [], []))
+                self.assertEqual(world.row.current_session, world.member.current_session)
+
+    def test_remove_moves_a_live_member_to_the_program_of_its_default(self) -> None:
+        for kind in LIVE_DIRECTOR_KINDS:
+            for source in self.LIVE_PROFILES:
+                other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+                default = f"{other}:{':'.join(self.LIVE_PROFILES[other])}"
+                with (self.subTest(kind=kind, source=source),
+                      self.live_move_world(kind, source, default=default) as (world, key)):
+                    _code, preview, errors = self.live_command(world, other, remove=True, dry_run=True)
+                    self.assertIn("A new conversation starts. It reads the old conversation first.", errors.splitlines())
+                    self.assertEqual(preview["account"], world.account(other).label)
+                    self.assertEqual(world.launches, [])
+                    code, report, _errors = self.live_command(world, other, remove=True)
+                    self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+                    world.assert_settled(world.row.current_session, other)
+                    self.assertNotEqual(world.row.current_session, world.member.current_session)
+                    self.assertEqual(self.model_row(key), "")
+                    self.assert_live_launch(world, other)
+
+    def test_remove_with_the_same_program_keeps_the_live_conversation(self) -> None:
+        for kind in LIVE_DIRECTOR_KINDS:
+            with (self.subTest(kind=kind), self.live_move_world(kind, "claude", default="claude:fable:medium") as (world, _key),
+                  patch.object(set_model, "_apply_prepared_profile", return_value=0) as apply):
+                _code, preview, errors = self.live_command(world, "claude", remove=True, dry_run=True)
+                self.assertEqual((preview["profile"]["family"], preview["profile"]["model"]), ("claude", "fable"))
+                self.assertNotIn("A new conversation starts", errors)
+                self.assertEqual(set_model.run(kind + "s", "", "", member=world.member.id, remove_override=True), 0)
+                apply.assert_called_once()
+                self.assertEqual((world.launches, world.stopped), ([], []))
+                self.assertEqual(world.row, world.member)
+
+    def test_the_same_command_continues_an_open_live_move(self) -> None:
+        for kind in LIVE_DIRECTOR_KINDS:
+            with self.subTest(kind=kind):
+                self.check_open_live_move(kind, remove=False)
+
+    def test_the_same_command_continues_an_open_live_remove(self) -> None:
+        self.check_open_live_move("unit", remove=True)
+
+    def check_open_live_move(self, kind: staff.Kind, *, remove: bool) -> None:
+        with self.live_move_world(kind, "claude", default="codex:sol:high" if remove else "") as (world, key):
+            before = self.model_row(key)
+            world.refuse_start |= {"claude", "codex"}
+            code, report, _errors = self.live_command(world, "codex", remove=remove)
+            self.assertEqual((code, report.get("status")), (1, "pending"), report)
+            self.assertIsInstance(world.claim, moves.MemberMoveClaim)
+            world.refuse_start.clear()
+            code, second, _errors = self.live_command(world, "codex", remove=remove)
+            self.assertEqual((code, second.get("status"), second.get("operation_id")),
+                             (1, "rolled back", report.get("operation_id")), second)
+            world.assert_settled(world.member.current_session, "claude")
+            self.assertEqual(self.model_row(key), before)
+            code, third, _errors = self.live_command(world, "codex", remove=remove)
+            self.assertEqual((code, third.get("status")), (0, "confirmed"), third)
+            world.assert_settled(world.row.current_session, "codex")
+
+    def test_a_stopped_live_move_continues_after_the_new_session_is_published(self) -> None:
+        for source in self.LIVE_PROFILES:
+            other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+            with (self.subTest(source=source), self.live_move_world("unit", source) as (world, _key)):
+                with (patch.object(staff, "end_live_switch", side_effect=SystemExit("Fixture stop.")),
+                      self.assertRaisesRegex(SystemExit, "Fixture stop")):
+                    _ = self.live_command(world, other)
+                code, report, _errors = self.live_command(world, other)
+                self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+                world.assert_settled(world.row.current_session, other)
+                self.assertEqual(len(world.launches), 1)
+
+    def test_a_paused_live_member_saves_its_model_row_and_account(self) -> None:
+        for kind in LIVE_DIRECTOR_KINDS:
+            for source in self.LIVE_PROFILES:
+                other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+                with self.subTest(kind=kind, source=source), self.live_move_world(kind, source) as (world, key):
+                    world.end_session()
+                    _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+                    code, report, _errors = self.live_command(world, other)
+                    self.assertEqual((code, report.get("status")), (0, "scheduled"), report)
+                    self.assertTrue(self.model_row(key).startswith(other + ":"))
+                    group = role_map.member_account_role(moves.member_group(world.row), other)
+                    pin = moves.member_pin(world.member.id, group, test_member=False)
+                    assert not isinstance(pin, moves.FollowMemberGroup), pin
+                    self.assertEqual(pin.label, world.account(other).label)
+                    self.assertEqual((world.launches, world.stopped), ([], []))
+                    self.assertEqual(world.row.current_session, world.member.current_session)
+
+    def test_a_repeat_for_a_paused_live_member_keeps_the_first_model_row(self) -> None:
+        for source in self.LIVE_PROFILES:
+            other: staff.NativeFamily = "codex" if source == "claude" else "claude"
+            source_settings = models_registry.LaunchSettings(source, *self.LIVE_PROFILES[source], "")
+            with (self.subTest(source=source), self.live_move_world("unit", source) as (world, key),
+                  patch.object(member_launch, "saved_launch_settings", return_value=source_settings)):
+                before = self.model_row(key)
+                world.end_session()
+                _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+                with (patch.object(moves, "pin_member", side_effect=SystemExit("Fixture stop.")),
+                      self.assertRaisesRegex(SystemExit, "Fixture stop")):
+                    _ = self.live_command(world, other)
+                self.assertTrue(self.model_row(key).startswith(other + ":"))
+                for _attempt in range(2):
+                    code, report, _errors = self.live_command(world, other)
+                    self.assertEqual((code, report.get("status")), (0, "scheduled"), report)
+                world.refuse_start.add(other)
+                with redirect_stderr(io.StringIO()):
+                    _ = stop_resume.resume(str(world.member.id))
+                self.assertEqual(self.model_row(key), before)
+                world.assert_settled(world.member.current_session, source)
+
+    def test_a_pause_during_a_live_move_names_the_command_that_finishes_it(self) -> None:
+        with self.live_move_world("unit", "claude") as (world, _key):
+            with (patch.object(restart, "start_profile_destination", side_effect=ValueError("Fixture start is unknown.")),
+                  self.subTest(step="open")):
+                code, report, _errors = self.live_command(world, "codex")
+                self.assertEqual((code, report.get("status")), (1, "pending"), report)
+            _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+            code, report, _errors = self.live_command(world, "codex")
+            text = report.get("reason", "")
+            self.assertEqual((code, text), (1, "the member paused during the switch. To finish the move, "
+                                               + f"run `agents resume {world.member.name}`."))
+            options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(options.command, "resume")
+
+    def test_a_confirmed_live_move_reports_the_note_of_the_switch(self) -> None:
+        with self.live_move_world("unit", "claude") as (world, _key):
+            note = "cannot read the unread messages of the old session: Fixture refusal."
+            with patch.object(stop_resume, "switch_profile", return_value=stop_resume.ProfileSwitchConfirmed(world.member, note)):
+                code, report, _errors = self.live_command(world, "codex")
+            self.assertEqual((code, report.get("status"), report.get("reason")), (0, "confirmed", note))
+
+    def test_a_live_move_uses_the_saved_launch_when_no_row_has_its_program(self) -> None:
+        saved = models_registry.LaunchSettings("codex", "gpt-6.2-sol", "medium", "")
+        with (self.live_move_world("unit", "codex") as (world, key),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved)):
+            text = registry_rows.replay(self.registry.read_text(), [registry_rows.RowChange("roles", key, "")], False)
+            _ = self.registry.write_text(text)
+            _code, preview, _errors = self.live_command(world, "claude", dry_run=True)
+            self.assertEqual(preview["actual_profile"], {"family": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
+            code, report, _errors = self.live_command(world, "claude")
+            self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
+
+    def test_a_live_member_cannot_schedule_a_move(self) -> None:
+        for kind in LIVE_DIRECTOR_KINDS:
+            with self.subTest(kind=kind), self.live_move_world(kind, "claude") as (world, _key):
+                for target in (moves.ProfileMoveTarget("sol", "high", "codex1"), moves.ProfileMoveTarget(account="claude3")):
+                    with self.assertRaisesRegex(ValueError, "^Only test members can schedule a move\\.$"):
+                        _ = accounts.preview_move(moves.ProfileMoveScope(kind, world.member.id), target, uuid4().hex, scheduled=True)
+
+    def test_a_live_move_names_an_account_without_capacity(self) -> None:
+        with (self.live_move_world("producer", "claude") as (world, _key),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            _code, preview, _errors = self.live_command(world, "codex", dry_run=True)
+            with self.assertRaises(ValueError) as refused:
+                _ = self.live_command(world, "codex")
+        text = preview["reason"]
+        self.assertEqual(str(refused.exception), text)
+        self.assertEqual(text, f"codex1: no capacity for {preview['profile']['model']}. To see the accounts, run `agents status`. "
+                               + "Then move again with a different account.")
+        options = shutdown._parse_command(shlex.split(text.split("`")[1])[1:])  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(options.command, "status")
+
+    def test_a_claude_switch_start_finds_the_worker_in_a_folder_of_its_unit(self) -> None:
+        start_agent = herdr.Herdr.start_agent  # The client of the fixture replaces it.
+        stack = self.enterContext(ExitStack())
+        fixture, member = self.profile_switch_member("worker", stack)
+        machine = remote.local_machine()
+        unit = staff.authority_snapshot().unit_by_worktree(machine, fixture.root)
+        assert unit is not None
+        self.assertEqual(member.parent, staff.ReportsTo(unit.id))
+        _ = write_registry(self.registry, {"roles": {f"unit.{unit.name}": "codex:sol:high", f"worker.{member.id}": "claude:opus:high"}},
+                           base_text=REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES)
+        set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
+        session = str(uuid4())
+        configured = member_launch.configured_launch(member.id, worker_family="claude")
+        commands: list[list[str]] = []
+
+        def start(_name: str, _pane: str, _kind: str, _terminal: str, command: list[str], *_: object) -> None:
+            commands.append(command)
+
+        client = fixture.client
+        place = herdr.ProfileSwitchPaneLaunch("w1:p2", "terminal-w1:p2")
+        missing = herdr_types.HerdrFailure("no agent", "agent_not_found")
+        with (patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(client, "start_agent", new=partial(start_agent, client)), patch.object(client, "run_in_pane"),
+              patch.object(client, "result", side_effect=missing),
+              patch.object(client, "_start_in_shell", side_effect=start)):
+            launched = herdr.launch_prepared_agent(client.session, place, herdr.PreparedAgentEnvironment(fixture.root, {}), "claude",
+                ["--session-id", session], herdr.NoOpeningPrompt(), 1000, agent=member.id, client=client, configured=configured)
+        self.assertEqual(len(commands), 1, launched)
+        command = commands[0][1:]
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(fixture.root)
+        with patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute, self.assertRaises(SystemExit):
+            _ = nix_env.main(command)
+        arguments = cast(list[str], execute.call_args.args[1])
+        self.assertEqual(arguments[arguments.index("--session-id") + 1], session)
+        self.assertEqual(arguments[arguments.index("--model") + 1], configured.model)
+
     def test_next_set_model_completes_the_switch_claim_after_host_loss(self) -> None:
         fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
         _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
@@ -1473,8 +2534,10 @@ unit.director=flex
         def launch_fixture(name: str, destination: herdr.ProfileSwitchPaneLaunch,
                            prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                            opening: herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str, client: herdr.Herdr,
-                           configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+                           configured: member_launch.ConfiguredLaunch,
+                           agent_name: str | herdr.AgentNameSource) -> herdr.AgentLaunched:
             self.assertIs(client, fixture.world)
+            self.assertIsInstance(agent_name, str)
             prepared = replace(prepared, env={**prepared.env, "HERDR_PANE_ID": destination.pane,
                                                "HERDR_SESSION": client.session})
             started = fixture.world.launch(name, destination, prepared, kind, arguments, opening, timeout_ms,
@@ -1592,7 +2655,7 @@ unit.director=flex
             else:
                 self.assertNotEqual(refused.exit_code, 0, refused.report)
                 reason = refused.report.get("reason", "")
-            self.assertIn("the member has an admitted move", reason)
+            self.assertIn("is still open. To finish it, run `agents ", reason)
             self.assertEqual(moves.read_member_move_claims(worker.id), claims)
             self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, worker), journal)
             self.assertEqual(stopped, [worker.current_session])
@@ -2026,7 +3089,7 @@ unit.director=flex
                 self.assertEqual((pending.exit_code, pending.report.get("status")), (1, "pending"), pending.report)
                 outcomes = {item["owner"]: item for item in pending.report.get("members", [])}
                 self.assertEqual([outcomes[row.id]["status"] for row in workers], ["confirmed", "confirmed", "pending"])
-                self.assertIn("the member has an admitted move", outcomes[workers[2].id]["reason"])
+                self.assertIn("is still open. To finish it, run `agents ", outcomes[workers[2].id]["reason"])
                 self.assertEqual(imports, [row.id for row in workers[:2]])
                 self.assertEqual(resumed, imports)
                 finish.assert_not_called()
@@ -2101,6 +3164,11 @@ unit.director=flex
                 self.assertEqual(claim.request.operation, pending.report.get("operation_id"))
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), workers[1].id), staff.OwnerFenced)
             refused = False
+            # The registry of the test workers holds the test defaults.
+            with redirect_stdout(io.StringIO()), patch.object(moves, "is_profile_pilot_registry", return_value=True):
+                code = set_model.run(scope.role, target.model, target.effort, account=target.account, request_id=request,
+                                     preview_id=preview["preview_id"])
+            self.assertEqual(code, 0)
             confirmed = submit()
             self.assertEqual((confirmed.exit_code, confirmed.report.get("status")), (0, "confirmed"), confirmed.report)
             self.assertEqual(confirmed.report.get("operation_id"), pending.report.get("operation_id"))
@@ -2130,6 +3198,83 @@ unit.director=flex
         settings = models_registry.launch_settings("direct", "impl")
         self.assertEqual((settings.kind, settings.model, settings.effort), ("codex", "gpt-6.2-sol", "high"))
 
+    def test_a_live_unit_or_showrunner_cannot_move_to_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            with self.subTest(kind=kind):
+                parent = self.member("parent", "showrunner")
+                row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
+                    self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+                before = self.registry.read_text()
+                code, _output, error = self.invoke(kind + "s", "sol", "high", "--member", row[0].id,
+                                                   panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+
+    def test_a_delivery_holder_refuses_a_model_of_the_other_family(self) -> None:
+        parent = self.member("parent", "showrunner")
+        holder = replace(self.member("hermes", "unit"), parent=staff.ReportsTo(parent.id), duties=(staff.Duty.CLAUDE_DELIVERY,))
+        row = self.row("hermes", FakePane("claude", "Fixture history"), member=holder)
+        before = self.registry.read_text()
+        for options in ((), ("--dry-run",)):
+            with self.subTest(options=options):
+                code, _output, error = self.invoke("units", "sol", "high", "--member", holder.id, *options,
+                                                   panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("hermes delivers mail for Claude. Choose a Claude model, or move the duty first: "
+                              + "agents duty move claude-delivery --to STAFF.", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+
+    def test_a_role_change_leaves_out_a_delivery_holder_of_the_other_family(self) -> None:
+        text = ("mercury stays on Codex, because it delivers mail for Codex. To change it, move the duty first: "
+                + "agents duty move codex-delivery --to STAFF.")
+        desk = self.live_producer("desk")
+        holder = replace(self.member("mercury"), home=staff.SessionHome(self.root / ".codex2"),
+                         duties=(staff.Duty.CODEX_DELIVERY,))
+        mercury = self.row("mercury", FakePane("codex", "Fixture history", status="gpt-6.2-sol high"), member=holder)
+        with self.live_role(desk, mercury):
+            preview = accounts.preview_move(moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude2"),
+                                            uuid4().hex, pilot=True)
+        self.assertEqual([item["member"] for item in preview.get("members", [])], ["desk"])
+        self.assertEqual(preview.get("left_out"), [text])
+        self.assert_panes(self.invoke("producers", "opus", "high", panes=(desk, mercury)), 0, f"{text}\n100 percent\n")
+        self.assertNotIn("mercury", str(FakeHerdr.calls))
+
+    def test_a_role_move_cannot_put_live_units_or_showrunners_on_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            home = self.root / ".claude1"
+            self.write_catalog(home, OPUS_ID)
+            member = replace(self.member(kind, kind), home=staff.SessionHome(home))
+            row = self.row(kind, FakePane("claude", "Fixture history", account_home=home), member=member)
+            before = self.registry.read_text()
+            for options in ((), ("--dry-run",)):
+                with (self.subTest(kind=kind, options=options), self.live_role(row),
+                      patch.object(accounts, "swap", side_effect=AssertionError("The account changed.")),
+                      patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error):
+                    code = shutdown.main(["set-model", kind + "s", "gpt-6.1-sol", "high", "--account", "codex1", *options])
+                    self.assertEqual(code, 2)
+                    self.assertIn("units and showrunners start only on Claude until the pilot ends", error.getvalue())
+                    self.assertEqual((self.registry.read_text(), tuple(moves.profile_submissions())), (before, ()))
+
+    def test_an_override_removal_cannot_put_live_units_or_showrunners_on_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            with self.subTest(kind=kind):
+                parent = self.member("parent", "showrunner")
+                row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
+                    self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+                own = models_registry.resolve_profile_owner(kind, row[0].id, staff.StaffSnapshot((parent, row[0]))).key
+                _ = self.registry.write_text(REGISTRY.replace(
+                    f"{kind}=claude:opus:medium\n",
+                    f"{kind}=codex:sol:high, claude:opus:medium\n{own.removesuffix('.model')}=claude:opus:high\n"))
+                before = self.registry.read_text()
+                with patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")):
+                    code, _output, error = self.invoke(kind + "s", "--member", row[0].id, "--remove-override",
+                                                       panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+
     def test_f007_update_live_codex_showrunners(self) -> None:
         with patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role.")):
             before = self.registry.read_text()
@@ -2149,6 +3294,15 @@ unit.director=flex
             self.assertEqual(FakeHerdr.calls, [
                 ("showrunner", "native-showrunner", "/model gpt-6.2-sol --reasoning=high")
             ])
+
+    def test_a_plain_showrunner_default_keeps_the_live_session_on_claude(self) -> None:
+        row = self.row("showrunner", FakePane("claude", "Fixture history"), "showrunner")
+        with patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")):
+            code, output, _error = self.invoke("showrunners", "sol", "high", panes=(row,))
+        self.assertEqual((code, output), (1, "showrunner: the session runs Claude. gpt-6.2-sol requires Codex.\n"))
+        roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+        self.assertEqual(roles["showrunner"], "codex:sol:high, claude:opus:medium")
+        self.assertEqual(FakeHerdr.calls, [])
 
     def test_retry_saved_producer_override_removal(self) -> None:
         cases = (
@@ -2184,7 +3338,7 @@ unit.director=flex
             groups_file.parent.mkdir(parents=True, exist_ok=True)
             _ = groups_file.write_text('{"producers":"claude2"}\n')
             set_fixture_test_route(self.root, claude="claude3", codex="codex3")
-            self.assertTrue(moves.pin_member(member.id, group, pin, test_pin=True, action=moves.MemberPinAction.ROLLBACK))
+            self.assertTrue(moves.pin_member(member.id, group, pin, test_member=True, action=moves.MemberPinAction.ROLLBACK))
             request = ("producers", "--member", member.id, "--remove-override", "--request-id", name)
             preview = self.profile_preview(*request, "--dry-run", members=(member,))
             self.assertEqual(preview["account"], pin)
@@ -2397,6 +3551,60 @@ unit.director=flex
             '{"staff-morty": ["confirmed", ""]}',
         ])
 
+    def closed_pane_result(self, second: session_staff.SessionLabelObservations) -> tuple[int, str, str]:
+        """Update three sessions when the middle pane has no row after the first observation."""
+        FakeHerdr.calls.clear()
+        panes = tuple(self.row(name, FakePane("codex", "Fixture history")) for name in ("alpha", "brain", "morty"))
+        first = session_staff.SessionLabelObservations(tuple(pane for _, pane in panes))
+        read_row = FakeHerdr.pane_row
+
+        def pane_row(client: FakeHerdr, pane: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
+            return pane_reader.NoPane(pane) if pane == "brain" else read_row(client, pane)
+
+        record = staff.StaffSnapshot(tuple(row for row, _ in panes))
+        out, err = io.StringIO(), io.StringIO()
+        with (staff.supplied_snapshot(record), patch.object(FakeHerdr, "pane_row", pane_row),
+              patch.object(unit_lookup, "observed_session_labels", side_effect=[first, second]),
+              redirect_stdout(out), redirect_stderr(err)):
+            code = shutdown.main([set_model.COMMAND, "producers", "sol", "high"])
+        command = "/model gpt-6.2-sol --reasoning=high"
+        self.assertEqual(FakeHerdr.calls, [(name, f"native-{name}", command) for name in ("alpha", "morty")])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_pane_that_closes_during_the_update_is_not_a_failure(self) -> None:
+        self.assert_panes(self.closed_pane_result(session_staff.SessionLabelObservations(())), 0, "100 percent\n")
+
+    def test_a_live_session_with_an_unknown_terminal_fails_alone(self) -> None:
+        _, live = self.row("brain", FakePane("codex", "Fixture history"))
+        self.assert_panes(self.closed_pane_result(session_staff.SessionLabelObservations((live,))),
+                          1, "brain: brain: the terminal is unknown\n")
+
+    def test_an_unknown_second_observation_keeps_the_first_failure(self) -> None:
+        unknown = session_staff.SessionLabelObservations((), registry_failures=("the registry is unreadable",))
+        self.assert_panes(self.closed_pane_result(unknown), 1, "brain: brain: the terminal is unknown\n")
+
+    def test_a_pane_that_closes_on_the_peer_is_not_a_failure(self) -> None:
+        row, pane = self.row("brain", FakePane("codex", "Fixture history"))
+        live, closed = session_staff.SessionLabelObservations((pane,)), session_staff.SessionLabelObservations(())
+        for label, observations in (("before the update", [live, closed]), ("during the update", [live, live, closed])):
+            with self.subTest(closed=label):
+                reads = iter(observations)
+
+                def run_peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple[int, str]:
+                    del limit
+                    out = io.StringIO()
+                    with (staff.supplied_snapshot(staff.StaffSnapshot((row,))), redirect_stdout(out),
+                          patch.object(FakeHerdr, "pane_row", return_value=pane_reader.NoPane("brain")),
+                          patch.object(unit_lookup, "observed_session_labels", side_effect=reads)):
+                        status = set_model.on_remote(arguments[1:])
+                    return status, out.getvalue()
+
+                with patch.object(remote, "run_remote", side_effect=run_peer) as peer:
+                    self.assert_panes(self.invoke("producers", "sol", absent=(row,)), 0, "100 percent\n")
+                self.assertEqual(peer.call_count, 2)
+                self.assertEqual(list(reads), [])
+        self.assertEqual(FakeHerdr.calls, [])
+
     def test_f010_publication_failure_keeps_local_saves_and_pane_results(self) -> None:
         panes = tuple(self.row(name, FakePane("codex", "Fixture history", refuses=refuses))
                       for name, refuses in (("new", False), ("morty", True)))
@@ -2433,6 +3641,40 @@ unit.director=flex
 
 
 class AccountProfileRetryTests(unittest.TestCase):
+    def test_resume_keeps_the_new_workers_account_after_a_staged_profile(self) -> None:
+        from scripts.production import worker as worker_commands
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fixture = set_up_pane_move(self, folder / "move-templates", test_roles=False)
+        worker = fixture.worker("paused-codex", family="codex", live=False)
+        _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("impl"))
+        _ = staff.set_run(fixture.owner.id, staff.OpenRun(fixture.run_dir))
+        at = datetime.now(timezone.utc).isoformat()
+        _ = staff.set_home(worker.id, staff.SessionHome(fixture.root / ".codex3"))
+        _ = staff.set_hold(worker.id, staff.Paused(at, "", "Fixture pause."))
+        _ = checked_groups_file(role_map.groups_file())
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Initial.", at))
+        scope = moves.ProfileMoveScope("worker", worker.id)
+        target = moves.ProfileMoveTarget("gpt-test", "medium", "codex1")
+        request = uuid4().hex
+        choice = accounts.PickReason("codex1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        with (patch.object(accounts, "codex_home_label", return_value="codex3"),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("codex1", (choice,)))):
+            preview = accounts.preview_move(scope, target, request)
+            with (patch.object(models_registry, "apply_profile_edit", side_effect=OSError("Fixture interruption")),
+                  self.assertRaisesRegex(OSError, "Fixture interruption")):
+                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertTrue(moves.paused_profile_operation(worker.id, "workers"))
+            role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Changed.", at))
+            with (patch.object(stop_resume, "member_machine", return_value=""),
+                  patch.object(worker_commands, "restore", return_value=worker_commands.ExitCode.OK),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(shutdown.main(["resume", worker.id]), 0, errors.getvalue())
+            launch = member_launch.configured_launch(worker.id)
+            self.assertEqual((launch.account.label, launch.effort), ("codex2", "medium"))
+            self.assertEqual(moves.paused_profile_operation(worker.id, "workers"), "")
+            self.assertEqual(fixture.world.launches, [])
+
     def test_paused_same_family_move_blocks_resume_until_profile_and_pin_publish(self) -> None:
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
         from scripts.agents import member_launch
@@ -2447,7 +3689,7 @@ class AccountProfileRetryTests(unittest.TestCase):
         _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude3", "Fixture account.", at))
         set_fixture_test_route(fixture.root / "home", claude="claude1", codex="codex9")
-        self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude1", test_pin=True))
+        self.assertTrue(moves.pin_member(worker.id, "showrunners", "claude1", test_member=True))
         set_fixture_test_route(fixture.root / "home", claude="claude2", codex="codex9")
         scope = set_model.ProfileMoveScope("worker", worker.id)
         target = set_model.ProfileMoveTarget("opus", "medium", "claude2")

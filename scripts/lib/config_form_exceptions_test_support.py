@@ -147,6 +147,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The check-gate child and its fast-track parent share this exit status for the time limit.",
     ),
     InternalLiteral(
+        "scripts/lib/code_pin.py", "NEW_START_LIMIT",
+        "Bound the new starts of one command. The module loads before the config reader.",
+    ),
+    InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
         "Bound the process walk that identifies a pane.",
     ),
@@ -161,6 +165,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/gpu_size_trial.py", "ARCHIVE_PART_BYTES",
         "The uploader and cost calculation use the same fixed 128 MiB part size.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/cargo_box.py", "MAX_LOG_RECORD",
+        "The logger omits longer records to limit memory use for each record.",
     ),
     InternalLiteral(
         "scripts/aws_target/gate_fork_server.py", "REQUEST_LIMIT_BYTES",
@@ -246,6 +254,18 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/buildlog/repository.py", "LINT_COPY_ALLOCATION_BYTES",
         "Set the fixed size of a lint copy allocation id.",
     ),
+    ExternalLiteral(
+        "scripts/direct/phase_reservation.py", "CHECK_REQUEST_BYTES",
+        "cargo-berth refuses a request above 16 KiB; the scopes of one check stay below that.",
+    ),
+    ExternalLiteral(
+        "scripts/herdr/herdr.py", "_ARGUMENT_BYTES",
+        "Linux refuses one command argument of 128 KiB.",
+    ),
+    ExternalLiteral(
+        "scripts/herdr/herdr.py", "_SOCKET_TEXT_BYTES",
+        "Herdr refuses a socket request of 1 MiB; the text leaves 4 KiB for the other fields.",
+    ),
     InternalLiteral(
         "scripts/hooks/context_usage.py", "ANCESTOR_LIMIT",
         "Limit the search for the nearest Claude process to six processes.",
@@ -282,6 +302,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/message/send.py", "CLAUDE_RELAY_MAX_BYTES",
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
+    InternalLiteral(
+        "scripts/message/send.py", "POSITION_TAIL_BYTES",
+        "Bound the end of a line that identifies a saved transcript position.",
+    ),
     ExternalLiteral(
         "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
         "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
@@ -299,6 +323,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Git pkt-line sets the payload limit after the four-byte header.",
     ),
     InternalLiteral(
+        "scripts/lint/scratch_references.py", "BLOCK_BYTES",
+        "Read notes in fixed blocks, so a large file does not fill the memory.",
+    ),
+    InternalLiteral(
+        "scripts/lint/scratch_references.py", "REACH_BYTES",
+        "The path pattern reads this many bytes before and after an id, and the overlap of two blocks follows it.",
+    ),
+    InternalLiteral(
         "scripts/production/hand_made_route.py", "CHUNK_BYTES",
         "Copy command output in fixed chunks.",
     ),
@@ -311,8 +343,12 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
     ),
     InternalLiteral(
-        "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
-        "Bound a List page request; the CLI keeps each saved description editable within it.",
+        "scripts/review_links/capture_profile.py", "MEMORY_FREE_BYTES",
+        "Leave memory for the 12 MB Firefox profiles of the pictures that run at the same time.",
+    ),
+    InternalLiteral(
+        "scripts/review_links/form_nonce.py", "NONCE_BYTES",
+        "Each form of a page carries a random value of this fixed size.",
     ),
     InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
@@ -327,16 +363,16 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Reply tokens use a fixed 32-byte key.",
     ),
     InternalLiteral(
+        "scripts/review_links/serve.py", "FALLBACK_SAVE_BYTES",
+        "Bound a save when the page server starts and cannot read the settings file.",
+    ),
+    InternalLiteral(
         "scripts/review_links/studio_page.py", "MAX_AVATAR_BYTES",
         "Cap a Studio avatar upload at a fixed size.",
     ),
     InternalLiteral(
         "scripts/statusline/rebuild_row.py", "CHANGE_LIMIT",
         "Show a fixed number of changes in the rebuild row.",
-    ),
-    InternalLiteral(
-        "scripts/statusline/rebuild_row.py", "SHORT_REASON_LIMIT",
-        "Keep each short reason to a fixed width in the status line.",
     ),
     InternalLiteral(
         "scripts/style/style_footprint.py", "FILE_CHANGED_LINE_LIMIT",
@@ -385,9 +421,18 @@ KEY_FORM_FILES: tuple[FileException, ...] = (
 KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
     KeyException(f"config/{stem}.conf", key, reason, until)
     for stem, reason, until, keys in (
+        ("build_targets", "The registry omits cargo-aws until Nate enables the lane.", ExceptionLifetime.NO_REMOVAL_PHASE, (
+            "enabled.cargo-aws",
+            "kind.cargo-aws",
+            "platform.cargo-aws",
+            "settings.cargo-aws",
+        )),
         ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
+            "cap.cargo-aws.cargo-liner",
+            "lanes.cargo-aws.cargo-liner",
             "lanes.mac.cargo-liner",
             "lanes.natedev.cargo-liner",
+            "needs.cargo-aws.cargo-liner",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
             "peak_hold_seconds.test-affected",
@@ -416,7 +461,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "prefixes.linux-cache-stage",
             "prefixes.linux-step",
             "prefixes.merge-gate",
-            "prefixes.merge-gate-nightly",
             "prefixes.production-scratch",
             "prefixes.promotion-index",
             "prefixes.queue-place",

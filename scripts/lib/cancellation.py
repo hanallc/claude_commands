@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from enum import Enum, auto
 import signal
 import threading
+from typing import cast
 
 
 CANCELLATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
@@ -33,6 +34,29 @@ def stop(request: BaseException) -> None:
         _ = _STOP_REQUEST.set(request)
         return
     raise request
+
+
+@contextmanager
+def exit_on_signal() -> Generator[None]:
+    """Raise the first stop only. Let cleanup finish if another signal arrives."""
+    stopping = False
+
+    def request_exit(signum: int, _frame: object) -> None:
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            stop(SystemExit(128 + signum))
+
+    handlers = {sig: signal.getsignal(sig) for sig in CANCELLATION_SIGNALS}
+    try:
+        with defer_cleanup_signals():
+            for sig in handlers:
+                _ = signal.signal(sig, request_exit)
+        yield
+    finally:
+        with defer_cleanup_signals():
+            for sig, handler in handlers.items():
+                _ = signal.signal(sig, handler)
 
 
 @contextmanager
@@ -76,6 +100,12 @@ def defer_cleanup_signals() -> Generator[None]:
         yield
     finally:
         _ = signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def stop_is_pending() -> bool:
+    """Tell a blocked cancellation signal that has an effect. An ignored signal also stays pending while blocked."""
+    pending = cast("set[int]", signal.sigpending())
+    return any(number in pending and signal.getsignal(number) != signal.SIG_IGN for number in CANCELLATION_SIGNALS)
 
 
 def start_masked_thread(worker: threading.Thread) -> None:

@@ -14,7 +14,6 @@ import tempfile
 from dataclasses import dataclass
 from collections.abc import Generator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
@@ -26,15 +25,14 @@ from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnkn
 from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
 from scripts.whoami.agent_accounts import ClaudeCreditsCanPay, ClaudeResetCounts, decode_claude_reset_count
 from scripts.whoami.note_file import canonical_label
-
-
-class StoredWindow(TypedDict):
-    # Percent of the window left.
-    left: float
-    # When the window resets, ISO 8601 with an offset. Empty when no window is open.
-    resets: str
-    # When this was read, ISO 8601 with an offset.
-    at: str
+from scripts.whoami.weekly_windows import (
+    StoredWindow as StoredWindow,
+    decode_window as _window,
+    saved_document,
+    saved_weekly_windows as saved_weekly_windows,
+    store_file as store_file,
+    weekly_reset_passed as weekly_reset_passed,
+)
 
 
 class StoredCredits(TypedDict):
@@ -122,10 +120,7 @@ class LabelWindow(TypedDict):
 class LabelUsage(TypedDict, total=False):
     five_hour: LabelWindow
     weekly: LabelWindow
-
-
-def store_file() -> Path:
-    return Path.home() / ".local" / "state" / "agent-notes" / "usage.json"
+    weekly_fable: LabelWindow
 
 
 @dataclass(frozen=True)
@@ -264,17 +259,7 @@ def read_lock() -> Generator[None]:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-READ_INTERVAL_SECONDS: ContextVar[float] = ContextVar("usage_read_interval_seconds", default=90)
-
-
-@contextmanager
-def read_cadence(interval_seconds: float) -> Generator[None]:
-    """Use this pass's cadence in its tasks and worker threads, then restore it."""
-    token = READ_INTERVAL_SECONDS.set(interval_seconds)
-    try:
-        yield
-    finally:
-        READ_INTERVAL_SECONDS.reset(token)
+READ_INTERVAL_SECONDS = 90
 
 
 def claim_read(login: str, now: datetime) -> UsageReadClaim | UsageReadHeld:
@@ -288,7 +273,12 @@ def claim_read(login: str, now: datetime) -> UsageReadClaim | UsageReadHeld:
             at = None
         if at is not None and at.tzinfo is not None:
             age = (now - at).total_seconds()
-            if age < READ_INTERVAL_SECONDS.get() or (age < 600 and usage.get("attempt_outcome") == UsageReadOutcome.RATE_LIMITED_429):
+            outcome = usage.get("attempt_outcome")
+            if age < 600 and outcome == UsageReadOutcome.RATE_LIMITED_429:
+                return UsageReadHeld()
+            if age < READ_INTERVAL_SECONDS and not (
+                    outcome is not None and "weekly" in usage
+                    and weekly_reset_passed(usage["weekly"], at.timestamp(), now.timestamp())):
                 return UsageReadHeld()
         usage["attempted_at"] = now.isoformat()
         # The claim replaces the previous attempt. A prior 429 cannot extend it.
@@ -316,16 +306,6 @@ def label_file() -> Path:
     and not its login, and runs too often to look one up. It holds no login.
     """
     return store_file().with_name("by-label.json")
-
-
-def _window(value: object) -> StoredWindow | None:
-    if not isinstance(value, dict):
-        return None
-    held = cast(dict[str, object], value)
-    left, resets, at = held.get("left"), held.get("resets"), held.get("at")
-    if isinstance(left, bool) or not isinstance(left, (int, float)) or not isinstance(resets, str) or not isinstance(at, str):
-        return None
-    return StoredWindow(left=float(left), resets=resets, at=at)
 
 
 def _credits(value: object) -> StoredCredits | None:
@@ -402,18 +382,13 @@ def _merge_claude_usage_details(usage: StoredUsage, report: Report, at: datetime
 
 def load() -> UsageReadings:
     """Every login's stored readings, keyed by `key`. Empty when the file cannot be read."""
-    try:
-        decoded = cast(object, json.loads(store_file().read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return UsageReadings()
-    if not isinstance(decoded, dict):
-        return UsageReadings()
+    decoded = saved_document(store_file())
     stored = UsageReadings()
-    links = cast(dict[str, object], decoded).get("_directory_logins")
+    links = decoded.get("_directory_logins")
     if isinstance(links, dict):
         stored.directory_logins.update({directory: login for directory, login in
             cast(dict[str, object], links).items() if isinstance(login, str) and login})
-    for login, value in cast(dict[str, object], decoded).items():
+    for login, value in decoded.items():
         if login == "_directory_logins" or not isinstance(value, dict):
             continue
         held = cast(dict[str, object], value)
@@ -600,6 +575,8 @@ def by_label(stored: dict[str, StoredUsage], logins: dict[str, str]) -> dict[str
             entry["five_hour"] = five_hour
         if "weekly" in usage and (weekly := _label_window(usage["weekly"])) is not None:
             entry["weekly"] = weekly
+        if "weekly_fable" in usage and (fable := _label_window(usage["weekly_fable"])) is not None:
+            entry["weekly_fable"] = fable
         if entry:
             labelled[canonical_label(label)] = entry
     return labelled

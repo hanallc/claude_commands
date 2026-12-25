@@ -27,7 +27,7 @@ from scripts.lib import build_copies, build_folders, conf, removal_guard, scratc
 from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
                                                    kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
-from scripts.lib.fork_test_support import ForkChildren
+from scripts.lib.fork_test_support import ForkChildren, forked_main
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.in_process_test_support import call_main
 from scripts.lib.process_group import send_process_group, signal_descendant
@@ -203,6 +203,12 @@ with os.fdopen(os.dup(int(sys.argv[sys.argv.index("--caller-fd") + 1])), "rb") a
     return script
 
 
+def run_in_child(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Give the queue a separate process so its ownership ends with the command."""
+    return forked_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], environment,
+                       Path.cwd(), timeout=TEST_HANG_GUARD_SECS)
+
+
 def run_in_process(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
     """Run the `python -m scripts.mac_test.mac_queue_run` command in this process, with the result of a child run."""
     return call_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], env=environment)
@@ -291,14 +297,19 @@ class QueueRunTests(unittest.TestCase):
                 self.assertFalse(mac_transport.stop_remote(placement, remote))
             self.assertIn("signal_group TERM", (root / "stop").read_text())
 
+    def test_the_placement_line_reads_with_and_without_the_older_extra_field(self) -> None:
+        expected = mac_transport.MacPlacement("fake-mac", "episode", "attempt")
+        for line in ("mac\tmac\tfake-mac\t0\tepisode\tattempt", "mac\tmac\tfake-mac\tepisode\tattempt"):
+            with self.subTest(line=line):
+                self.assertEqual(mac_queue_run.parse_placement(f"waiting\n{line}\n"), expected)
+
     def test_remote_run_exits_when_the_mac_stops_answering(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             lost_link = SSH.replace(SSH_REMOTE_LINE + "echo mac_group=4567\n", SSH_REMOTE_LINE
                 + 'case " $* " in *" ServerAliveInterval=15 "*) exit 255;; esac\n' + "echo mac_group=4567\n")
             environment = queue_fixture(root, lost_link)
-            result = subprocess.run(self.command(root), env=environment, capture_output=True,
-                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root), environment)
             self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
             self.assertIn("the Mac returned no exit status", result.stderr)
             self.assertIn("the queue ends it when this run ends", result.stderr)
@@ -868,7 +879,7 @@ if sys.argv[1] == "prepare":
     def test_probe_waits_for_a_block_after_its_placement(self) -> None:
         self.check_kind_waits_for_a_block_after_its_placement("probe")
 
-    def test_expired_block_lifts_without_the_watcher_and_preserves_a_failed_ci_restore(self) -> None:
+    def test_expired_block_allows_immediate_work_even_when_ci_restore_fails(self) -> None:
         for restore_fails in (False, True):
             with self.subTest(restore_fails=restore_fails), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -879,84 +890,54 @@ if sys.argv[1] == "prepare":
                 _ = write_config_fixture(root / "config/mac_test.conf", "ci_repo=fixture/project\n")
                 with (mock.patch.dict(os.environ, environment, clear=True),
                       mock.patch.object(mac_test, "switch_ci_back", return_value=mac_test.GhFailure("fixture CI error")) as restore,
-                      mock.patch.object(mac_test, "send_to_block_recipients"),
+                      mock.patch.object(mac_test, "send_to_block_recipients") as send,
                       mock.patch.object(mac_test, "record_hold_event") as hold,
                       mock.patch.object(mac_test, "start_watcher") as watcher,
                       mock.patch.object(mac_queue_run, "wait_to_retry") as wait,
                       redirect_stdout(io.StringIO()) as output):
                     status = mac_queue_run.main(["--no-wait", *self.command(root, "run")[3:]])
-                watcher.assert_not_called()
                 wait.assert_not_called()
-                self.assertEqual(block.exists(), restore_fails)
-                self.assertEqual((root / "remote").exists(), not restore_fails)
+                self.assertFalse(block.exists())
+                self.assertTrue((root / "remote").exists())
+                self.assertEqual(status, 0)
+                self.assertEqual(output.getvalue().splitlines(), ["Mac output", "mac_exit=0"])
+                hold.assert_called_once()
+                send.assert_called_once()
+                due = mac_test.read_ci_restore(mac_test.StatePaths(block.parent))
                 if restore_fails:
-                    self.assertEqual(status, mac_queue_run.MAC_BUSY_STATUS)
-                    self.assertIn("Mac blocked held by fixture-holder", output.getvalue())
                     restore.assert_called_once()
-                    hold.assert_not_called()
+                    watcher.assert_called_once()
+                    self.assertIsInstance(due, mac_test.CiRestoreDue)
                 else:
-                    self.assertEqual(status, 0)
-                    self.assertEqual(output.getvalue().splitlines(), ["Mac output", "mac_exit=0"])
                     restore.assert_not_called()
-                    hold.assert_called_once()
+                    watcher.assert_not_called()
+                    self.assertIsInstance(due, mac_test.NoCiRestoreDue)
 
-    def test_two_waiters_keep_waiting_after_one_failed_ci_restore(self) -> None:
+    def test_two_sessions_run_without_waiting_or_repeating_a_failed_ci_restore(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            environment = {**queue_fixture(root), "CLAUDE_CODE_SESSION_ID": "first-waiter"}
+            environment = queue_fixture(root)
             block = Path(environment["MAC_TEST_STATE_DIR"]) / "block.json"
             block.parent.mkdir()
             self.write_block(block, expired=True, ci="off_by_this_block")
             _ = write_config_fixture(root / "config/mac_test.conf", "ci_repo=fixture/project\n")
-            args = self.command(root, "run")[3:]
-            first_waits = second_waits = 0
-            second_output = io.StringIO()
-            restores = [mac_test.GhFailure("fixture CI error"), mac_test.GhAnswer("")]
-
-            def check_wait() -> None:
-                self.assertTrue(block.is_file())
-                self.assertFalse((root / "events").exists())
-                restore.assert_called_once()
-
-            def wait_second() -> None:
-                nonlocal second_waits
-                second_waits += 1
-                check_wait()
-                if second_waits == 2:
-                    unblock = mac_test.CliArguments()
-                    unblock.holder = "fixture-holder"
-                    with redirect_stdout(io.StringIO()):
-                        self.assertEqual(mac_test.command_unblock(
-                            unblock, mac_test.state_paths(), mac_test.read_config()), 0)
-
-            def wait_first() -> None:
-                nonlocal first_waits
-                first_waits += 1
-                check_wait()
-                if first_waits == 2:
-                    with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "second-waiter"}),
-                          mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=wait_second),
-                          redirect_stdout(second_output)):
-                        self.assertEqual(mac_queue_run.main(args), 0)
-
             with (mock.patch.dict(os.environ, environment, clear=True),
-                  mock.patch.object(mac_test, "switch_ci_back", side_effect=restores) as restore,
+                  mock.patch.object(mac_test, "switch_ci_back", return_value=mac_test.GhFailure("fixture CI error")) as restore,
                   mock.patch.object(mac_test, "send_to_block_recipients") as send,
-                  mock.patch.object(mac_test, "record_hold_event"),
-                  mock.patch.object(mac_test, "skipped_ci_runs", return_value=""),
-                  mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=wait_first),
-                  redirect_stdout(io.StringIO()) as first_output):
-                self.assertEqual(mac_queue_run.main(args), 0)
-            self.assertEqual((first_waits, second_waits), (2, 2))
-            self.assertEqual(restore.call_count, 2)
+                  mock.patch.object(mac_test, "record_hold_event") as hold,
+                  mock.patch.object(mac_test, "start_watcher") as watcher,
+                  mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=AssertionError("unexpected wait"))):
+                for session in ("first-waiter", "second-waiter"):
+                    with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session}),
+                          redirect_stdout(io.StringIO()) as output):
+                        self.assertEqual(mac_queue_run.main(self.command(root, "run")[3:]), 0)
+                    self.assertEqual(output.getvalue().splitlines(), ["Mac output", "mac_exit=0"])
+                    self.assertFalse(block.exists())
+                    self.assertIsInstance(mac_test.read_ci_restore(mac_test.StatePaths(block.parent)), mac_test.CiRestoreDue)
+            restore.assert_called_once()
             send.assert_called_once()
-            self.assertFalse(block.exists())
-            self.assertFalse((block.parent / "block-lift-failure.json").exists())
-            for output in (first_output, second_output):
-                self.assertEqual(output.getvalue().splitlines(), [
-                    "Waiting for the Mac block held by fixture-holder: fixture work needs the Mac",
-                    "Mac output", "mac_exit=0",
-                ])
+            watcher.assert_called_once()
+            hold.assert_called_once()
 
     def test_installed_run_refuses_a_mac_state_override_before_placement(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1075,6 +1056,7 @@ with Path(sys.argv[2]).open() as lock:
         command.append("pwd")
         with sweep.mac_floor_mirror_leases({root / "mirrors/source"}) as acquired:
             self.assertTrue(acquired)
+            # A fork would inherit the publication hold for the mirror.
             result = subprocess.run(command, env=environment, capture_output=True, text=True,
                                     timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1306,8 +1288,7 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 attempt = root / "mac-run-fixture"
                 _ = (stale / "run.json").write_text(json.dumps({"lifecycle_script": str(old),
                     "arguments": [str(attempt), "1"], "host": "saved-mac"}))
-                result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
-                                        text=True, timeout=TEST_HANG_GUARD_SECS)
+                result = run_in_child(self.command(root, "run"), environment)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"saved-mac cleanup {stale / 'argv.json'} {attempt} 1", result.stdout)
                 self.assertNotIn("cleanup of an ended run failed", result.stderr)
@@ -1334,12 +1315,10 @@ else:
             write_stdlib_tool(callback, lifecycle)
             command = self.command(root, "run")
             command[command.index("--"):command.index("--")] = ["--lifecycle-script", str(callback)]
-            result = subprocess.run(command, env={**environment, "FAKE_CLEANUP_STATUS": "19"},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(command, {**environment, "FAKE_CLEANUP_STATUS": "19"})
             self.assertEqual(result.returncode, 19, result.stdout + result.stderr)
             (saved,) = (root / mac_queue_run.RUNS).glob("*/run.json")
-            recovered = subprocess.run(self.command(root, "run"), env=environment,
-                                       capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            recovered = run_in_child(self.command(root, "run"), environment)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             called = str(saved.with_name("argv.json"))
             self.assertEqual((root / "cleanup_calls").read_text().splitlines(),
@@ -1694,9 +1673,7 @@ if sys.argv[2] == "stop-checkout":
     print("hana-instances: checkout clear")
     sys.exit(int(os.environ["FAKE_STOP_CHECKOUT_STATUS"]))
 """)
-            result = subprocess.run(self.command(root),
-                                    env={**environment, "FAKE_STOP_CHECKOUT_STATUS": str(int(not clear))},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root), {**environment, "FAKE_STOP_CHECKOUT_STATUS": str(int(not clear))})
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(record.exists(), not clear, result.stdout + result.stderr)
             self.assertEqual(receipt.exists(), not clear)
@@ -1825,8 +1802,7 @@ select.select([], [], [], 0.9)
             write_stdlib_tool(callback, "import sys\nprint(*sys.argv[1:])\n")
             _ = (directory / "run.json").write_text(json.dumps({"lifecycle_script": str(callback),
                 "arguments": ["fixture-argument"], "host": "fake-mac"}))
-            result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
-                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root, "run"), environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(f"cleanup {directory / 'argv.json'} fixture-argument", result.stdout)
             self.assertFalse(directory.exists())
@@ -1875,9 +1851,7 @@ select.select([], [], [], 0.9)
                     runs = root / mac_queue_run.RUNS
                     self.assertEqual(len(list(runs.iterdir())), 1)
                     self.assertEqual(len(list((root / mac_queue_run.RECEIPTS).iterdir())), 1)
-                    after = subprocess.run(self.command(root), capture_output=True, text=True,
-                                           env={**environment, "FAKE_SSH_HOLD": "0", "FAKE_QUEUE_WAIT": "0"},
-                                           timeout=TEST_HANG_GUARD_SECS)
+                    after = run_in_child(self.command(root), {**environment, "FAKE_SSH_HOLD": "0", "FAKE_QUEUE_WAIT": "0"})
                     self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
                     self.assertEqual(list(runs.iterdir()), [])
                     self.assertEqual(list((root / mac_queue_run.RECEIPTS).iterdir()), [])

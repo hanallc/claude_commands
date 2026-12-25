@@ -359,8 +359,9 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 
 The installer reports the `turn-end` handler as trusted.
 The shared Stop hook needs no worker launch option.
-Private Codex accounts install and trust the additional `role-stop` handler with `install --private-continuing-home PATH`.
-The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
+The `role-stop` handler applies the pause and continuation rules of a director. The shared `turn-end` handler records worker completion.
+In a live home, `role-stop` acts only for a live unit or a live showrunner.
+A private Codex home gets the form without this check, with `install --private-continuing-home PATH`.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
 Close that worker's pane. Its next assign starts a new process that has the hook.
@@ -430,6 +431,9 @@ For a new slot, it first checks membership under the parent/name lock.
 Admission and publication use the same fixed staff reference.
 
 ### Family handoff and retry
+
+This section describes a family change at an assignment.
+For a change of a running worker, see [Program change of a worker](shutdown-and-restart.md#program-change-of-a-worker).
 
 `switch_worker` extracts source context, releases the source, creates the destination and publishes its native identity.
 Both families use this sequence.
@@ -627,8 +631,11 @@ Producers, showrunners and unit directors can start a designer or reviewer job w
 Test callers use the same commands.
 Use `assign.sh --role designer` or `assign.sh --role reviewer` with a request ID, prompt and checkout.
 The caller supplies the allowed plan paths for a designer.
-A reviewer has read-only access.
-The staff authority reserves each plan path for one open designer job.
+A producer can list writable paths for a Codex reviewer with `--paths <file>`.
+A producer's `/astra_review` also permits writes to `review.md` in the run folder.
+Other reviewers have read-only access.
+A producer's Codex designers and reviewers can send staff messages through `plan_write`.
+The staff authority reserves each writable path for one open job.
 The launcher checks the native permissions before it sends the brief.
 
 The caller and request ID identify one job.
@@ -696,13 +703,14 @@ The command uses that folder for `TMPDIR`, `TEMP`, and `TMP`.
 If the write to the admission pipe fails, `start` removes the folder under the lock.
 It releases the lock before it stops the command.
 For Verify, `start` also accepts the script pin before the command can run.
-If the scope fails before admission, the waiter starts the unscoped command once.
-The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
+If a limited scope fails before admission, the waiter reports exit 125 and skips the command.
+Only a command without this limit can retry once without a scope.
 `start` starts a shell to handle waiter signals.
 A signal makes the waiter write a note beside the run record.
 The shell starts the stop command, which sends TERM to the command group.
 The stop command checks the identity again before it sends KILL after the grace period.
-The waiter saves the exit status with an atomic rename.
+The waiter shell writes the exit status to `<run>.exit` itself. It starts no program, because a program adds its memory to the finisher's.
+An empty exit file is not a saved status.
 The launcher waits for the waiter to exit and starts `finish` from the saved source checkout.
 The command cleans the slice and puts the result in the queue before it marks the run finished.
 The reaper uses the same queue when it finishes a running orphan.
@@ -716,15 +724,125 @@ On timeout, the finisher and the orphan reaper request delivery after they relea
 The finisher removes the exit file, the signal marker and the Verify pin even on the first worker lock timeout.
 The launcher runs the next attempt from the original repository. It reads the finished record and uses the same queue entry.
 The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETRY` (75).
-The delivery timer can notify the director even if the pane stays closed after both attempts or after orphan recovery.
+A busy worker lock leaves the result queued. The sender retries after unlock or at the retry deadline.
+The sender also retries for up to two seconds if a pane starts or changes.
+It releases the worker lock between attempts.
+If the worker cannot resume, the sender logs the last reason and sends the result to the director immediately.
+If the finisher stops before it requests delivery, the result stays in the queue.
+The next delivery attempt tries to resume the matching parked pass.
+The notice includes the run ID, exit status, log path and reason.
+A change of owner, a missing dispatch, a different pass, or a missing run record also triggers this notice.
+If the director refuses the notice, the next delivery attempt retries it.
+The worker queue keeps the result. Each delivery attempt checks the same pass and pane ownership before it tries to resume the worker.
+The sender uses one director receipt for the result across retries.
 Worker restore uses the queued result to open the pane.
 It restores the pane and clears the park marker before it requests delivery at unlock.
-A repeated finish can restore a still parked pass for the same queued result. It adds no second queue entry.
-A closed or stopped pane keeps the result in the worker queue. The same rule applies to an unknown pane status.
-The release timer retries the worker until the existing deadline. A status check uses no delivery copy.
-At the deadline, the director receives a separate notice. The log records the handoff as `kept`.
-The timer stops. The worker queue keeps the result while its pass remains open.
+The finisher saves the result before it marks the run finished.
+If admission fails, the record stays open and the finisher returns 75.
+The next finish reuses the same result ID and retry budget.
+After completion, the finisher only requests delivery of an existing result.
+A pause lock defers the request until unlock.
+If the request write or worker launch fails, the sender tries the existing mailbox directly.
+If the retry has no worker or timer, the sender takes the inbox lock and runs the release loop.
+The launcher locks the inbox directory until it starts the worker.
+During launch, another sender checks that a worker reads the wake pipe.
+The owner checks the inbox again after it releases the lock.
+If the retry request fails, the sender restores it or uses the existing timer.
+A repeated finish checks the unread result under the worker lock before it restores a parked pass.
+The finisher combines duplicate wake requests only in the current process.
+A new process checks the queue again.
+Send schedules each source retry within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
+Send schedules each director handoff retry within 60 seconds.
+Both intervals start when the attempt starts.
+The result claim keeps its deadline across restarts.
+In a mixed mailbox, the `.retry` file keeps the deadline and delay for ordinary messages.
+The timer uses the earliest deadline. Only due rows get a turn.
+If the time limit stops a due row before its turn, Send retries it after 1 second and keeps the other deadlines.
+An unlock or a turn end can start an ordinary retry early.
+Send submits the prompt immediately if the worker status is `WORKING`, `IDLE` or `DONE`.
+Submission does not interrupt the worker or prove that it read the prompt.
+
+The sender records the worker, the result key and the director ID.
+If staff data lacks the parent, the sender checks the original run owner.
+The worker and the director have separate delivery states.
+The sender saves the need for a director copy before a read or a release can remove an expired result.
+An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
+The sender keeps the full result until the director accepts it.
+There is one exception. After the worker and the director both left the staff, a delivered notice can end the result.
+The director accepts a result on delivery or when the pause file or batch saves it.
+The pause file or batch then owns delivery.
+A queue entry, a worker read or a duty notice cannot confirm director delivery.
+After worker delivery, the worker queue keeps the consumed source until the director accepts it.
+A consumed result cannot open a pane or extend an interrupted reply.
+Before a retry, the sender checks the director transcript for the previous delivery ID and message body.
+If the relay stops before it saves the receipt, Send rebuilds the receipt from the claim and the saved result.
+It checks even when the key records queue acceptance or the old repeat guard held the result.
+Only the director queue retries a copy that it holds. A crash can cause a duplicate.
+The sender matches the source ID and the director staff ID, even for an older Codex queue.
+The sender removes final newlines before it sends the handoff or checks the body hash.
+Each process uses `Sender native id: unavailable` for the handoff from `send.py`.
+The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
+It reserves the rest for delivery.
+The sender checks the session and the result body before it accepts an initial receipt.
+The queue assigns a turn number at admission.
+The sender saves a new turn number with the claim before each delivery attempt.
+A parked result keeps its new turn number while director delivery or duty delivery remains pending.
+The release worker skips parked results and director copies until their individual retry times.
+The release worker tries each due result within the operation deadline. Transport time does not extend the retry interval.
+The lowest eligible number goes first. File order and line order decide ties.
+Old rows with no valid turn number start at zero.
+The sender saves the result role and the stop policy with each result.
+A peer checks both fields before it checks a receipt or changes the key.
+The peer accepts the source role for a worker and requires the handoff role for a director.
+The peer saves a digest of the recipient, receipt and body after delivery or a durable pause or batch save.
+The peer reports the digest and identifies the type of hold.
+The sender checks this digest before it confirms acceptance.
+If SSH loses the reply, the original sender keeps the result and uses the same peer receipt.
+The peer checks its queue and its delivery proof before it tries another copy.
+The peer uses the result context to skip the repeat guard for a director handoff.
+An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
+The startup scan checks the worker copy count before it converts a result from the old queue format.
+The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
+It requests no delivery for a result with stopped tries.
+For an active pass, the duty reader receives the full message if the director cannot receive it.
+Director acceptance cancels a pending duty request. A duty error cannot stop a director retry.
+A result after a stop goes only to the director.
+
+You can install the new code while hooks, finishers, timers and release workers run.
+An old program preserves each `run_result_v1` row byte for byte.
+A new program converts and delivers results from the old queue format.
+If an old program still processes a claim during the upgrade, the recipient can receive the result twice.
+The result stays available until delivery.
+After an interruption, repeat the scan with the new code.
+The scan preserves converted rows, claims and unknown records.
+
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
+After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
+If the worker and the director both left the staff, the timer also removes a result that no director accepted.
+First, the next try requests a notice for the holder of the message notices.
+The notice has the full text. If that text omits the exit status or the log path, the notice also has them.
+The result ends only after a recorded delivery of the notice to the holder or the alternate reader.
+A recorded delivery means that the transport accepted the notice, not that the session showed it. The same rule applies to the director.
+Each confirmed delivery sets `notice_delivered` on the key of the notice in `keys.json`.
+A queue read by the reader also sets it. If the keys are unreadable, no notice counts.
+These notices have no recorded delivery, so the result stays:
+- The notice is still in the queue.
+- A manual command retired the notice. No program sends that notice again.
+- The notice went to the pause file of a paused holder. The result stays also after the resume.
+- The delivery of the notice is uncertain, or Codex accepted it but its arrival is not sure.
+- The notice moved to the queue of the other machine.
+- The sender stopped before it recorded the delivery.
+
+After the notice request, the tries of the result stop.
+To find a result with stopped tries, look for `"tries_stopped": true` in the queue file of the worker, `queue/staff_<worker ID>.jsonl`.
+That row has the full text of the result.
+The tries start again when the worker or the director returns to the staff, or when the worker resumes.
+If the delivery of the notice is still uncertain at the copy limit, no later alert comes.
+A result without a saved director, a result after a stop and a result with a waiting director copy keep the usual tries.
+The timer removes no result if the staff record is incomplete, or if the retirement of the worker is open.
+A result that no director accepted also stays while the retirement of the director is open.
+`log.jsonl` gets one `removed` row for each removed result. That row has the text of the result.
+The row of the delivered notice in `log.jsonl` also has the exit status and the log path.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
 Restore opens a parked pane when the queue contains a matching result for a finished run.
@@ -743,6 +861,16 @@ The memory test samples the waiter and its descendants. It excludes the workload
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The command runs in its own session.
 On natedev, the launcher starts the command scope in `builds-detached-<id>.slice`.
+`command.memory_max_gib` in `config/detached_runs.conf` limits the command scope to 8 GiB with no swap.
+At the limit, the kernel first reclaims memory. If that fails, it stops the whole scope.
+The launcher also limits a direct `systemd-run --scope` wrapper. If systemd refuses the limit, the command cannot start.
+A scope behind another program, such as `nice`, `timeout` or a shell, has no such limit.
+A host without a user manager runs the command without a scope or this limit.
+The test switch `BUILDLOG_SCOPE=0` disables the scope.
+Queue steps use separate scopes in the same slice. The queue controls their memory.
+The launcher exempts its own `verify.sh`, `copies.py run` and `production/hand_made.py` entry points.
+The finisher checks the run slice for memory kills before it removes the slice.
+The result gives the saved limit and directs the caller to `/build:hand_made`.
 The slice name uses the run ID without dashes.
 Each run slice is under `builds-detached.slice`, which is under `builds.slice`.
 The limits and anonymous memory totals of `builds.slice` include the nested scopes.
@@ -758,17 +886,19 @@ The scope launchers use the run slice when the variable is set.
 Transient services keep their usual placement.
 `detached_runs.py start` requires `systemd-run --scope` or `systemd-run --user --scope` when the program is `systemd-run`.
 Other `systemd-run` forms return exit 2.
-With a run slice, the launcher uses the user manager and adds `--slice-inherit` to this scope wrapper.
+The launcher adds `--slice-inherit` unless the wrapper specifies its own slice or already requests inheritance.
+A wrapper with its own `--slice=` gets the limit, but the run slice can miss its memory kill.
+In that case, the result gives the exit status without the memory message.
 The guard skips `env` assignments and the two-word `-u` and `--unset` options.
 If `env` uses another option, the guard refuses the start when a later argument contains `systemd-run`.
-To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
+To set a smaller limit, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
 The record saves the command's process group as `command_group`.
 
 1. Wait for the stop lock.
 2. Read the current run record.
 3. Check whether the slice is populated.
 4. Check that the caller's stop route still applies.
-5. Save the stop reason and pane cancellation if both checks pass.
+5. Save the stop reason if both checks pass.
 6. Send TERM through pidfds to processes that still belong to the run slice.
 7. Give the processes the stop grace to exit. A slice with a registered AWS gate controller adds the longest controller stop limit. The stop prints the full wait.
 8. Write `1` to the slice's `cgroup.kill` if the slice is still populated.
@@ -806,44 +936,40 @@ After a normal command exit, `finish` gives the slice members the stop grace to 
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
-The result includes the command's exit status.
+The result gives the exit status unless a memory failure replaces it with the saved limit.
 Exits 76 and 77 also include instructions for the next action.
-A director stop cancels the verified owning pass even if the worker parked for the result.
-The recorder writes `canceled` to the assignment status file and the pass history.
-The turn hook keeps the staff row even when the assignment requests `end_worker`.
-The default roster hides closed workers. Use `roster.py --all` to see them.
-Parking saves confirmation in each pending run record after the pane closes.
-A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
-A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
-A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
-The stop reads this confirmation under the worker lock.
-The sender restores a confirmed parked pane and requests delivery before it closes the pass.
-The worker can still act on the stop message after the recorder closes the pass.
+A stop ends only the detached run, regardless of who requests it.
+Agents start in the configured agents slice, even when a detached run starts them.
+An existing pane clears `DETACHED_RUN_SLICE` before it starts an agent.
+The pass stays open. The worker receives the STOPPED result and the reason as its next message.
+The sender restores a parked worker through the usual result route.
+The waiter records the exit status of the leader.
+`finish` checks that the stopped group ended before it delivers the result.
+The folder reader finds pending stops by index and verifies their status in the run record.
+Writers save a committed run stop as `run_stop_committed`.
+Readers also accept `stop_pass_requested`, the name in saved records of older runs.
+
+### Separate pass cancellation
+
+A capacity stop or an explicit `worker.py end` can cancel a pass.
+- `worker.py end` writes `canceled` to the assignment status file.
+- A capacity stop writes `error` to the assignment status file.
+- In both cases, the recorder writes `canceled` to the pass history.
+The turn hook keeps the staff row for a canceled pass even when the assignment requests `end_worker`.
 If the worker starts a run before it accepts another assignment, the run record saves `after_stop`.
 At finish, the recorder checks the saved stop for the worker ID and the original pass ID.
-If the director canceled that pass, the recorder also sets `after_stop`.
+If the recorder canceled that pass, the recorder also sets `after_stop`.
 An active pass keeps the usual worker delivery route.
 The queue keeps each `after_stop` result for the director. Neither the worker nor the `pending` command receives it.
 The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
 The sender sends the result to the director immediately, even if another pass has started.
 If the director cannot accept the result, the sender retries on the usual schedule.
-The message-owner duty receives neither the result nor a late notice.
-A worker that stops its own command keeps its pass active.
-New worker runs save the recorder pass ID or the reason the lookup failed.
-An unavailable pass ID prevents cancellation of the pass.
-For older runs, the stop checks the fixed worker ID, run folder, and pass start time.
-The waiter records the leader's exit status.
-`finish` checks that a stopped group ended before it delivers the result.
-The run stays pending for completion readers until delivery or the reaper confirms that the group ended.
-The folder reader finds pending stops by index and verifies their status in the run record.
-The stop uses the same command and group checks as the orphan reaper for other runs of the worker.
-The stop keeps the pass active if it cannot confirm ownership or the end of the commands.
-It reports the reason for keeping the pass.
-The stop holds the worker lock, then the admission lock, then the recorder lock.
-The stop checks the shared receipt for DONE before it cancels the pass.
-The recorder saves a verified DONE through normal completion.
+If the director has not accepted the result by `kept_notice_at`, the message-owner duty receives one short notice.
+The notice identifies the run, worker, director, reason and log path. It omits the result body.
+The worker and director queues use the same notice key. A failed save leaves the notice due.
+The sender continues director retries after the notice.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
-After the stop or recorder cancellation, the normal close path closes the idle pane if no live run holds it.
+After cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
 A worker result uses the ordinary message path. The sender never repeats an uncertain submission.
@@ -865,10 +991,20 @@ The notice lock prevents duplicate delivery.
 The recorder retains the original prompt and reply path after a replacement pass starts.
 If the Stop event has no DONE marker, the hook uses each unsaved receipt to check the transcript for its DONE marker.
 The hook records an unreadable archived reply in `turn-end-ignored.jsonl` and continues with the current pass.
+
+### Detached run recovery
+
 A run without a pane pass uses the ordinary result delivery.
-A repeated request to stop a pass sends no additional signal or notice.
+A repeated request to stop a finished run sends no additional signal or result.
 If the supervisor dies, the orphan reaper finishes the record and delivers the result.
-The next start, worker restore, or explicit `detached_runs.py reap` invokes this recovery.
+The next start, worker restore, notifier tick, or explicit `detached_runs.py reap` invokes this recovery.
+The tick job `recover-run-ends` calls `recover_lost_runs` for each open run folder and each staff run folder.
+It reads each run with a `.command-active` marker and a dead waiter.
+If the command ended, it delivers the result through the orphan reaper.
+If the command still runs, it sends one message: the run program died and the result is late.
+The session that owns the run gets this message. For a run of a worker, its director gets it.
+`late_notice` in the run record keeps the message single. A run with a committed stop gets no such message.
+A run with a saved exit status waits `DETACHED_RUN_START_GRACE_SECS`, because its finish step can still run.
 The result carries `Detached run: <run_id>` as its stable marker.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.
@@ -963,6 +1099,12 @@ Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
 `select_worker` gives the next task to the first idle worker with no hold, in role-number order.
 `worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
+A worker name is a role and the lowest free number, for example `impl2`.
+`worker_for_name` applies this to `worker.py add --name` and to `assign.sh --new-worker` and `--to`.
+An existing worker and an Astra worker keep their names.
+A new name becomes the idle worker, or the lowest free number when no worker of the role is idle. One line names the worker.
+The style launcher asks for `style-ticket-<id>` and gets a worker the same way. `ticket_dispatch` finds the ticket's worker by the phase title.
+A retry of a ticket goes back to its worker.
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
 `remove_workers.py` resolves the selected staff member before it calls the worker command.
 Shutdown keeps saved Claude child launcher commands in `ClaudeChildResume`.

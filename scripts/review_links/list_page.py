@@ -12,36 +12,45 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
+from itertools import chain
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, override
-from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
-from scripts.production import investigation, issues, list_destination
-from scripts.production import list_records
+from scripts.message import review_hold, send as message_send
+from scripts.production.readiness import Ready, item_names
+from scripts.production import followers, investigation, issues, list_destination
+from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, owner_work, unrouted_alert, workflow
+from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, new_item_answer, record_store
+from scripts.production import list_exchange, new_item_answer, new_records, plan_approval, plan_press, plan_state, record_store
 from scripts.production import change_reasons, change_record_alert, old_changes
+from scripts.production import item_changes as change_store
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
-from scripts.review_links import for_you_page, list_question_delivery
+from scripts.for_you.action import FOR_YOU_QUERY
+from scripts.review_links import for_you, for_you_page, form_nonce, list_question_delivery, needs_me_items
 from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
+from scripts.review_links import former_owner, image_store, images, item_details, item_links, new_item_dialog, notice_alerts, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
-from scripts.review_links import picture_links, question_record
+from scripts.review_links import picture_links, plan_panel, question_record, schedule_controls, sequence_view, waiting_presses
+from scripts.review_links.sequence_view import SequenceGroup
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
+from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, HeldSequenceUnlinks, SequenceUnlinkTarget
 from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
@@ -49,8 +58,10 @@ STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
 STUDIO_DETAIL_END = page_frame.STUDIO_DETAIL_END
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
+REVIEWS_DONE = "Reviews done"
 LINKS_QUERY = "linked-reviews=1"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&" + LINKS_QUERY
+CLOSED_REVIEWS_QUERY = "closed-reviews=1"
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
 DELIVERED_SEEN_QUERY = "delivered-seen=1"
@@ -68,55 +79,14 @@ FIELD_LABELS = {
     "next_check": "Next check", "eta": "ETA", "blocked_by": "Blocked by", "related_to": "Related to",
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
-    "closing_words": "Closing words", "needs_me_sentence": "Needs me", "description": "Description",
+    "closing_words": "Closing words", "needs_me_sentence": list_records.ItemMark.NEEDS_ME.value, "description": "Description",
     "item_type": "Type", "work_group": "Work group", "start_delay_hours": "Start",
     "marks": "Marks",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], FIELD_LABELS["eta"], "Item",
            FIELD_LABELS["state"], FIELD_LABELS["next_step"])
-# The characters before the first scheme letter can belong to the previous URL.
-ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
-BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
+RANK_HEADERS = (*HEADERS[:2], "Rank", *HEADERS[2:])
 RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?|\?page=(?:review|studio)&)[^\s<>]+)[ \t]*$")
-
-
-class ItemUrlMatch(NamedTuple):
-    start: int
-    text: str
-    address: SplitResult
-
-
-def http_item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
-    if "://" not in text:
-        return
-    boundaries = ITEM_URL_BOUNDARY.finditer(text)
-    boundary = next(boundaries, None)
-    closers = item_links.code_closing_offsets(text) if "`" in text else iter(())
-    closer = next(closers, None)
-    while boundary is not None:
-        piece, boundary = boundary, next(boundaries, None)
-        scheme = piece["scheme"]
-        if scheme is None or scheme.lower() not in ("http", "https"):
-            continue
-        start, end = piece.start("scheme"), len(text)
-        if boundary is not None:
-            end = boundary.start("scheme" if boundary["scheme"] is not None else 0)
-        while closer is not None and closer < start:
-            closer = next(closers, None)
-        if closer is not None:
-            end = min(end, closer)
-        candidate = text[start:end]
-        url = candidate.rstrip(".,):!?;]*'")
-        if "[" in url and "]" not in url:
-            host = BRACKETED_URL_HOST.match(candidate)
-            if host:
-                url = host[0]
-        try:
-            address = urlsplit(url)
-        except ValueError:
-            continue
-        if address.hostname:
-            yield ItemUrlMatch(start, url, address)
 
 
 def has_item_link_text(text: str) -> bool:
@@ -128,14 +98,14 @@ def has_picture_link_text(text: str) -> bool:
             or html.escape(picture_links.CONSOLE_LINK) in text)
 
 
-def item_url_matches(text: str) -> Iterable[ItemUrlMatch]:
-    http = http_item_url_matches(text)
+def item_url_matches(text: str) -> Iterable[item_links.ItemUrlMatch]:
+    http = item_links.http_item_url_matches(text)
     pictures = tuple(picture_links.relative_picture_links(text)) if has_picture_link_text(text) else ()
     reviews = tuple((match.start(1), match[1]) for match in RELATIVE_REVIEW_URL.finditer(text)) if '/console/' in text else ()
     if not pictures and not reviews:
         yield from http
         return
-    relative = (ItemUrlMatch(start, url, urlsplit(url)) for start, url in (*pictures, *reviews))
+    relative = (item_links.ItemUrlMatch(start, url, urlsplit(url)) for start, url in (*pictures, *reviews))
     end = 0
     for link in sorted((*http, *relative), key=lambda match: match.start):
         if link.start >= end:
@@ -153,7 +123,7 @@ class StudioLink(NamedTuple):
     review_key: str = ""
 
 
-def studio_link(match: ItemUrlMatch) -> StudioLink:
+def studio_link(match: item_links.ItemUrlMatch) -> StudioLink:
     """Use the Studio card route on the host named by the saved link."""
     saved = route = match.address
     if saved.path.rstrip("/") in ("/console", "/console/console.html", "/console/index.html"):
@@ -173,11 +143,22 @@ def studio_link(match: ItemUrlMatch) -> StudioLink:
         return StudioLink(match.text)
     query = parse_qs(route.query)
     fragment = parse_qs(route.fragment)
-    for fields, field in ((query, "jump"), (query, "item"), (query, "body"), (fragment, "jump"), (fragment, "item")):
+    for fields, field in ((query, "jump"), (query, "item"), (query, "body"), (fragment, "jump"), (fragment, "item"),
+                          (fragment, "body")):
         key = fields.get(field)
         if key:
             if len(key) != 1:
                 return StudioLink(match.text)
+            if for_you.is_action_card(key[0]):
+                return StudioLink(saved._replace(path="/console/", query=FOR_YOU_QUERY[1:], fragment="").geturl())
+            if field != "body":
+                from scripts.review_links import old_addresses
+
+                # Keep the owner, filters and linked set for the server.
+                kind = old_addresses.page_kind("review", old_addresses.place_fields(route.query, route.fragment))
+                family = old_addresses.reference_family(key[0], kind)
+                if family is not None and list_settings.is_moved(family):
+                    return StudioLink(match.text)
             shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
             place = review_actions.studio_card_url(key[0], shown_id=shown_id)
             if field == "body" and query.get("view") == ["card"] and (copy := query.get("list-copy")):
@@ -188,13 +169,17 @@ def studio_link(match: ItemUrlMatch) -> StudioLink:
     return StudioLink(match.text)
 
 
-def studio_review_href(match: ItemUrlMatch) -> str:
+def studio_review_href(match: item_links.ItemUrlMatch) -> str:
     return studio_link(match).href
 
 
-def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = True,
-                   review_labels: bool = False) -> str:
-    """Escape the text and render web links and picture links."""
+def item_text_html(text: str, *, paragraphs: bool = False, review_labels: bool = False) -> str:
+    """Escape the text and render web links, picture links and pasted pictures."""
+    return pasted_image.render_words(
+        text, lambda words: _item_words_html(words, paragraphs=paragraphs, review_labels=review_labels))
+
+
+def _item_words_html(text: str, *, paragraphs: bool, review_labels: bool) -> str:
     render: Callable[[str], str] = html.escape
     if paragraphs:
         render = change_browser.question_paragraphs if "`" in text else change_browser.paragraph_text_html
@@ -207,7 +192,7 @@ def item_text_html(text: str, *, paragraphs: bool = False, link_urls: bool = Tru
     marker = "\0"
     while marker in text:
         marker += "\0"
-    for match in item_url_matches(text) if link_urls else ():
+    for match in item_url_matches(text):
         token = f"{marker}url{len(links)}{marker}"
         target = studio_link(match)
         label = "Review item" if review_labels and target.review_key else match.text
@@ -269,10 +254,6 @@ SEARCH_NUMBER_PREFIX = r"^#?l?(?=[0-9])"
 SEARCH_FIELDS = {"number": SEARCH_NUMBER_PREFIX, "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
-STATE_SEARCH_TEXT: dict[str, str] = {state: search_fold.fold(state.value)
-                                     for state in (*list_records.ItemState, *STATE_PILL_HIDING_MARKS)}
-STATE_SEARCH_TEXT.update({chip.label: search_fold.fold(chip.label) for chip in QUESTION_PILLS})
-MARK_SEARCH_TEXT = {mark: search_fold.fold(mark.value) for mark in list_records.ItemMark}
 # An old link can still name the retired Unread only filter as its Show value.
 RETIRED_UNREAD_SHOW = "unread"
 LINK_REVEAL_FIELDS = (("openQuestion", "true"),)
@@ -288,6 +269,32 @@ def normalize_search_text(text: str) -> str:
     if "\0" in text:
         text = text.replace("\0", "\ufffd")
     return search_fold.fold(text)
+
+
+def investigation_sources(item: list_records.ListItem) -> Iterator[tuple[staff.StaffId, str]]:
+    for key in investigation.moved_keys(item):
+        _, record_owner, number = key.split("/")
+        report = investigation.investigation_report(item, key)
+        match report.submission_scope.split("/"):
+            case ["submission", "bug" | "investigation", recipient, _, _]:
+                owner = recipient
+            case _:
+                owner = record_owner
+        yield staff.StaffId(owner), number
+
+
+def investigation_search(item: list_records.ListItem, members: staff.StaffSnapshot) -> str:
+    """Keep each old number with its source owner, even on a shared item."""
+    return "\n".join(normalize_search_text(members.page_name(owner) + "/" + number)
+                     for owner, number in investigation_sources(item))
+
+
+def matches_investigation(sources: str, search: str) -> bool:
+    for source in sources.splitlines():
+        owner, _, number = source.rpartition("/")
+        if search in (number, owner, source, owner + " " + number, number + " " + owner):
+            return True
+    return False
 
 
 class SearchText(NamedTuple):
@@ -367,15 +374,18 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     question_state = item.state if is_question(item) else list_records.NoQuestionItem.ORDINARY
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = list_records.NoQuestionItem.ORDINARY
-    if (membership := conversation_membership(item)) is not None:
+    # List 680. A delivered Tell still waits for the producer after a question moves.
+    membership = conversation_membership(item)
+    tell = the_list.delivered_tell(item)
+    if membership is not None and not (membership is list_exchange.ConversationMembership.ANSWERED
+                                       and tell is not None and not parked and not unread_reply):
         chip = ListChip.PARKED if parked and not unread_reply and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
         pill = ListChip.NEEDS_ME if open_ask else ListChip(membership)
         return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
-    # List 680: delivered Tell words put the item in Answering until its producer writes.
     state_reply = ListChip.CLOSED if item.state is list_records.ItemState.CLOSED else the_list.reply_chip(
-        open_question=open_question or the_list.delivered_tell(item) is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
+        open_question=open_question or tell is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
     )
     answered = unread_reply and (parked or not open_followup)
@@ -400,17 +410,23 @@ def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
 
 
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
-                   counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
+                   counts: Mapping[str, Counter[str]], *, needs_me: bool, open_ask: bool, agent_question: bool,
                    open_followup: bool, parked: bool, matches_tags: bool, late: bool = False) -> bool:
-    chips = (chip,)
+    question = has_question_to_me(entry, parked=parked, chip=chip, open_ask=open_ask)
     membership = conversation_membership(entry.item)
-    if membership is None and agent_question and entry.item.state is not list_records.ItemState.CLOSED:
-        if open_ask and chip is ListChip.NEEDS_ME:
-            chips = (chip, ListChip.QUESTION)
-        elif chip is ListChip.ANSWERED and (open_ask or not parked):
-            chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
+    chips = (chip,)
+    if question and membership is None and agent_question and chip is ListChip.ANSWERED and (open_ask or not parked):
+        chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
+    elif question and chip is ListChip.NEEDS_ME and open_ask and agent_question:
+        chips += (ListChip.QUESTION,)
     if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
+    if question and ListChip.QUESTION not in chips:
+        chips += (ListChip.QUESTION,)
+    if needs_me and ListChip.NEEDS_ME not in chips:
+        chips += (ListChip.NEEDS_ME,)
+    elif not needs_me and ListChip.NEEDS_ME in chips:
+        chips = tuple(value for value in chips if value is not ListChip.NEEDS_ME) or (ListChip.PARKED,)
     if late:
         chips += (ListChip.LATE,)
     effective = next((choice for choice in chips if choice == selected["show"]), chips[0])
@@ -428,14 +444,65 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
     return matches
 
 
-def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool) -> list[record_table.Chip]:
+def studio_model(members: staff.StaffSnapshot) -> list_settings.Model:
+    keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
+    return list_settings.read_model(list_records.folder(keeper.id)) if keeper else list_settings.Model.OLD
+
+
+def new_model(keeper: staff.StaffId) -> bool:
+    return list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.NEW
+
+
+def has_work_question(entry: ListRecord, *, model: list_settings.Model | Literal["read"] = "read") -> bool:
+    return bool(list_questions.open_questions(entry.item)) and (
+        new_model(entry.keeper) if model == "read" else model is list_settings.Model.NEW)
+
+
+def has_question_to_me(entry: ListRecord, *, parked: bool, chip: ListChip, open_ask: bool) -> bool:
+    """Use the row chip after item_reply accounts for unread replies."""
+    if entry.item.state is list_records.ItemState.CLOSED:
+        return False
+    if chip is ListChip.QUESTION or has_work_question(entry):
+        return True
+    if conversation_membership(entry.item) is not None or not the_list.question_needs_nate(entry.item):
+        return False
+    return (chip is ListChip.NEEDS_ME and open_ask) or (chip is ListChip.ANSWERED and (open_ask or not parked))
+
+
+def chip_word(chip: ListChip, definition: workflow.Definition) -> str:
+    if chip.label in list_records.ItemState:
+        return definition.word(list_records.ItemState(chip.label))
+    if chip.label in list_records.ItemMark:
+        return definition.word(list_records.ItemMark(chip.label))
+    if chip is ListChip.QUESTION:
+        return definition.word(list_records.ItemType.QUESTION)
+    return chip.label
+
+
+class SearchLabels(NamedTuple):
+    states: dict[str, str]
+    marks: dict[str, str]
+
+
+def search_labels(definition: workflow.Definition) -> SearchLabels:
+    states = {member.value: search_fold.fold(definition.word(member))
+              for member in (*list_records.ItemState, *STATE_PILL_HIDING_MARKS)}
+    states.update({chip.label: search_fold.fold(chip_word(chip, definition)) for chip in QUESTION_PILLS})
+    marks = {mark.value: search_fold.fold(definition.word(mark)) for mark in list_records.ItemMark}
+    return SearchLabels(states, marks)
+
+
+def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool, questions_to_me: bool,
+               definition: workflow.Definition) -> list[record_table.Chip]:
     """Show each chip, with the question chips only where a question item can be (item 1037).
 
     The selected chip always shows. Closed is left out when the Studio setting hides closed items.
     """
     question_type = item_type == type_value(list_records.ItemType.QUESTION)
     question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED, ListChip.LATE) if counts[chip]))
-    return [record_table.Chip(chip.value, chip.label, counts[chip],
+    return [record_table.Chip(chip.value,
+                              "Questions to me" if questions_to_me and chip is ListChip.QUESTION else html.escape(chip_word(chip, definition)),
+                              counts[chip],
                               hidden=chip != show and ((chip not in question_chips) if question_type
                                                        else chip in QUESTION_CHIPS and not counts[chip]))
             for chip in ListChip if show_closed or chip is not ListChip.CLOSED]
@@ -487,7 +554,8 @@ STATE_TONES = {list_records.ItemState.NEW: "state-new", list_records.ItemState.Q
                list_records.ItemState.DELIVERED: "state-delivered",
                list_records.ItemState.CLOSED: "state-closed", list_records.ItemState.ANSWERED: "room",
                list_records.ItemState.SCHEDULED: "scheduled"}
-MARK_TONES = {list_records.ItemMark.NEEDS_ME: "state-needs-me", list_records.ItemMark.BLOCKED: "state-blocked",
+MARK_TONES = {list_records.ItemMark.WAITING_ON_QUESTION: "state-needs-me",
+              list_records.ItemMark.NEEDS_ME: "state-needs-me", list_records.ItemMark.BLOCKED: "state-blocked",
               list_records.ItemMark.PAUSED: "state-paused", list_records.ItemMark.NEW_ANSWER: "state-answered"}
 TOP_FLAG = ('<svg class="list-top-flag" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
             '<path d="M3 1v14h1.7V9.6h3.1l.6 1.4H13V3.4H9.2L8.6 2H4.7V1z"/></svg>')
@@ -568,6 +636,7 @@ def _delivered_news_markup() -> str:
             + page_frame.icon_svg("sparkle") + '</span></template>')
 
 
+@change_store.session
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     """Identify each unread update by its record and time."""
     scan = the_list.list_projections()
@@ -575,7 +644,8 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
         raise list_records.IncompleteListScan("The List index is still refreshing.")
     rows = tuple(row.summary for row in scan.rows)
     keys = {key for row in rows if row.state is not list_records.ItemState.CLOSED
-            for key in row.reviews if change_review.split_row_key(key) is not None}
+            for key in row.reviews if change_review.split_row_key(key) is not None
+            or change_store.native(key) or re.fullmatch(r"hana/[AD]\d+", key)}
     changes: ReviewRecords = (review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone())
                               if keys else {})
     updates: set[str] = set()
@@ -583,7 +653,7 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
         if isinstance(row.news_time, datetime):
             updates.add(f"{row.key}/{row.news_time.isoformat()}")
         if changes and row.state is not list_records.ItemState.CLOSED:
-            for change, _ in _linked_changes(row.keeper, row, changes).items:
+            for change, _ in _linked_changes(row.keeper, row, changes).linked:
                 for answer in review_page.unread_linked_change_answers(change):
                     updates.add(f"{row.key}/{change.key}/{answer.time.isoformat()}")
     return frozenset(updates)
@@ -717,9 +787,13 @@ def parking_notice_label(moment: datetime | list_records.ParkUntilDelivered, zon
     return f"until {label}" if isinstance(moment, datetime) else label.lower()
 
 
-def field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames) -> str:
+def field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames,
+               *, definition: workflow.Definition) -> str:
     if field == "marks":
-        return ", ".join(list_records.ordered_marks(cast(frozenset[list_records.ItemMark], value))) or "None"
+        marks = list_records.ordered_marks(cast(frozenset[list_records.ItemMark], value))
+        return ", ".join(html.escape(definition.word(mark)) for mark in marks) or "None"
+    if isinstance(value, (list_records.ItemState, list_records.ItemType)):
+        return html.escape(definition.word(value))
     if field in ("owner", "producer"):
         owner = cast(list_records.ItemOwner, value)
         return names.html(owner, owner_name(names.members, owner))
@@ -739,7 +813,8 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     if isinstance(value, list_records.CheckCondition):
         return item_text_html(value.text)
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
-        return item_text_html(cast(str, value) or "Not recorded", paragraphs=True)
+        # The latest status can have the words of nate after a label.
+        return pasted_image.render_joined_words(cast(str, value) or "Not recorded", lambda words: item_text_html(words, paragraphs=True))
     if field == "unit":
         reference = cast(str, value)
         member = names.members.by_id(staff.StaffId(reference))
@@ -799,7 +874,7 @@ def closed_with_investigation(item: list_records.ListItem) -> bool:
 
 
 def log_field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames, evidence_id: str,
-                   record: ListRecord) -> str:
+                   record: ListRecord, *, definition: workflow.Definition) -> str:
     keeper = record.keeper
     if field == "related_to":
         return ", ".join(f'<a data-list-linked-card aria-haspopup="dialog" href="{html.escape(item_link(keeper, number))}">'
@@ -807,7 +882,7 @@ def log_field_html(field: str, value: object, today: datetime, names: staff_name
     if field == "evidence":
         text = item_text_html(cast(str, value), review_labels=closed_with_investigation(record.item)) or "Not recorded"
         return f'<details class="log-evidence"><summary id="{evidence_id}">Details</summary><div>{text}</div></details>'
-    return field_html(field, value, today, names)
+    return field_html(field, value, today, names, definition=definition)
 
 
 def repeats_question(value: object, asked: frozenset[str]) -> bool:
@@ -816,11 +891,22 @@ def repeats_question(value: object, asked: frozenset[str]) -> bool:
     return bool(text) and any(words.startswith(text) for words in asked)
 
 
-NO_ASKED_WORDS: frozenset[str] = frozenset()
 # List 1678: words that only say that an answer came; they add no fact to a status.
 ANSWER_REPORT_WORDS = frozenset({"a", "an", "the", "and", "is", "was", "it", "this", "that", "to", "of", "for",
                                  "answer", "answers", "answered", "question", "says", "said", "specifies",
-                                 "specified", "chose", "chosen", "nate", "by", "with", "from"})
+                                 "specified", "chose", "chosen", "by", "with", "from"})
+# A sentence start that only says who answered and when. It matches the form, so each answerer fits.
+ANSWER_REPORT = re.compile(r"""
+    (?:^|(?<=[.!?]\s))
+    (?: (?!(?:[Tt]he\ [\w/-]+\ )?(?:not|never|nobody)\b)              # a negation is a fact, not a person
+        (?:[Tt]he\ (?:[a-z][\w/-]*\ ){1,2}|(?:You|[a-z][\w/-]*)\ )(?:has\ )?  # the person, then what the person did
+        (?: (?:answered|replied)(?:\ (?:the|your)\ question)?
+          | said|says|chose|specified|specifies
+          | (?:gave|put|wrote|sent)\ (?:the|an)\ (?:answer|reply)(?:\ on\ the\ item)? )
+      | (?:[Aa]nswered\ by|[Tt]he\ (?:answer|reply)\ (?:from|of|by))\ (?:the\ )?[a-z][\w/-]* )\b
+    (?: ,?(?:\ (?:on|at|about))*                                       # the date and the clock time
+        \ (?: [A-Z][a-z]{2}\ \d{1,2}(?:,\ \d{4})? | \d{1,2}:\d{2}(?:\ (?:[A-Z]{3,4}|\+\d{2}))? )\b )*
+    """, re.VERBOSE)
 
 
 def status_words(text: str) -> frozenset[str]:
@@ -828,8 +914,8 @@ def status_words(text: str) -> frozenset[str]:
 
 
 def repeats_answer(value: str, answers: tuple[str, ...]) -> bool:
-    """List 1678: a status repeats an answer when each word it adds is in the question or the answer."""
-    added = status_words(value) - ANSWER_REPORT_WORDS
+    """List 1678: a status repeats an answer when it adds only who answered, when, or words of the question or answer."""
+    added = status_words(ANSWER_REPORT.sub(" ", value)) - ANSWER_REPORT_WORDS
     return bool(answers) and bool(value.strip()) and added <= status_words(" ".join(answers))
 
 
@@ -841,9 +927,16 @@ def asked_words(item: list_records.ListItem) -> frozenset[str]:
     return frozenset(text.strip() for text in texts if text.strip())
 
 
+class VisibleLogField(NamedTuple):
+    label: str
+    formatter: str
+    value: object
+
+
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
-                   asked: frozenset[str] = NO_ASKED_WORDS, *, unread: bool = False) -> str:
+                   visible_fields: Sequence[VisibleLogField], *, unread: bool = False,
+                   definition: workflow.Definition, use_new_model: bool) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -852,8 +945,6 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     if isinstance(content, list_records.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
-        visible_fields = [(field, value) for field, value in fields.items()
-                          if field not in ("schedule", "closer_name") and not repeats_question(value, asked)]
         if isinstance(schedule := fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries)):
             run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
@@ -866,19 +957,33 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                         body += f'<p>Run {exception.number} · {html.escape(short_list_time(exception.run.start, today.tzinfo))}</p>'
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
-            body += '<dl>' + ''.join(
-                f'<dt>{names.role_label(field, FIELD_LABELS[field])}</dt><dd>{log_field_html(field, value, today, names, evidence_id, record)}</dd>'
-                for field, value in visible_fields) + '</dl>'
+            body += '<dl>'
+            for label_field, field, value in visible_fields:
+                heading_word = (definition.word(list_records.ItemMark.NEEDS_ME)
+                                if field == "needs_me_sentence" else FIELD_LABELS[label_field])
+                label = names.role_label(label_field, heading_word)
+                text = log_field_html(field, value, today, names, evidence_id, record, definition=definition)
+                if field == "blocked_by" and use_new_model and list_records.item_type(record.item) is list_records.ItemType.TASK:
+                    dependencies = cast(tuple[list_records.ItemDependency, ...], value)
+                    if dependencies and all(link.condition == the_list.AFTER_CONDITION for link in dependencies):
+                        label = "After"
+                        text = item_names(tuple(link.number for link in dependencies))
+                    else:
+                        label = "Dependencies"
+                body += f'<dt>{label}</dt><dd>{text}</dd>'
+            body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if not content.can_deliver():
+        if (content.assignment_notice or not content.can_deliver()
+                or (content.state == "sent" and (content.action == "follower-start" or the_list.question_picture(content)))):
             return ""
         label = ("Words for" if content.studio_save_notice else
-                 {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
+                 ("Start message" if content.start_message else "Feedback")
+                 + {"pending": " for", "sent": " sent to", "alerted": " could not reach"}[content.state])
         if content.action_words_unconfirmed:
             label = "Feedback delivery unconfirmed to"
         recipients = " and ".join(names.html(identity, owner_name(names.members, identity))
-                                  for identity in content.recipient_ids(keeper))
-        body = label + " " + recipients + by
+                                  for identity in (content.failed_recipients or content.recipient_ids(keeper)))
+        body = label + " " + recipients + ("" if content.start_message else by)
         body += item_text_html(content.words, paragraphs=True)
     elif isinstance(content, list_records.QuestionAnswered):
         question = "Answer"
@@ -890,8 +995,9 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = item_text_html(content.words, paragraphs=True)
     elif isinstance(content, list_records.QuestionClosed):
         question = "Question"
+        closed, = the_list.shown_questions(record.item, (content.question,))
         body = (" closed with the item" + by
-                + item_text_html(content.question.words, paragraphs=True))
+                + item_text_html(closed.words, paragraphs=True))
     elif isinstance(content, list_records.MarkedRead):
         body = "Marked read" + by
     elif isinstance(content, list_records.Reopened):
@@ -910,23 +1016,49 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
         body = content.action + ": " + html.escape(target) + by
     elif isinstance(content, list_records.EvidenceCopyRemoved):
         body = f"Removed the migration copy of {content.copy} from {FIELD_LABELS['evidence']}" + by
+    elif isinstance(content, list_records.AgentQuestionAsked):
+        asked_by = content.question.asker
+        body = (names.html(asked_by, owner_name(names.members, asked_by))
+                + f" asked {content.question.question_id} · " + html.escape(content.question.words))
+    elif isinstance(content, list_records.AgentQuestionAnswered):
+        response = content.question.status
+        assert isinstance(response, list_records.AgentQuestionAnswer)
+        parts = [f"You answered {content.question.question_id}"]
+        if isinstance(response.answer, list_records.FoundWorkAnswer):
+            parts.append(response.answer.label)
+        if isinstance(response.number, int):
+            parts.append(f"Item {response.number}")
+        if response.words:
+            parts.append(item_text_html(response.words))
+        body = " · ".join(parts)
+    elif isinstance(content, list_records.AgentQuestionWithdrawn):
+        withdrawal = content.question.status
+        assert isinstance(withdrawal, list_records.AgentQuestionWithdrawal)
+        body = f"Withdrew {content.question.question_id} · " + html.escape(withdrawal.reason)
     elif isinstance(content, list_records.AskWithdrawn):
         body = f"Ask {html.escape(content.ask.ask_id)} withdrawn" + by + " " + html.escape(content.reason)
     elif isinstance(content, (list_records.AskOpened, list_records.GoGiven)):
         ask = content.ask
         target = names.html(ask.target, owner_name(names.members, ask.target))
-        if isinstance(content, list_records.AskOpened):
+        if isinstance(ask.status, list_records.ChoiceAnswered):
+            body = "Answered " + html.escape(ask.status.answer) + by + ": "
+        elif isinstance(ask.details, list_records.ChoiceDetails):
+            body = "Asked nate to choose " + " / ".join(map(html.escape, ask.details.answers)) + by + ": "
+        elif isinstance(content, list_records.AskOpened):
             body = "Asked nate for " + ("a go" if ask.kind is list_records.AskKind.GO else "approval") + by + ": "
         else:
             body = f"<strong>{ASK_BUTTONS[ask.kind]}</strong>" + by + ": "
         body += item_text_html(ask.what) + " → " + target
     elif isinstance(content, list_records.GoNotDelivered):
         recipient = names.html(content.recipient, owner_name(names.members, content.recipient))
-        body = "Go not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
-    elif isinstance(content, list_records.GoStateChanged):
+        label = "Answer" if content.ask.kind is list_records.AskKind.CHOICE else "Go"
+        body = label + " not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
+    elif isinstance(content, (list_records.GoStateChanged, list_records.GoReturned)):
         ask = content.ask
         body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
-        if isinstance(ask.status, list_records.GoResult):
+        if isinstance(content, list_records.GoReturned):
+            body += ": " + item_text_html(content.reason)
+        elif isinstance(ask.status, list_records.GoResult):
             body += ": " + item_text_html(ask.status.result)
     elif isinstance(content, str):
         body = item_text_html(content) + by
@@ -938,19 +1070,21 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
 class ItemLog(NamedTuple):
     markup: str
     url_candidates: list[list_records.ItemChange]
+    unit_label: str
 
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
              unread_answers: frozenset[list_records.UnreadAnswerId], *,
              extra_rows: Sequence[tuple[datetime, str]] = (),
              shown_filed_answers: Collection[list_records.ReturnedAnswerId] = (),
-             show_list_questions: bool = False) -> ItemLog:
+             show_list_questions: bool = False, definition: workflow.Definition = workflow.FIXED) -> ItemLog:
     item = record.item
     row_id = html.escape(record.key.replace("/", "-"), quote=True)
     answers = {question.question_id for question in item.questions if question.answer is not None}
     answer_entries: dict[str, list_records.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[list_records.ItemChange] = []
+    use_new_model = new_model(record.keeper)
     asked = asked_words(item)
     kept_unread = ({id(change) for change in list_records.unread_changes(item)}
                    if the_list.question_read_kept_updates(item) else set[int]())
@@ -968,14 +1102,33 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                 for field in ("owner", "requested_by"):
                     if fields.get(field) == item.owner:
                         fields[field] = imported_owner_name(names.members, item.reviews)
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, asked,
-                                    unread=id(change) in kept_unread)
+            visible: list[VisibleLogField] = []
+            for key, value in fields.items():
+                if use_new_model and key == "unit":
+                    unit = cast(str, value)
+                    member = names.rows.get(unit)
+                    # An old log entry can hold the name of the owner in place of the staff ID.
+                    owner = fields.get("owner")
+                    owner_member = names.rows.get(owner) if isinstance(owner, str) else None
+                    if not unit or unit == owner or (member is not None and member == owner_member):
+                        continue
+                    # The Unit formatter keeps the saved text for an unknown staff ID.
+                    visible.append(VisibleLogField("owner", "owner", member.id) if member is not None
+                                   else VisibleLogField("owner", "unit", unit))
+                elif key not in ("schedule", "closer_name") and not repeats_question(value, asked):
+                    visible.append(VisibleLogField(key, key, value))
+            if (use_new_model and fields.get("unit") == "" and not visible
+                    and isinstance(content, list_records.FieldChange) and content.action == "Updated"
+                    and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):
+                continue
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
+                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
                     and has_item_link_text(content.ask.why)):
                 url_candidates.append(change)
-    for question in item.questions:
+    for question in the_list.shown_questions(item, item.questions):
         if show_list_questions:
             continue
         answer = question.answer
@@ -997,10 +1150,10 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                                            question="Answer", answerer=source_label_html(source, names))))
     rows.reverse()
     rows.extend(extra_rows)
-    if (extra_rows or answers.difference(unread_answers)
+    if (extra_rows or answers.difference(unread_answers) or any(map(list_records.is_change_history, item.log))
             or (item.questions and item.question_kind is not list_records.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
-    return ItemLog(''.join(markup for _, markup in rows), url_candidates)
+    return ItemLog(''.join(markup for _, markup in rows), url_candidates, FIELD_LABELS["owner" if use_new_model else "unit"])
 
 
 def item_link(keeper: staff.StaffId, number: int, *, only_item: bool = False) -> str:
@@ -1017,16 +1170,30 @@ type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSigne
 NO_TYPE = "no-type"
 
 
+def type_artwork(kind: list_records.ItemType, draw_icon: Callable[[str], str]) -> tuple[str, str]:
+    if kind is list_records.ItemType.SCHEDULED:
+        return CLOCK_ICON, "light-dark(#12666d,#62d7dd)"
+    icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
+    return draw_icon(icon), color
+
+
 def type_icon(kind: list_records.ItemType | list_records.NoItemType, *, linked_icon_id: str = "",
-              draw_icon: Callable[[str], str] = page_frame.item_type_icon) -> str:
+              draw_icon: Callable[[str], str] = page_frame.item_type_icon, model: list_settings.Model = list_settings.Model.OLD,
+              definition: workflow.Definition) -> str:
     """Draw the icon before the title if the item has a type."""
     if isinstance(kind, list_records.NoItemType):
         return ""
-    icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
-    tooltip = (f'id="{html.escape(linked_icon_id, quote=True)}" aria-description="{kind.value}" tabindex="0"'
-               if linked_icon_id else f'title="{kind.value}"')
-    return (f'<span class="list-type" role="img" aria-label="{kind.value}" {tooltip} '
-            + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + draw_icon(icon) + '</span>')
+    label = html.escape(definition.word(kind))
+    if linked_icon_id and kind is list_records.ItemType.PLAN:
+        artwork, color = draw_icon("clapperboard"), "var(--ink)"
+    elif linked_icon_id or kind in list_workflows.offered_types(model):
+        artwork, color = type_artwork(kind, draw_icon)
+    else:
+        return f'<span data-item-type="{kind.value.lower()}">{label}</span> '
+    tooltip = (f'id="{html.escape(linked_icon_id, quote=True)}" aria-description="{label}" tabindex="0"'
+               if linked_icon_id else f'title="{label}"')
+    return (f'<span class="list-type" role="img" aria-label="{label}" {tooltip} '
+            + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + artwork + '</span>')
 
 
 def type_value(kind: list_records.ItemType | list_records.NoItemType) -> str:
@@ -1034,28 +1201,34 @@ def type_value(kind: list_records.ItemType | list_records.NoItemType) -> str:
     return NO_TYPE if isinstance(kind, list_records.NoItemType) else kind.value.lower()
 
 
-TYPE_VALUES = frozenset(type_value(kind) for kind in list_records.ItemType)
-
-
-def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip]:
+def type_chips(counts: Counter[str], *, untyped: bool, model: list_settings.Model = list_settings.Model.OLD,
+               definition: workflow.Definition) -> list[record_table.Chip]:
     """Show All, then each type with its icon and count, then No type while an item has no type (item 753)."""
     chips = [record_table.Chip("all", "All", counts["all"])]
-    for kind in list_records.ItemType:
+    for kind in list_workflows.offered_types(model):
         value = type_value(kind)
-        icon, color = page_frame.ITEM_TYPE_STYLES[value]
-        label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.item_type_icon(icon) + '</span>' + kind.value
+        artwork, color = type_artwork(kind, page_frame.item_type_icon)
+        label = f'<span class="list-type-chip" style="color:{color}">' + artwork + '</span>' + html.escape(definition.word(kind))
         chips.append(record_table.Chip(value, label, counts[value]))
     if untyped:
         chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
     return chips
 
 
-def state_badge(state: list_records.ItemState) -> str:
-    return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(state.value)}</span>'
+def state_badge(state: list_records.ItemState, *, definition: workflow.Definition) -> str:
+    return f'<span class="list-state {STATE_TONES.get(state, "muted")}">{html.escape(definition.word(state))}</span>'
 
 
 def state_pill_hidden(item: list_records.ListItem | list_records.ListSummary) -> bool:
     return not item.marks.isdisjoint(STATE_PILL_HIDING_MARKS)
+
+
+def row_marks(item: list_records.ListItem | list_records.ListSummary, pill: ListChip | None, *,
+              new_answer: bool) -> tuple[list_records.ItemMark, ...]:
+    """Give the marks that a row shows. A reply pill replaces each mark except New answer."""
+    marks = item.marks if pill is None or state_pill_hidden(item) else list_records.NO_ITEM_MARKS
+    marks -= {list_records.ItemMark.NEW_ANSWER}
+    return tuple(list_records.ordered_marks(marks | {list_records.ItemMark.NEW_ANSWER} if new_answer else marks))
 
 
 class ItemBadgeLocation(Enum):
@@ -1063,27 +1236,48 @@ class ItemBadgeLocation(Enum):
     SEQUENCE = "Sequence"
 
 
+def step_word(step: list_records.WorkStep | list_records.NoStep, definition: workflow.Definition) -> str:
+    if isinstance(step, list_records.NoStep):
+        return ""
+    word = definition.word(step)
+    return "" if word == definition.word(list_records.ItemState.WORKING) else word
+
+
 def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pill: ListChip | None = None, *, show_saved_answer: bool = True,
-                      location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False) -> str:
+                      location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False,
+                      step: str = "",
+                      definition: workflow.Definition) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
     # List 2495: nate approved the Late mark (image 53eec4561609).
     late = ('<span class="list-state state-blocked" data-question-late>Late</span>'
             if location is ItemBadgeLocation.SUMMARY and question_late else '')
     if pill is not None and not hides_state:
-        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>' + late
+        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(chip_word(pill, definition))}</span>' + late
     primary = primary_mark(item.state, item.marks)
     pills: list[str] = []
     if primary is not None:
-        pills.append(f'<span class="list-state {MARK_TONES[primary]}">{primary.value}</span>')
+        pills.append(f'<span class="list-state {MARK_TONES[primary]}">{html.escape(definition.word(primary))}</span>')
     elif not hides_state:
-        pills.append(state_badge(item.state))
-    for mark in list_records.ordered_marks(item.marks):
-        if mark is primary or (mark is list_records.ItemMark.NEW_ANSWER and not show_saved_answer):
+        pills.append(state_badge(item.state, definition=definition))
+        if item.state is list_records.ItemState.WORKING and step:
+            pills.append(f'<span class="list-step" data-item-step>{html.escape(step)}</span>')
+    for mark in row_marks(item, pill, new_answer=show_saved_answer and list_records.ItemMark.NEW_ANSWER in item.marks):
+        if mark is primary:
             continue
         answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is list_records.ItemMark.NEW_ANSWER else ''
-        pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
+        pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{html.escape(definition.word(mark))}</span>')
     return "".join(pills) + late
+
+
+def new_answer_html(definition: workflow.Definition) -> str:
+    label = html.escape(definition.word(list_records.ItemMark.NEW_ANSWER))
+    return question_path.NEW_ANSWER_HTML.replace(question_path.NEW_ANSWER, label)
+
+
+def shows_new_answer(item: list_records.ListItem, reply: ListReply, replies: UnreadItemReplies) -> bool:
+    """Tell if the row shows New answer. The search uses the same answer."""
+    return reply.chip is ListChip.ANSWERED or (item.conversation is not None and bool(replies.list_ids))
 
 
 def state_note_html(item: list_records.ListItem) -> str:
@@ -1108,6 +1302,7 @@ def state_note_html(item: list_records.ListItem) -> str:
 
 def needs_me_html(item: list_records.ListItem) -> str:
     """Show first in an open Needs me item the same sentence as the row note."""
+    item = the_list.settled_item(item)
     if list_records.ItemMark.NEEDS_ME not in item.marks or not item.needs_me_sentence:
         return ""
     return ('<section class="list-needs-me" data-needs-me><p><strong>You:</strong> '
@@ -1230,7 +1425,12 @@ class ListFormRequestPrefix:
 
 
 def signed_token(secret: str, keeper: str, identity: str, prefix: str) -> str:
-    return hmac.new(secret.encode(), f"list:{keeper}:{identity}:{prefix}".encode(), hashlib.sha256).hexdigest()
+    def sign(value: str) -> str:
+        return hmac.new(secret.encode(), f"list:{keeper}:{identity}:{value}".encode(), hashlib.sha256).hexdigest()
+
+    token = sign(prefix)
+    form_nonce.record_signature(prefix, token, sign)
+    return token
 
 
 def bootstrap_form_secret(root: Path) -> str:
@@ -1255,7 +1455,7 @@ def signed_item_request(entry: ListRecord, secret: str, *,
                         ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
                         priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '',
                         words_recipient: staff.StaffId | None = None) -> tuple[str, str]:
-    request = ListFormRequestPrefix(secrets.token_hex(16), the_list.unread_update(entry.item),
+    request = ListFormRequestPrefix(form_nonce.take(), the_list.unread_update(entry.item),
                                     words_recipient or feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
                                     priority, entry.item.producer, shown_replies_digest(change_read)).format()
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
@@ -1298,50 +1498,45 @@ def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, l
     for notice in the_list.feedback_requests(item).values():
         if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
-        if notice.state == "sent" and not notice.action_words_unconfirmed:
+        if notice.start_message or notice.state == "sent" and not notice.action_words_unconfirmed:
             continue
-        if notice.action == "action-words":
-            yield notice.request.removesuffix("-words"), notice
-        elif notice.carries_action_words:
+        if notice.carries_action_words or notice.typed_words and notice.action != "action-words":
             yield notice.request, notice
+        elif notice.action == "action-words":
+            yield notice.request.removesuffix("-words"), notice
 
 
-def unconfirmed_works_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
-    """Find undelivered words from Works on a bug."""
-    if list_records.item_type(item) is not list_records.ItemType.BUG:
-        return
-    works = {receipt.request for entry in item.log if isinstance(receipt := entry.what, list_records.PageRequest)
-             and receipt.action is list_records.ReportVerdict.WORKS and list_records.is_page_source(entry.source)}
-    if works:
-        yield from ((request, notice) for request, notice in unconfirmed_list_words(item) if request in works)
+def list_words_with_retry(item: list_records.ListItem
+                          ) -> Iterable[tuple[str, ListFormRequestPrefix, list_records.PageFeedback]]:
+    """Find the unconfirmed words that get a Retry button. A request that no List form made gets none."""
+    for request, notice in unconfirmed_list_words(item):
+        try:
+            prefix, _ = ListFormRequestPrefix.parse(request)
+        except question_record.AnswerRefused:
+            continue
+        yield request, prefix, notice
 
 
 def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
     """Let the card find saved words without reading Go records for every row."""
     item = entry.item
+    requests = [request for request, _ in unconfirmed_list_words(item)]
+    requests.extend(ask.ask_id for ask in item.asks if ask.go_id)
     restriction = ""
     if item.state is list_records.ItemState.CLOSED:
-        requests = " ".join(request for request, _ in unconfirmed_works_words(item))
         if not requests:
             return ''
-        restriction = f' data-works-retry-requests="{html.escape(requests, quote=True)}"'
-    elif not any(ask.go_id for ask in item.asks) and not any(unconfirmed_list_words(item)):
+        restriction = f' data-works-retry-requests="{html.escape(" ".join(requests), quote=True)}"'
+    elif not requests and not any(notice.typed_words and notice.action == "tell"
+                                  for notice in the_list.feedback_requests(item).values()):
         return ''
     return f'<template data-saved-words-retries{restriction}>' + signed_form_fields(entry, secret) + '</template>'
-
-
-REPEAT_CHOICES = (
-    ("none", "Does not repeat"), ("daily", "Daily"), ("weekly", "Weekly"),
-    ("monthly", "Monthly"), ("yearly", "Annually"),
-    ("weekdays", "Every weekday (Monday to Friday)"), ("custom", "Custom…"),
-)
 
 
 def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
                     members: staff.StaffSnapshot, key: str, zone: ZoneInfo) -> str:
     owner = html.escape(owner_name(members, entry.item.owner))
     producer = html.escape(owner_name(members, entry.item.producer))
-    options = ''.join(f'<option value="{value}">{label}</option>' for value, label in REPEAT_CHOICES)
     attributes = f' data-revision="{list_records.schedule_revision(entry.item.schedule)}"'
     words = ""
     if isinstance(schedule, (UpcomingSeriesRun, ExhaustedSeries)):
@@ -1366,15 +1561,12 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
         start = schedule.start.astimezone(zone).strftime("%Y-%m-%dT%H:%M")
         attributes += f' data-start="{start}"'
         words = schedule.words
-    return (f'<div class="list-schedule-fields" data-schedule-fields{attributes}>'
+    return (f'<div class="list-schedule-fields schedule-fields" data-schedule-fields{attributes}>'
             + f'<label for="schedule-words-{key}">At that time, do this</label>'
-            + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words {pasted_image.ATTRIBUTE}>'
+            + f'<textarea id="schedule-words-{key}" rows="3" data-schedule-words {pasted_image.ATTRIBUTE}="schedule-words-{key}">'
             + html.escape(words) + '</textarea>'
             + f'<small>Goes to {owner}, the owner. A copy goes to {producer}, the producer.</small>'
-            + f'<label data-repeat-field for="repeat-{key}" hidden>Repeat</label>'
-            + f'<select id="repeat-{key}" data-repeat hidden>{options}</select>'
-            + '<button type="button" data-edit-custom hidden>Edit custom repeat</button>'
-            + '<p role="status" data-schedule-status></p></div>')
+            + schedule_controls.repeat_fields(f"repeat-{key}") + '</div>')
 
 
 def top_button(mark: TopPriorityMark) -> str:
@@ -1427,6 +1619,7 @@ def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired:
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
+CLOSED_ITEM_TEXT = "This item is closed."
 WORK_ITEM_ACTION_PREFIX = "work-item-"
 WORK_ITEM_LINES: dict[the_list.WorkItemKind, str] = {
     the_list.WorkItemKind.BUG: "Something is wrong; fix it.",
@@ -1445,33 +1638,86 @@ def work_item_kind(action: str) -> the_list.WorkItemKind | None:
     return next((kind for kind in the_list.WorkItemKind if work_item_action(kind) == action), None)
 
 
-def work_item_menu(item: list_records.ListItem, members: staff.StaffSnapshot) -> str:
-    """Offer conversion when the question has an answer."""
-    if the_list.question_item(item) is list_records.NoQuestionItem.ORDINARY or not (
-        any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
-        or any(isinstance(question.answer, question_record.Answer) for question in item.questions)
-    ):
-        return ''
-    choices = ''.join(f'<button role="menuitem" name="action" value="{work_item_action(kind)}">'
-                      + f'<b>{kind.value}</b><span>{html.escape(line)}</span></button>'
-                      for kind, line in WORK_ITEM_LINES.items())
-    routing = the_list.task_choices(members)
-    data = json.dumps({"recipients": routing["recipients"], "assignees": routing["assignees"],
-                       "owner": item.owner, "ownerName": owner_name(members, item.owner),
-                       "producer": {"id": item.producer, "name": owner_name(members, item.producer)}})
-    task = work_item_action(the_list.WorkItemKind.TASK)
+def work_item_menu(entry: ListRecord, members: staff.StaffSnapshot, *, definition: workflow.Definition) -> str:
+    """Offer the permitted changes of type on this item."""
+    item = entry.item
+    targets = the_list.turn_targets(item)
+    if not targets and not is_question(item):
+        return ""
+    turn = new_model(entry.keeper)
+    if turn:
+        if not targets:
+            return ""
+    else:
+        answered = the_list.question_item(item) is not list_records.NoQuestionItem.ORDINARY and (
+            any(isinstance(exchange.answer, list_exchange.ExchangeAnswer) for exchange in the_list.question_item_exchanges(item))
+            or any(isinstance(question.answer, question_record.Answer) for question in item.questions))
+        if not answered:
+            return ""
+    choices = ""
+    for kind, line in WORK_ITEM_LINES.items():
+        if turn and kind.value not in targets:
+            continue
+        action = f'value="turn-into" data-target="{kind.value}"' if turn else f'value="{work_item_action(kind)}"'
+        word = kind.value if kind is the_list.WorkItemKind.EFFICIENCY else definition.word(list_records.ItemType(kind.value))
+        choices += f'<button role="menuitem" name="action" {action}><b>{html.escape(word)}</b><span>{html.escape(line)}</span></button>'
+    if not turn or list_records.ItemType.TASK in targets:
+        routing = the_list.task_choices(members)
+        data = json.dumps({"recipients": routing["recipients"], "assignees": routing["assignees"],
+                           "owner": item.owner, "ownerName": owner_name(members, item.owner),
+                           "producer": {"id": item.producer, "name": owner_name(members, item.producer)}})
+        task_label = html.escape(definition.word(list_records.ItemType.TASK))
+        task = 'value="turn-into" data-target="Task"' if turn else f'value="{work_item_action(the_list.WorkItemKind.TASK)}"'
+        choices += ('<button type="button" role="menuitem" data-task-choice aria-expanded="false">'
+                    + f'<b>{task_label}</b><span>Assign work to someone.</span></button>'
+                    + f'<div data-task-assignment data-new-item-draft data-routing="{html.escape(data)}" hidden>'
+                    + f'<button type="submit" name="action" {task}>Make it a {task_label}</button></div>')
+    if turn and list_records.ItemType.PLAN in targets:
+        choices += ('<button role="menuitem" name="action" value="turn-into" data-target="Plan">'
+                    + f'<b>{html.escape(definition.word(list_records.ItemType.PLAN))}</b>'
+                    + '<span>Write the plan document first, then approve it.</span></button>')
+    label = "Turn into" if turn else "Make it a work item"
     return ('<div class="work-item-menu" data-work-item-menu>'
             + '<button type="button" aria-haspopup="menu" aria-expanded="false" data-work-item-toggle>'
-            + 'Make it a work item ▾</button><div role="menu" popover="manual" hidden>'
-            + f'<p>Item {item.number} keeps its number and your words.</p>{choices}'
-            + '<button type="button" role="menuitem" data-task-choice aria-expanded="false">'
-            + '<b>Task</b><span>Assign work to someone.</span></button>'
-            + f'<div data-task-assignment data-new-item-draft data-routing="{html.escape(data)}" hidden>'
-            + f'<button type="submit" name="action" value="{task}">Make it a Task</button></div></div></div>')
+            + f'{label} ▾</button><div role="menu" popover="manual" hidden>'
+            + f'<p>Item {item.number} keeps its number and your words.</p>{choices}</div></div>')
 
 
 FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 CLOSE_ITEM_BUTTON = '<button name="action" value="remove">Close item</button>'
+
+
+def delivered_study(entry: ListRecord) -> bool:
+    return (entry.item.state is list_records.ItemState.DELIVERED
+            and list_records.item_type(entry.item) in list_workflows.STUDY_TYPES and new_model(entry.keeper))
+
+
+def work_buttons(entry: ListRecord) -> str:
+    item = entry.item
+    if (item.state not in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+            or not the_list.allows_work_buttons(entry.keeper, item)):
+        return ""
+    buttons = ""
+    if not isinstance(item.owner, list_records.UnassignedOwner):
+        buttons = '<button name="action" value="work-on-now">Work on now</button>'
+        if item.state is list_records.ItemState.NEW:
+            buttons += '<button name="action" value="add-to-queue">Add to queue</button>'
+    return buttons
+
+
+def mockup_setting(entry: ListRecord) -> str:
+    item = entry.item
+    if (item.state is not list_records.ItemState.NEW
+            or not isinstance(item.design, (list_records.DesignNeeded, list_records.DesignStarted, list_records.DesignSkipped))
+            or not the_list.allows_work_buttons(entry.keeper, item)):
+        return ""
+    selected = "none" if isinstance(item.design, list_records.DesignSkipped) else "first"
+    chips = ""
+    for choice, label in (("first", "Mockup first"), ("none", "No mockup")):
+        action = 'type="button"' if choice == selected else 'name="action" value="choose-mockup"'
+        pressed = str(choice == selected).lower()
+        chips += f'<button {action} data-choice="{choice}" aria-pressed="{pressed}">{label}</button>'
+    return record_table.labelled_chip_row("Mockup", chips, chip_classes="mockup-setting")
 
 
 def unpause_button(item: list_records.ListItem) -> str:
@@ -1482,9 +1728,10 @@ def unpause_button(item: list_records.ListItem) -> str:
 def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapshot, parking_label: str,
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[list_records.UnreadAnswerId],
-                  mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
+                  mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '',
+                  definition: workflow.Definition, approval_buttons: str = '', approval_status: str = '') -> str:
     question = the_list.question_item(entry.item) is not list_records.NoQuestionItem.ORDINARY
-    menu = work_item_menu(entry.item, members)
+    menu = work_item_menu(entry, members, definition=definition)
     unread = (bool(change_read or unread_answers) or list_records.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
     route = routing.ask_receiver(entry.keeper, entry.item, unread_answers, shown_linked_answer=bool(change_read))
@@ -1508,13 +1755,14 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + signed_form_fields(entry, secret, ask_signature=route.signature, change_read=change_read,
                                      words_recipient=words_recipient)
                 + '<input type="hidden" name="until" value="">'
-                + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
+                + review_page.words_field(field, "words", 4).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
                 + (CLOSE_ITEM_BUTTON if the_list.is_refusal_question(entry.item) else '')
                 + menu + '</div></div></div></form>')
     bug = list_records.item_type(entry.item) is list_records.ItemType.BUG
-    has_report = isinstance(entry.item.report, list_records.ListReport)
+    study = delivered_study(entry)
+    has_report = not study and isinstance(entry.item.report, list_records.ListReport)
     repaired = has_report and entry.item.state is list_records.ItemState.DELIVERED
     works_shown = bug or repaired
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
@@ -1529,13 +1777,18 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     start_now = ('<button name="action" value="start-now">Start now</button>'
                  if isinstance(schedule, (list_records.ScheduledRun, UpcomingSeriesRun)) else '')
     zone = user_zone()
+    # A Working repeat needs the scope choices for Close item.
+    if (entry.item.state is list_records.ItemState.WORKING
+            and isinstance(entry.item.schedule, list_records.ScheduledSeries) and new_model(entry.keeper)):
+        schedule = schedule_display(replace(entry.item, state=list_records.ItemState.SCHEDULED))
     schedule_editor = ('' if question else '<template data-schedule-template>'
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
     close = ''
     if bug:
         close = verdict_buttons(entry, members, works_shown=True, suggested=suggestion is SuggestedAction.WORKS)
-    elif entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item):
+    elif entry.item.state is not list_records.ItemState.CLOSED and (
+            study or entry.item.question_kind is list_records.NoQuestionItem.ORDINARY or the_list.is_refusal_question(entry.item)):
         close = CLOSE_ITEM_BUTTON
     repair = ''
     if has_report and not bug:
@@ -1565,17 +1818,21 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     read_receiver = f' data-read-receiver="{html.escape(recipient_name, quote=True)}"' if question else ''
     bug_verdicts = ' data-bug-verdicts' if bug else ''
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
-    return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden + '<div class="list-composer">'
-            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
+    return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden
+            + mockup_setting(entry) + '<div class="list-composer">'
+            + f'<textarea name="words" id="words-{key}" rows="4" {pasted_image.ATTRIBUTE}="words-{key}" '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + '<div class="list-composer-bar"><div class="list-actions">' + close + read + top + unpause_button(entry.item)
+            + '<div class="list-composer-bar"><div class="list-actions">' + (approval_buttons or work_buttons(entry))
+            + close + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
                 picker_label, field="until", action="action", value="park", identity="park-" + key,
                 allow_delivery=not the_list.is_refusal_question(entry.item))
             + '</div></div></div>'
-            + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
+            + '<div class="list-tell">'
+            + (f'<span role="status" data-plan-running>{html.escape(approval_status)}</span>' if approval_status else '')
+            + '<span role="status" data-send-status hidden></span>'
             + ask + tell + menu + '</div></div></div>' + repair + schedule_editor + '</form>')
 
 
@@ -1589,10 +1846,22 @@ def review_card_link(review: review_items.ReviewItem, label: str) -> str:
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
+def removed_proposal(key: str) -> bool:
+    """A Proposal whose file is gone waits for nobody."""
+    kind, _, value = key.partition("/")
+    path = Path(value)
+    return kind == "proposal" and path.is_absolute() and path.parent.is_dir() and not path.exists()
+
+
 def review_summary(item: list_records.ListItem, reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
                    change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     """Describe the current turn for the linked reviews without storing their states."""
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
+    return review_keys_summary(keys, reviews, today, closed=item.state is list_records.ItemState.CLOSED)
+
+
+def review_keys_summary(keys: Sequence[str], reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
+                        closed: bool) -> str:
     if not keys:
         return ""
     linked = [reviews[identity] for identity in keys if identity in reviews]
@@ -1604,10 +1873,10 @@ def review_summary(item: list_records.ListItem, reviews: Mapping[str, review_ite
         text = footer_counts.plural(len(ready), kind) + " for you"
     elif waiting:
         text = footer_counts.plural(len(waiting), "review") + " waiting on others"
-    elif any(key not in reviews for key in keys):
+    elif any(key not in reviews and not removed_proposal(key) for key in keys):
         text = REVIEW_UNAVAILABLE
     else:
-        text = "Reviews done — decide: close, keep or park"
+        text = REVIEWS_DONE if closed else REVIEWS_DONE + " — decide: close, keep or park"
     destinations = tuple(review for review in linked if review.type in review_page.TYPES)
     return review_card_link(destinations[0], text) if len(destinations) == 1 else text
 
@@ -1650,7 +1919,7 @@ def closed_note(item: list_records.ListItem, names: staff_names.StaffNames, zone
     close = next((change for change in reversed(item.log)
                   if isinstance(change.what, list_records.FieldChange) and change.what.action == "Closed"), None)
     moment = item.closed if isinstance(item.closed, datetime) else close.time if close else None
-    text = "This item is closed."
+    text = CLOSED_ITEM_TEXT
     if close and moment:
         name = ("nate" if close.source in list_records.PAGE_SOURCES
                 else names.html(close.source, owner_name(names.members, staff.StaffId(close.source))))
@@ -1688,12 +1957,56 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
     return f'<small data-open-question-note>{labels} answering</small>' if labels else producer_answering_note(names)
 
 
+def notice_failures(notices: Iterable[list_records.PageFeedback]) -> dict[staff.StaffId, str]:
+    """Use the same missing recipients for the row and the saved words lookup."""
+    missing: dict[staff.StaffId, str] = {}
+    missing_words: set[staff.StaffId] = set()
+    for notice in notices:
+        # Each saved request has its own receipt for the user's words.
+        for person in notice.confirmed_recipients:
+            if person not in missing_words:
+                _ = missing.pop(person, None)
+        # An older Tell has no typed_words. A later message that arrives clears its names from the row.
+        # The server still sends each failed Tell again.
+        if notice.has_user_words or notice.goes_to_producer and notice.action != "tell":
+            missing_words.update(notice.failed_recipients)
+        names = dict(notice.recipient_names)
+        for person in notice.failed_recipients:
+            missing[person] = names.get(person, missing.get(person, staff.NAME_UNAVAILABLE))
+    return missing
+
+
+def choice_failure_line(people: Iterable[staff.StaffId], names: staff_names.StaffNames,
+                        saved: Mapping[staff.StaffId, str]) -> str:
+    recipients = [recipient_name(person, names.members, saved.get(person, staff.NAME_UNAVAILABLE))
+                  for person in dict.fromkeys(people)]
+    if not recipients:
+        return ""
+    missing = html.escape(", ".join(recipients))
+    return f'<small data-choice-failure role="alert" data-missing="{html.escape(json.dumps(recipients))}">Not sent to {missing}.</small>'
+
+
+def feedback_notice_html(feedback: tuple[str, str, str], names: staff_names.StaffNames, today: datetime) -> str:
+    sent, recipient_id, alerted_to = feedback
+    if not sent and not alerted_to:
+        return ""
+    alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
+    if sent:
+        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
+        alert = "not sent to " + recipient + "; " + alert + ", " + html.escape(list_time(datetime.fromisoformat(sent), today))
+    return '<small data-feedback-notice>' + alert + '</small>'
+
+
 def words_note(entry: ListRecord, names: staff_names.StaffNames, today: datetime) -> str:
     """List 680: name who has nate's delivered Tell words, and since when, until that person writes."""
     tell = the_list.delivered_tell(entry.item)
     if tell is None:
         return ""
     recipient = tell.feedback.recipient_id(entry.keeper)
+    confirmed = tell.feedback.confirmed_recipients
+    if confirmed and recipient not in confirmed:
+        # The recipient left the staff, so the words went to the producer.
+        recipient = confirmed[-1]
     return (f'<small data-words-note>{names.html(recipient, owner_name(names.members, recipient))} has your words since '
             + time_html(tell.since, today) + '</small>')
 
@@ -1720,7 +2033,8 @@ def question_panel_card(record: ListRecord, question: question_record.Question, 
     identity = html.escape(question.question_id)
     body = f'<section class="page-question" data-question="{identity}">'
     if show_question:
-        words = question_text_html(question.words, answer_links)
+        shown, = the_list.shown_questions(record.item, (question,))
+        words = question_text_html(shown.words, answer_links)
         if record.item.question_kind is list_records.QuestionItemKind.TO_NATE:
             body += nate_question_heading(question.asked_at, today)
             if pending:
@@ -1763,7 +2077,7 @@ def pending_followup_cards(item: list_records.ListItem, today: datetime, failed:
         + nate_question_heading(question.asked_at, today)
         + f'<p>{question_text_html(question.words, answer_links)}</p>'
         + ('<p>waiting for an answer</p>' if question.question_id not in failed else '') + '</section>'
-        for question in item.questions if question.answer is None)
+        for question in the_list.shown_questions(item, item.questions) if question.answer is None)
 
 
 @dataclass(frozen=True)
@@ -1794,7 +2108,7 @@ def prose_markups(entry: ListRecord) -> Iterator[str]:
         texts.append((question.words, False))
         if question.answer is not None:
             texts.append((question.answer.text, False))
-    for exchange in item.filed_exchanges:
+    for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST:
             continue
         texts.extend(((exchange.question, False), (exchange.question, True)))
@@ -1872,7 +2186,7 @@ def from_question_html(entry: ListRecord, links: ListLinks, today: datetime, nam
            else names.html(answerer, owner_name(names.members, answerer)))
     when = ', ' + time_html(source.answered, today) if isinstance(source.answered, datetime) else ''
     return ('<section class="list-field-from-question" data-from-question><h3>From question</h3><p>'
-            + list_item_link(entry.keeper, source.number, links.read(source.number), source.question)
+            + list_item_link(entry.keeper, source.number, links.read(source.number), pasted_image.without_images(source.question))
             + f' · answered by {who}{when}</p></section>')
 
 
@@ -1905,9 +2219,13 @@ def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: st
     filing = the_list.item_filing(item)
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
+    pictures = the_list.question_pictures(item)
     for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST or exchange.source_key in change_keys:
             continue
+        lines = pictures.get(list_exchange.exchange_message_id(exchange), ()) or images.question_picture_lines(
+            exchange.source_key, exchange.exchange_id)
+        words = question_record.shown_words(exchange.question, lines)
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
         if (isinstance(filing, new_item_dialog.CommandFiling) and filing.words is new_item_dialog.FilingWords.FILER
                 and exchange.exchange_id == "followup:1" and exchange.question == the_list.added_words(item)):
@@ -1915,12 +2233,12 @@ def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: st
         asked_at = exchange.asked_at if isinstance(exchange.asked_at, datetime) else None
         asked = time_html(asked_at, today) if asked_at is not None else ""
         body = (f'<h3>Question from {asker}{" · " + asked if asked else ""}</h3>'
-                + exchange_question_html(exchange.question, answer_links))
+                + exchange_question_html(words, answer_links))
         row_key = html.escape(f"{exchange.source_key}-{exchange.exchange_id}", quote=True)
         rows: list[tuple[datetime, str]] = []
         if asked_at is not None:
             rows.append((asked_at, log_row(f"{row_key}-asked", asked_at, f" <small>— {asker}</small>"
-                                           + exchange_question_html(exchange.question, answer_links, paragraphs=True), today,
+                                           + exchange_question_html(words, answer_links, paragraphs=True), today,
                                            question="Question")))
         answer = exchange.answer
         if (item.state is not list_records.ItemState.CLOSED and answer is list_exchange.QuestionWithoutAnswer.OPEN
@@ -1988,9 +2306,11 @@ def shown_question_cards(cards: list[QuestionCard]) -> tuple[list[QuestionCard],
     return shown, logged
 
 
-ASK_HEADINGS = {list_records.AskKind.GO: "Needs your go", list_records.AskKind.APPROVAL: "Needs your approval"}
+ASK_HEADINGS = {list_records.AskKind.CHOICE: "Your answer",
+                list_records.AskKind.GO: "Needs your go", list_records.AskKind.APPROVAL: "Needs your approval"}
 ASK_BUTTONS = {list_records.AskKind.GO: "Go", list_records.AskKind.APPROVAL: "Approved"}
-ASK_NOTES = {list_records.AskKind.GO: "Pressing Go sends your go to {agent}.",
+ASK_NOTES = {list_records.AskKind.CHOICE: "Your answer goes to {agent}.",
+             list_records.AskKind.GO: "Pressing Go sends your go to {agent}.",
              list_records.AskKind.APPROVAL: "Pressing Approved sends your approval to {agent}."}
 UNIT_ROLES = {"direct": ("a", "unit director"), "merge": ("the", "merge director"), "style": ("the", "style director")}
 KIND_ROLES = {"unit": "unit director", "session": "standalone session"}
@@ -2016,116 +2336,138 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
             + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
 
 
-def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
-    """Show one box with an Approved button for each open approval ask, and where each given Go went.
+def given_go_html(item: list_records.ListItem, ask: list_records.Ask, names: staff_names.StaffNames) -> str:
+    """Show where a Go went, or that its record is lost. A later Go takes the place of a lost one."""
+    if not go_lost(review_link.review_root(), ask) or not isinstance(ask.closed, datetime):
+        # A target who got the Go can leave the staff later, so the log must also name the failure.
+        gone = (names.members.completeness is staff.StaffCompleteness.COMPLETE and names.members.by_id(ask.target) is None
+                and any(isinstance(line.what, list_records.GoNotDelivered) and line.what.ask.go_id == ask.go_id
+                        and line.what.recipient == ask.target for line in item.log))
+        return "" if gone else go_sent_html(ask, names)
+    closed = ask.closed
+    replaced = any(later.kind is ask.kind and later.go_id and later.opened >= closed for later in item.asks)
+    return "" if replaced else unapplied_saves.lost_go_html(closed)
 
-    Open Go requests show in the Studio Go box (go_box), not in the row.
+
+def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note_id: str = "", note: str = "") -> str:
+    """Sign the same ask in the wide row and the item card."""
+    token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
+    hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+                     for name, value in (("keeper", entry.keeper), ("id", entry.item.id), ("ask", ask.ask_id), ("token", token)))
+    description = f' aria-describedby="{note_id}"' if note_id else ' class="primary"'
+    help_text = f'<small id="{note_id}">{note}</small>' if note_id else ''
+    if isinstance(ask.details, list_records.ChoiceDetails):
+        buttons: list[str] = []
+        for index, label in enumerate(ask.details.answers):
+            primary = ' class="primary"' if index == 0 else ""
+            name = html.escape(label)
+            buttons.append(f'<button type="submit" name="answer" value="{name}"{primary}{description if note_id else ""}>{name}</button>')
+        group = '<div class="stop-answers">' + ''.join(buttons) + '</div>'
+        style = ' class="stop-controls"' if note_id else ""
+        return f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form{style}>' + hidden + group + help_text + '</form>'
+    return (f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
+            + f'<button type="submit"{description}>{ASK_BUTTONS[ask.kind]}</button>' + help_text + '</form>')
+
+
+def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, secret: str,
+                       names: staff_names.StaffNames) -> str:
+    subject = question.subject
+    heading = html.escape(f"question-{entry.key.replace('/', '-')}-{question.question_id}")
+    asker = names.html(question.asker, owner_name(names.members, question.asker))
+    details = f'<dt>From</dt><dd>{asker}</dd>'
+    if isinstance(subject, list_records.FoundWork):
+        details += (f'<dt>Found work</dt><dd>{html.escape(subject.title)}</dd>'
+                    + f'<dt>Why</dt><dd>{item_text_html(subject.words)}</dd>'
+                    + f'<dt>Done when</dt><dd>{item_text_html(subject.done_when)}</dd>'
+                    + f'<dt>Recommended</dt><dd>{subject.recommended.label} · {item_text_html(subject.reason)}</dd>')
+        buttons = "".join(
+            f'<button name="action" value="answer-question" data-answer="{choice.value}"'
+            + (' data-suggested' if choice is subject.recommended else '')
+            + f'>{choice.label}</button>' for choice in list_records.FoundWorkAnswer)
+    else:
+        details += f'<dt>Question</dt><dd>{item_text_html(question.words)}</dd>'
+        buttons = '<button name="action" value="answer-question" data-answer="words" data-needs-words disabled>Answer</button>'
+    note = "The work waits for your answer." if isinstance(subject, list_records.WaitingWork) else "The work continues."
+    signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
+    if not isinstance(entry.item.owner, list_records.UnassignedOwner):
+        signature = the_list.ListQuestionRouting(names.members).question_back_receiver(entry.keeper, entry.item).signature
+    buttons += '<button name="action" value="question" data-needs-words disabled>Ask question back</button>'
+    return (f'<section class="list-ask" aria-labelledby="{heading}"><h3 id="{heading}">Question to you</h3>'
+            + f'<dl>{details}</dl><p>{note}</p>'
+            + f'<form method="post" data-agent-reply="{question.question_id}" aria-labelledby="{heading}">'
+            + signed_form_fields(entry, secret, ask_signature=signature)
+            + f'<input type="hidden" name="question_id" value="{question.question_id}">'
+            + '<input type="hidden" name="until" value="">'
+            + f'<textarea class="list-composer" id="words-{heading}" name="words" rows="3" placeholder="Your words" '
+            + f'aria-label="Your words for {question.question_id}"></textarea>'
+            + buttons + '<span role="alert" hidden></span></form></section>')
+
+
+def choice_recipients(item: list_records.ListItem, target: staff.StaffId) -> tuple[staff.StaffId, ...]:
+    recipients = [target]
+    if not isinstance(item.owner, list_records.UnassignedOwner):
+        recipients.append(item.owner)
+    recipients.append(item.producer)
+    return tuple(dict.fromkeys(recipients))
+
+
+def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
+    """Show open approvals, choices and the target of each Go.
+
+    Open Go requests show in the Needs me list (go_rows), not in the row.
     """
-    boxes = [go_sent_html(ask, names) for ask in entry.item.asks
-             if ask.kind is list_records.AskKind.GO and ask.state is list_records.GoState.GIVEN]
+    given = [ask for ask in entry.item.asks if ask.kind is list_records.AskKind.GO and ask.state is list_records.GoState.GIVEN]
+    noted = unapplied_saves.lost_goes(entry.keeper, entry.item.id) if given else set[str]()
+    boxes = [box for ask in given if ask.ask_id not in noted and (box := given_go_html(entry.item, ask, names))]
     row_id = entry.key.replace("/", "-")
-    for ask in the_list.needs_me_asks(entry.item, names.members):
+    for ask in the_list.answerable_asks(entry.item, names.members):
+        if ask.kind is list_records.AskKind.GO:
+            continue
         member = names.members.by_id(ask.target)
         assert member is not None
+        recipients = choice_recipients(entry.item, ask.target) if ask.kind is list_records.AskKind.CHOICE else (member.id,)
+        agents = ", ".join(names.html(person, names.members.page_name(person)) for person in recipients)
         box_id = html.escape(f"ask-{row_id}-{ask.ask_id}", quote=True)
-        token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
-        hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
-                         for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
-                                             ("ask", ask.ask_id), ("token", token)))
         boxes.append(
             f'<section class="list-ask" data-ask="{ask.ask_id}" aria-labelledby="{box_id}">'
             + f'<h3 id="{box_id}">{ASK_HEADINGS[ask.kind]}</h3>'
             + f'<dl><dt>What</dt><dd>{item_text_html(ask.what)}</dd>'
             + f'<dt>Who needs it</dt><dd>{names.html(member.id, member.name)}, {staff_role_html(member, names)}</dd>'
             + f'<dt>Why</dt><dd>{item_text_html(ask.why)}</dd></dl>'
-            + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
-            + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
-            + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
-            + '</form></section>')
+            + approval_form(entry, ask, secret, note_id=box_id+"-note",
+                            note=ASK_NOTES[ask.kind].format(agent=agents))
+            + '</section>')
+    if entry.item.agent_questions and new_model(entry.keeper):
+        boxes.extend(agent_question_box(entry, question, secret, names) for question in list_questions.open_questions(entry.item))
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
-GO_SHOW_NOTE = '<small class="list-show-note">Go requests are not counted here and do not show in this list.</small>'
-
-
-class GoCard(NamedTuple):
-    """Hold one open Go request for the Studio Go box."""
-
-    entry: ListRecord
-    ask: list_records.Ask
-    unread_reply: bool
-
-
-def waits_text(opened: datetime, today: datetime) -> str:
-    """Say how long a request waits: minutes, then hours, then days."""
-    minutes = max(0, int((today - opened).total_seconds() // 60))
-    if minutes < 60:
-        return f"waits {minutes} min"
-    hours = minutes // 60
-    return f"waits {hours} h" if hours < 48 else f"waits {hours // 24} days"
-
-
-def go_box(cards: Sequence[GoCard], secret: str, names: staff_names.StaffNames, today: datetime) -> str:
-    """Show one closed line that counts the open Go requests above the Studio filters; it opens to the requests, oldest first.
-
-    With no open request, show no box.
-    """
-    if not cards:
-        return ''
-    requesters = Requesters(names.members)
-    ordered = sorted(cards, key=lambda card: card.ask.opened)
-    return ('<details class="go-box" id="go-requests" data-go-box>'
-            + f'<summary id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
-            + '<small>oldest first</small><span class="go-toggle" aria-hidden="true"></span></summary>'
-            + '<ol>' + ''.join(go_card_html(card, secret, names, today, requesters) for card in ordered) + '</ol></details>')
-
-
-def go_request_row(card: GoCard, requesters: Requesters) -> ForYouRow:
-    """Keep the Go controls in Studio and use the shared For you row."""
-    entry, ask = card.entry, card.ask
+def go_request_row(entry: ListRecord, ask: list_records.Ask, requesters: Requesters) -> ForYouRow:
+    """Show one open Go request as a shared For you row in the Needs me list."""
     href = PAGE_PATH + page_frame.list_item_fragment(entry.keeper, entry.item.number, only_item=True)
     return ForYouRow(f"list-go/{entry.key}/{ask.ask_id}", "action", ask.what, "", "", "",
                      owner_name(requesters.members, ask.target), ask.why, ask.stops, ask.opened.isoformat(),
-                     "open", "automatic", "", requester_reference=ask.target, requesters=requesters, question_href=href)
+                     "open", "automatic", requester_reference=ask.target, requesters=requesters, question_href=href)
 
 
-def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today: datetime,
-                 requesters: Requesters) -> str:
-    """Show what, who, why and what stops for one Go request, with its Go and No buttons and its item links."""
-    entry, ask = card.entry, card.ask
-    member = names.members.by_id(ask.target)
-    assert member is not None
-    agent = names.html(member.id, member.name)
-    who = f"{agent}, {staff_role_html(member, names)}"
-    row = go_request_row(card, requesters)
-    for sender in row.requester_chain:
-        if not isinstance(sender, str) and sender.kind == "producer" and sender.id != member.id:
-            who += " · Producer " + names.html(sender.id, sender.name)
-    card_id = html.escape(f"go-{entry.key.replace('/', '-')}-{ask.ask_id}", quote=True)
-    token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
-    hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
-                     for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
-                                         ("ask", ask.ask_id), ("token", token)))
-    href = item_card_href(entry)
-    number = entry.item.number
-    stops = f'<dt>Stops</dt><dd>{item_text_html(ask.stops)}</dd>' if ask.stops else ''
-    answer = (f'<p class="go-answer"><span>Answer ready</span><a data-record-jump href="{href}">Read it in item {number}</a></p>'
-              if card.unread_reply else '')
-    return (f'<li class="go-card" data-go-card="{html.escape(ask.ask_id, quote=True)}" '
-            + f'data-key="{html.escape(entry.key, quote=True)}" aria-labelledby="{card_id}">'
-            + f'<div class="go-main"><h3 id="{card_id}">{item_text_html(ask.what)}</h3>'
-            + f'<p class="go-who">{who}</p>' + answer
-            + f'<dl><dt>Why</dt><dd>{item_text_html(ask.why)}</dd>{stops}</dl>'
-            + f'<a class="go-item" data-record-jump href="{href}">Item {number} · {html.escape(entry.item.title)}</a></div>'
-            + f'<div class="go-side"><p class="go-waits">{waits_text(ask.opened, today)}</p>'
-            + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-box-form="go">{hidden}'
-            + f'<button type="submit" aria-describedby="{card_id}-note">Go</button></form>'
-            + f'<form method="post" action="{go_ledger.GO_NO_PATH}" data-go-box-form="no">{hidden}'
-            + '<button type="submit">No</button></form>'
-            + f'<a class="go-ask" data-record-jump href="{href}">Ask a question</a>'
-            + f'<small id="{card_id}-note">Go sends your go to {agent}.</small>'
-            + '<p class="go-pending" role="status" hidden></p><p class="go-failure" role="status" hidden></p></div>'
-            + '</li>')
+def go_rows(root: Path, members: staff.StaffSnapshot | None = None, *,
+            failures: record_store.RecordReadFailures | None = None) -> tuple[for_you_page.GoRow, ...]:
+    """Read the open Go requests from the published List rows, each with the signed fields of its Go and No forms."""
+    if members is None:
+        members = staff.snapshot()
+    items = the_list.studio_request_items(failures if failures is not None else record_store.RecordReadFailures())
+    requesters = Requesters(members)
+    secret = form_secret(root)
+    rows: list[for_you_page.GoRow] = []
+    for row in items:
+        entry = ListRecord(row.keeper, row.item)
+        for ask in the_list.go_requests(entry.item, members):
+            token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
+            fields = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+                             for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
+                                                 ("ask", ask.ask_id), ("token", token)))
+            rows.append(for_you_page.GoRow(go_request_row(entry, ask, requesters), fields))
+    return tuple(rows)
 
 
 def report_state_time(item: list_records.ListItem, today: datetime) -> str:
@@ -2135,10 +2477,22 @@ def report_state_time(item: list_records.ListItem, today: datetime) -> str:
 
 
 NEXT_STEP_COMMAND_LABEL = "Run this command:"
+NEXT_STEP_COMMAND = re.compile(
+    r"`[^`\n]+`|(?<![\w`])(?P<label>(?i:run) this command:)(?:[ \t]*`(?P<command>[^`\n]+)`(?!`)(?:\.(?![\w.]))?)?"
+)
 NEXT_STEP_FENCE = re.compile(
     r"(?m)^[ \t]*(?P<marker>(?P<char>`|~)(?P=char){2,})[^\n]*\n"
     + r"(?:(?P<body>[\s\S]*?)^[ \t]*(?P=marker)(?P=char)*[ \t]*(?=\n|$)|[\s\S]*\Z)"
 )
+
+
+def next_step_in_panel(item: list_records.ListItem) -> bool:
+    return item.state is list_records.ItemState.CLOSED or awaits_check(item)
+
+
+def _next_step_command(before: str, command: str, after: str = "") -> str:
+    box = '<div class="list-command">' + page_frame.copy_code_block(command) + '</div>'
+    return item_text_html(before, paragraphs=True) + box + item_text_html(after, paragraphs=True)
 
 
 class ListProgress(NamedTuple):
@@ -2146,23 +2500,34 @@ class ListProgress(NamedTuple):
     status_time: list_records.Timestamp
     next_step: str
     repair_producer_html: str
-    show_next_step: bool
 
-    def next_step_html(self, *, link_urls: bool = False) -> str:
+    def next_step_cell(self, item: list_records.ListItem) -> str:
+        return "—" if next_step_in_panel(item) else self.next_step_html()
+
+    def next_step_html(self) -> str:
         if self.repair_producer_html:
             return '<p>' + self.repair_producer_html + ' repairs it again</p>'
-        if not self.show_next_step:
-            return ""
         original = self.next_step or "Not recorded"
         label = NEXT_STEP_COMMAND_LABEL
-        if label not in original:
-            return item_text_html(original, paragraphs=True, link_urls=link_urls)
+        if " this command:" not in original:
+            return item_text_html(original, paragraphs=True)
         text = original.replace("\r\n", "\n").replace("\r", "\n")
         fences = list(NEXT_STEP_FENCE.finditer(text))
+
+        def in_fence(position: int) -> bool:
+            return any(fence.start() <= position < fence.end() for fence in fences)
+
+        labels = [match for match in NEXT_STEP_COMMAND.finditer(text) if match["label"]]
+        if len(labels) == 1 and not in_fence(labels[0].start()):
+            match = labels[0]
+            if match["command"] and match["command"].strip():
+                return _next_step_command(text[:match.end("label")], match["command"], text[match.end():])
+        if label not in text:
+            return item_text_html(original, paragraphs=True)
         paragraphs: list[str] = []
         start = 0
         for blank in change_browser.BLANK_LINE.finditer(text):
-            if any(fence.start() <= blank.start() < fence.end() for fence in fences):
+            if in_fence(blank.start()):
                 continue
             paragraphs.append(text[start:blank.start()])
             start = blank.end()
@@ -2176,17 +2541,14 @@ class ListProgress(NamedTuple):
             elif (block := page_frame.CODE_BLOCK.fullmatch(command)) and block[2] is not None:
                 command = block[2]
             if command.strip():
-                prose = item_text_html(text[:start], paragraphs=True, link_urls=link_urls)
-                code = page_frame.copy_code_block(command)
-                return prose + '<div class="list-command">' + code + '</div>'
-        return item_text_html(original, paragraphs=True, link_urls=link_urls)
+                return _next_step_command(text[:start], command)
+        return item_text_html(original, paragraphs=True)
 
 
 def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, schedule: DisplayedSchedule) -> ListProgress:
     latest_status, status_time = item.latest_status, item.latest_status_time
     _, next_step = displayed_work(item, schedule)
     repair_producer_html = ""
-    show_next_step = bool(next_step) or not the_list.closed_import(item)
     if isinstance(item.report, list_records.ListReport):
         use_repair_status = True
         use_repair_step = item.state is list_records.ItemState.WORKING and not next_step
@@ -2206,10 +2568,7 @@ def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, sc
                 use_repair_step = use_repair_step and "state" not in event.fields and "next_step" not in event.fields
             if not (use_repair_status or use_repair_step):
                 break
-        if item.state is list_records.ItemState.DELIVERED and not awaits_check(item) and item.next_step != the_list.NOTHING_OPEN:
-            next_step = ""
-            show_next_step = False
-    return ListProgress(latest_status, status_time, next_step, repair_producer_html, show_next_step)
+    return ListProgress(latest_status, status_time, next_step, repair_producer_html)
 
 
 class ItemLinkSource(NamedTuple):
@@ -2220,6 +2579,8 @@ class ItemLinkSource(NamedTuple):
 
 def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
     for field, value in fields.items():
+        if field not in FIELD_LABELS:
+            continue
         if isinstance(value, str):
             if has_item_link_text(value):
                 yield FIELD_LABELS[field], value
@@ -2242,7 +2603,8 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, list_records.PageFeedback) and content.can_deliver():
+    elif (isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice
+          and not (content.action == "follower-start" and content.state == "sent")):
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words
@@ -2321,6 +2683,27 @@ class PictureLinkStore:
     root: Path
     links: picture_links.ConsolePictureLinks = field(default_factory=picture_links.ConsolePictureLinks)
 
+    @cached_property
+    def _by_item(self) -> dict[str, list[image_store.ImageReference]]:
+        return image_store.linked_pictures(images.images_root(self.root))
+
+    def linked_to(self, keeper: staff.StaffId, identity: str) -> Iterable[image_store.ImageRecord]:
+        """Read the kept pictures whose records name this item, oldest first."""
+        links = self._by_item.get(identity)
+        if links is None:
+            return
+        folder = list_records.list_folder_identity(keeper)
+        for link in links:
+            try:
+                if (image_store.is_removed(images.images_root(self.root) / link["id"])
+                        or list_records.list_folder_identity(images.linked_image_keeper(link, identity)) != folder):
+                    continue
+                record = images.list_link_picture(self.root, link["id"])
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                continue
+            if not isinstance(record, image_store.PictureUnavailable):
+                yield record
+
 
 @dataclass(frozen=True)
 class PictureLinkAccess:
@@ -2339,14 +2722,15 @@ class PlainItemLink(Enum):
 
 @dataclass(frozen=True)
 class ItemLinkRow:
-    match: ItemUrlMatch
+    match: item_links.ItemUrlMatch
     field: str
     picture: image_store.ImageRecord | PlainItemLink
 
 
-def item_link_rows(item: list_records.ListItem, log: ItemLog, displayed_next_step: str,
+def item_link_rows(entry: ListRecord, log: ItemLog, displayed_next_step: str,
                    pictures: PictureLinkStore | ListPictureLinks) -> Iterable[ItemLinkRow]:
-    """Select the Links box rows in source order."""
+    """Select the addresses in source order, then the linked pictures that have no address in the item."""
+    item = entry.item
     seen_urls: set[str] = set()
     seen_pictures: set[str] = set()
     for source in sorted(item_link_sources(item, log.url_candidates, displayed_next_step), key=lambda source: source.time):
@@ -2370,25 +2754,17 @@ def item_link_rows(item: list_records.ListItem, log: ItemLog, displayed_next_ste
                     yield ItemLinkRow(match, source.field, record)
                     continue
             yield ItemLinkRow(match, source.field, PlainItemLink.ADDRESS)
-
-
-def linked_picture_version(pictures: PictureLinkStore, entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                           next_step: str) -> tuple[tuple[str, tuple[tuple[str, str], ...], str], ...]:
-    """Record the pictures that can change without an edit to the List item."""
-    item = entry.item
-    if not any(has_picture_link_text(source.text) for source in item_link_sources(item, item.log, next_step)):
-        return ()
-    log = item_log(entry, today, names, frozenset())
-    versions: list[tuple[str, tuple[tuple[str, str], ...], str]] = []
-    for row in item_link_rows(item, log, next_step, pictures):
-        if row.picture is PlainItemLink.PICTURE_UNAVAILABLE:
-            versions.append((row.match.text, (), ""))
-        elif not isinstance(row.picture, PlainItemLink):
-            versions.append((row.picture["id"], images.shown_files(row.picture), row.picture["title"]))
-    return tuple(versions)
+    if isinstance(pictures, PictureLinkStore):
+        for record in pictures.linked_to(entry.keeper, item.id):
+            if record["id"] not in seen_pictures:
+                seen_pictures.add(record["id"])
+                url = picture_links.console_link("", record["id"])
+                yield ItemLinkRow(item_links.ItemUrlMatch(0, url, urlsplit(url)), "", record)
 
 
 def picture_thumbnails(record: image_store.ImageRecord) -> str:
+    if Path(record["file"]).suffix.casefold() in image_store.VIDEO_SUFFIXES:
+        return ""
     files = images.shown_files(record)
     thumbnails = ''.join(change_page.change_thumbnail(images.image_path(record, file),
                          f'{label} · {record["title"]}' if label else record["title"]) for label, file in files)
@@ -2397,7 +2773,8 @@ def picture_thumbnails(record: image_store.ImageRecord) -> str:
 
 
 def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
-                    pictures: PictureLinkAccess | ListPictureLinks, investigation_keys: frozenset[str]) -> str:
+                    pictures: PictureLinkAccess | ListPictureLinks, investigation_keys: frozenset[str],
+                    definition: workflow.Definition) -> str:
     item = entry.item
     blockers = [
         f'<li><a data-record-jump href="{html.escape(item_link(entry.keeper, link.number))}">#{link.number}</a>'
@@ -2407,8 +2784,12 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
     links: list[str] = []
     has_pictures = False
     store = pictures.store if isinstance(pictures, PictureLinkAccess) else pictures
-    for link in item_link_rows(item, log, displayed_next_step, store):
+    for link in item_link_rows(entry, log, displayed_next_step, store):
         match, field, record = link.match, link.field, link.picture
+        if field == FIELD_LABELS["unit"]:
+            field = log.unit_label
+        if field == FIELD_LABELS["needs_me_sentence"]:
+            field = html.escape(definition.word(list_records.ItemMark.NEEDS_ME))
         target = studio_link(match)
         if target.review_key in investigation_keys:
             continue
@@ -2456,7 +2837,11 @@ class ListLinks:
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
-    _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
+    done_plans: Callable[[], frozenset[int]] = frozenset
+    closed_imports: Collection[int] = ()
+    plan_counts: Mapping[int, str] = field(default_factory=dict[int, str])
+    _sequences: dict[tuple[list_settings.Model, int | tuple[the_list.SequenceLink, ...]], SequenceGroup] = field(
+        default_factory=dict, init=False)
 
     @cached_property
     def _held_by_edge(self) -> dict[the_list.SequenceLink, list[HeldSequenceUnlink]]:
@@ -2471,10 +2856,20 @@ class ListLinks:
         # Keep the removed links in the view until the server finishes the write.
         return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
 
-    def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime) -> SequenceGroup:
+    def plan_count(self, item: list_records.ListItem | list_records.ListSummary) -> str:
+        """Give the closed count of the Plan that has this item."""
+        return self.plan_counts.get(item.part_of, "") if isinstance(item.part_of, int) else ""
+
+    def sequence_version(self, item: list_records.ListItem | list_records.ListSummary, today: datetime, *,
+                         model: list_settings.Model) -> str:
+        """Change the card when its Sequence or the count of its Plan changes."""
+        return self.group(item, today, model=model).version if self.has_sequence(item.number) else self.plan_count(item)
+
+    def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime, *,
+              model: list_settings.Model) -> SequenceGroup:
         index = self._sequence_with_holds
         edges = index.group(item.number)
-        key = edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number
+        key = (model, edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number)
         cached = self._sequences.get(key)
         if cached is not None and cached.today == today:
             return cached
@@ -2482,8 +2877,12 @@ class ListLinks:
         steps = index.steps(item.number)
         items = {number: found for step in steps for number in step
                  if (found := item if number == item.number else self.read(number)) is not None}
-        group = SequenceGroup(steps, items, {number: waiting_befores(found, self) for number, found in items.items()},
-                              edges, held, today)
+        checks = {number: check_row_html(found, today, parked=the_list.parking_active(found.parked_until, today))
+                  for number, found in items.items() if state_pill_hidden(found)}
+        holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until) for unlink in held)
+        group = SequenceGroup(steps, items, {number: waiting_befores(found, self, model) for number, found in items.items()},
+                              edges, holds, today, checks,
+                              {found.part_of: self.plan_count(found) for found in items.values() if isinstance(found.part_of, int)})
         self._sequences[key] = group
         return group
 
@@ -2502,9 +2901,17 @@ class ListLinks:
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(folder, ()),
-                    frozenset(tag.text for item in items.values() for tag in item.tags))
+                    () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
+                    frozenset(tag.text for item in items.values() for tag in item.tags), cache(partial(followers.done_plans, items)),
+                    plan_counts=plan_state.closed_counts(items.values()))
                 for folder, items in folders.items()}
+
+    @staticmethod
+    def projected(index: the_list.ListProjectionLinks, held_unlinks: tuple[HeldSequenceUnlink, ...],
+                  closed_imports: Collection[int] = ()) -> ListLinks:
+        # Only the new model counts the Plans.
+        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags,
+                         lambda: index.done_plans, closed_imports, index.plan_counts)
 
     @staticmethod
     def loaded(keeper: staff.StaffId, *, held_unlinks: tuple[HeldSequenceUnlink, ...] = ()) -> ListLinks:
@@ -2515,47 +2922,63 @@ class ListLinks:
         if saved is not None and saved[0] == the_list.list_link_version(folder):
             index = saved[1]
         else:
-            scan = the_list.list_folder_projections(keeper)
-            index = the_list.projection_links(scan.rows)
-            if version := dict(scan.link_versions).get(folder):
+            index, version = the_list.folder_projection_links(keeper)
+            if version is not None:
                 with _link_lock:
                     _published_links[folder] = version, index
-        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags)
+        return ListLinks.projected(index, held_unlinks)
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
-SEQUENCE_NOTE = "Items can run in parallel. The next item starts when all items before it are Delivered."
 
 
-def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks) -> tuple[int, ...]:
-    """Give the items before this item that are not done yet."""
+def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks,
+                    model: list_settings.Model) -> tuple[int, ...]:
+    """Give the open items before this item."""
     if item.state is list_records.ItemState.CLOSED:
         return ()
-    return tuple(number for number in the_list.after_numbers(item)
-                 if (before := links.read(number)) is None or not the_list.before_done(before))
+
+    def done(number: int) -> bool:
+        if number in links.closed_imports:
+            return True
+        before = links.read(number)
+        if before is None:
+            return False
+        if model is list_settings.Model.NEW and list_records.item_type(before) is list_records.ItemType.PLAN:
+            return number in links.done_plans()
+        return the_list.before_done(before)
+
+    return tuple(number for number in the_list.after_numbers(item) if not done(number))
 
 
-def item_names(numbers: Sequence[int]) -> str:
-    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
-    return (f"item {numbers[0]}" if len(numbers) == 1
-            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
+def shows_after(item: list_records.ListItem | list_records.ListSummary) -> bool:
+    return (not the_list.before_done(item)
+            and (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+                 or list_records.ItemMark.BLOCKED in item.marks))
 
 
-def waits_line_html(numbers: Sequence[int], delay_hours: int = 0) -> str:
-    """Name the items that an item still waits for, and the wait after them (List 1126)."""
+def waits_line_html(numbers: Sequence[int], delay_hours: int = 0, *, model: list_settings.Model) -> str:
+    """Name the open items and the delay after them."""
     if not numbers:
         return ''
     if delay_hours:
         complete = "is complete" if len(numbers) == 1 else "are complete"
         return (f'<small data-list-waits>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
                 + f' {complete}</small>')
-    return f'<small data-list-waits>Waits for {item_names(numbers)}</small>'
+    prefix = "After" if model is list_settings.Model.NEW else "Waits for"
+    return f'<small data-list-waits>{prefix} {item_names(numbers)}</small>'
 
 
-def waits_html(item: list_records.ListItem, links: ListLinks) -> str:
-    if list_records.ItemMark.BLOCKED not in item.marks:
-        return ''
-    return waits_line_html(waiting_befores(item, links), item.start_delay_hours)
+def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settings.Model,
+               queued: owner_work.QueuedWork | owner_work.NoWork) -> str:
+    if isinstance(queued, owner_work.QueuedWork):
+        delayed = waiting_befores(item, links, model) if item.start_delay_hours else ()
+        text = queued.text(delay_items=delayed)
+        ready = ' data-ready' if isinstance(queued.result, Ready) else ''
+        note = f'<small data-list-readiness{ready}>{html.escape(text)}</small>' if text else ''
+        return note + waits_line_html(delayed, item.start_delay_hours, model=model)
+    show = shows_after(item) if model is list_settings.Model.NEW else list_records.ItemMark.BLOCKED in item.marks
+    return waits_line_html(waiting_befores(item, links, model), item.start_delay_hours, model=model) if show else ''
 
 
 def delay_note_html(item: list_records.ListItem) -> str:
@@ -2566,161 +2989,67 @@ def delay_note_html(item: list_records.ListItem) -> str:
             + f' {item_names(the_list.after_numbers(item))}</small>')
 
 
-@dataclass(frozen=True)
-class HeldSequenceUnlink:
-    """An unlink that the server still holds for Undo."""
-
-    hold: str
-    target: SequenceUnlinkTarget
-    undo_until: float
-
-
-@dataclass(frozen=True)
-class SequenceUnlinkTarget:
-    """Identify the member to unlink and the Sequence on the source card."""
-
-    folder: Path
-    keeper: staff.StaffId
-    source: int
-    number: int
-    links: tuple[the_list.SequenceLink, ...]
-
-    @property
-    def removed_links(self) -> frozenset[the_list.SequenceLink]:
-        return frozenset(link for link in self.links if link.involves(self.number))
-
-    def replacement_links(self) -> set[the_list.SequenceLink]:
-        kept = the_list.sequence_links_after_unlink(self.keeper, self.links, self.source, self.number)
-        return kept.difference(self.links)
-
-    @staticmethod
-    def read(body: str) -> SequenceUnlinkTarget | None:
-        if parse_qs(body).get("action") != ["sequence-unlink"]:
-            return None
-        fields = list_action_fields(body)
-        keeper, identity, _, _ = _list_request(fields)
-        number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
-                                    number, links)
+def sequence_unlink_target(body: str) -> SequenceUnlinkTarget | None:
+    """Read the member that a request removes from its Sequence."""
+    if parse_qs(body).get("action") != ["sequence-unlink"]:
+        return None
+    fields = list_action_fields(body)
+    keeper, identity, _, _ = _list_request(fields)
+    number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
+    folder = record_store.live_list_folder(list_records.list_folder_identity(keeper))
+    return SequenceUnlinkTarget(folder, keeper, int(identity.removeprefix("L")), number, links)
 
 
-type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
-
-
-@dataclass(frozen=True)
-class SequenceGroup:
-    """The layout, records and version of the Sequence shown for an item."""
-
-    steps: tuple[tuple[int, ...], ...]
-    items: Mapping[int, list_records.ListItem | list_records.ListSummary]
-    waits: Mapping[int, tuple[int, ...]]
-    links: tuple[the_list.SequenceLink, ...]
-    held_unlinks: tuple[HeldSequenceUnlink, ...]
-    today: datetime
-
-    @cached_property
-    def checks(self) -> Mapping[int, str]:
-        return {number: check_row_html(item, self.today, parked=the_list.parking_active(item.parked_until, self.today))
-                for number, item in self.items.items() if state_pill_hidden(item)}
-
-    @cached_property
-    def version(self) -> str:
-        fields = (self.steps, self.links, tuple(unlink.hold for unlink in self.held_unlinks), tuple(
-            (number, item.title, list_records.item_type(item), item.state, item.marks, item.eta, item.owner, item.next_check,
-             item.parked_until, item.start_delay_hours, self.waits[number], self.checks.get(number, ''))
-            for number, item in sorted(self.items.items())))
-        return hashlib.sha256(repr(fields).encode()).hexdigest()
+def sequence_eta(eta: list_records.Eta, today: datetime) -> str:
+    if isinstance(eta, datetime) and eta.astimezone(today.tzinfo).date() == today.date():
+        return "today " + list_time(eta, today)
+    if isinstance(eta, list_records.EtaRange):
+        return sequence_eta(eta.earliest, today) + " – " + sequence_eta(eta.latest, today)
+    return eta_cell_text(eta, today)
 
 
 def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.StaffSnapshot,
-                  secret: str) -> str:
+                  secret: str, *, model: list_settings.Model | Literal["read"] = "read",
+                  definition: workflow.Definition) -> str:
     """Show the linked group and its controls from this item."""
+    group_model = model if isinstance(model, list_settings.Model) else list_settings.read_model(list_records.folder(entry.keeper))
 
-    held_numbers = {unlink.target.number for unlink in sequence.held_unlinks}
-
-    def step_item(number: int) -> str:
+    def resolve(number: int) -> sequence_view.Card | sequence_view.MissingCard:
         found = sequence.items.get(number)
-        here = number == entry.item.number
-        classes = 'sequence-item' + (' here' if here else '')
-        current = ' aria-current="true"' if here else ''
-        hidden = ' hidden="hidden"' if number in held_numbers else ''
-        container = f'<li class="{classes}" data-sequence-number="{number}"{current}{hidden}>'
-        label = f'Unlink #{number}'
-        remove = (f'<button type="button" data-unlink-item="{number}" aria-label="{label}" aria-description="{label}">'
-                  + KILL_ICON + '</button>') if sequence.links else ''
         if found is None:
-            href = html.escape(item_link(entry.keeper, number))
-            return (container + '<span class="sequence-top"><a class="list-number-reference"'
-                    + f' data-list-linked-card aria-haspopup="dialog" href="{href}">'
-                    + f'#{number} not found</a>{remove}</span></li>')
-        you = '<span class="sequence-here">this item</span>' if here else ''
-        href = html.escape(item_link_target(entry.keeper, found).fragment())
-        dialog = '' if here else ' data-list-linked-card aria-haspopup="dialog"'
-        link = f'<a class="list-number-reference"{dialog} href="{href}">#{number}</a>'
+            return sequence_view.MissingCard(number, item_link(entry.keeper, number))
+        here = number == entry.item.number
         identity = f"linked-type-{entry.key.replace('/', '-')}-{number}"
-        icon = type_icon(list_records.item_type(found), linked_icon_id=identity, draw_icon=page_frame.icon_svg)
-        title = html.escape(found.title, quote=True)
-        eta = "—" if the_list.before_done(found) else html.escape(item_eta_text(found, sequence.today))
+        icon = type_icon(list_records.item_type(found), model=group_model, linked_icon_id=identity,
+                         draw_icon=page_frame.icon_svg, definition=definition)
+        eta = ''
+        if not the_list.before_done(found):
+            eta = ('No ETA yet' if isinstance(found.eta, list_records.EtaStatus)
+                   else 'ETA ' + sequence_eta(found.eta, sequence.today))
         label = owner_name(members, found.owner)
         record = entry.item if here else found
         if label == staff.NAME_UNAVAILABLE and isinstance(record, list_records.ListItem) and the_list.closed_import(record):
             label = imported_owner_name(members, record.reviews)
-        owner = html.escape(label)
         waiting = sequence.waits[number]
+        if group_model is list_settings.Model.NEW and not shows_after(found):
+            waiting = ()
         if here:
             delay = start_delay_html(found, waiting)
         else:
-            waits = waits_line_html(waiting, found.start_delay_hours) if found.start_delay_hours or state_pill_hidden(found) else ''
+            show_wait = group_model is list_settings.Model.NEW or found.start_delay_hours or state_pill_hidden(found)
+            waits = waits_line_html(waiting, found.start_delay_hours, model=group_model) if show_wait else ''
+            if not waits and found.start_delay_hours and not the_list.before_done(found):
+                waits = html.escape(start_delay_choice(found.start_delay_hours))
             delay = f'<div class="sequence-start">{CLOCK_ICON}{waits}</div>' if waits else ''
-        check = sequence.checks.get(number, '')
-        return (container + f'<span class="sequence-top">{icon}{link}{you}{remove}</span>'
-                + f'<span class="sequence-title" title="{title}">{title}</span>'
-                + '<div class="sequence-details"><span class="sequence-state">'
-                + item_state_badges(found, location=ItemBadgeLocation.SEQUENCE) + '</span>'
-                + f'<span class="sequence-eta">ETA {eta}</span><span class="sequence-owner" title="Owner">{owner}</span>'
-                + '</div>' + delay + check + '</li>')
+        return sequence_view.Card(number, item_link_target(entry.keeper, found).fragment(), found.title,
+                                  label, icon, found.state, item_state_badges(found, location=ItemBadgeLocation.SEQUENCE, definition=definition),
+                                  eta, delay, sequence.checks.get(number, ''))
 
-    steps: list[str] = []
-    index = current = 0
-    for step in sequence.steps:
-        visible = any(number not in held_numbers for number in step)
-        index += int(visible)
-        if entry.item.number in step and entry.item.number not in held_numbers:
-            current = index
-        items = ''.join(step_item(number) for number in step)
-        after = sequence_add_button(the_list.LinkOrder.AFTER, f"Add an existing item after step {index}")
-        related = sequence_add_button(the_list.LinkOrder.RELATED, f"Add an existing item in parallel to step {index}")
-        hidden = '' if visible else ' hidden="hidden"'
-        steps.append(f'<li class="sequence-step"{hidden}><span class="sequence-parallel">Step <span data-step-number>{index}'
-                     + '</span><span class="sequence-parallel-mark"> · In parallel</span></span>'
-                     + f'<ol>{items}</ol>{after}<div class="sequence-tools">{related}</div></li>')
+    cards = {number: resolve(number) for step in sequence.steps for number in step}
     request, token = signed_item_request(entry, secret)
-    group = html.escape(json.dumps([link.fields() for link in sequence.links]), quote=True)
-    linked = ' data-linked-items' if sequence.links else ''
-    holds = html.escape(json.dumps([(unlink.hold, unlink.target.number, unlink.undo_until)
-                                   for unlink in sequence.held_unlinks]), quote=True)
-    place = f'· step {current} of {index}' if current else ''
-    return (f'<section class="item-sequence" data-sequence{linked} data-sequence-links="{group}"'
-            + f' data-sequence-holds="{holds}"'
-            + f' data-sequence-version="{sequence.version}"'
-            + f' data-unlink-request="{html.escape(request, quote=True)}" data-unlink-token="{token}">'
-            + f'<h3>Sequence <span data-sequence-place>{place}</span></h3>'
-            + f'<p class="sequence-note">{SEQUENCE_NOTE}</p><ol class="sequence-line">' + ''.join(steps) + '</ol>'
-            + SEQUENCE_PICKER + '<p data-unlink-error role="status" hidden></p></section>')
+    return sequence_view.sequence_html(sequence, cards, entry.item.number, entry.item.part_of, request, token, definition)
 
 
-def sequence_add_button(order: the_list.LinkOrder, label: str) -> str:
-    return (f'<button type="button" class="sequence-add" data-sequence-add="{order}" aria-expanded="false"'
-            + f' aria-label="{label}" aria-description="{label}">+</button>')
-
-
-# Item 1090: the Unlink control is the kill icon of the Builds page.
-KILL_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86z'
-             + 'M15 9l-6 6m0-6 6 6"/></svg>')
-SEQUENCE_PICKER = ('<div class="link-add" data-link-add hidden><span class="link-add-field">'
-                   + '<input type="text" data-link-add-input placeholder="Find an item by number or words"'
-                   + ' aria-label="Find an item by number or words" autocomplete="off" role="combobox" aria-expanded="false"/>'
-                   + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
 ON_MAIN = '<span class="link-main">on main</span>'
 # List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
@@ -2773,11 +3102,18 @@ NO_ETA = '<span class="link-eta">—</span>'
 
 @dataclass(frozen=True)
 class ItemChangesSection:
-    items: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()
+    """All linked changes of the item. A withdrawn change has no row, but its unread answer shows until nate reads it."""
+    linked: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()
+
+    @property
+    def items(self) -> tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...]:
+        """Give the changes that have a row in the section."""
+        return tuple((change, target) for change, target in self.linked if not review_page.withdrawn_change(change))
 
     @property
     def keys(self) -> frozenset[str]:
-        return frozenset(change.key for change, _ in self.items)
+        """Include the withdrawn changes, so that no other part of the item shows one as a plain review link."""
+        return frozenset(change.key for change, _ in self.linked)
 
 
 @dataclass(frozen=True)
@@ -2833,7 +3169,7 @@ def reply_fingerprint(kind: str, identity: tuple[str, ...], time: datetime) -> s
 
 def unread_item_replies(item: list_records.ListItem, changes: ItemChangesSection) -> UnreadItemReplies:
     """Find the replies that the List shows and can mark read."""
-    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.items
+    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.linked
                    for answer in review_page.unread_linked_change_answers(change))
     times = list_records.unread_reply_times(item)
     if not linked or not times:
@@ -2869,7 +3205,7 @@ def shown_reply_read(prefix: ListFormRequestPrefix, observed: str) -> ShownReply
         raise question_record.AnswerRefused('Open the item again to mark its replies read.') from error
 
 
-class LinkedAnswerChanged(list_records.ListError):
+class LinkedAnswerChanged(the_list.ActionChanged):
     """A reply arrived after the List detail opened."""
 
 
@@ -2903,13 +3239,23 @@ def prepare_item_reply_read(root: Path, keeper: staff.StaffId, shown_read: Shown
         if previous is None or stamp > previous[2]:
             writes[reply.change.key] = (source, production, stamp)
 
+    # A moved change is in the item, whose write lock the caller holds.
+    moved = change_store.moved()
+
     def save() -> None:
-        for source, production, stamp in writes.values():
-            change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
+        if not moved:
+            for source, production, stamp in writes.values():
+                change_review.record_review_log(source.path, source.row['#'], 'Marked read', production, event_time=stamp)
+
+    def with_receipts(edited: list_records.ListItem) -> list_records.ListItem:
+        if moved:
+            for key, (_, _, stamp) in writes.items():
+                edited = change_store.with_event(edited, key, review_events.ReviewLog(stamp, 'nate', 'Marked read'))
+        return edited
 
     shown = bool(writes) or any(within_cutoff(stamp) for stamp in replies.list_times.values())
     later = later_change or any(not within_cutoff(stamp) for stamp in replies.list_times.values())
-    return the_list.PreparedReplyRead(cutoff, shown, later, save)
+    return the_list.PreparedReplyRead(cutoff, shown, later, save, with_receipts)
 
 
 CHANGE_TABLE_HEAD = ('<li class="link-head" data-link-head="" aria-hidden="true"><span>Change</span><span>On main</span>'
@@ -2998,10 +3344,13 @@ def investigation_box(reports: tuple[investigation.Investigation, ...]) -> str:
 
 
 def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
-                        unread: frozenset[str], members: staff.StaffSnapshot) -> str:
+                        unread: frozenset[str], members: staff.StaffSnapshot, *, definition: workflow.Definition) -> str:
     if not changes.items:
         # List 2963: every item shows the section; one line says why it has no change yet, or none at all.
-        line = f'<p class="change-empty">{html.escape(change_reasons.empty_line(item))}</p>'
+        # A change that the page cannot read or that names another item is not known as withdrawn.
+        all_withdrawn = changes.linked and changes.keys.issuperset(filter(review_items.change_key, item.reviews))
+        words = change_reasons.ALL_WITHDRAWN if all_withdrawn else change_reasons.empty_line(item)
+        line = f'<p class="change-empty">{html.escape(words)}</p>'
         revision = hashlib.sha256(line.encode()).hexdigest()[:16]
         return (f'<section class="list-changes" data-changes-revision="{revision}"><h3>Changes</h3>' + line
                 + '</section>')
@@ -3014,7 +3363,7 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
         state = review_page.linked_change_state(change)
-        marker = question_path.NEW_ANSWER_HTML if target.unread_questions or change.key in unread else ''
+        marker = new_answer_html(definition) if target.unread_questions or change.key in unread else ''
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
@@ -3104,6 +3453,45 @@ def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames
     return f"Answered by {who}."
 
 
+def investigation_history(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
+                          rows: list[tuple[datetime, str]]) -> str:
+    """Show each moved report and put its original owner and events in the item log."""
+    item = entry.item
+    sections: list[str] = []
+    for key in investigation.moved_keys(item):
+        record = investigation.item_record(item, entry.destination, key, read_proof=False)
+        report = investigation.investigation_report(item, key)
+        if report is not item.report:
+            sections.append(review_page.section(report.kind.value, report.words))
+        if record.question != report.words:
+            sections.append(review_page.section("Question", record.question))
+        source = (f"submission/{record.kind}/{record.submission.request_id}"
+                  if isinstance(record.submission, new_item_dialog.ReviewSubmission) else key)
+        filed_answers = {exchange.answer.text for exchange in item.filed_exchanges
+                         if exchange.source_key == source and isinstance(exchange.answer, list_exchange.ExchangeAnswer)}
+        if record.answer and record.answer not in filed_answers:
+            sections.append(review_page.answer_section(record.answer))
+        if isinstance(record.submission, new_item_dialog.ReviewSubmission):
+            sections.append(review_page.submission_assets(key, record.submission))
+        if record.state is investigation.InvestigationState.OPEN and record.waiting_why:
+            sections.append(review_page.waiting_reason_html(record.waiting_why))
+        zone = user_zone()
+        filed = review_items.aware(datetime.fromisoformat(record.filed), zone)
+        prefix = html.escape(key, quote=True)
+        owner = names.html(record.source_owner, names.members.page_name(record.source_owner))
+        body = f" <small>— {owner}</small>" + item_text_html(record.title)
+        rows.append((filed, log_row(prefix, filed, body, today)))
+        for index, event in enumerate(record.log):
+            if event.words.startswith("Answer: ") and event.words[8:] in filed_answers | {record.answer}:
+                continue
+            speaker = names.html(event.who, names.members.page_name(event.who))
+            body = f" <small>— {speaker}</small>" + pasted_image.render_joined_words(
+                event.words, lambda words: item_text_html(words, paragraphs=True))
+            moment = review_items.aware(event.time, zone)
+            rows.append((moment, log_row(f"{prefix}-{index}", moment, body, today)))
+    return "".join(sections)
+
+
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  replies: UnreadItemReplies, progress: ListProgress, asks: str = "",
                  *, latest_answer: str = "", schedule: DisplayedSchedule = list_records.NoSchedule.UNSET, linked_items: str = "",
@@ -3111,7 +3499,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                  links: ListLinks | None = None,
                  pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
                  failed_questions: frozenset[str] = NO_FAILED_QUESTIONS, report_evidence: str = '',
-                 investigations: tuple[investigation.Investigation, ...] = ()) -> str:
+                 investigations: tuple[investigation.Investigation, ...] = (), plan_shown: bool = False,
+                 definition: workflow.Definition) -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
@@ -3122,13 +3511,22 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     answer_links = AnswerLinks(entry.keeper, links)
     cards = filed_exchange_cards(item, today, names, replies.list_ids, change_keys=change_keys,
                                  answer_links=answer_links)
+    if question:
+        for change in item.log:
+            feedback = change.what
+            if isinstance(feedback, list_records.PageFeedback) and feedback.action == "not-applied":
+                markup = (f'<section class="list-question"><h3>nate · {time_html(change.time, today)}</h3>'
+                          + item_text_html(feedback.words, paragraphs=True) + '</section>')
+                cards.append(QuestionCard(markup, change.time, True, ()))
     shown_cards, logged_rows = shown_question_cards(cards)
+    if item.record_details and (plan_shown or not item.display_only):
+        report_evidence += investigation_history(entry, today, names, logged_rows)
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
     show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
                            and (item.state is not list_records.ItemState.CLOSED or bool(replies)))
     log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows,
-                   shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions)
+                   shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions, definition=definition)
     log_id = 'log-' + entry.key.replace('/', '-')
     asked = asked_words(item)
     latest_status = progress.latest_status
@@ -3158,14 +3556,15 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
-                  + field_html("latest_status", latest_status, today, names) + '</section>')
+                  + field_html("latest_status", latest_status, today, names, definition=definition) + '</section>')
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
         + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
-        + (progress.next_step_html(link_urls=True) if field == "next_step" else field_html(field, value, today, names))
+        + (progress.next_step_html() if field == "next_step" else field_html(field, value, today, names, definition=definition))
         + '</section>'
         for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
-        if (field != "next_step" or progress.show_next_step) and (value or not (question or the_list.closed_import(item))))
+        if (field != "next_step" or next_step_in_panel(item))
+        and (value or not (question or the_list.closed_import(item))))
     # Item 1029: the question card shows the question, so the description does not repeat it.
     if repeats_question(the_list.item_description(item), asked) and any(
             exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
@@ -3177,9 +3576,12 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         heading = change_page.filing_words_heading(item.report.kind.value, the_list.item_filing(item), names)
         report = review_page.section(heading, item.report.words)
     investigation_keys = frozenset(investigation.investigation_record_key(report) for report in investigations)
+    if item.record_details:
+        investigation_keys = investigation_keys.union(investigation.moved_keys(item))
     item_links = investigation_box(investigations) + item_links_html(
-        entry, log, progress.next_step, pictures, investigation_keys)
-    exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
+        entry, log, progress.next_step, pictures, investigation_keys, definition)
+    exchanges = unapplied_saves.note_html(entry.keeper, item.id)
+    exchanges += ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
     if to_nate and isinstance(schedule, list_records.NoSchedule) and item.state is not list_records.ItemState.CLOSED:
@@ -3187,16 +3589,29 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     unread_list_answer = any(isinstance(identity, str) for identity in replies.list_ids)
     lead = (exchanges + status) if question_is_newest or question or unread_list_answer else (status + exchanges)
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
+    study = delivered_study(entry)
+    report_url = the_list.study_report_link(item) if study else ""
+    lines: list[str] = []
+    for line in delivered:
+        label, _, text = line.partition(": ")
+        if report_url and label == "Proof":
+            continue
+        lines.append(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>')
+    if report_url:
+        report_text = item.proofs[-1].words
+        anchor = html.escape(report_text)
+        if report_url.lower().startswith(("http://", "https://")):
+            before, _, after = report_text.partition(report_url)
+            anchor = html.escape(before) + item_url_html(report_url, report_url) + html.escape(after)
+        lines.append('<p><span>Report</span><span>' + anchor + '</span></p>')
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
-            + ''.join(f'<p><span>{html.escape(label)}</span><span>{html.escape(text)}</span></p>'
-                      for label, _, text in (line.partition(": ") for line in delivered))
-            + '</section>') if delivered else ''
+            + ''.join(lines) + '</section>') if lines else ''
     count = log.markup.count(' data-log-index="')
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
     reply = item_reply(item, parked=parked, unread_reply=False,
                        open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
                        open_ask=bool(the_list.needs_me_asks(item, names.members)),
-                       agent_question=the_list.has_open_question_to_nate(item))
+                       agent_question=the_list.question_needs_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
             + needs_me + done + report + report_evidence + asks
@@ -3209,6 +3624,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             + '</div></div>')
 
 
+CHECKING_REVIEWS = f'<small data-list-review-summary="{REVIEW_UNAVAILABLE}">Checking linked reviews…</small>'
+
+
 class LinkedReviewRead(StrEnum):
     FROM_DISK = "read from disk"
     AFTER_RENDER = "read after the first render"
@@ -3219,19 +3637,20 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def _has_all_review_details(item: list_records.ListItem, reviews: ReviewRecords) -> bool:
-    return all(key in reviews for key in review_detail_keys(item))
+def _found_review_details(item: list_records.ListItem, reviews: ReviewRecords) -> tuple[bool, ...]:
+    """Tell which linked reviews have a known status. A Proposal whose file was removed counts as Done."""
+    return tuple(key in reviews or removed_proposal(key) for key in review_detail_keys(item))
 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
                         history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL,
                         keys: frozenset[str] | None = None,
-                        kinds: tuple[review_items.ReviewType, ...] = review_items.REVIEW_TYPES
-                        ) -> list[review_items.ReviewItem]:
+                        kinds: tuple[review_items.ReviewType, ...] = review_items.REVIEW_TYPES,
+                        opened: Sequence[list_records.ScannedListRow] = ()) -> list[review_items.ReviewItem]:
     """Read the Review records without assigning IDs to legacy questions."""
     if keys is not None:
         stamps = sources if isinstance(sources, review_items.ReviewSourceStamps) else review_items.LinkedReviewSourceStamps()
-        return review_page.read_requested_list_reviews(root, keys, members, user_zone(), stamps, history_scope)
+        return review_page.read_requested_list_reviews(root, keys, members, user_zone(), stamps, history_scope, opened=opened)
     return review_items.read(root, members=members, sources=sources, history_scope=history_scope, kinds=kinds)
 
 
@@ -3252,10 +3671,33 @@ class LinkedReviewProjection:
     stamps: Mapping[Path, record_store.FileStamp]
     records: tuple[review_items.ReviewItem, ...]
     completed_questions: frozenset[str] = frozenset()
+    view: record_store.ListView = field(default_factory=record_store.list_view)
 
     def current(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str] | None) -> bool:
         return (self.root == root and self.members == members and self.zone == zone and self.keys == keys
-                and review_sources_current(self.stamps))
+                and self.view == record_store.list_view() and review_sources_current(self.stamps))
+
+
+def _history_question_keys(keys: Iterable[str], reviews: Iterable[review_items.ReviewItem]) -> frozenset[str]:
+    """Name the Questions for the full history read: an open copy can be in a folder that only the history names."""
+    found = {item.key for item in reviews if item.state is not review_items.ReviewState.DONE}
+    return frozenset(key for key in keys if key not in found and key.startswith('question/'))
+
+
+def _with_history(reviews: Iterable[review_items.ReviewItem],
+                  full: Sequence[review_items.ReviewItem]) -> tuple[review_items.ReviewItem, ...]:
+    covered = {item.key for item in full}
+    return (*(item for item in reviews if item.key not in covered), *full)
+
+
+def read_opened_reviews(root: Path, members: staff.StaffSnapshot, keys: frozenset[str],
+                        opened: Sequence[list_records.ScannedListRow]) -> tuple[review_items.ReviewItem, ...]:
+    """Read the reviews of one item. The Git history is slow, so only a Question that the checkout does not show reads it."""
+    reviews = read_linked_reviews(root, members=members, keys=keys, opened=opened,
+                                  history_scope=record_store.HistoryScope.CHECKOUT)
+    if not (history_keys := _history_question_keys(keys, reviews)):
+        return tuple(reviews)
+    return _with_history(reviews, read_linked_reviews(root, members=members, keys=history_keys, opened=opened))
 
 
 class LinkedReviewCache:
@@ -3285,10 +3727,8 @@ class LinkedReviewCache:
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews, completed)
 
-            found = {item.key for item in reviews
-                     if item.state is not review_items.ReviewState.DONE or not item.key.startswith('question/')}
-            history_keys = frozenset(key for key in keys or () if key not in found and key not in completed
-                                     and key.startswith(('question/', 'proposal/')))
+            # The key of a Proposal holds its path.
+            history_keys = _history_question_keys((keys or frozenset()) - completed, reviews)
             if not history_keys:
                 return reviews
             history = self._history
@@ -3299,8 +3739,7 @@ class LinkedReviewCache:
                 full, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, reads, history_keys)
                 if stamps is not None:
                     self._history = LinkedReviewProjection(root, members, zone, history_keys, stamps, full)
-            covered = {item.key for item in full}
-            return (*(item for item in reviews if item.key not in covered), *full)
+            return _with_history(reviews, full)
 
     def _read_checkout(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo,
                        sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
@@ -3313,7 +3752,7 @@ class LinkedReviewCache:
                 order = review_items.ordered(
                     review_items.with_later(list(completed.candidates), sources, zone=zone), sources, zone)
                 resolved = [item for item in order if item.key in completed.keys]
-                records = review_items.apply_list_handoffs(resolved, zone, sources=sources, members=members)
+                records = review_items.apply_page_handoffs(resolved, zone, sources=sources, members=members)
                 remaining = keys - completed.keys
                 if remaining:
                     other, stamps = self._read_disk(root, members, record_store.HistoryScope.CHECKOUT, sources, remaining)
@@ -3327,7 +3766,7 @@ class LinkedReviewCache:
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
                    sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
                    ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None]:
-        sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
+        sources.extend((root, record_store.list_root(), conf.path('change_review'), conf.path('production')))
         items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope, keys=keys)
         stamps = dict(sources.before_read) if not sources.notices and review_sources_current(sources.before_read) else None
         return tuple(items), stamps
@@ -3339,25 +3778,28 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
                        sources: review_items.LinkedReviewSourceStamps | None = None,
                        original_questions: Iterable[str] | None = None) -> list[ReviewRecords]:
     """Give each List item the Review copies it links to."""
+    requests = (review_page.ListReviewKeys.for_items((item,)) for item in items) if original_questions is None else (
+        review_page.ListReviewKeys.for_items((item,), original_question=key)
+        for item, key in zip(items, original_questions, strict=True))
+    return requested_review_rows(root, members, records, requests, defer_missing=defer_missing, disk_cache=disk_cache,
+                                 sources=sources)
+
+
+def requested_review_rows(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
+                          requests: Iterable[review_page.ListReviewKeys], *, defer_missing: bool = False,
+                          disk_cache: LinkedReviewCache | None = None,
+                          sources: review_items.LinkedReviewSourceStamps | None = None) -> list[ReviewRecords]:
     def read(keys: frozenset[str]) -> Iterable[review_items.ReviewItem]:
         if disk_cache is not None:
             yield from disk_cache.read(root, members, keys=keys, sources=sources)
             return
         reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
-        question_keys = frozenset(key for key in keys if key.startswith('question/'))
-        if question_keys:
-            yield from read_linked_reviews(root, members=members, sources=reads, keys=question_keys)
-        if keys - question_keys:
-            kinds = tuple(kind for kind in review_items.REVIEW_TYPES if kind not in review_items.QUESTION_TYPES)
-            yield from read_linked_reviews(root, members=members, sources=reads, kinds=kinds)
+        yield from read_linked_reviews(root, members=members, sources=reads, keys=keys)
 
     published: ReviewRecords = {} if records is LinkedReviewRead.FROM_DISK else records
     mode = review_page.ListReviewReadMode.FILL_MISSING
     if defer_missing and records is not LinkedReviewRead.FROM_DISK:
         mode = review_page.ListReviewReadMode.PUBLISHED_ONLY
-    requests = (review_page.ListReviewKeys.for_items((item,)) for item in items) if original_questions is None else (
-        review_page.ListReviewKeys.for_items((item,), original_question=key)
-        for item, key in zip(items, original_questions, strict=True))
     rows = review_page.resolve_list_review_rows(published, requests, read=read, members=members, mode=mode)
     return [{review_page.review_key(key): item for key, item in row.items()} for row in rows]
 
@@ -3377,20 +3819,30 @@ def validation_result(report: list_records.ListReport, number: int, review: revi
 
 def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, *,
                            change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
-    report = item.report
-    if (not isinstance(report, list_records.ListReport) or report.evidence_key in change_keys
-            or (review := reviews.get(report.evidence_key)) is None):
-        return ''
-    words = review_items.list_reply(review)
-    if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
-        # The report already shows the native investigation answer.
-        words = ''
-    details = review_page.answer_section(words) if words else ''
-    return details + validation_result(report, item.number, review)
+    for report in list_records.item_reports(item):
+        if report.evidence_key in change_keys or (review := reviews.get(report.evidence_key)) is None:
+            continue
+        if (isinstance(review.source, review_items.ChangeSource)
+                and report.evidence_key in item.record_details and change_store.moved()):
+            if result := linked_validation_result(item, review):
+                return result
+            continue
+        words = review_items.list_reply(review)
+        if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
+            # The report already shows the native investigation answer.
+            words = ''
+        details = review_page.answer_section(words) if words else ''
+        details += validation_result(report, item.number, review)
+        if details:
+            return details
+    return ''
 
 
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
     if isinstance(item.report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
+        if item.record_details and any(key in (item.report.evidence_key, item.report.original_evidence_key)
+                                       for key in investigation.moved_keys(item)):
+            return ""
         return review_page.list_report_evidence(item.report, reviews)
     return ''
 
@@ -3399,14 +3851,22 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
     """Show the result of the latest check for this change."""
     source = change.source
     assert isinstance(source, review_items.ChangeSource)
+    if change.key in item.record_details and change_store.moved():
+        details = cast(new_records.ChangeDetails, item.record_details[change.key])
+        if change_store.pending_validation(details):
+            return ''
+        for report in list_records.item_reports(item):
+            if report.kind is list_records.ReportKind.VALIDATION and report.evidence_key == change.key:
+                return validation_result(report, item.number, change)
     log = review_events.decode(source.row.get('Review log', ''))
     for index in range(len(log) - 1, -1, -1):
         event = log[index]
         if event.who == 'nate' and event.words.partition(':')[0] == 'validate':
             problem = review_items.validation_problem(change, item.number, review_items.ValidationLogStart(index + 1))
             return review_page.section('Validation result', problem) if problem else ''
-    if isinstance(item.report, list_records.ListReport) and item.report.evidence_key == change.key:
-        return validation_result(item.report, item.number, change)
+    for report in list_records.item_reports(item):
+        if report.kind is list_records.ReportKind.VALIDATION and report.evidence_key == change.key:
+            return validation_result(report, item.number, change)
     return ''
 
 
@@ -3427,6 +3887,7 @@ def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: dat
 
 
 @record_store.shared_record_folders()
+@change_store.session
 def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords, *,
                           disk_cache: LinkedReviewCache | None = None) -> str:
     """Render Review links and report details for items on the List."""
@@ -3443,9 +3904,10 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                                              members, zone=user_zone(), sources=sources)
     updates: list[str] = []
     for entry, reviews in zip(entries, reviews_by_row, strict=True):
-        incomplete = bool(sources.notices) and not _has_all_review_details(entry.item, reviews)
-        if incomplete and not any(key in reviews for key in review_detail_keys(entry.item)):
+        found = _found_review_details(entry.item, reviews) if sources.notices else (True,)
+        if not any(found):
             continue
+        incomplete = not all(found)
         flag = ' data-list-review-read-incomplete' if incomplete else ''
         change_keys = item_changes(entry, changes).keys
         updates.append(f'<template data-list-review-key="{record_table.identity_attribute(entry.key)}"'
@@ -3459,19 +3921,56 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     return ''.join(updates)
 
 
+@record_store.shared_record_folders()
+@change_store.session
+def render_closed_review_updates(root: Path, members: staff.StaffSnapshot, *,
+                                 disk_cache: LinkedReviewCache | None = None) -> str:
+    """Render the linked Review status of the Closed rows from their projections."""
+    rows = [(row.summary, row.closed["review_keys"], row.studio.facts["review_version"])
+            for row in the_list.list_projections().rows
+            if row.closed is not the_list.NoClosedRow.OPEN and row.closed["review_keys"]
+            and not the_list.projected_import(row.summary.keeper, row.summary.id, row.studio.facts)]
+    if not rows:
+        return ''
+    sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+    changes = review_page.read_linked_changes(root, {key for summary, _, _ in rows for key in summary.reviews},
+                                             members, zone=user_zone(), sources=sources)
+    linked = [_linked_changes(summary.keeper, summary, changes).keys for summary, _, _ in rows]
+    shown = [tuple(key for key in keys if key not in changed)
+             for (_, keys, _), changed in zip(rows, linked, strict=True)]
+    reviews_by_row = requested_review_rows(root, members, LinkedReviewRead.FROM_DISK,
+                                          (review_page.ListReviewKeys(frozenset(), frozenset(keys)) for keys in shown),
+                                          disk_cache=disk_cache, sources=sources)
+    today = the_list.now()
+    updates: list[str] = []
+    for (summary, _, version), keys, reviews in zip(rows, shown, reviews_by_row, strict=True):
+        updates.append(f'<template data-list-review-key="{record_table.identity_attribute(summary.key)}"'
+                       + f' data-list-review-version="{html.escape(version, quote=True)}">'
+                       + '<span data-list-review-summary>'
+                       + review_keys_summary(keys, reviews, today, closed=True) + '</span></template>')
+    return ''.join(updates)
+
+
 def review_version(item: list_records.ListItem) -> str:
     key = item.report.evidence_key if isinstance(item.report, list_records.ListReport) else ''
-    return html.escape(json.dumps((str(item.updated), len(item.log), item.reviews, key)), quote=True)
+    version: tuple[object, ...] = (str(item.updated), len(item.log), item.reviews, key)
+    if item.later_reports:
+        # Keep the report words out of the page data.
+        history = json.dumps([asdict(report) for report in item.later_reports])
+        version += (hashlib.sha256(history.encode()).hexdigest(),)
+    return html.escape(json.dumps(version), quote=True)
 
 
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
                           mark: TopPriorityMark, menu: str, change_read: str = '') -> str:
     top = top_button(mark)
+    work = work_buttons(entry)
+    setting = mockup_setting(entry)
     unpause = unpause_button(entry.item)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, list_records.ListReport) else ''
     close = (CLOSE_ITEM_BUTTON if entry.item.state is not list_records.ItemState.CLOSED
              and the_list.is_refusal_question(entry.item) else '')
-    if not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
+    if not work and not setting and not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
         return ""
     parked = '' if parking_label else ' hidden'
     unpark = parked if entry.item.state != list_records.ItemState.CLOSED else ' hidden'
@@ -3482,7 +3981,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + close + read + top + unpause + menu
+            + setting + '<div class="list-actions">' + work + close + read + top + unpause + menu
             + '<div class="list-parking-actions">'
             + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
             + repair + '<span role="status" data-send-status hidden></span></form>')
@@ -3551,18 +4050,56 @@ def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: lis
     return '<div data-unread-replies>' + list_replies + linked_html + '</div>'
 
 
+def plan_item_cells(row: the_list.ListProjection, today: datetime, members: staff.StaffSnapshot,
+                    definition: workflow.Definition) -> str:
+    item = row.studio.display
+    reply = item_reply(item, parked=plan_panel.parked(item, row.studio.facts, today), unread_reply=row.summary.has_unread_reply,
+                       open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
+                       open_ask=bool(the_list.needs_me_asks(item, members)),
+                       agent_question=the_list.question_needs_nate(item), open_followup=row.studio.facts["followup"])
+    badge = item_state_badges(item, reply.state_pill, show_saved_answer=False, definition=definition)
+    return plan_panel.cells(row.summary, badge, item_link_target(row.summary.keeper, row.summary).fragment())
+
+
+def waits_for_nate(item: list_records.ListItem) -> bool:
+    return (the_list.question_item(item) is list_records.QuestionItemKind.TO_NATE
+            and list_records.ItemMark.NEEDS_ME in item.marks)
+
+
+def has_words_field(item: list_records.ListItem, replies: UnreadItemReplies) -> bool:
+    """Say if the card of this item has a field for nate's words."""
+    if item.state is list_records.ItemState.CLOSED:
+        return False
+    return not waits_for_nate(item) or the_list.question_can_ask_followup(
+        item, replies.list_ids, shown_linked_answer=bool(replies.linked))
+
+
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
             names: staff_names.StaffNames, visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
             replies: UnreadItemReplies, *, parking_label: str, schedule: DisplayedSchedule, mark: TopPriorityMark,
             progress: ListProgress, routing: the_list.ListQuestionRouting,
-            root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
-            change_keys: frozenset[str] = NO_CHANGE_KEYS, links: ListLinks | None = None) -> str:
+            pictures: PictureLinkStore | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
+            change_keys: frozenset[str] = NO_CHANGE_KEYS, links: ListLinks | None = None,
+            definition: workflow.Definition, plan: plan_panel.PlanDetail | plan_panel.NoPanel = plan_panel.NoPanel.ABSENT) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is list_records.ItemState.CLOSED:
-        return closed_detail(entry, today, secret, names, progress, replies, root=root, linked_items=linked_items,
+        return closed_detail(entry, today, secret, names, progress, replies, pictures=pictures, linked_items=linked_items,
                              reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links,
-                             changes_html=changes_html, change_keys=change_keys)
+                             changes_html=changes_html, change_keys=change_keys, definition=definition)
+    approval_buttons = approval_status = ""
+    panel = ""
+    if isinstance(plan, plan_panel.PlanDetail):
+        def result_time(moment: datetime) -> str:
+            local = moment.astimezone(today.tzinfo)
+            if local.date() == today.date():
+                return local.strftime("%H:%M %Z")
+            return short_list_time(local, today.tzinfo)
+
+        approval_buttons = plan_panel.buttons(entry.keeper, item, definition, plan.press)
+        approval_status = plan_panel.running(plan.press, definition)
+        panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition),
+                               definition, result_time)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -3581,24 +4118,24 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
                                     show_unread=False, show_pending=item.question_kind is not list_records.QuestionItemKind.TO_NATE)
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
-    waits_for_answer = (the_list.question_item(item) is list_records.QuestionItemKind.TO_NATE
-                        and list_records.ItemMark.NEEDS_ME in item.marks)
     change_read = replies.read_data()
-    if waits_for_answer and not the_list.question_can_ask_followup(
-            item, replies.list_ids, shown_linked_answer=bool(replies.linked)):
+    if not has_words_field(item, replies):
         can_read = the_list.question_can_mark_read(item, replies.list_ids, shown_linked_answer=bool(replies.linked))
         form = waiting_feedback_form(entry, secret, "", names.members, unread=can_read,
-                                     mark=TopPriorityMark.HIDDEN, menu=work_item_menu(item, names.members), change_read=change_read)
+                                     mark=TopPriorityMark.HIDDEN, change_read=change_read,
+                                     menu=work_item_menu(entry, names.members, definition=definition))
     else:
         form = feedback_form(entry, secret, members=names.members, parking_label=parking_label, schedule=schedule,
-                             today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read)
+                             today=today, mark=mark, routing=routing, unread_answers=replies.list_ids, change_read=change_read,
+                             definition=definition, approval_buttons=approval_buttons, approval_status=approval_status)
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, replies, progress,
         ask_boxes(entry, secret, names), latest_answer=latest_answer, schedule=schedule,
         linked_items=linked_items, changes_html=changes_html,
-        change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
-        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
-        failed_questions=failed, report_evidence=report_evidence(item, reviews))
+        change_keys=change_keys, description=description_section(entry, secret, links, names) + panel, links=links,
+        pictures=PictureLinkAccess(pictures, secret) if isinstance(pictures, PictureLinkStore) else pictures,
+        failed_questions=failed, report_evidence=report_evidence(item, reviews),
+        plan_shown=isinstance(plan, plan_panel.PlanDetail), definition=definition)
 
 
 HANA_HISTORY = re.compile(r"hana/[AD][1-9]\d*")
@@ -3700,25 +4237,25 @@ def import_verdict(keys: Sequence[str]) -> str:
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   progress: ListProgress, replies: UnreadItemReplies, *,
-                  reviews: ReviewRecords, root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
+                  reviews: ReviewRecords, pictures: PictureLinkStore | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
                   changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, linked_items: str = "",
-                  links: ListLinks | None = None) -> str:
+                  links: ListLinks | None = None, definition: workflow.Definition) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     reports: list[investigation.Investigation] = []
     history = ""
     if the_list.closed_import(item):
-        for key in item.reviews:
+        for key in linked_review_keys(item):
             reports.extend(imported_investigation(key))
         history = import_details(item.number, [key for key in item.reviews if not key.startswith("investigation/")])
         if history or reports:
             changes_html = history
     else:
-        for key in item.reviews:
+        for key in linked_review_keys(item):
             if (review := reviews.get(key)) and isinstance(review.source, review_items.InvestigationSource):
                 reports.append(review.source.record)
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
-    menu = work_item_menu(item, names.members)
+    menu = work_item_menu(entry, names.members, definition=definition)
     if replies:
         sections += panel_questions(entry, item.questions, today, replies.list_ids, names,
                                     answer_links=AnswerLinks(entry.keeper, links), show_unread=False)
@@ -3732,20 +4269,24 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
                         changes_html=changes_html, change_keys=change_keys, links=links,
                         description="" if (history or reports and the_list.closed_import(item)) and not item.description
                         else description_section(entry, secret, links, names),
-                        pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
-                        report_evidence=report_evidence(item, reviews), investigations=tuple(reports))
+                        pictures=PictureLinkAccess(pictures, secret) if isinstance(pictures, PictureLinkStore) else pictures,
+                        report_evidence=report_evidence(item, reviews), investigations=tuple(reports), definition=definition)
 
 
+@change_store.session
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
                        review_records: ImmediateReviewRecords, held_unlinks: HeldSequenceUnlinks | None = None) -> bytes:
     """Render the detail for a single List record."""
+    definition = workflow.read()
     item = entry.item
     today = the_list.now().astimezone(user_zone())
     names = staff_names.StaffNames(staff.snapshot())
     imported = the_list.closed_import(item)
+    item_details.end_step("names")
     changes = (ItemChangesSection() if imported else item_changes(
         entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone())))
     replies = unread_item_replies(item, changes)
+    item_details.end_step("changes")
     reviews: ReviewRecords = {}
     if not imported and review_detail_keys(item, change_keys=changes.keys):
         # Only matching records need handoff checks. Keep the published copies when available.
@@ -3753,49 +4294,68 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
             {} if review_records is LinkedReviewRead.FROM_DISK else review_records,
             review_page.ListReviewKeys.for_items((item,)), members=names.members,
             mode=review_page.ListReviewReadMode.FILL_MISSING,
-            read=lambda keys: read_linked_reviews(root, members=names.members, keys=keys))
+            read=lambda keys: read_opened_reviews(root, names.members, keys,
+                                                  (list_records.ScannedListRow(entry.keeper, item),)))
         reviews = {review_page.review_key(key): value for key, value in selected.items()}
+    item_details.end_step("reviews")
     visibility = (list_question_delivery.question_visibility(entry.keeper, item, status)
                   if item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item)
                   else list_question_delivery.QuestionAttention())
+    item_details.end_step("question")
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
-    routing = list_routing(names.members, conf.read("review_links"))
+    settings = conf.read("review_links")
+    routing = list_routing(names.members, settings)
     secret = form_secret(root)
-    held = () if held_unlinks is None else held_unlinks.get(list_records.list_folder_identity(entry.keeper), ())
+    folder = record_store.live_list_folder(list_records.list_folder_identity(entry.keeper))
+    held = () if held_unlinks is None else held_unlinks.get(folder, ())
+    item_details.end_step("settings")
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
-    body = details(entry, today, secret, reviews, names, visibility, replies,
-                   parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
-                   schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
-                   progress=item_progress(item, names, schedule), routing=routing, root=root,
-                   linked_items=sequence_html(entry, links.group(item, today), names.members, secret), links=links,
-                   # List 2929: a Closed item shows its changes too; most old finished items are Closed.
-                   changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
-                                                    frozenset(reply.change.key for reply in replies.linked), names.members),
-                   change_keys=changes.keys)
+    item_details.end_step("links")
+    model = list_settings.read_model(list_records.folder(entry.keeper))
+    plan = plan_panel.load(entry.keeper, item, model)
+    if isinstance(plan, plan_panel.PlanDetail):
+        entry = ListRecord(entry.keeper, plan.view.shown(item))
+    pictures = PictureLinkStore(root)
+    item_details.end_step("plan")
+    with new_item_dialog.saved_submission_settings(settings):
+        progress = item_progress(item, names, schedule)
+        item_details.end_step("progress")
+        linked_items = sequence_html(entry, links.group(item, today, model=model), names.members, secret,
+                                     model=model, definition=definition)
+        item_details.end_step("sequence")
+        # List 2929: a Closed item shows its changes too; most old finished items are Closed.
+        changes_html = render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
+                                           frozenset(reply.change.key for reply in replies.linked), names.members,
+                                           definition=definition)
+        item_details.end_step("change rows")
+        body = details(entry, today, secret, reviews, names, visibility, replies, plan=plan,
+                       parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
+                       schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
+                       progress=progress, routing=routing, pictures=pictures, linked_items=linked_items, links=links,
+                       changes_html=changes_html, change_keys=changes.keys, definition=definition)
+    item_details.end_step("text")
     # A fragment can name a Closed item that the initial page omitted.
     row = ""
     if item.state is list_records.ItemState.CLOSED:
         facts, _ = project_studio_row(entry.keeper, item, detail_revision(item, body, secret))
-        markup = linked_closed_row(entry, 0, names=names, today=today, secret=secret,
+        markup = linked_closed_row(entry, 0, model=model, names=names, today=today, secret=secret,
                                    owner_display=owner_displays(names, {entry.key: facts}), links=links,
-                                   pictures=PictureLinkStore(root), facts=facts)
+                                   pictures=pictures, facts=facts, definition=definition,
+                                   reviews=reviews, change_keys=changes.keys)
         row = f'<template data-linked-row><table>{markup}</table></template>'
+        # A closed card needs live controls only when the browser still has a draft.
+        if not imported:
+            composer = feedback_form(entry, secret, members=names.members, parking_label="", schedule=schedule,
+                                     today=today, routing=routing, unread_answers=replies.list_ids, definition=definition)
+            links_html = review_links(item, reviews, today, change_keys=changes.keys)
+            body += f'<template data-draft-controls>{links_html}{composer}</template>'
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>{row}'.encode())
-
-
-# A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
-# A bare path has two or more parts, so a command such as /new_item stays searchable.
-# A cut title can end inside an open quote.
-_PASTED_PATH = re.compile("|".join((r"""(["'`])(?:file://)?(?:~/|/[^/\s"'`]+/)[^\n]*?(?:\1|$)""",
-                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)[^\n]*?"
-                                     + r"\.(?i:png|jpe?g|gif|webp|heic|pdf|mov|mp4|txt|log|md|json)(?![\w.])",
-                                     r"(?<!\S)(?:file://)?(?:~/|/[^/\s]+/)(?:\\ |\S)*")))
 
 
 def request_search_words(item: list_records.ListItem) -> str:
     """Read the request words that the text search matches, without pasted file paths."""
-    return _PASTED_PATH.sub(" ", the_list.added_words(item))
+    return item_links.PASTED_PATH.sub(" ", the_list.added_words(item))
 
 
 def description_body_html(item: list_records.ListItem, links: AnswerLinks) -> str:
@@ -3813,7 +4373,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks, names:
         heading = change_page.filing_words_heading(heading, the_list.item_filing(item), names)
     editor = button = ''
     if secret and item.state is not list_records.ItemState.CLOSED:
-        request = secrets.token_hex(16)
+        request = form_nonce.take()
         token = signed_token(secret, entry.keeper, item.id, request)
         button = ('<button type="button" data-edit-description aria-label="Edit description"'
                   f' title="Edit description">{page_frame.EDIT_PENCIL}</button>')
@@ -3841,38 +4401,63 @@ VALUE_PICKER_TEMPLATE = '<template id="list-value-picker">' + value_picker() + v
 OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-tag-editor>' + TAG_EDIT_STATUS + '</div></template>'
 
 
+def answer_failures(root: Path, ids: Iterable[str], members: staff.StaffSnapshot,
+                    stamps: dict[Path, record_store.FileStamp] | None) -> dict[str, str]:
+    """Return the current notice for each saved answer."""
+    messages: dict[str, str] = {}
+    for identity in ids:
+        try:
+            if stamps is not None:
+                path = root / go_ledger.LEDGER_FOLDER / f"{identity}.json"
+                stamps[path] = record_store.file_stamp(path)
+            entry = go_ledger.read(root, identity)
+        except (OSError, ValueError):
+            continue
+        missing = reported_recipients(entry, members)
+        messages[entry["ask"]] = (f'{entry["what"]} Not sent to {missing}.' if missing else
+                                  NO_DELIVERY_UNCONFIRMED if go_ledger.is_unsent(entry) and not go_ledger.sending(entry) else "")
+    return messages
+
+
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
-              reviews: ReviewDisplay, *, pictures: PictureLinkStore, owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
-              open_question: bool, open_followup: bool, open_ask: bool, asked_after_park: bool = False,
-              agent_question: bool = False,
+              reviews: ReviewDisplay, *, model: list_settings.Model, pictures: PictureLinkStore,
+              step: list_records.WorkStep | list_records.NoStep,
+              plan: plan_panel.PlanView | plan_panel.NoPanel = plan_panel.NoPanel.ABSENT,
+              document_version: tuple[int, ...] = (),
+              owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
+              open_question: bool, open_followup: bool, open_ask: bool, needs_me: bool, asked_after_park: bool = False,
+              agent_question: bool = False, source_stamps: dict[Path, record_store.FileStamp] | None = None,
               visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
               replies: UnreadItemReplies, schedule: DisplayedSchedule, mark: TopPriorityMark,
               hidden: bool = False, links: ListLinks,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
-              reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "") -> str:
+              reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "",
+              definition: workflow.Definition,
+              queued: owner_work.QueuedWork | owner_work.NoWork = owner_work.NoWork.NOT_IN_WORK) -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
     unread_at = list_records.time_value(facts["unread_at"])
     unread = isinstance(unread_at, datetime)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer)
-    progress = ListProgress("", list_records.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "", True)
+    progress = ListProgress("", list_records.NoTimestamp.UNSET, displayed_work(item, schedule)[1], "")
     if facts["repair_step"]:
         producer_html = names.html(item.producer, producer)
         progress = progress._replace(next_step=producer + " repairs it again", repair_producer_html=producer_html)
-    if isinstance(item.report, list_records.ListReport) and item.state is list_records.ItemState.DELIVERED and not awaits_check(item):
-        progress = progress._replace(next_step="", show_next_step=False)
     scheduled = not isinstance(schedule, list_records.NoSchedule)
     eta, _ = displayed_work(item, schedule)
     due = the_list.eta_due(eta)
-    timed = shows_eta(item, eta, scheduled=scheduled)
+    timed = isinstance(plan, plan_panel.NoPanel) and shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
     change_unread = replies.change_time
-    values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
+    values: tuple[object, ...] = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
               shown_state(item, pill).casefold(), progress.next_step.casefold(),
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
+    rank = queued.place if isinstance(queued, owner_work.QueuedWork) and isinstance(queued.place, int) else None
+    if model is list_settings.Model.NEW:
+        values += ((rank, owner_sort) if rank is not None else None,)
     parking = (list_records.ParkUntilDelivered.DELIVERED.value
                if item.parked_until is list_records.ParkUntilDelivered.DELIVERED else str(parked).lower())
     key = entry.key
@@ -3880,6 +4465,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(list_records.item_type(item)),
         "state": item.state.value, "marks": json.dumps(list_records.ordered_marks(item.marks)),
+        "needs-me": str(needs_me).lower(),
+        "unpark-needs-me": str(the_list.needs_nate(item, names.members, parked=False, asked_after_park=False)
+                               if parked else needs_me).lower(),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "reply-chip": reply.chip.value, "reply-pill": pill or "",
         "unpark-reply-chip": unparked_reply.chip.value, "unpark-reply-pill": unparked_reply.state_pill or "",
@@ -3888,20 +4476,27 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if sources := investigation_search(item, names.members):
+        attributes["investigations"] = sources
+    if ids := facts["answer_deliveries"]:
+        attributes["answer-failures"] = json.dumps(answer_failures(pictures.root, ids, names.members, source_stamps))
     if conversation_membership(item) is not None:
         attributes["conversation-chip"] = reply.chip.value
-    if delivery := delivered_key(key, item.state, facts["state_entered"]):
+    if item.conversation is not None:
+        attributes["has-conversation"] = "true"
+    if isinstance(plan, plan_panel.NoPanel) and (delivery := delivered_key(key, item.state, facts["state_entered"])):
         attributes["delivery-key"] = delivery
     for name, active in (
         ("keeper-produces", item.producer == entry.keeper), ("open-followup", open_followup),
         ("asked-after-park", asked_after_park), ("open-ask", open_ask), ("agent-question", agent_question),
+        ("work-question", has_work_question(entry)),
     ):
         if active:
             attributes[name] = "true"
     if search_text.request:
         attributes["request-words"] = search_text.request
     if item.state is not list_records.ItemState.CLOSED:
-        title_request = secrets.token_hex(16)
+        title_request = form_nonce.take()
         attributes["title-request"] = title_request
         attributes["title-token"] = signed_token(secret, entry.keeper, item.id, title_request)
     if change_unread is not None:
@@ -3917,7 +4512,13 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
     detail_keys = review_detail_keys(item, change_keys=change_keys, original_question=facts["question_review_key"])
-    if reviews is LinkedReviewRead.AFTER_RENDER and detail_keys:
+    shows_reviews = (any(identity not in change_keys for identity in keys)
+                     and not (item.state is list_records.ItemState.CLOSED
+                              and the_list.projected_import(entry.keeper, item.id, facts)))
+    if item.state is list_records.ItemState.CLOSED:
+        if shows_reviews:
+            attributes["closed-review-version"] = facts["review_version"]
+    elif reviews is LinkedReviewRead.AFTER_RENDER and detail_keys:
         attributes["list-review-version"] = facts["review_version"]
     if item.tags:
         attributes["tags"] = json.dumps([tag.text for tag in item.tags], ensure_ascii=False)
@@ -3928,46 +4529,51 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                                         aria_controls=panel, id=f"list-toggle-{row_id}",
                                         **({"aria_description": created} if created else {}))
     row_id = html.escape(row_id)
-    title = type_icon(list_records.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
+    title = type_icon(list_records.item_type(item), model=model, definition=definition) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
-    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links)
+    word = step_word(step, definition) if model is list_settings.Model.NEW else ""
+    if word:
+        attributes["step"] = word
+    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late,
+                              step=word, definition=definition)
+    if isinstance(plan, plan_panel.PlanView) and plan.text:
+        state += f'<small data-plan-count>{plan.text}</small>'
+    waits = waits_html(item, links, model, queued)
+    state += waits
     if late_reason:
         attributes["late-reason"] = late_reason
         state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
-    if reply.chip is ListChip.ANSWERED or (item.conversation is not None and replies.list_ids):
-        state += question_path.NEW_ANSWER_HTML
+    if shows_new_answer(item, reply, replies):
+        state += new_answer_html(definition)
     if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
     if isinstance(item.report, list_records.ListReport) and facts["state_entered"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(facts["state_entered"]), today) + '</small>'
     if open_question:
         state += question_answering_note(entry, names, followup=open_followup)
-    state += words_note(entry, names, today)
+    if not facts.get("choice_failures"):
+        state += words_note(entry, names, today)
     state += check_row_html(item, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
         if facts["follow_scheduled"] and item.start_delay_hours:
             state += (f'<small data-start-delay-note>{delay_words(item.start_delay_hours)} after'
                       + f' {item_names(the_list.after_numbers(item))}</small>')
-    parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
+    parking_label = field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
     if item.state is list_records.ItemState.CLOSED and the_list.projected_import(entry.keeper, item.id, facts):
         state += import_verdict(item.reviews)
-    elif any(identity not in change_keys for identity in keys):
+    elif shows_reviews:
         if reviews is LinkedReviewRead.AFTER_RENDER:
-            state += f'<small data-list-review-summary="{REVIEW_UNAVAILABLE}">Checking linked reviews…</small>'
+            state += CHECKING_REVIEWS
         else:
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
-    sent, recipient_id, alerted_to = facts["feedback"]
-    if sent:
-        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
-        alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
-        state += ('<small data-feedback-notice>not sent to ' + recipient + "; " + alert + ", "
-                  + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
+    state += choice_failure_line(facts.get("choice_failures", ()), names, facts.get("choice_names", {}))
+    state += feedback_notice_html(facts["feedback"], names, today)
     overdue = timed and not scheduled and due is not None and due < today
     eta_class = "list-eta warning" if overdue else "list-eta"
     full_eta = html.escape(eta_text(eta, today)) if timed else "—"
@@ -3975,38 +4581,56 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     eta_cell = (f'<span class="{eta_class}" id="list-eta-{row_id}" tabindex="0" title="{full_eta}">'
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
-    cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta_cell,
-             title + row_tags(tag.text for tag in item.tags), state, "—" if item.state == list_records.ItemState.CLOSED else progress.next_step_html())
+    cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta_cell,
+             title + row_tags(tag.text for tag in item.tags), state, progress.next_step_cell(item))
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in detail_keys if key in reviews))
     prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
+    sequence = links.sequence_version(item, today, model=model)
     # The Late mark turns on when the producer order is sent, so the card version carries it.
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
-                    closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
+                    picture_versions(pictures, entry.keeper, item.id, facts["picture_urls"]), prose_version)
+    if isinstance(plan, plan_panel.PlanView):
+        version_data += (plan.items, document_version, today.date())
+    if model is list_settings.Model.NEW:
+        cells = (*cells[:2], str(rank) if rank is not None else "", *cells[2:])
+        version_data = (*version_data, rank, waits)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
-    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden)
+    extra = ""
+    if needs_me or attributes["unpark-needs-me"] == "true":
+        start, waits, wait_asks = needs_me_items.render(entry.keeper, item, names, today,
+            approval=partial(approval_form, entry, secret=secret), owner_name=partial(owner_name, names.members),
+            text=item_text_html)
+        attributes["wait-start"] = start
+        attributes["wait-asks"] = json.dumps(wait_asks)
+        extra = f'<td colspan="{len(cells)}" data-wait-cell>{waits}</td>'
+    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra,
+                           labels=RANK_HEADERS if model is list_settings.Model.NEW else HEADERS,
+                           queued_work=isinstance(queued, owner_work.QueuedWork))
 
 
 def list_row_markup(attributes: Mapping[str, str], panel: str, cells: tuple[str, ...], card_version: str,
-                    prose_version: str, *, hidden: bool) -> str:
+                    prose_version: str, *, labels: tuple[str, ...], hidden: bool, extra: str = "",
+                    queued_work: bool = False) -> str:
     attrs = ''
     for name, value in attributes.items():
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
                    else html.escape(value, quote=True))
         attrs += f' data-{name}="{escaped}"'
     panel = html.escape(panel)
-    row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
-                  + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
+    marker = ' data-queued-work' if queued_work else ""
+    row = ''.join('<td' + (' class="record-id"' if label == '#' else '')
+                  + (f' data-list-rank="{cell}"{marker}' if label == "Rank" else '')
+                  + f' data-label="{label}">{cell}</td>' for label, cell in zip(labels, cells))
     hidden_attr = ' hidden' if hidden else ''
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
             + f' data-list-prose-version="{prose_version}"'
-            + f'{hidden_attr}><tr class="list-row">' + row
-            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
+            + f'{hidden_attr}><tr class="list-row">' + row + extra
+            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(cells)}"></td></tr></tbody>')
 
 
 def detail_revision(item: list_records.ListItem, body: str, secret: str) -> str:
@@ -4059,11 +4683,22 @@ class PriorityWordsDelivery:
     outcome: Literal["saved", "unknown"]
 
 
+@dataclass(frozen=True)
+class PriorityWithStart(PriorityWordsDelivery):
+    start_notice: ListFeedbackDelivery
+
+
 class RefusedPriorityWords(Enum):
     NOT_SAVED = "not_saved"
 
 
-ListActionSubmission = ListActionNotice | ListActionWithWords | PriorityWordsDelivery | RefusedPriorityWords
+@dataclass(frozen=True)
+class PlanApprovalDelivery:
+    notices: tuple[ListFeedbackDelivery, ...]
+    pending: bool = False
+
+
+ListActionSubmission = ListActionNotice | ListActionWithWords | PriorityWordsDelivery | RefusedPriorityWords | PlanApprovalDelivery
 
 
 class NotFixedReceiptState(StrEnum):
@@ -4121,12 +4756,16 @@ class TaskRowAssignment(TypedDict):
 
 
 class SavedActionState(TypedDict):
+    plan_count: NotRequired[str]
     task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
+    step: NotRequired[str]
     unread: str
     unread_sort: float
     item_state: str
     item_marks: NotRequired[str]
+    needs_me: NotRequired[str]
+    unpark_needs_me: NotRequired[str]
     parked: str
     parked_until: str
     check_html: str
@@ -4142,6 +4781,7 @@ class SavedActionState(TypedDict):
     asked_after_park: NotRequired[str]
     open_ask: str
     agent_question: NotRequired[str]
+    work_question: NotRequired[str]
     unread_delivery: NotRequired[str]
     unread_answer: str
     waiting_details_html: NotRequired[str]
@@ -4201,10 +4841,19 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                  review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                  include_detail: bool = False, top_priority: TopPriority = TopPriority.HIDDEN,
                  include_top_band: bool = False,
-                 read_closed_detail: bool = False) -> SavedActionState:
+                 model: list_settings.Model | Literal["read"] = "read",
+                 read_closed_detail: bool = False, definition: workflow.Definition | Literal["read"] = "read") -> SavedActionState:
+    if definition == "read":
+        definition = workflow.read()
+    if model == "read":
+        model = list_settings.read_model(list_records.folder(owner))
     zone = user_zone()
     today = the_list.now()
     local_today = today.astimezone(zone)
+    saved_item = item
+    plan = plan_panel.load(owner, item, model)
+    if isinstance(plan, plan_panel.PlanDetail):
+        item = plan.view.shown(item)
     parking = item.parked_until
     parked_until = (parked_label(parking, zone)
                     if parking is not list_records.NoTimestamp.UNSET and the_list.parking_active(parking, today) else "")
@@ -4223,7 +4872,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     replies = unread_item_replies(item, changes)
     asked_after_park = parked and the_list.asked_after_park(item)
     open_ask = bool(the_list.needs_me_asks(item, members))
-    agent_question = the_list.has_open_question_to_nate(item)
+    agent_question = the_list.question_needs_nate(item)
     unread_reply = bool(replies)
     reply = item_reply(item, parked=parked and not asked_after_park, unread_reply=unread_reply,
                        open_question=open_question, open_ask=open_ask, agent_question=agent_question)
@@ -4233,8 +4882,10 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
-                               "late_reason": the_list.late_reason(item, local_today, zone=zone),
+                               "late_reason": "" if isinstance(plan, plan_panel.PlanDetail) else the_list.late_reason(saved_item, local_today, zone=zone, model=model),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
+                               "needs_me": str(the_list.needs_nate(item, members, parked=parked, asked_after_park=asked_after_park)).lower(),
+                               "unpark_needs_me": str(the_list.needs_nate(item, members, parked=False, asked_after_park=False)).lower(),
                                "parked": str(parked).lower(), "parked_until": parked_until,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
@@ -4247,24 +4898,29 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "asked_after_park": str(asked_after_park).lower(),
                                "open_ask": str(open_ask).lower(),
                                "agent_question": str(agent_question).lower(),
+                               "work_question": str(has_work_question(entry, model=model)).lower(),
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
+    if model is list_settings.Model.NEW:
+        saved["step"] = step_word(list_records.shown_step(saved_item), definition)
+        if list_records.item_type(saved_item) is list_records.ItemType.PLAN:
+            saved["plan_count"] = plan.view.text if isinstance(plan, plan_panel.PlanDetail) else ""
     if item.conversation is not None:
         saved["conversation_chip"] = reply.chip.value if conversation_membership(item) is not None else ""
     if open_question and (item.question_kind is list_records.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
         saved["question_note_html"] = question_answering_note(entry, staff_names.StaffNames(members))
     if include_detail and item.question_kind is not list_records.NoQuestionItem.ORDINARY:
-        saved["sequence_state_html"] = item_state_badges(item, location=ItemBadgeLocation.SEQUENCE)
+        saved["sequence_state_html"] = item_state_badges(item, location=ItemBadgeLocation.SEQUENCE, definition=definition)
     if include_top_band:
         saved["top_band_html"] = (
-            top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members))
+            top_item_band(ListRecord(owner, item), local_today, staff_names.StaffNames(members), definition=definition)
             if top_priority_mark(top_priority, members, item) is TopPriorityMark.TOP_ITEM else "")
     if scheduled:
         saved["scheduled_note"] = schedule_label(schedule, local_today)
     if include_detail:
-        eta, _ = displayed_work(item, schedule)
-        timed = shows_eta(item, eta, scheduled=scheduled)
+        eta, _ = displayed_work(saved_item, schedule)
+        timed = isinstance(plan, plan_panel.NoPanel) and shows_eta(saved_item, eta, scheduled=scheduled)
         saved.update(eta_short=eta_cell_text(eta, local_today) if timed else "—",
                      eta_full=eta_text(eta, local_today) if timed else "—",
                      eta_sort=eta_sort_value(eta, local_today, timed=timed))
@@ -4296,9 +4952,9 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     names = staff_names.StaffNames(members)
     progress = item_progress(item, names, schedule)
     if report:
-        saved["state_time_html"] = report_state_time(item, local_today)
+        saved["state_time_html"] = report_state_time(saved_item, local_today)
     if report or include_detail:
-        saved["next_step_html"] = progress.next_step_html()
+        saved["next_step_html"] = progress.next_step_cell(item)
         saved["next_step_sort"] = progress.next_step.casefold()
     read_closed = read_closed_detail and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
@@ -4312,22 +4968,26 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
             if review_records is not LinkedReviewRead.FROM_DISK:
                 reviews = linked_reviews(reading.root, members, review_records, item, defer_missing=True)
     changes_html = (render_item_changes(item, changes, change_card_browser(reading.root) if changes.items else None,
-                                        frozenset(reply.change.key for reply in replies.linked), members)
+                                        frozenset(reply.change.key for reply in replies.linked), members, definition=definition)
                     if read_closed or has_detail else '')
     if read_closed:
         secret = form_secret(reading.root)
         body = closed_detail(entry, local_today, secret, names, progress, replies, reviews=reviews,
-                             root=reading.root, changes_html=changes_html, change_keys=changes.keys)
+                             pictures=PictureLinkStore(reading.root), changes_html=changes_html, change_keys=changes.keys, definition=definition)
         saved.update(detail_html=body, detail_revision="action:" + detail_revision(item, body, secret))
     if has_detail:
         secret = form_secret(reading.root)
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
+        linked_items = ""
+        if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
+            sequence = ListLinks.loaded(owner).group(item, local_today, model=list_settings.Model.NEW)
+            linked_items = sequence_html(entry, sequence, members, secret, model=list_settings.Model.NEW, definition=definition)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, replies, parking_label=parked_until,
+                       visibility, replies, plan=plan, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
-                       routing=the_list.ListQuestionRouting(members), root=reading.root,
-                       changes_html=changes_html, change_keys=changes.keys)
+                       routing=the_list.ListQuestionRouting(members), pictures=PictureLinkStore(reading.root),
+                       changes_html=changes_html, change_keys=changes.keys, definition=definition)
         if waiting:
             saved["waiting_details_html"] = body
         if include_detail:
@@ -4380,7 +5040,8 @@ def _replay_ask(keeper: staff.StaffId, item: list_records.ListItem, receipt: lis
 
 def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.PageRequest,
                 status: change_page.DeliveryStatus, shown: the_list.ListQuestionSignature | the_list.ListQuestionRoute,
-                seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate
+                seen: list_records.UnreadUpdate | list_records.NoUnreadUpdate,
+                route: the_list.OrdinaryQuestion | the_list.QuestionBack
                 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Serialize the receipt check and submission of List Ask requests."""
     with exclusive(list_records.folder(keeper) / f".{identity}.ask.lock"):
@@ -4389,9 +5050,9 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
                         if list_records.is_page_source(entry.source) and isinstance(entry.what, list_records.QuestionRequestReceipt)
                         and entry.what.request.request == request.request), None)
         if receipt is None:
-            return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
+            return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen, route=route)
         if not receipt.request.matches(request):
-            raise list_records.ListError("this request already has a different action or words")
+            raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
         message = list_question_delivery.saved_question(item, request.request)
         if message is not None and message.intent is not None:
             question = next((q for q in item.questions if q.question_id == message.local_question), None)
@@ -4400,7 +5061,7 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
                 with status.locked():
                     if not status.path(saved.page(), saved.source.row).exists():
                         if message.words != request.words:
-                            raise list_records.ListError("this request already has a different action or words")
+                            raise list_records.ListError(list_records.REQUEST_USED_REFUSAL)
                         return list_question_delivery.claim_saved_question(keeper, item, message, status)
         return _replay_ask(keeper, item, receipt, status)
 
@@ -4430,8 +5091,6 @@ class SchedulePageAction:
         if re.fullmatch(r"[0-9]{1,10}", number) is None:
             raise question_record.AnswerRefused("use the run shown on the List page")
         words = fields.get("schedule_words", [""])[0].strip()
-        if len(words) > 10000:
-            raise question_record.AnswerRefused("Use at most 10000 characters for the instruction.")
         revision = fields.get("schedule_revision", [""])[0]
         if revision and re.fullmatch(r"[0-9a-f]{64}", revision) is None:
             raise question_record.AnswerRefused("Use the schedule shown on the List page.")
@@ -4479,15 +5138,26 @@ def _list_request(fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str
     return keeper, identity, prefix.format() + retry, prefix
 
 
-def _signed_list_request(root: Path, fields: dict[str, list[str]]) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+class ListTokenRefused(question_record.AnswerRefused):
+    """The server cannot prove that its page made this form."""
+
+
+def _check_token(root: Path, keeper: staff.StaffId, identity: str, prefix: str, token: str) -> None:
+    try:
+        secret = form_secret(root)
+    except ValueError as error:
+        raise ListTokenRefused(str(error)) from error
+    if not any(secrets.compare_digest(token.encode(), signed_token(key, keeper, identity, prefix).encode())
+               for key in (secret, bootstrap_form_secret(root))):
+        raise ListTokenRefused("the List token does not match this page")
+
+
+def _signed_list_request(root: Path, fields: dict[str, list[str]], *, token_checked: bool = False
+                         ) -> tuple[staff.StaffId, str, str, ListFormRequestPrefix]:
+    """Read the address of the form. The server checks the token of a stored press one time, before the store."""
     keeper, identity, request, prefix = _list_request(fields)
-    signed_prefix = prefix.format()
-    expected = signed_token(form_secret(root), keeper, identity, signed_prefix)
-    token = fields["token"][0].encode()
-    if not secrets.compare_digest(token, expected.encode()):
-        bootstrap = signed_token(bootstrap_form_secret(root), keeper, identity, signed_prefix)
-        if not secrets.compare_digest(token, bootstrap.encode()):
-            raise question_record.AnswerRefused("the List token does not match this page")
+    if not token_checked:
+        _check_token(root, keeper, identity, prefix.format(), fields["token"][0])
     return keeper, identity, request, prefix
 
 
@@ -4500,16 +5170,39 @@ class ListActionRequest:
     request: str
 
     @classmethod
-    def read(cls, root: Path, fields: dict[str, list[str]]) -> ListActionRequest:
+    def read(cls, root: Path, fields: dict[str, list[str]], *, token_checked: bool = False) -> ListActionRequest:
         if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
             raise question_record.AnswerRefused("use the form on this page")
-        keeper, identity, request, _ = _signed_list_request(root, fields)
+        keeper, identity, request, _ = _signed_list_request(root, fields, token_checked=token_checked)
         return cls(keeper, identity, request)
 
     def words_notice(self, *,
                      unprepared: the_list.UnpreparedPriorityWords | the_list.RefuseUnpreparedPriorityWords =
                      the_list.UnpreparedPriorityWords.KEEP_UNKNOWN) -> list_records.PageFeedback | the_list.NoPageRequest:
         return the_list.recover_priority_words(self.keeper, self.identity, self.request, unprepared=unprepared)
+
+
+def start(address: ListActionRequest, *, work_on_now: bool
+          ) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
+    """Start the item and save one message for the owner."""
+    keeper, identity = address.keeper, address.identity
+    if work_on_now:
+        started = the_list.work_on_now(keeper, identity, address.request)
+        feedback = the_list.action_words_notice(started, address.request)
+    else:
+        started = list_records.load(keeper, identity)
+        feedback = the_list.feedback_requests(started).get(address.request)
+        if feedback is None:
+            if started.state is not list_records.ItemState.WORKING:
+                started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
+            if isinstance(started.owner, list_records.UnassignedOwner):
+                return change_page.NoMessageDelivery()
+            feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
+                address.request, the_list.start_words(keeper, started), action="action-words", recipient=started.owner,
+                origin=list_records.PageNoticeOrigin.STUDIO))
+    if not isinstance(feedback, list_records.PageFeedback) or feedback.state != "pending":
+        return change_page.NoMessageDelivery()
+    return ListFeedbackDelivery(keeper, identity, feedback.request)
 
 
 def action_words_request(root: Path, fields: dict[str, list[str]]) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
@@ -4524,6 +5217,9 @@ def action_words_request(root: Path, fields: dict[str, list[str]]) -> ListFeedba
 class WordsRetryPreview(TypedDict):
     words: str
     recipients: tuple[str, ...]
+    failed: NotRequired[tuple[str, ...]]
+    still_missing: NotRequired[tuple[str, ...]]
+    """The failed people that a message without a Retry button also misses. A Retry keeps their names."""
 
 
 class GoWordsRetryPreview(WordsRetryPreview):
@@ -4531,13 +5227,15 @@ class GoWordsRetryPreview(WordsRetryPreview):
 
 
 class SavedWordsRetry(TypedDict):
-    kind: Literal["list", "go", "priority"]
+    kind: Literal["list", "go", "priority", "tell"]
     fields: dict[str, str]
     preview: WordsRetryPreview
+    delivery: NotRequired[str]
+    """The delivery key of the send that runs now. The page waits for its result."""
 
 
 def words_preview_members() -> staff.StaffSnapshot:
-    """Use recipient IDs if the staff names are unavailable."""
+    """Use saved names when the staff record cannot load."""
     try:
         return staff.snapshot()
     except staff.StaffUnreadable:
@@ -4545,21 +5243,191 @@ def words_preview_members() -> staff.StaffSnapshot:
 
 
 def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
-                       members: staff.StaffSnapshot) -> WordsRetryPreview:
+                       members: staff.StaffSnapshot, item: list_records.ListItem) -> WordsRetryPreview:
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
-    recipients = tuple(owner_name(members, recipient) for recipient in notice.recipient_ids(keeper))
-    return WordsRetryPreview(words=words, recipients=recipients)
+    if notice.action == "action-words" and not words:
+        words = notice.form_words
+    if notice.typed_words and notice.action in ("tell", list_records.ReportVerdict.NOT_FIXED):
+        words = notice.words
+    if notice.typed_words and notice.action == "read" and not words:
+        words = notice.form_words
+    if notice.typed_words and notice.action == "remove":
+        words = notice.words.partition("\n\n")[2]
+    names = dict(notice.recipient_names)
+    recipients = tuple(recipient_name(recipient, members, names.get(recipient, staff.NAME_UNAVAILABLE))
+                       for recipient in notice.remaining_recipients(keeper))
+    preview = WordsRetryPreview(words=words, recipients=recipients)
+    if missed := notice.failed_recipients:
+        notices = the_list.feedback_requests(item)
+        missing = notice_failures(notices.values())
+        failed = {person: recipient_name(person, members, names.get(person, staff.NAME_UNAVAILABLE))
+                  for person in missed if person in missing}
+        preview["failed"] = tuple(failed.values())
+        # Find the names that stay after the words of each Retry button arrive.
+        arrived = {other.request: replace(other, confirmed_recipients=other.confirmed_recipients + other.failed_recipients,
+                                          failed_recipients=()) for _, _, other in list_words_with_retry(item)}
+        still_missing = notice_failures({**notices, **arrived}.values())
+        if kept := tuple(name for person, name in failed.items() if person in still_missing):
+            preview["still_missing"] = kept
+    return preview
 
 
 def go_words_preview(entry: go_ledger.GoRecord, members: staff.StaffSnapshot) -> GoWordsRetryPreview:
-    unconfirmed = entry.get("words_unconfirmed", ())
-    recipients = tuple(owner_name(members, staff.StaffId(recipient)) for recipient, sent in entry["sent"].items()
-                       if not sent or recipient in unconfirmed)
-    return GoWordsRetryPreview(words=entry.get("feedback", ""), recipients=recipients, what=entry["what"])
+    pending = pending_go_recipients(entry)
+    saved = go_recipient_names(entry)
+    names = {person: recipient_name(person, members, saved.get(person, staff.NAME_UNAVAILABLE)) for person in pending}
+    preview = GoWordsRetryPreview(words=entry.get("feedback", ""), recipients=tuple(names.values()), what=entry["what"])
+    if failed := tuple(name for person, name in names.items() if entry["reported"].get(person)):
+        preview["failed"] = failed
+    return preview
 
 
-def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) -> list[SavedWordsRetry]:
-    """Return signed retries for the saved words on one List item."""
+@dataclass(frozen=True)
+class SavedWordsRetries:
+    """Only a complete list can confirm that a retry no longer exists."""
+
+    retries: list[SavedWordsRetry]
+    complete: bool
+    missing: tuple[str, ...] = ()
+    lost: tuple[str, ...] = ()
+    """The Go requests whose record no longer exists. The browser keeps the words that it has for them."""
+
+    def __iter__(self) -> Iterator[SavedWordsRetry]:
+        return iter(self.retries)
+
+
+_reported_lost_goes: set[str] = set()
+
+
+def go_record_gone(ledger: Path, error: Exception) -> bool:
+    """A missing record is lost only while its folder exists, because a missing folder can come back."""
+    return isinstance(error, FileNotFoundError) and (ledger / go_ledger.LEDGER_FOLDER).is_dir()
+
+
+def go_lost(ledger: Path, ask: list_records.Ask) -> bool:
+    """Tell if the server had a record of this Go and has it no longer."""
+    if not ask.go_id:
+        return False
+    try:
+        _ = go_ledger.read(ledger, ask.go_id)
+    except (OSError, ValueError) as error:
+        return go_record_gone(ledger, error)
+    return False
+
+
+GoWordsState = Literal["delivered", "waiting", "stored", "lost", "other", "unsaved", "unknown"]
+
+
+@dataclass(frozen=True)
+class SentGo:
+    """The ask, the answer and the words of one Go form."""
+
+    item: str
+    ask: str
+    answer: str
+    words: str
+
+
+def stored_goes(held: Iterable[bytes], modes: tuple[str, ...] = ("", "lost", "unsent")) -> list[SentGo]:
+    """Read the Go forms that the server stored and applies later. A status or retry form saves no words."""
+    found: list[SentGo] = []
+    for body in held:
+        fields = dict(parse_qsl(body.decode(errors="replace"), keep_blank_values=True))
+        if fields.get("delivery-mode", "") in modes:
+            found.append(SentGo(f'{fields.get("keeper", "")}/{fields.get("id", "")}', fields.get("ask", ""),
+                                fields.get("answer", ""), fields.get("words", "").strip()))
+    return found
+
+
+def go_words_states(root: Path, ledger: Path, goes: Sequence[str], held: Iterable[bytes] = ()) -> list[GoWordsState]:
+    """Return the state of the words of each signed Go, in order. One request reads all the Go words that a page keeps.
+
+    Read `held` before this call, so a send that the server applies during the call shows as stored or as saved.
+    """
+    stored = stored_goes(held)
+    states: list[GoWordsState] = []
+    for signed in goes:
+        state: GoWordsState = "unknown"
+        try:
+            state = _go_words_state(root, ledger, signed, stored)
+        except (OSError, ValueError) as error:
+            print(f"review-links List Go words: {error}", file=sys.stderr)
+        states.append(state)
+    return states
+
+
+def closed_go_items(root: Path, goes: Sequence[str]) -> list[bool]:
+    """Say for each signed Go if its item is closed. An item that the server cannot read never counts as closed."""
+    closed: list[bool] = []
+    for signed in goes:
+        try:
+            keeper, identity, *_ = _signed_go(root, signed)
+            closed.append(list_records.load(keeper, identity).state is list_records.ItemState.CLOSED)
+        except (OSError, ValueError):
+            # go_words_states names this failure in the log.
+            closed.append(False)
+    return closed
+
+
+@change_store.session
+def go_words_fields(root: Path, goes: Sequence[str]) -> list[bool]:
+    """Say for each signed Go if the card of its item has a words field. A failed read gives True, so the words stay with nate."""
+    found: list[bool] = []
+    for signed in goes:
+        item: list_records.ListItem | None = None
+        try:
+            keeper, identity, *_ = _signed_go(root, signed)
+            item = list_records.load(keeper, identity)
+            linked: ReviewRecords = (review_page.read_linked_changes(root, set(item.reviews), staff.snapshot(), zone=user_zone())
+                                     if waits_for_nate(item) else {})
+            replies = unread_item_replies(item, item_changes(ListRecord(keeper, item), linked))
+            found.append(has_words_field(item, replies))
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            if item is not None:
+                # go_words_states names a failed read of the item. This error is from the staff or a linked change.
+                print(f"review-links List Go words: {error}", file=sys.stderr)
+            found.append(True)
+    return found
+
+
+def _go_words_state(root: Path, ledger: Path, signed: str, stored: Sequence[SentGo], *, token_checked: bool = False
+                    ) -> GoWordsState:
+    """Say that the server has the words only when it has these words with this answer."""
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, signed, token_checked=token_checked)
+    sent = SentGo(f"{keeper}/{identity}", ask_id, answer, words)
+    ask = None
+    if list_records.item_store(keeper).path(identity).is_file():
+        item = list_records.load(keeper, identity)
+        ask = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
+        action = unapplied_saves.button_name(go_ledger.GO_PATH, parse_qs(signed, keep_blank_values=True))
+        if unapplied_saves.has_words(ledger, keeper, item, ask_id, action, words):
+            return "delivered"
+    saved = bool(ask and ask.go_id)
+    same_answer = ask is not None and answer == (ask.status.answer if isinstance(ask.status, list_records.ChoiceAnswered) else "")
+    lost = ask is not None and go_lost(ledger, ask)
+    if ask is not None and saved and same_answer and not lost:
+        entry = go_ledger.read(ledger, ask.go_id)
+        if entry.get("feedback", "") == words:
+            if not pending_go_recipients(entry):
+                return "delivered"
+            # A send that still runs is not unconfirmed.
+            return "stored" if go_ledger.sending(entry) else "waiting"
+    if sent in stored:
+        return "stored"
+    if lost and same_answer:
+        return "lost"
+    if saved or any((form.item, form.ask) == (sent.item, sent.ask) for form in stored):
+        return "other"
+    return "unsaved"
+
+
+def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]],
+                        sends: Mapping[str, str] | None = None) -> SavedWordsRetries:
+    """Return signed retries for the saved words on one List item.
+
+    `sends` has the delivery key of each send that runs now, by its request. None means that the caller knows no running send.
+    """
+    sends = sends or {}
     if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
         raise question_record.AnswerRefused("use the form on this page")
     keeper, identity, _, _ = _signed_list_request(root, fields)
@@ -4567,39 +5435,58 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     secret = form_secret(root)
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
-    closed = item.state is list_records.ItemState.CLOSED
-    pending = unconfirmed_works_words(item) if closed else unconfirmed_list_words(item)
-    for request, notice in dict(pending).items():
-        try:
-            prefix, _ = ListFormRequestPrefix.parse(request)
-        except question_record.AnswerRefused:
-            continue
+    lost: list[str] = []
+    complete = True
+    missing = notice_failures(the_list.feedback_requests(item).values())
+    for request, prefix, notice in list_words_with_retry(item):
         token = signed_token(secret, keeper, identity, prefix.format())
         kind = "priority" if isinstance(notice.priority, list_records.PriorityWordsRequest) else "list"
-        retries.append(SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
-                                      preview=list_words_preview(keeper, notice, members)))
-    if closed:
-        return retries
+        if notice.typed_words and notice.action == "tell":
+            kind = "tell"
+        retry = SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
+                                preview=list_words_preview(keeper, notice, members, item))
+        if request in sends:
+            retry["delivery"] = sends[request]
+        retries.append(retry)
     for ask in item.asks:
         if not ask.go_id:
             continue
         try:
             entry = go_ledger.read(ledger, ask.go_id)
-        except FileNotFoundError:
-            continue
         except (OSError, ValueError) as error:
-            print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
+            # Another read cannot find a record that is gone. A missing folder can come back.
+            gone = go_record_gone(ledger, error)
+            if not gone or ask.go_id not in _reported_lost_goes:
+                print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
+            if gone:
+                _reported_lost_goes.add(ask.go_id)
+                lost.append(ask.ask_id)
+            else:
+                complete = False
+            continue
+        if (entry["go_id"], entry["item"], entry["ask"], entry["target"], entry["what"]) != (
+                ask.go_id, f"{keeper}/{identity}", ask.ask_id, ask.target, ask.what):
+            print(f"review-links List Go {ask.go_id}: record does not match the request", file=sys.stderr)
+            complete = False
+            continue
+        sending = go_ledger.sending(entry)
+        if sending and ask.ask_id not in sends:
+            complete = False
             continue
         preview = go_words_preview(entry, members)
         if not preview["words"] or not preview["recipients"]:
-            continue
-        if (entry["item"], entry["ask"], entry["target"], entry["what"]) != (
-                f"{keeper}/{identity}", ask.ask_id, ask.target, ask.what):
+            complete = complete and not sending
             continue
         token = signed_token(secret, keeper, identity, go_ledger.token_prefix(ask.ask_id))
-        retries.append(SavedWordsRetry(kind="go", fields=dict(keeper=keeper, id=identity, ask=ask.ask_id,
-                                                             token=token, words=preview["words"]), preview=preview))
-    return retries
+        retry_fields = dict(keeper=keeper, id=identity, ask=ask.ask_id, token=token, words=preview["words"])
+        if isinstance(ask.status, list_records.ChoiceAnswered):
+            retry_fields["answer"] = ask.status.answer
+        retry = SavedWordsRetry(kind="go", fields=retry_fields, preview=preview)
+        if ask.ask_id in sends:
+            retry["delivery"] = sends[ask.ask_id]
+        retries.append(retry)
+    return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()),
+                             tuple(lost))
 
 
 @dataclass(frozen=True)
@@ -4612,7 +5499,10 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
     notice = the_list.feedback_requests(item).get(delivery.request)
     if notice is not None and notice.state == "sent" and not notice.action_words_unconfirmed:
         return change_page.DeliveryConfirmed()
-    if notice is not None and notice.state == "alerted":
+    if notice is not None and (notice.state == "alerted" or notice.failed_recipients):
+        if missed := notice.failed_recipients:
+            return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
+                                              item.id, missing_names(missed, staff.snapshot(), notice.recipient_names))
         return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
                                           item.id, "The showrunner was alerted.")
     return change_page.DeliveryUnconfirmed()
@@ -4624,7 +5514,17 @@ _SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_r
 def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
-    if fields.get("action") == [work_item_action(the_list.WorkItemKind.TASK)]:
+    if fields.get("action") == ["approve-plan"]:
+        required.add("revision")
+    if fields.get("action") == ["question"] and "question_id" in fields:
+        required.add("question_id")
+    if fields.get("action") == ["answer-question"]:
+        required.update(("question_id", "answer"))
+    if fields.get("action") == ["turn-into"]:
+        required.add("target")
+        if fields.get("target") == ["Task"]:
+            required.add("assignee_id")
+    elif fields.get("action") == [work_item_action(the_list.WorkItemKind.TASK)]:
         required.add("assignee_id")
     joined_sources: set[str] = (
         {PICTURE_DELETE_SOURCE} if accepted_hold and fields.get("action") == ["delete-picture"] else set())
@@ -4633,6 +5533,10 @@ def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, l
             or ("change_read" in fields and fields.get("action") != ["read"])
             or any(len(values) != 1 for name, values in fields.items() if name not in joined_sources)):
         raise question_record.AnswerRefused("use the form on this page")
+    if fields["action"] == ["approve-plan"] and (
+            not re.fullmatch(r"[0-9a-f]{64}", fields["revision"][0])
+            or fields["words"][0] not in ("Work on now", "Add to queue")):
+        raise question_record.AnswerRefused("use the form on this page")
     return fields
 
 
@@ -4640,10 +5544,9 @@ PICTURE_DELETE_HOLD = "picture-delete"
 PICTURE_DELETE_SOURCE = "picture_source"
 
 
-def validate_held_action(root: Path, body: str) -> None:
-    """Check the token before the server accepts the hold."""
+def validate_held_action(body: str) -> None:
+    """Check the stored form after admission checked its signature."""
     fields = list_action_fields(body)
-    _ = _signed_list_request(root, fields)
     if fields["action"] == ["delete-picture"]:
         raise question_record.AnswerRefused("Use the picture delete button in the Links box.")
 
@@ -4672,11 +5575,11 @@ def delete_list_picture(root: Path, entry: ListRecord, picture: str) -> None:
     names = staff_names.read()
     progress = item_progress(item, names, schedule_display(item))
     log = item_log(entry, the_list.now().astimezone(user_zone()), names, frozenset())
-    for row in item_link_rows(item, log, progress.next_step, PictureLinkStore(root)):
+    for row in item_link_rows(entry, log, progress.next_step, PictureLinkStore(root)):
         if not isinstance(row.picture, PlainItemLink) and row.picture["id"] == picture:
             images.delete(root, picture)
             return
-    raise question_record.AnswerRefused("The picture is no longer in this item's Links box.")
+    raise the_list.ActionChanged("The picture is no longer in this item's Links box.")
 
 
 def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]) -> None:
@@ -4698,13 +5601,87 @@ def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]
     raise refusal
 
 
+def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: plan_approval.ApprovalButton,
+                  request: str, status: change_page.DeliveryStatus, model: list_settings.Model
+                  ) -> PlanApprovalDelivery | change_page.NoMessageDelivery:
+    text = plan_approval.approved_text(keeper, revision).read_bytes().decode("utf-8")
+    result = plan_approval.approve(keeper, identity, text, button, request)
+    if model is list_settings.Model.OLD:
+        press = plan_press.read(keeper, identity)
+        if isinstance(press, plan_press.OpenPress) and press.request == request:
+            return PlanApprovalDelivery((), pending=True)
+        return change_page.NoMessageDelivery()
+    needs_retry = not result.approved
+    producer: list_records.PageFeedback | the_list.NoPageRequest = the_list.NoPageRequest.ABSENT
+    if result.approved:
+        # An open press can still find a problem. The producer gets all of them in one notice.
+        try:
+            producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
+        except (list_records.ListError, OSError) as error:
+            plan_approval.print_error(request, f"Plan notice {identity}", error)
+            needs_retry = True
+    notices: list[ListFeedbackDelivery] = []
+
+    def pending(item_id: str, key: str) -> None:
+        try:
+            item = list_records.load(keeper, item_id)
+        except (OSError, ValueError) as error:
+            print(f"review-links Plan notice {item_id}: retry the read at delivery. {error!r}", file=sys.stderr)
+            notices.append(ListFeedbackDelivery(keeper, item_id, key))
+            return
+        notice = _notice_delivery(keeper, item, key, status)
+        if isinstance(notice, ListFeedbackDelivery):
+            notices.append(notice)
+
+    for line in (*result.earlier, *result.lines):
+        if isinstance(line.result, plan_approval.Started):
+            pending(f"L{line.number}", line.result.notice)
+    if isinstance(producer, list_records.PageFeedback):
+        pending(identity, producer.request)
+    if needs_retry:
+        return PlanApprovalDelivery(tuple(notices), pending=True)
+    if not notices:
+        return change_page.NoMessageDelivery()
+    return PlanApprovalDelivery(tuple(notices))
+
+
+def _saved_plan_press(body: str) -> tuple[str, plan_press.OpenPress | plan_press.CompletePress] | None:
+    """Give the Plan and its press when the press file has this request."""
+    fields = parse_qs(body)
+    if fields.get("action") != ["approve-plan"]:
+        return None
+    try:
+        keeper, identity, request, _ = _list_request(fields)
+        press = plan_press.read(keeper, identity)
+    except (KeyError, OSError, ValueError):
+        return None
+    return (identity, press) if not isinstance(press, plan_press.NoPress) and press.request == request else None
+
+
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
                 review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
-                include_detail: bool = False, accepted_hold: bool = False,
+                include_detail: bool = False, accepted_hold: bool = False, token_checked: bool = False,
                 top_priority: TopPriority = TopPriority.HIDDEN) -> tuple[ListActionSubmission, SavedActionState | None]:
+    """Save an item action. An error keeps the request of a saved Plan press, so the server repeats it."""
+    try:
+        return _save_action(root, body, status, review_records=review_records, include_detail=include_detail,
+                            accepted_hold=accepted_hold, token_checked=token_checked, top_priority=top_priority)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        saved = _saved_plan_press(body)
+        # A complete press has no work that a refused request must repeat.
+        if saved is None or isinstance(saved[1], plan_press.CompletePress) and isinstance(error, question_record.AnswerRefused):
+            raise
+        plan, press = saved
+        plan_approval.print_error(press.request, f"Plan press {plan}", error)
+        return PlanApprovalDelivery((), pending=True), None
+
+
+def _save_action(root: Path, body: str, status: change_page.DeliveryStatus | None, *,
+                 review_records: ImmediateReviewRecords, include_detail: bool, accepted_hold: bool, token_checked: bool,
+                 top_priority: TopPriority) -> tuple[ListActionSubmission, SavedActionState | None]:
     """Save an item action after the server checks its token."""
     fields = list_action_fields(body, accepted_hold=accepted_hold)
-    keeper, identity, request, prefix = _list_request(fields) if accepted_hold else _signed_list_request(root, fields)
+    keeper, identity, request, prefix = _signed_list_request(root, fields, token_checked=accepted_hold or token_checked)
     action, words, until = fields["action"][0], fields["words"][0], fields["until"][0]
     if action == "remove":
         words = words if words.strip() else ""
@@ -4722,6 +5699,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
     kind = None
+    model: list_settings.Model | Literal["read"] = "read"
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
@@ -4731,7 +5709,14 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
     shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
     delivery: ListActionSubmission
-    if action == "delete-picture":
+    if action == "approve-plan":
+        model = list_settings.read_model(list_records.folder(keeper))
+        if shown is not None and model is list_settings.Model.OLD:
+            shown = None
+        status = status or change_page.DeliveryStatus(root)
+        delivery = _approve_plan(keeper, identity, fields["revision"][0],
+                                 cast(plan_approval.ApprovalButton, words), request, status, model)
+    elif action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
     elif edits_tags:
@@ -4781,11 +5766,53 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     elif action == "start-delay":
         changed_item = the_list.save_start_delay(keeper, identity, list_records.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
+    elif action == "work-on-now":
+        delivery = start(ListActionRequest(keeper, identity, request), work_on_now=True)
+    elif action == "add-to-queue":
+        page = list_records.PageRequest(request, "add-to-queue", "Add to queue")
+        changed_item = the_list.queue_item(keeper, identity, top=False, source=list_records.PAGE_SOURCE, page=page)
+        delivery = change_page.NoMessageDelivery()
+    elif action == "choose-mockup":
+        changed_item = the_list.choose_mockup(keeper, identity, list_design.MockupChoice(words), request)
+        delivery = change_page.NoMessageDelivery()
     elif action == "unpause":
         changed_item = the_list.unpause_item(keeper, identity, request, words)
         notice = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
         delivery = _with_action_words(keeper, changed_item, request, notice, words)
+    elif action == "question":
+        route = (the_list.QuestionBack(fields["question_id"][0]) if "question_id" in fields
+                 else the_list.OrdinaryQuestion.ASK)
+        if route is the_list.OrdinaryQuestion.ASK and list_records.load(keeper, identity).state is list_records.ItemState.SCHEDULED:
+            raise question_record.AnswerRefused("Ask the question after the item starts.")
+        status = change_page.DeliveryStatus(root) if status is None else status
+        question = _submit_ask(keeper, identity, list_records.PageRequest(request, "question", words), status,
+                               prefix.ask_signature, prefix.seen_update, route)
+        delivery = ListQuestionDelivery(question, status) if isinstance(question, change_page.MessageDelivery) else question
+    elif action == "answer-question":
+        value = fields["answer"][0]
+        answer = list_records.WordsOnly.ANSWER if value == "words" else list_records.FoundWorkAnswer(value)
+        question_id = fields["question_id"][0]
+        changed_item = the_list.answer_question(keeper, identity, question_id, answer,
+                                                new_item_dialog.optional_feedback(words), request)
+        unapplied_saves.clear(root, keeper, identity, question_id)
+        saved_request = the_list.answer_request(changed_item, question_id)
+        delivery = _notice_delivery(keeper, changed_item, saved_request, status or change_page.DeliveryStatus(root))
+    elif action == "turn-into":
+        model = list_settings.read_model(list_records.folder(keeper))
+        kind = list_records.ItemType(fields["target"][0])
+        assignment = (the_list.TaskAssignment(staff.StaffId(fields["assignee_id"][0]), request)
+                      if kind is list_records.ItemType.TASK else the_list.WorkItemAssignment.KEEP)
+        changed_item = the_list.turn_into(keeper, identity, kind, request, assignment=assignment)
+        status = status or change_page.DeliveryStatus(root)
+        delivery = _notice_delivery(keeper, changed_item, request, status)
+        if kind is list_records.ItemType.TASK:
+            former = _notice_delivery(keeper, changed_item, request + "-former", status)
+            if isinstance(former, ListFeedbackDelivery):
+                delivery = ListActionWithWords(delivery, former)
     elif (kind := work_item_kind(action)) is not None:
+        model = list_settings.read_model(list_records.folder(keeper))
+        if model is list_settings.Model.NEW:
+            raise list_records.ListError("Use Turn into on this item.")
         assignment = (the_list.TaskAssignment(staff.StaffId(fields["assignee_id"][0]), request)
                       if kind is the_list.WorkItemKind.TASK else the_list.WorkItemAssignment.KEEP)
         changed_item = the_list.make_work_item(keeper, identity, kind, source=list_records.PAGE_SOURCE, assignment=assignment)
@@ -4802,17 +5829,24 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
+    if action == "top" and shown is not None and the_list.has_priority_start(list_records.load(keeper, identity), request):
+        shown = None
     changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
-    if not include_detail or action == "delete-picture":
+    if isinstance(delivery, PlanApprovalDelivery) and delivery.pending:
+        return delivery, None
+    if (not include_detail and action != "approve-plan") or action == "delete-picture":
         return delivery, None
     try:
         item = changed_item if changed_item is not None else list_records.load(keeper, identity)
-        state = action_state(keeper, item, status=status, review_records=review_records,
+        definition = workflow.read()
+        if model == "read":
+            model = list_settings.read_model(list_records.folder(keeper))
+        state = action_state(keeper, item, status=status, review_records=review_records, model=model,
                              not_fixed_request=request if action == list_records.ReportVerdict.NOT_FIXED else "",
-                             include_detail=not (edits_tags or edits_links or edits_title or edits_description),
+                             include_detail=include_detail and not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
-                             read_closed_detail=action == "read")
+                             read_closed_detail=action == "read", definition=definition)
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -4822,9 +5856,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if kind is not None:
             current_type = list_records.item_type(item)
             state["item_type"] = type_value(current_type)
-            state["type_icon_html"] = type_icon(current_type)
+            state["type_icon_html"] = type_icon(current_type, model=model, definition=definition)
             state["tags"] = [tag.text for tag in item.tags]
-        if kind is the_list.WorkItemKind.TASK:
+        if kind is the_list.WorkItemKind.TASK or kind in (list_records.ItemType.TASK, list_records.ItemType.PLAN):
             names = staff_names.StaffNames(staff.snapshot())
             cell, sort, search = owner_displays(names, {})(ListRecord(keeper, item))
             producer = owner_name(names.members, item.producer)
@@ -4838,9 +5872,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if edits_links:
             entry = ListRecord(keeper, item)
             today = the_list.now().astimezone(user_zone())
-            sequence = ListLinks.loaded(keeper).group(item, today)
+            sequence = ListLinks.loaded(keeper).group(item, today, model=model)
             state["sequence_key"] = entry.key
-            state["sequence_html"] = sequence_html(entry, sequence, staff.snapshot(), form_secret(root))
+            state["sequence_html"] = sequence_html(entry, sequence, staff.snapshot(), form_secret(root), model=model, definition=definition)
             reload = f'{PAGE_PATH}?item={quote(str(keeper) + "/" + item.id, safe="")}&amp;reveal=1'
             state["linked_items_html"] = ('<section data-linked-items><h3>Sequence</h3>'
                                           + f'<a href="{reload}">'
@@ -4876,15 +5910,6 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         if verdict is list_records.ReportVerdict.NOT_FIXED:
             return RepairFeedbackDelivery(keeper, identity, request)
         return _with_action_words(keeper, changed, request, change_page.NoMessageDelivery(), words)
-    if action == "question":
-        if item.state is list_records.ItemState.SCHEDULED:
-            raise question_record.AnswerRefused("Ask the question after the item starts.")
-        status = change_page.DeliveryStatus(root) if status is None else status
-        question = _submit_ask(keeper, identity, list_records.PageRequest(request, "question", words), status,
-                               prefix.ask_signature, prefix.seen_update)
-        if isinstance(question, change_page.MessageDelivery):
-            return ListQuestionDelivery(question, status)
-        return question
     if action == "remove":
         one_run = submitted.scope is the_list.ScheduleScope.THIS
         target = f"run {submitted.run_number} of item {item.number}" if one_run else f"item {item.number}"
@@ -4924,20 +5949,37 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         notice = the_list.PageItemNotice(request, f"Studio: nate unparked item {item.number}.", "unpark", words)
         changed = the_list.unpark(keeper, identity, source=list_records.PAGE_SOURCE, notice=notice, action_words=words).item
     elif action == "top":
-        if not words:
-            _ = the_list.make_top_priority(keeper, identity, page_request=request)
-            return change_page.NoMessageDelivery()
-        saved = the_list.save_priority_words(keeper, identity, request, words)
+        start_key = the_list.priority_start_key(request)
+        starts = (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+                  and not isinstance(item.owner, list_records.UnassignedOwner) and the_list.allows_work_buttons(keeper, item))
+        retry = the_list.has_priority_start(item, request)
+        notice = (start(ListActionRequest(keeper, identity, start_key), work_on_now=True)
+                  if starts or retry else change_page.NoMessageDelivery())
+        try:
+            if not words:
+                _ = the_list.make_top_priority(keeper, identity, page_request=request)
+                return notice
+            saved = the_list.save_priority_words(keeper, identity, request, words)
+        except (ValueError, OSError) as error:
+            if not (starts or retry):
+                raise
+            deliver(notice)
+            if isinstance(error, (OSError, the_list.ActionChanged, conf.Unusable)):
+                raise
+            raise list_records.ListError(f"{identity} started. The top priority save failed. {error}") from error
         if saved.notice.can_deliver():
             outcome = "saved" if isinstance(saved.notice.priority, list_records.PriorityWordsRequest) else "unknown"
-            return PriorityWordsDelivery(ListFeedbackDelivery(keeper, identity, saved.notice.request),
-                                         saved.new_request, outcome)
+            delivery = ListFeedbackDelivery(keeper, identity, saved.notice.request)
+            if isinstance(notice, ListFeedbackDelivery):
+                return PriorityWithStart(delivery, saved.new_request, outcome, notice)
+            return PriorityWordsDelivery(delivery, saved.new_request, outcome)
+        deliver(notice)
         return RefusedPriorityWords.NOT_SAVED
-    elif action == "tell" and words and len(words) <= 10000:
+    elif action == "tell" and words:
         saved = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
             request, words, read_update=prefix.seen_update, recipient=prefix.recipient,
             origin=list_records.PageNoticeOrigin.STUDIO))
-        return ListFeedbackDelivery(keeper, identity, request) if saved.state == "pending" else change_page.NoMessageDelivery()
+        return ListFeedbackDelivery(keeper, identity, saved.request)
     else:
         recipient = keeper if prefix.recipient is list_records.LegacyFeedbackRecipient.KEEPER else prefix.recipient
         raise question_record.AnswerRefused(f"Enter words for {owner_name(staff.snapshot(), recipient)}.")
@@ -4946,13 +5988,14 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         outcome = (UnparkOutcome(the_list.unpark_no_change_reason(changed, request).value)
                    if request not in the_list.feedback_requests(changed) else UnparkOutcome.CLEARED)
         return _with_action_words(keeper, changed, request, ListUnparkSubmission(outcome, delivery), words)
-    return _with_action_words(keeper, changed, request, delivery, words if action == "park" else "")
+    return _with_action_words(keeper, changed, request, delivery, words if action in ("park", "remove") else "")
 
 
 def _with_action_words(keeper: staff.StaffId, item: list_records.ListItem, request: str,
                        action: ListActionNotice, words: str) -> ListActionSubmission:
     if words and isinstance(notice := the_list.action_words_notice(item, request), list_records.PageFeedback) and notice.can_deliver():
-        delivery = (action if isinstance(action, ListFeedbackDelivery) and action.request == notice.request
+        primary = action.delivery if isinstance(action, ListUnparkSubmission) else action
+        delivery = (primary if isinstance(primary, ListFeedbackDelivery) and primary.request == notice.request
                     else ListFeedbackDelivery(keeper, item.id, notice.request))
         return ListActionWithWords(action, delivery)
     return action
@@ -4966,9 +6009,11 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
         return change_page.NoMessageDelivery()
     if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
-    if notice.studio_save_notice:
+    if notice.studio_save_notice or (notice.typed_words and notice.action == "park"):
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
-    return ListFeedbackDelivery(keeper, item.id, request) if notice.state == "pending" else change_page.NoMessageDelivery()
+    if notice.state == "pending" or notice.retry_after_alert:
+        return ListFeedbackDelivery(keeper, item.id, request)
+    return change_page.NoMessageDelivery()
 
 
 def alert_showrunners(item: list_records.ListItem, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -4976,8 +6021,190 @@ def alert_showrunners(item: list_records.ListItem, members: staff.StaffSnapshot)
     return () if isinstance(item.owner, list_records.UnassignedOwner) else change_page.staff_showrunner(item.owner, members)
 
 
+def delivery_alert_targets(keeper: staff.StaffId, item: list_records.ListItem, members: staff.StaffSnapshot,
+                           failures: list[change_page.DeliveryFailure]) -> tuple[staff.StaffId, ...]:
+    """Prefer the showrunners whose own delivery did not fail."""
+    missed = {failure.recipient for failure in failures}
+    runners = tuple(row for row in alert_showrunners(item, members) if row.id in members.rows_by_id)
+    available = tuple(row.id for row in runners if row.id not in missed)
+    if available:
+        return available
+    for person in (item.producer, keeper):
+        if person not in missed and person in members.rows_by_id:
+            return (person,)
+    for runner in runners:
+        parent = members.parent_of(runner)
+        if parent:
+            for row in change_page.staff_showrunner(parent.id, members):
+                if row.id not in missed and row.id in members.rows_by_id:
+                    return (row.id,)
+    if runners:
+        return (runners[0].id,)
+    return next(((person,) for person in (keeper, item.producer, *missed)
+                 if isinstance(person, str) and person in members.rows_by_id), ())
+
+
+def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, members: staff.StaffSnapshot, *,
+                       confirm: bool = True, pending: set[staff.StaffId] | None = None) -> list[change_page.DeliveryFailure]:
+    failures: list[change_page.DeliveryFailure] = []
+    for person in people:
+        if person not in members.rows_by_id:
+            if not former_owner.former_owner_received(key, person):
+                notice_alerts.start_group(key, person, members)
+                failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
+        else:
+            notice_alerts.start_group(key, person, members)
+            with unrouted_alert.limited_list_sends():
+                failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,
+                                                       confirm=confirm, pending_recipients=pending))
+    return failures
+
+
+def recipient_name(person: staff.StaffId, members: staff.StaffSnapshot, saved: str) -> str:
+    row = members.by_id(person)
+    return row.name if row else saved
+
+
+def missing_names(people: Iterable[staff.StaffId], members: staff.StaffSnapshot,
+                  saved: Iterable[tuple[staff.StaffId, str]] = ()) -> str:
+    names = dict(saved)
+    return ", ".join(recipient_name(person, members, names.get(person, staff.NAME_UNAVAILABLE))
+                     for person in dict.fromkeys(people))
+
+
 def deliver(submission: ListActionSubmission) -> None:
     _ = deliver_with_outcome(submission)
+
+
+def missing_recipients(recipients: tuple[staff.StaffId, ...], previous: tuple[staff.StaffId, ...],
+                       failures: list[change_page.DeliveryFailure], no_new_name: set[staff.StaffId]) -> tuple[staff.StaffId, ...]:
+    """Only arrival clears a failure, even when the sender holds a new copy."""
+    missing = {failure.recipient for failure in failures
+               if not isinstance(failure, change_page.UnconfirmedDelivery)
+               or failure.not_arrived or failure.recipient in previous
+               or failure.stopped and failure.recipient not in no_new_name}
+    return tuple(person for person in recipients if person in missing)
+
+
+def feedback_key(source: Path, item: list_records.ListItem, feedback: list_records.PageFeedback) -> str:
+    if feedback.action == "follower-start":
+        return feedback.request
+    if isinstance(feedback.priority, list_records.PriorityWordsRequest):
+        return feedback.priority.delivery_key.value
+    return change_page.review_delivery_key(source, item.id, feedback.request)
+
+
+NOTICE_LOCK_SECONDS = 2
+
+
+def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: staff.StaffSnapshot,
+                  key: str, recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure],
+                  message: str, *, title: str = "List feedback needs attention", no: bool = False,
+                  studio: review_actions.StudioNoticeDelivery | None = None,
+                  lock_busy: bool = False) -> tuple[str, set[staff.StaffId]]:
+    source = list_records.folder(keeper) / f"{item.id}.md"
+    missed = {failure.recipient: failure for failure in failures}
+    targets = (tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in missed)
+               if no else delivery_alert_targets(keeper, item, members, failures))
+
+    def alert(failure: change_page.DeliveryFailure, tries: int, attempt: str) -> bool:
+        nonlocal targets
+        if studio:
+            row = f"{item.id}/Studio/{studio.request}"
+            page = change_page.ReviewPage(source, source.parent, (row,), "")
+            saved = change_page.MessageDelivery(page, row, recipients, message, attempt)
+            owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
+            try:
+                with file_lock.wait_limit(NOTICE_LOCK_SECONDS), unrouted_alert.limited_list_sends():
+                    targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            except file_lock.LockWaitExpired:
+                return False
+            return bool(targets)
+        with unrouted_alert.limited_list_sends():
+            return change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
+                recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
+
+    reached = ""
+    no_new_name: set[staff.StaffId] = set()
+    stopped = {failure.recipient for failure in failures
+               if isinstance(failure, change_page.UnconfirmedDelivery) and failure.stopped
+               and isinstance(failure.recipient, str)}
+    states: message_send.KeyStates = {}
+    rows: list[message_send.QueuedMessage] = []
+    deadline = time.monotonic() + NOTICE_LOCK_SECONDS
+    skip_stops = False
+    if stopped:
+        try:
+            try:
+                if not lock_busy:
+                    with review_hold.limit_message_wait(deadline), message_send.locked():
+                        states = message_send.read_key_states(require_readable=True)
+                        rows = notice_alerts.active_rows()
+            except review_hold.MessageStateBusy:
+                lock_busy = True
+            if lock_busy:
+                # Each save replaces the whole file, so a read without the lock gets complete states.
+                states = message_send.read_key_states(require_readable=True)
+        except (OSError, ValueError) as error:
+            print(f"List notice {key}: {error}", file=sys.stderr)
+            skip_stops = True
+    for person in recipients:
+        try:
+            evidence = notice_alerts.NO_STOP
+            busy = lock_busy
+            if person in stopped:
+                if skip_stops:
+                    continue
+                row = members.by_id(person)
+                session = str(row.current_session) if row else ""
+                try:
+                    if not busy:
+                        with review_hold.limit_message_wait(deadline):
+                            evidence = notice_alerts.stop_evidence(key, person, session, states, rows)
+                except review_hold.DirectorReleaseLockBusy:
+                    busy = True
+                if busy:
+                    evidence = notice_alerts.busy_evidence(key, person, session, states)
+                if not evidence.sender_alerted and evidence.path in (notice_alerts.DeliveryPath.QUEUE, notice_alerts.DeliveryPath.GROUP):
+                    no_new_name.add(person)
+            accepted, stops = notice_alerts.apply(key, person, members, missed.get(person), alert, evidence=evidence)
+            if evidence.reserved and not evidence.sender_alerted and stops < message_send.delivery_copy_limit():
+                no_new_name.add(person)
+            if busy and person in stopped and stops == message_send.delivery_copy_limit():
+                print(f"List notice {key} for {person}: a lock was busy at check {stops} without a delivery.", file=sys.stderr)
+            if accepted:
+                reached = missing_names(targets, members)
+        except (OSError, ValueError) as error:
+            print(f"List notice {key} for {person}: {error}", file=sys.stderr)
+    return reached, no_new_name
+
+
+def send_start_notice(owner: staff.StaffId, words: str, key: str
+                      ) -> the_list.AssignmentDelivery | the_list.PendingAssignment | the_list.AssignmentFailure:
+    members = staff.snapshot()
+    notice_alerts.start_group(key, owner, members)
+    with unrouted_alert.limited_list_sends():
+        failures = change_page.send_once(the_list.list_sender_name(members), (owner,), words, key=key, confirm=True)
+    if not failures:
+        return the_list.AssignmentDelivery.ACCEPTED
+    if isinstance(failures[0], change_page.UnconfirmedDelivery):
+        return the_list.PendingAssignment(failures[0].stopped, failures[0].not_arrived)
+    return the_list.AssignmentFailure(failures[0].error)
+
+
+def start_notice_result(keeper: staff.StaffId, item: list_records.ListItem, saved: list_records.PageFeedback,
+                        owner: staff.StaffId, result: the_list.PendingAssignment | the_list.AssignmentFailure | the_list.AssignmentDelivery,
+                        members: staff.StaffSnapshot) -> list_records.PageFeedback:
+    failures: list[change_page.DeliveryFailure] = []
+    if isinstance(result, the_list.PendingAssignment):
+        failures.append(change_page.UnconfirmedDelivery(owner, "", stopped=result.stopped, not_arrived=result.not_arrived,
+                                                         held=not result.stopped))
+    elif isinstance(result, the_list.AssignmentFailure):
+        failures.append(change_page.DeliveryFailure(owner, result.reason))
+    _, no_new_name = apply_notices(keeper, item, members, saved.request, (owner,), failures, saved.words)
+    missing = missing_recipients((owner,), saved.failed_recipients, failures, no_new_name)
+    saved = saved.with_failures(missing, members)
+    return saved if failures else replace(saved, state="sent", failed_recipients=())
 
 
 def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) -> None:
@@ -4994,9 +6221,57 @@ def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
     return deliver_with_outcome(ListFeedbackDelivery(keeper, identity, draft.value))
 
 
-def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+def forward_to_producer(producer: staff.StaffId, text: str, key: str, members: staff.StaffSnapshot,
+                        recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure], *,
+                        confirmed: tuple[staff.StaffId, ...] = (), names: Iterable[tuple[staff.StaffId, str]] = ()
+                        ) -> tuple[list[change_page.DeliveryFailure], tuple[staff.StaffId, ...]]:
+    """Send nate's words to the item's producer when a recipient left the staff. Return the failures that remain.
+
+    The name of the person who left stays until the producer has the words.
+    """
+    if members.completeness is not staff.StaffCompleteness.COMPLETE:
+        # A person that this read missed can still be on the staff.
+        return failures, ()
+    left = tuple(failure.recipient for failure in failures
+                 if isinstance(failure.recipient, str) and failure.recipient not in members.rows_by_id)
+    if not left or producer not in members.rows_by_id:
+        return failures, ()
+    if producer in recipients:
+        missed = next((failure for failure in failures if failure.recipient == producer), None)
+    elif producer in confirmed:
+        missed = None
+    else:
+        note = f"Left the staff: {missing_names(left, members, names)}. You are the producer of this item, so this message comes to you."
+        with unrouted_alert.saved_list_status((producer,), ()):
+            missed = next(iter(send_to_recipients((producer,), text + "\n\n" + note, key, members)), None)
+    if missed is None:
+        return [failure for failure in failures if failure.recipient not in left], left
+    if not isinstance(missed, change_page.UnconfirmedDelivery) or missed.stopped:
+        # The alert must not go to a producer who gets no message.
+        return failures if missed in failures else [missed, *failures], ()
+    waiting = missed.not_arrived or "The producer does not have the words yet."
+    return [change_page.UnconfirmedDelivery(failure.recipient, missed.error, held=True, not_arrived=waiting)
+            if failure.recipient in left else failure for failure in failures], ()
+
+
+def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False,
+                         wait: bool = False) -> change_page.DeliveryOutcome:
+    """Send a saved notice. With `wait`, a call for one notice that another thread sends returns after that send ends."""
+    if isinstance(submission, PlanApprovalDelivery):
+        first: change_page.DeliveryOutcome = change_page.DeliveryConfirmed()
+        for notice in submission.notices:
+            try:
+                sent = deliver_with_outcome(notice)
+            except (OSError, ValueError) as error:
+                print(f"review-links Plan notice {notice.identity}: {error}", file=sys.stderr)
+                sent = change_page.DeliveryUnconfirmed()
+            if isinstance(first, change_page.DeliveryConfirmed):
+                first = sent
+        return first
     if isinstance(submission, RefusedPriorityWords):
         return change_page.DeliveryUnconfirmed()
+    if isinstance(submission, PriorityWithStart):
+        _ = deliver_with_outcome(submission.start_notice)
     if isinstance(submission, PriorityWordsDelivery):
         if submission.send_pending:
             return deliver_with_outcome(submission.words)
@@ -5029,63 +6304,78 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if heading is not None:
             message = f"{feedback.origin}: {heading} for item {item.number}" + (f"\n{message}" if message else "")
         source = list_records.folder(delivery.keeper) / f"{item.id}.md"
-        key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, list_records.PriorityWordsRequest)
-               else change_page.review_delivery_key(source, item.id, feedback.request))
-        recipients = feedback.recipient_ids(delivery.keeper)
-        repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
+        key = feedback_key(source, item, feedback)
+        recipients = feedback.remaining_recipients(delivery.keeper)
         attempted = True
-        separate_words = feedback.action in ("action-words", "scheduled-assignee")
-        pending_recipients: set[staff.StaffId] = set()
-        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
-                                         confirm=repair or separate_words or feedback.studio_save_notice
-                                         or feedback.action == "unpause",
-                                         pending_recipients=pending_recipients if feedback.carries_action_words else None)
-        confirmed_failures = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
-        if failures and not confirmed_failures:
-            if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
-                outcome = change_page.FailedDelivery(
-                    feedback.request, source, item.id, "The owner did not receive the Studio notice.")
-            return feedback
-        failures = confirmed_failures
-        if isinstance(delivery, review_actions.StudioNoticeDelivery):
+        members = staff.snapshot()
+        previous = feedback.failed_recipients
+        failures: list[change_page.DeliveryFailure] = []
+        with unrouted_alert.saved_list_status(recipients, previous):
+            if feedback.typed_words:
+                for person in recipients:
+                    note = the_list.choice_feedback_note(item, delivery.keeper, person, feedback.choice_ids)
+                    text = message + "\n\n" + note if note else message
+                    failures.extend(send_to_recipients((person,), text, key, members))
+            else:
+                failures = send_to_recipients(recipients, message, key, members)
+        forwarded: tuple[staff.StaffId, ...] = ()
+        if feedback.goes_to_producer:
+            note = the_list.choice_feedback_note(item, delivery.keeper, item.producer, feedback.choice_ids)
+            failures, forwarded = forward_to_producer(item.producer, message + "\n\n" + note if note else message, key, members,
+                                                      recipients, failures, confirmed=feedback.confirmed_recipients,
+                                                      names=feedback.recipient_names)
+        unresolved = {failure.recipient for failure in failures}
+        confirmed_now = tuple(person for person in recipients if person not in unresolved and person not in forwarded)
+        if forwarded and item.producer not in (*recipients, *feedback.confirmed_recipients):
+            confirmed_now += (item.producer,)
+        no = feedback.action == "go-no"
+        studio = delivery if isinstance(delivery, review_actions.StudioNoticeDelivery) and not feedback.typed_words else None
+        reached, no_new_name = apply_notices(delivery.keeper, item, members, key, recipients, failures, message, no=no,
+                                title="List No needs attention" if no else "List feedback needs attention", studio=studio)
+        missing = missing_recipients(recipients, previous, failures, no_new_name)
+        feedback = replace(feedback.with_failures(missing, members),
+                           confirmed_recipients=feedback.confirmed_recipients + confirmed_now)
+        failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
+        if failed:
+            report_error = (isinstance(delivery, RepairFeedbackDelivery)
+                            or feedback.action == "action-words" and not feedback.choice_ids)
+            reason = (missing_names(missing, members, feedback.recipient_names)
+                      if feedback.typed_words and not report_error else failed[-1].error)
+            outcome = change_page.FailedDelivery(feedback.request, source, item.id, reason)
+            return replace(feedback, state="alerted", alerted_to=reached) if reached else feedback
+        if failures:
+            if feedback.typed_words:
+                if missing:
+                    outcome = change_page.FailedDelivery(feedback.request, source, item.id,
+                                                         missing_names(missing, members, feedback.recipient_names))
+                return replace(feedback, state="pending", action_words_unconfirmed=feedback.carries_action_words and not missing)
+            if studio and feedback.state == "alerted":
+                outcome = change_page.FailedDelivery(feedback.request, source, item.id, "The owner did not receive the Studio notice.")
+            return replace(feedback, state="pending") if confirmed_now or unresolved.difference(missing) else feedback
+        if studio:
             row = f"{item.id}/Studio/{feedback.request}"
             page = change_page.ReviewPage(source, source.parent, (row,), "")
-            saved = change_page.MessageDelivery(page, row, recipients, message, feedback.request)
-            status = delivery.alert_status
-            if failures:
-                outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
-                if feedback.state == "alerted":
-                    return feedback
-                owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-                alerted = status.alert_studio_failure(saved, failures, 1, item_owner=owner,
-                                                      title="List feedback needs attention")
-                if alerted:
-                    members = staff.snapshot()
-                    names = [member.name if (member := members.by_id(target)) else target for target in alerted]
-                    return replace(feedback, state="alerted", alerted_to=", ".join(names))
-                return feedback
+            status = studio.alert_status
             if status.closeout_path(page, row).exists():
-                with status.locked():
-                    status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
-        if not failures:
-            if not pending_recipients:
-                outcome = change_page.DeliveryConfirmed()
-            return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=bool(pending_recipients))
-        outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
-        if feedback.state == "sent":
-            return feedback
-        owners = tuple(owner for owner in alert_showrunners(item, staff.snapshot()) if owner.id not in recipients)
-        reached = change_page.alert_delivery_failures(failures, 1, source=source, row=item.id, message=message,
-            recipients=tuple(owner.id for owner in owners), attempt=feedback.request, title="List feedback needs attention")
-        if reached and not separate_words:
-            return replace(feedback, state="alerted", alerted_to=", ".join(owner.name for owner in owners))
-        return feedback
-    the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send, retry_words=retry_words)
+                saved = change_page.MessageDelivery(page, row, recipients, message, feedback.request)
+                try:
+                    with file_lock.wait_limit(NOTICE_LOCK_SECONDS), status.locked():
+                        status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                except file_lock.LockWaitExpired:
+                    # The next check closes the alert. It sends no second copy to a confirmed recipient.
+                    return replace(feedback, state="pending")
+        outcome = change_page.DeliveryConfirmed()
+        return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
+
+    the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send, retry_words=retry_words,
+                              wait=wait or unrouted_alert.retry_requested())
     if not attempted:
         item = list_records.load(delivery.keeper, delivery.identity)
         feedback = the_list.feedback_requests(item).get(delivery.request)
+        if feedback is not None and feedback.typed_words:
+            return words_delivery_status(delivery)
         if feedback is not None and (
-                feedback.action in ("action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
+                feedback.action in ("go-no", "action-words", "not-applied", "moved-form", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
                 or feedback.studio_save_notice
                 or feedback.carries_action_words):
             if feedback.state == "sent" and not feedback.action_words_unconfirmed:
@@ -5097,25 +6387,30 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     return outcome
 
 
-def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str]:
+def _signed_go(root: Path, body: str, *, token_checked: bool = False) -> tuple[staff.StaffId, str, str, str, str, str]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "ask", "token", "page"}
-    if not required <= fields.keys() <= required | {"words", "delivery-mode", "delivery"} or any(len(values) != 1 for values in fields.values()):
+    if not required <= fields.keys() <= required | {"words", "delivery-mode", "delivery", "answer"} or any(len(values) != 1 for values in fields.values()):
         raise question_record.AnswerRefused("use the Go button on this page")
     keeper = staff.StaffId(fields["keeper"][0])
     identity, ask_id = fields["id"][0], fields["ask"][0]
     if re.fullmatch(r"L[1-9]\d*", identity) is None or list_records.ASK_ID.fullmatch(ask_id) is None:
         raise question_record.AnswerRefused("the Go does not match this page")
-    prefix = go_ledger.token_prefix(ask_id)
-    token = fields["token"][0].encode()
-    if not any(secrets.compare_digest(token, signed_token(secret, keeper, identity, prefix).encode())
-               for secret in (form_secret(root), bootstrap_form_secret(root))):
-        raise question_record.AnswerRefused("the List token does not match this page")
-    return keeper, identity, ask_id, fields["page"][0], new_item_dialog.optional_feedback(fields.get("words", [""])[0])
+    if not token_checked:
+        _check_token(root, keeper, identity, go_ledger.token_prefix(ask_id), fields["token"][0])
+    if "answer" in fields and not fields["answer"][0].strip():
+        raise question_record.AnswerRefused("Select an answer to this question.")
+    words = new_item_dialog.optional_feedback(fields.get("words", [""])[0])
+    return keeper, identity, ask_id, fields["page"][0], words, fields.get("answer", [""])[0]
+
+
+def check_go(root: Path, body: str) -> None:
+    """Check a Go or No form before the server stores it."""
+    _ = _signed_go(root, body)
 
 
 class GoSavedUnsent(OSError):
-    """The List holds the Go, but the server did not send it; the next server start sends it."""
+    """The List holds the Go. The server retries delivery at startup and each minute."""
 
 
 def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id: str) -> bool | None:
@@ -5136,50 +6431,66 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
     return True
 
 
-def save_go(root: Path, ledger: Path, body: str, client: str, *,
+def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "", token_checked: bool = False,
             review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK
             ) -> tuple[str, SavedActionState | None]:
-    """Write the ledger record, then close the ask with its go id."""
-    keeper, identity, ask_id, page, words = _signed_go(root, body)
+    """Close the ask. Reuse the delivery ID when nate repeats an answer."""
+    keeper, identity, ask_id, page, words, answer = _signed_go(root, body, token_checked=token_checked)
     with go_ledger.locked(ledger):
         item = list_records.load(keeper, identity)
-        previous = next((ask.go_id for ask in item.asks if ask.ask_id == ask_id and ask.go_id), "")
-        if words and previous:
+        saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
+        if saved and isinstance(saved.details, list_records.ChoiceDetails):
+            if saved.withdrawn:
+                raise the_list.ActionChanged("This question changed. Your answer was not sent.")
+            if isinstance(saved.status, list_records.ChoiceAnswered) and answer != saved.status.answer:
+                raise the_list.ActionChanged(f"You already answered {saved.status.answer}.")
+            if answer not in saved.details.answers:
+                raise question_record.AnswerRefused("Select an answer to this question.")
+        elif answer:
+            raise question_record.AnswerRefused("Only a choice takes an answer.")
+        previous = saved.go_id if saved else ""
+        if previous:
+            # A press after a reload has another request ID, so the words alone show that it repeats the Go.
             entry = go_ledger.read(ledger, previous)
-            if entry.get("feedback") != words:
-                raise question_record.AnswerRefused("Retry with the words saved for this ask.")
+            if (words or not answer) and entry.get("feedback", "") != words:
+                raise the_list.ActionChanged("Retry with the words saved for this ask." if words else "This ask is no longer open.")
         else:
             members = staff.snapshot()
             ask = next((ask for ask in the_list.answerable_asks(item, members) if ask.ask_id == ask_id), None)
             target = members.by_id(ask.target) if ask is not None else None
             if ask is None or target is None:
-                raise question_record.AnswerRefused("This ask is no longer open.")
+                raise the_list.ActionChanged("This ask is no longer open.")
             try:
-                copy = duty_alert.recipient(staff.Duty.GO_COPIES, members)
+                copy = None if answer else duty_alert.recipient(staff.Duty.GO_COPIES, members)
             except (OSError, ValueError) as error:
                 detail = " ".join(str(error).splitlines())
                 print(f"review-links List Go {identity}: cannot route {staff.Duty.GO_COPIES}: {detail}", file=sys.stderr)
                 copy = None
-            recipients = (target.id,) if copy is None else tuple(dict.fromkeys((target.id, copy.staff_id)))
+            recipients = choice_recipients(item, ask.target) if answer else (target.id,)
+            if copy is not None and copy.staff_id != target.id:
+                recipients += (copy.staff_id,)
             copy_fallback = copy.staff_id if copy is not None and copy.missing_duty else None
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
-                                     target_name=target.name if words else "",
-                                     copy_fallback=copy_fallback)
+                                     target_name=target.name,
+                                     names={row.id: row.name for row in map(members.by_id, recipients) if row is not None},
+                                     copy_fallback=copy_fallback, go_id=go_id)
             try:
-                item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate").item
+                item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer).item
             except the_list.SavedReadFailed as error:
                 raise GoSavedUnsent(str(error)) from error
             except BaseException as error:
                 if _remove_unheld_go(ledger, keeper, identity, entry["go_id"]) is False:
                     raise GoSavedUnsent(str(error)) from error
                 raise
+    if not previous:
+        unapplied_saves.clear(ledger, keeper, identity, ask_id)
     try:
         state = action_state(keeper, item, review_records=review_records, include_detail=True,
                              top_priority=TopPriority.SHOWN)
     except Exception as error:
         print(f"review-links List Go {identity}: {error}", file=sys.stderr)
-        return entry["go_id"], None
+        state = None
     return entry["go_id"], state
 
 
@@ -5191,59 +6502,247 @@ class GoNo(NamedTuple):
     ask: list_records.Ask
 
 
-def save_go_no(root: Path, body: str) -> GoNo:
+def save_go_no(root: Path, body: str, *, replay: bool = False, token_checked: bool = False) -> GoNo:
     """Close an open Go request when nate presses No in the Studio Go box."""
-    keeper, identity, ask_id, _, _ = _signed_go(root, body)
+    keeper, identity, ask_id, _, _, answer = _signed_go(root, body, token_checked=token_checked)
+    if answer:
+        raise question_record.AnswerRefused("Only a choice takes an answer.")
     item = list_records.load(keeper, identity)
-    if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
-        raise question_record.AnswerRefused("This request is no longer open.")
-    return GoNo(keeper, item, the_list.close_go_no(keeper, identity, ask_id, source="nate"))
+    if replay:
+        for ask in item.asks:
+            if ask.ask_id == ask_id and isinstance(ask.status, list_records.GoClosedNo):
+                return GoNo(keeper, item, ask)
+    if not any(ask.ask_id == ask_id and ask.kind is list_records.AskKind.GO
+               for ask in the_list.answerable_asks(item, staff.snapshot())):
+        raise the_list.ActionChanged("This request is no longer open.")
+    closed = the_list.close_go_no(keeper, identity, ask_id, source="nate")
+    unapplied_saves.clear(root, keeper, identity, ask_id)
+    return GoNo(keeper, item, closed)
+
+
+NO_DELIVERY_UNCONFIRMED = "The sender has not confirmed delivery."
+NO_NOT_RECEIVED = "The team did not receive No."
 
 
 def deliver_go_no(closed: GoNo) -> str:
     """Tell the team of a Go request that nate pressed No, so that it drops the step."""
     keeper, item, ask = closed
-    team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
-    source = list_records.folder(keeper) / f"{item.id}.md"
-    text = (f"nate pressed No on the Go request {ask.ask_id} of {item.id} ({item.title}): {ask.what}\n"
-            + "Drop this step. Do not do it.")
-    failures = change_page.send_once(change_page.SENDER, (staff.StaffId(team),), text,
-                                     key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
-    failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
-    if failed:
-        print(f"review-links List No {item.id}: not sent to {team}", file=sys.stderr)
-        owners = tuple(owner.id for owner in alert_showrunners(item, staff.snapshot()) if owner.id != team)
-        _ = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=text,
-                                                recipients=owners, attempt=ask.ask_id + "-no",
-                                                title="List No needs attention")
-        return "The team did not receive No."
-    return "The sender has not confirmed delivery." if failures else ""
+    # The timer can have this send already. The page must not read the record before that send ends.
+    result = deliver_with_outcome(ListFeedbackDelivery(keeper, item.id, ask.ask_id + "-no"), wait=True)
+    if isinstance(result, change_page.FailedDelivery):
+        print(f"review-links List No {item.id}: not sent to the team", file=sys.stderr)
+        return NO_NOT_RECEIVED
+    return NO_DELIVERY_UNCONFIRMED if isinstance(result, change_page.DeliveryUnconfirmed) else ""
 
 
-def saved_go_words(root: Path, ledger: Path, body: str) -> str:
+def go_no_status(root: Path, body: str, *, token_checked: bool = False) -> change_page.DeliveryOutcome:
+    """Read the delivery of a saved No."""
+    keeper, identity, ask_id, _, _, _ = _signed_go(root, body, token_checked=token_checked)
+    return words_delivery_status(ListFeedbackDelivery(keeper, identity, ask_id + "-no"))
+
+
+def saved_go(root: Path, ledger: Path, body: str, *, token_checked: bool = False) -> str:
     """Resolve a signed delivery request for a Go that already saved."""
-    keeper, identity, ask_id, _, words = _signed_go(root, body)
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, body, token_checked=token_checked)
     item = list_records.load(keeper, identity)
-    go_id = next((ask.go_id for ask in item.asks if ask.ask_id == ask_id and ask.go_id), "")
-    if not go_id or not words or go_ledger.read(ledger, go_id).get("feedback") != words:
+    saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
+    if answer and (not saved or not isinstance(saved.status, list_records.ChoiceAnswered) or answer != saved.status.answer):
+        raise question_record.AnswerRefused("The answer does not match.")
+    go_id = saved.go_id if saved else ""
+    if not go_id or go_ledger.read(ledger, go_id).get("feedback", "") != words:
         raise question_record.AnswerRefused("No saved Go with these words was found.")
     return go_id
 
 
+def lost_go_words(root: Path, ledger: Path, body: str, *, token_checked: bool = False) -> bool:
+    """Tell if a status or retry request names a Go whose record is lost. The page then sends its words again."""
+    _, ask = _lost_go(root, body, needs_words=False, token_checked=token_checked)
+    return go_lost(ledger, ask)
+
+
+def lost_go_note(root: Path, ledger: Path, body: str) -> unapplied_saves.Note | unapplied_saves.NoNote:
+    """Find the note for the words of a lost Go. The same words of one Go always have the same note.
+
+    A receipt only reads a note that a checked request saved, so it needs no token check.
+    """
+    return unapplied_saves.find(ledger, _lost_go(root, body, token_checked=True)[0])
+
+
+def _lost_go(root: Path, body: str, *, needs_words: bool = True, token_checked: bool = False) -> tuple[str, list_records.Ask]:
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, body, token_checked=token_checked)
+    ask = next((ask for ask in list_records.load(keeper, identity).asks if ask.ask_id == ask_id), None)
+    if ask is None or not ask.go_id or needs_words and not words:
+        raise question_record.AnswerRefused("No saved Go with these words was found.")
+    if answer != (ask.status.answer if isinstance(ask.status, list_records.ChoiceAnswered) else ""):
+        raise question_record.AnswerRefused("The answer does not match.")
+    return hashlib.sha256(f"lost-go:{ask.go_id}:{words}".encode()).hexdigest()[:24], ask
+
+
+def keep_lost_go_words(root: Path, ledger: Path, body: str, *, token_checked: bool = False) -> unapplied_saves.Note:
+    """Keep the words of a Go whose record is gone for the item's producer. They never count as a Go."""
+    hold, ask = _lost_go(root, body, token_checked=token_checked)
+    try:
+        _ = go_ledger.read(ledger, ask.go_id)
+    except FileNotFoundError as error:
+        if not go_record_gone(ledger, error):
+            raise
+    else:
+        raise question_record.AnswerRefused("The server has the record of this Go.")
+    fields = parse_qs(body, keep_blank_values=True)
+    closed = the_list.now() if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
+    reason = unapplied_saves.LOST_GO_REASON if ask.state is list_records.GoState.GIVEN else unapplied_saves.LOST_WORDS_REASON
+    reason = unapplied_saves.LOST_ANSWER_REASONS.get(ask.kind, reason)
+    return unapplied_saves.keep(ledger, fields, hold, unapplied_saves.button_name(go_ledger.GO_PATH, fields), reason, closed)
+
+
+def unsent_go_note(root: Path, ledger: Path, body: str) -> unapplied_saves.Note | unapplied_saves.NoNote:
+    """Find the note for words that no saved Go has. The same words of one ask and one answer always have the same note.
+
+    A receipt only reads a note that a checked request saved, so it needs no token check.
+    """
+    return unapplied_saves.find(ledger, _unsent_go(root, body, token_checked=True))
+
+
+def _unsent_go(root: Path, body: str, *, token_checked: bool = False) -> str:
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, body, token_checked=token_checked)
+    if not words:
+        raise question_record.AnswerRefused("This form has no words.")
+    return hashlib.sha256("\n".join(("unsent-go", keeper, identity, ask_id, answer, words)).encode()).hexdigest()[:24]
+
+
+def keep_unsent_go_words(root: Path, ledger: Path, body: str, held: Iterable[bytes], *, token_checked: bool = False
+                         ) -> unapplied_saves.Note:
+    """Keep the words that no saved Go has for the item's producer, because the card has no field for them. They never count as a Go."""
+    hold = _unsent_go(root, body, token_checked=token_checked)
+    previous = unapplied_saves.find(ledger, hold)
+    if isinstance(previous, unapplied_saves.Note):
+        return previous
+    fields = parse_qs(body, keep_blank_values=True)
+    action = unapplied_saves.button_name(go_ledger.GO_PATH, fields)
+    kind = "answer" if "answer" in fields else "approval" if action == "Approved" else "Go"
+    stored = stored_goes(held, ("", "lost"))
+    # A Go that arrives now waits for the note, so its words never go to the producer as unsent.
+    with go_ledger.locked(ledger):
+        state = _go_words_state(root, ledger, body, stored, token_checked=token_checked)
+        if state not in ("other", "unsaved"):
+            raise question_record.AnswerRefused("The server has a record of this Go.")
+        reason = unapplied_saves.OTHER_WORDS_REASONS[kind] if state == "other" else unapplied_saves.UNSAVED_REASON
+        asks = list_records.load(staff.StaffId(fields["keeper"][0]), fields["id"][0]).asks
+        ask = next((ask for ask in asks if ask.ask_id == fields["ask"][0]), None)
+        # The time of the press is unknown. With the time of its ask, a later answer removes the note.
+        time = the_list.now() if ask is None else ask.opened if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
+        return unapplied_saves.keep(ledger, fields, hold, action, reason, time)
+
+
+def pending_go_recipients(entry: go_ledger.GoRecord) -> tuple[staff.StaffId, ...]:
+    return tuple(staff.StaffId(person) for person, sent in entry["sent"].items()
+                 if not sent or person in entry.get("words_unconfirmed", ()))
+
+
+def go_recipient_names(entry: go_ledger.GoRecord) -> dict[staff.StaffId, str]:
+    """Return the name that each recipient had when nate pressed Go. An older record holds only the name of the target."""
+    names = {staff.StaffId(person): name for person, name in entry.get("names", {}).items()}
+    return {staff.StaffId(entry["target"]): entry.get("target_name", staff.NAME_UNAVAILABLE)} | names
+
+
+def reported_recipients(entry: go_ledger.GoRecord, members: staff.StaffSnapshot) -> str:
+    pending = (person for person in pending_go_recipients(entry) if entry["reported"].get(person))
+    return missing_names(pending, members, go_recipient_names(entry).items())
+
+
 def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     entry = go_ledger.read(ledger, go_id)
-    pending = tuple(recipient for recipient, sent in entry["sent"].items() if not sent)
-    if not pending and not entry.get("words_unconfirmed"):
+    if not pending_go_recipients(entry):
         return change_page.DeliveryConfirmed()
-    if any(entry["reported"].get(recipient, False) for recipient in pending):
-        return change_page.FailedDelivery(go_id, ledger, entry["item"], "The Go has an undelivered recipient.")
+    if missed := reported_recipients(entry, staff.snapshot()):
+        found = go_ledger.closed_ask(entry, for_delivery=True)
+        label = "answer" if found and found[2].kind is list_records.AskKind.CHOICE else "Go"
+        return change_page.FailedDelivery(go_id, ledger, entry["item"], f"The {label} did not reach {missed}.")
     return change_page.DeliveryUnconfirmed()
 
 
-def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
-    """Serialize delivery of one Go across browser retries and startup recovery."""
-    with go_ledger.delivery_lock(ledger, go_id):
-        return _deliver_go(ledger, go_id, retry_words=retry_words)
+def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
+               timer_check: bool = False) -> change_page.DeliveryOutcome:
+    """Serialize delivery of one Go across browser retries, startup and timer recovery.
+
+    A press waits until the other send ends, so its result is the result of that send.
+    """
+    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=NOTICE_LOCK_SECONDS if timer_check else None) as lock:
+        if lock is not file_lock.LockResult.BUSY:
+            return _deliver_go(ledger, go_id, retry_words=retry_words)
+    return _count_busy_go(ledger, go_id)
+
+
+def _go_alert_title(ask: list_records.Ask) -> str:
+    return "List answer needs attention" if ask.kind is list_records.AskKind.CHOICE else "List Go needs attention"
+
+
+def _go_next_step(item: list_records.ListItem, keeper: staff.StaffId, go_id: str,
+                  retrying: Collection[str]) -> tuple[list_records.PageFeedback | None, staff.StaffId | None]:
+    """Return the next-step notice of a Go and the person who gets it together with the Go."""
+    notice = the_list.feedback_requests(item).get(the_list.go_next_step_request(go_id))
+    producer = None if notice is None else notice.recipient_id(keeper)
+    return notice, producer if notice is not None and (notice.state == "pending" or producer in retrying) else None
+
+
+def _go_text(person: str, message: str, next_step: str, entry: go_ledger.GoRecord) -> str:
+    """Join the words that one person gets for a Go."""
+    text = message + "\n" + next_step if next_step else message
+    return (duty_alert.Recipient(staff.StaffId(person), staff.Duty.GO_COPIES).message(text)
+            if person == entry.get("copy_fallback") else text)
+
+
+def _count_busy_go(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
+    """Another send holds this Go. The check counts as a stop for each recipient, so the Go is never silent."""
+    entry = go_ledger.read(ledger, go_id)
+    found = go_ledger.closed_ask(entry, for_delivery=True)
+    if found is None:
+        return change_page.DeliveryUnconfirmed()
+    keeper, item, ask = found
+    members = staff.snapshot()
+    recipients = pending_go_recipients(entry)
+    target = members.by_id(ask.target)
+    source = list_records.folder(keeper) / f"{item.id}.md"
+    failures: list[change_page.DeliveryFailure] = [change_page.UnconfirmedDelivery(person, "The Go lock is busy.", stopped=True)
+                                                   for person in recipients]
+    key = change_page.review_delivery_key(source, item.id, go_id)
+    message = go_ledger.message(item, ask, entry, target.name if target is not None else ask.target)
+    notice, with_next_step = _go_next_step(item, keeper, go_id, entry.get("words_unconfirmed", ()))
+    no_new_name: set[staff.StaffId] = set()
+    for person in recipients:
+        next_step = notice.words if notice is not None and person == with_next_step else ""
+        _, waiting = apply_notices(keeper, item, members, key, (person,), failures, _go_text(person, message, next_step, entry),
+                                   title=_go_alert_title(ask), lock_busy=True)
+        no_new_name.update(waiting)
+    failures = [failure for failure in failures if failure.recipient not in no_new_name or entry["reported"].get(str(failure.recipient))]
+    if not failures:
+        return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
+    return _report_go_failures(ledger, go_id, entry, (keeper, item, ask), recipients, failures, members)
+
+
+def _log_missed_go(ledger: Path, entry: go_ledger.GoRecord, keeper: staff.StaffId, identity: str,
+                   people: Iterable[staff.StaffId]) -> None:
+    """Add one log line for each person whom this Go did not report before."""
+    missed = tuple(person for person in people if not entry["reported"].get(person))
+    for person in missed:
+        _ = the_list.log_go_not_delivered(keeper, identity, entry["go_id"], person)
+    if missed:
+        go_ledger.mark_reported(ledger, entry["go_id"], missed)
+
+
+def _report_go_failures(ledger: Path, go_id: str, entry: go_ledger.GoRecord,
+                        found: tuple[staff.StaffId, list_records.ListItem, list_records.Ask],
+                        recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure],
+                        members: staff.StaffSnapshot) -> change_page.FailedDelivery:
+    """Report each failed recipient to nate once per Go."""
+    keeper, item, ask = found
+    reason = failures[-1].error
+    if ask.kind is list_records.AskKind.CHOICE:
+        missed_people = (failure.recipient for failure in failures if isinstance(failure.recipient, str))
+        reason = missing_names(missed_people, members, go_recipient_names(entry).items()) + ": " + reason
+    _log_missed_go(ledger, entry, keeper, item.id, (staff.StaffId(failure.recipient) for failure in failures
+                                                   if isinstance(failure.recipient, str) and failure.recipient in recipients))
+    return change_page.FailedDelivery(go_id, list_records.folder(keeper) / f"{item.id}.md", item.id, reason)
 
 
 def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.DeliveryOutcome:
@@ -5252,13 +6751,15 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     When the Go moved the item to Working, the producer gets one message with the next step.
     A producer that is a Go recipient gets the Go and the next step together; another producer gets the next step alone.
     A failed send alerts the item's showrunners and adds a "Go not delivered" log line for nate, once per recipient.
+    When the target left the staff, the item's producer gets one more message that says so. The producer cannot use that Go.
+    When only a copy reader left, the producer gets nate's words.
     """
     entry = go_ledger.read(ledger, go_id)
-    found = go_ledger.closed_ask(entry)
+    found = go_ledger.closed_ask(entry, for_delivery=True)
     pending = tuple(staff.StaffId(recipient) for recipient, sent in entry["sent"].items() if not sent)
     words_unconfirmed = entry.get("words_unconfirmed", ())
     retrying_words = tuple(staff.StaffId(recipient) for recipient in words_unconfirmed) if retry_words else ()
-    recipients = (*pending, *retrying_words)
+    recipients = pending_go_recipients(entry) if retry_words else pending
     if found is None:
         return change_page.DeliveryUnconfirmed()
     if not recipients:
@@ -5270,34 +6771,78 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     source = list_records.folder(keeper) / f"{item.id}.md"
     key = change_page.review_delivery_key(source, item.id, go_id)
     next_step = the_list.go_next_step_request(go_id)
-    notice = the_list.feedback_requests(item).get(next_step)
-    producer = None if notice is None else notice.recipient_id(keeper)
-    with_next_step = producer if notice is not None and (notice.state == "pending" or producer in retrying_words) else None
+    notice, with_next_step = _go_next_step(item, keeper, go_id, retrying_words)
     pending_words: set[staff.StaffId] = set()
     unconfirmed: set[staff.StaffId] = set()
     copy_fallback = entry.get("copy_fallback")
+    failures: list[change_page.DeliveryFailure] = []
+    sent: list[staff.StaffId] = []
+    left: list[staff.StaffId] = []
+
+    def forward(targets: tuple[staff.StaffId, ...], text: str, missed: list[change_page.DeliveryFailure]
+                ) -> list[change_page.DeliveryFailure]:
+        """Tell the producer that the target left the staff. When only a copy reader left, send nate's words."""
+        names = go_recipient_names(entry).items()
+        own = [failure for failure in missed if failure.recipient == ask.target]
+        if own and ask.target not in members.rows_by_id:
+            if ask.kind is not list_records.AskKind.CHOICE:
+                text += f"\n\nOnly {entry.get('target_name', staff.NAME_UNAVAILABLE)} could use this Go. Open a new ask if the work still needs a Go."
+            # The producer can have a copy of this Go, and that copy does not say that the target left.
+            left_key = change_page.review_delivery_key(source, item.id, go_id, purpose="target-left")
+            rest = [failure for failure in missed if failure.recipient != ask.target]
+            own, gone = forward_to_producer(item.producer, text, left_key, members, (), own, names=names)
+            if gone:
+                # This message has nate's words, so it also covers each copy reader who left.
+                gone += tuple(failure.recipient for failure in rest
+                              if isinstance(failure.recipient, str) and failure.recipient not in members.rows_by_id)
+                rest = [failure for failure in rest if failure.recipient not in gone]
+            missed = own + rest
+        elif entry.get("feedback"):
+            known: list[change_page.DeliveryFailure] = []
+            if item.producer in entry["sent"] and item.producer not in targets:
+                # The producer gets the same words as a recipient of this Go.
+                known = [failure for failure in failures if failure.recipient == item.producer]
+                waits = {*unconfirmed, *pending_words, *(person for person in words_unconfirmed if person not in sent)}
+                if not known and (item.producer in waits or item.producer not in sent and not entry["sent"][item.producer]):
+                    known.append(change_page.UnconfirmedDelivery(item.producer, "", held=True))
+                targets += (item.producer,)
+            missed, gone = forward_to_producer(item.producer, text, key, members, targets, missed + known, names=names)
+        else:
+            return missed
+        left.extend(gone)
+        return missed
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        failures = change_page.send_once(change_page.SENDER, targets, text, key=key,
-                                         pending_recipients=pending_words if entry.get("feedback") else None)
-        unconfirmed.update(failure.recipient for failure in failures
-                           if isinstance(failure, change_page.UnconfirmedDelivery)
-                           and failure.needs_staff_receipt and isinstance(failure.recipient, str))
-        return [failure for failure in failures if failure.recipient not in unconfirmed]
+        reported = tuple(person for person in targets if entry["reported"].get(person))
+        with unrouted_alert.saved_list_status(targets, reported):
+            missed = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
+                                        pending=pending_words)
+        # A producer who gets no message gets no alert, so the alert route sees that failure too.
+        missed = forward(targets, text, missed)
+        pending_results = [change_page.UnconfirmedDelivery(person, "", held=True) for person in targets if person in pending_words]
+        _, no_new_name = apply_notices(keeper, item, members, key, targets, missed + pending_results, text,
+                                       title=_go_alert_title(ask))
+        missed = [failure for failure in missed if failure.recipient in targets]
+        unconfirmed.update(failure.recipient for failure in missed
+                           if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str)
+                           and not failure.not_arrived and failure.recipient not in reported
+                           and (not failure.stopped or failure.recipient in no_new_name))
+        return [failure for failure in missed if failure.recipient not in unconfirmed]
+
+    def send_plain(targets: tuple[staff.StaffId, ...], text: str) -> None:
+        missed = send_go(targets, text) if targets else []
+        failures.extend(missed)
+        failed = {failure.recipient for failure in missed}
+        sent.extend(person for person in targets if person not in failed and person not in unconfirmed)
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
-    failures = send_go(tuple(recipient for recipient in plain if recipient != copy_fallback), message)
-    if copy_fallback is not None and copy_fallback in plain:
-        fallback = duty_alert.Recipient(staff.StaffId(copy_fallback), staff.Duty.GO_COPIES)
-        failures.extend(send_go((fallback.staff_id,), fallback.message(message)))
-    failed = {failure.recipient for failure in failures}
-    sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
+    present = tuple(recipient for recipient in plain if recipient in members.rows_by_id)
+    send_plain(tuple(recipient for recipient in present if recipient != copy_fallback), message)
+    if copy_fallback is not None and copy_fallback in present:
+        send_plain((staff.StaffId(copy_fallback),), _go_text(copy_fallback, message, "", entry))
     if with_next_step is not None and with_next_step in recipients:
         def send(_: list_records.ListItem, saved: list_records.PageFeedback) -> list_records.PageFeedback:
-            text = message + "\n" + saved.words
-            if with_next_step == copy_fallback:
-                text = duty_alert.Recipient(with_next_step, staff.Duty.GO_COPIES).message(text)
-            missed = send_go((with_next_step,), text)
+            missed = send_go((with_next_step,), _go_text(with_next_step, message, saved.words, entry))
             failures.extend(missed)
             if missed or with_next_step in unconfirmed:
                 return saved
@@ -5307,32 +6852,34 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
             _ = send(item, notice)
         else:
             the_list.deliver_feedback(keeper, item.id, next_step, send)
-    go_ledger.mark_sent(ledger, go_id, sent, pending_words)
+    # The producer can be a recipient too, so the people who left come last.
+    send_plain(tuple(recipient for recipient in plain if recipient not in members.rows_by_id), message)
+    if sent or pending_words:
+        go_ledger.mark_sent(ledger, go_id, sent, pending_words)
     if pending and with_next_step is not None and with_next_step not in entry["sent"]:
         deliver(ListFeedbackDelivery(keeper, item.id, next_step))
-    # Report each failed recipient to nate once per Go; a resend at a later start reports nothing new.
-    new = [failure for failure in failures
-           if failure.recipient in pending and not entry["reported"].get(str(failure.recipient), False)]
-    if not new:
-        if failures:
-            return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
-        if unconfirmed:
-            return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
-        if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
-            return change_page.DeliveryUnconfirmed()
-        return change_page.DeliveryConfirmed()
-    owners = tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in pending)
-    _ = change_page.alert_delivery_failures(new, 1, source=source, row=item.id, message=message,
-                                            recipients=owners, attempt=go_id, title="List Go needs attention")
-    reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
-    for recipient in reported:
-        _ = the_list.log_go_not_delivered(keeper, item.id, go_id, recipient)
-    go_ledger.mark_reported(ledger, go_id, reported)
-    return change_page.FailedDelivery(go_id, source, item.id, failures[-1].error)
+    if left and ask.kind is not list_records.AskKind.CHOICE:
+        # The words arrived, but nobody can use the Go.
+        _log_missed_go(ledger, entry, keeper, item.id, left)
+    if failures:
+        return _report_go_failures(ledger, go_id, entry, found, recipients, failures, members)
+    if unconfirmed:
+        return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
+    if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
+        return change_page.DeliveryUnconfirmed()
+    return change_page.DeliveryConfirmed()
 
 
-def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False) -> None:
-    """Retry unsent Go messages and unconfirmed words at server start.
+class ListRecoveryStopped(Exception):
+    """A List stop prevents the next item from starting."""
+
+
+type ItemAdmission = Callable[[], AbstractContextManager[object]]
+
+
+def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
+                 admit: ItemAdmission = nullcontext) -> None:
+    """Retry unsent Go messages and unconfirmed words. The next check retries a Go that another send holds.
 
     Remove each record whose item a read shows with no ask that holds its go id.
     """
@@ -5340,12 +6887,15 @@ def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False) 
         if stopping():
             return
         try:
-            with go_ledger.locked(ledger):
-                keeper, _, identity = go_ledger.read(ledger, go_id)["item"].partition("/")
-                if _remove_unheld_go(ledger, staff.StaffId(keeper), identity, go_id):
-                    continue
-            _ = deliver_go(ledger, go_id, retry_words=True)
-        except (OSError, ValueError) as error:
+            with admit():
+                with go_ledger.locked(ledger):
+                    keeper, _, identity = go_ledger.read(ledger, go_id)["item"].partition("/")
+                    if _remove_unheld_go(ledger, staff.StaffId(keeper), identity, go_id):
+                        continue
+                _ = deliver_go(ledger, go_id, retry_words=True, timer_check=True)
+        except ListRecoveryStopped:
+            raise
+        except Exception as error:
             print(f"List Go recovery {go_id}: {error}", file=sys.stderr)
 
 
@@ -5367,7 +6917,7 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
 
 def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
     return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                       or feedback.state == "alerted" and feedback.studio_save_notice)
+                                       or feedback.state == "alerted" and feedback.retry_after_alert)
 
 
 def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
@@ -5375,54 +6925,156 @@ def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
     return isinstance(priority, list_records.PriorityWordsRequest) and priority.save is list_records.PriorityWordsSave.PREPARED
 
 
-def _records_for_feedback_recovery() -> list[ListRecord]:
+_reported_go_errors: set[Path] = set()
+
+
+def clear_closed_alerts(ledger: Path) -> None:
+    """Only remove files that existed before a complete read of the open notices."""
+    folder = ledger / notice_alerts.FOLDER
+    try:
+        files = {path.name: path for path in folder.glob("*.json")}
+        if not files:
+            return
+        errors: list[Path] = []
+        for entry in _records_for_feedback_recovery(lambda path, _: errors.append(path)):
+            item, keeper = entry.item, entry.keeper
+            source = list_records.folder(keeper) / f"{item.id}.md"
+            for note in the_list.feedback_requests(item).values():
+                if not _retry_feedback(note) or the_list.notice_replaced(item, note):
+                    continue
+                key = feedback_key(source, item, note)
+                for person in note.remaining_recipients(keeper):
+                    _ = files.pop(notice_alerts.filename(key, person), None)
+        if errors:
+            return
+        goes = ledger / go_ledger.LEDGER_FOLDER
+        for path in goes.iterdir() if goes.exists() else ():
+            if path.suffix != ".json":
+                continue
+            try:
+                record = go_ledger.read(ledger, path.stem)
+            except Exception as error:
+                if path not in _reported_go_errors:
+                    _reported_go_errors.add(path)
+                    print(f"List alert cleanup: {path}: {error}", file=sys.stderr)
+                if isinstance(error, ValueError):
+                    # No send uses a damaged record.
+                    continue
+                return
+            owner, _, identity = record["item"].partition("/")
+            source = list_records.folder(staff.StaffId(owner)) / f"{identity}.md"
+            key = change_page.review_delivery_key(source, identity, record["go_id"])
+            for person in pending_go_recipients(record):
+                _ = files.pop(notice_alerts.filename(key, person), None)
+        for path in files.values():
+            path.unlink(missing_ok=True)
+    except Exception as error:
+        print(f"List alert cleanup: {error}", file=sys.stderr)
+
+
+def _records_for_feedback_recovery(on_error: Callable[[Path, Exception], None] | None = None) -> list[ListRecord]:
     """Skip full reads when a current projection rules out feedback recovery."""
     def skip_finished(row: the_list.ListProjection) -> tuple[ListRecord, ...] | None:
         return () if row.studio.facts.get("feedback_recovery") is False else None
 
     groups = the_list.display_projected_list_records(
-        skip_finished, lambda keeper, item, _: (ListRecord(keeper, item),))
+        skip_finished, lambda keeper, item, _: (ListRecord(keeper, item),), on_read_error=on_error)
     return sorted((entry for group in groups for entry in group), key=lambda entry: the_list.order(entry.item))
 
 
 def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
-                    stopping: Callable[[], bool] = lambda: False) -> None:
-    """Retry pending notices and unconfirmed words at server start."""
-    status = change_page.DeliveryStatus(ledger)
-    for entry in _records_for_feedback_recovery():
-        if stopping():
-            return
-        if entry.item.conversation is not None:
-            current = list_records.load(entry.keeper, entry.item.id)
-            messages = current.conversation.messages if current.conversation is not None else ()
-            for message in messages:
-                if stopping():
-                    return
-                if message.local_question and message.intent is not None:
-                    try:
-                        pending = list_question_delivery.claim_saved_question(entry.keeper, current, message, status)
-                        change_page.deliver(pending, status)
-                    except (OSError, ValueError) as error:
-                        print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
-        for feedback in the_list.feedback_requests(entry.item).values():
+                    stopping: Callable[[], bool] = lambda: False,
+                    held: Callable[[str], bool] = lambda _: False) -> None:
+    """Restore questions and prepare priority words only at startup.
+
+    `held` tells if the server still repeats the save of a request. That repeat applies its priority.
+    """
+    the_list.recover_found_answers()
+    recover_notices(ledger, send_notice=send_notice, stopping=stopping, startup=True, held=held)
+
+
+def _recover_questions(entry: ListRecord, status: change_page.DeliveryStatus, stopping: Callable[[], bool]) -> None:
+    """Restore saved questions during startup recovery."""
+    if entry.item.conversation is not None:
+        for message in entry.item.conversation.messages:
+            if stopping():
+                return
+            if message.local_question and message.intent is not None:
+                try:
+                    pending = list_question_delivery.claim_saved_question(entry.keeper, entry.item, message, status)
+                    change_page.deliver(pending, status)
+                except Exception as error:
+                    print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
+    else:
+        for receipt in the_list.open_questions_back(entry.item):
             if stopping():
                 return
             try:
-                if _feedback_needs_preparation(feedback):
-                    notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
-                                                             feedback.request.removesuffix("-words"), wait=True)
-                    if not isinstance(notice, list_records.PageFeedback):
-                        continue
-                    feedback = notice
-                if _retry_feedback(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
-                    if feedback.action_words_unconfirmed:
-                        _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)
-                    else:
-                        delivery = _notice_delivery(entry.keeper, entry.item, feedback.request, status)
-                        if isinstance(delivery, ListFeedbackDelivery):
-                            _ = send_notice(delivery)
-            except (OSError, ValueError) as error:
-                print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
+                change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
+            except Exception as error:
+                print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
+
+
+def recover_notices(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
+                    stopping: Callable[[], bool] = lambda: False, startup: bool = False,
+                    admit: ItemAdmission = nullcontext, held: Callable[[str], bool] = lambda _: False) -> None:
+    """Retry saved notices at startup and on each timer run. `held` skips the priority words of a save that still repeats."""
+    status = change_page.DeliveryStatus(ledger)
+    try:
+        entries = _records_for_feedback_recovery()
+    except Exception as error:
+        print(f"List feedback recovery: {error}", file=sys.stderr)
+        return
+    for entry in entries:
+        if stopping():
+            return
+        try:
+            if not startup and not any(_retry_feedback(note) for note in the_list.feedback_requests(entry.item).values()):
+                continue
+            with admit():
+                current = ListRecord(entry.keeper, list_records.load(entry.keeper, entry.item.id))
+                if startup:
+                    _recover_questions(current, status, stopping)
+                _repeat_notices(ledger, current, status, send_notice, stopping, startup, held)
+        except ListRecoveryStopped:
+            raise
+        except Exception as error:
+            print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
+
+
+def _repeat_notices(ledger: Path, entry: ListRecord, status: change_page.DeliveryStatus,
+                    send_notice: Callable[[ListFeedbackDelivery], object], stopping: Callable[[], bool],
+                    startup: bool, held: Callable[[str], bool]) -> None:
+    for feedback in the_list.feedback_requests(entry.item).values():
+        if stopping():
+            return
+        try:
+            if feedback.assignment_notice:
+                if startup:
+                    the_list.deliver_assignment(entry.keeper, entry.item.id, feedback, staff.snapshot())
+                continue
+            if feedback.action == "follower-start":
+                with unrouted_alert.saved_list_status((feedback.recipient_id(entry.keeper),),
+                                                       feedback.failed_recipients):
+                    the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
+                continue
+            if startup and _feedback_needs_preparation(feedback):
+                request = feedback.request.removesuffix("-words")
+                if held(request):
+                    continue
+                notice = the_list.recover_priority_words(entry.keeper, entry.item.id, request, wait=True)
+                if not isinstance(notice, list_records.PageFeedback):
+                    continue
+                feedback = notice
+            if _retry_feedback(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
+                if feedback.action_words_unconfirmed:
+                    _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)
+                else:
+                    delivery = _notice_delivery(entry.keeper, entry.item, feedback.request, status)
+                    if isinstance(delivery, ListFeedbackDelivery):
+                        _ = send_notice(delivery)
+        except Exception as error:
+            print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
 def count_link(page: str, place: str, text: str) -> str:
@@ -5517,7 +7169,7 @@ class ListQuery:
 
     @classmethod
     def read(cls, query: str, items: list[ListRecord], producers: set[list_records.ItemOwner],
-             aliases: Mapping[str, str], *, untyped: bool) -> ListQuery:
+             aliases: Mapping[str, str], *, untyped: bool, model: list_settings.Model) -> ListQuery:
         """Read the place query. A No type query counts only while an item has no type."""
         fields = {name: values for name, values in parse_qs(query, keep_blank_values=True).items()
                   if name in LIST_QUERY_FIELDS}
@@ -5540,23 +7192,25 @@ class ListQuery:
                 keys -= {item}
         kind = first("type")
         return cls({
-            "type": kind if kind in TYPE_VALUES or (untyped and kind == NO_TYPE) else "",
+            "type": kind if kind in (type_value(t) for t in list_workflows.offered_types(model)) or (untyped and kind == NO_TYPE) else "",
             "show": show if show in ListChip and show != ListChip.ALL else "",
             "owner": owner if owner and any(entry.item.owner == owner for entry in items) else "",
             "producer": producer if producer in producers else "",
         }, read_tag_query(first("tag")), first("q"), keys,
                    item, first("reveal") == "1")
 
-    def eligible(self, entry: ListRecord, text: SearchText, search: str, *, parked: bool,
-                 pill: ListChip | None = None) -> bool:
+    def eligible(self, entry: ListRecord, text: SearchText, search: str, labels: SearchLabels, *, members: staff.StaffSnapshot, parked: bool,
+                 pill: ListChip | None = None, new_answer: bool = False) -> bool:
         item = entry.item
         if self.keys and entry.key not in self.keys:
             return False
         if search:
-            marks = list_records.ordered_marks(item.marks) if pill is None or state_pill_hidden(item) else ()
+            if item.record_details and matches_investigation(investigation_search(item, members), search):
+                return True
+            marks = row_marks(item, pill, new_answer=new_answer)
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
-                             "state": STATE_SEARCH_TEXT[shown_state(item, pill)],
-                             "marks": " ".join(MARK_SEARCH_TEXT[mark] for mark in marks),
+                             "state": labels.states[shown_state(item, pill)],
+                             "marks": " ".join(labels.marks[mark] for mark in marks),
                              "parkingLabel": PARKED_SEARCH_LABEL if parked else "", "requestWords": text.request}
             if not (any(re.sub(pattern, "", search) in search_values[field]
                         for field, pattern in SEARCH_FIELDS.items() if pattern)
@@ -5588,15 +7242,17 @@ def css_string(value: str) -> str:
                          for char in value) + '"'
 
 
-def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames) -> str:
+def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
+                  *, definition: workflow.Definition) -> str:
     item = entry.item
     eta = item_eta_text(item, today)
+    progress = item_progress(item, names, schedule_display(item))
     return top_band(f"staff:{item.producer}", '<div class="list-top-what">'
                     + titled_item_link(entry)
-                    + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
+                    + '<div class="list-top-next">' + progress.next_step_cell(item)
                     + '</div></div>'
                     + '<div class="list-top-meta">'
-                    + item_state_badges(item, question_late=the_list.question_late(item, entry.keeper))
+                    + item_state_badges(item, question_late=the_list.question_late(item, entry.keeper), definition=definition)
                     + '<small>ETA ' + html.escape(eta) + '</small></div>')
 
 
@@ -5614,9 +7270,9 @@ def top_band_rules(producers: Iterable[list_records.ItemOwner]) -> str:
 
 
 def top_bands(top_items: Iterable[ListRecord], today: datetime, names: staff_names.StaffNames,
-              producers: Iterable[list_records.ItemOwner]) -> str:
+              producers: Iterable[list_records.ItemOwner], *, definition: workflow.Definition) -> str:
     """Show the band of the selected Producer tab."""
-    bands = (top_item_band(entry, today, names) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
+    bands = (top_item_band(entry, today, names, definition=definition) for entry in sorted(top_items, key=lambda entry: entry.item.producer))
     return ('<div class="list-top-bands"><style>' + top_band_rules(producers) + '</style>'
             + ''.join(bands) + top_band("none", NO_TOP_ITEM) + '</div>')
 
@@ -5682,7 +7338,7 @@ def closed_search_text(entry: ListRecord, owner_display: OwnerDisplay,
                       search_words.get(entry.key, ("", ""))[0])
 
 
-def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay,
+def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay, members: staff.StaffSnapshot,
                        search_words: Mapping[str, tuple[str, str]]) -> str:
     """Give the filter values of the Closed rows before the rows load."""
     rows: list[dict[str, str]] = []
@@ -5691,6 +7347,8 @@ def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay,
         row = {"key": entry.key, "number": str(item.number), "owner": record_table.identity_value(str(item.owner)),
                "producer": record_table.identity_value(item.producer), "itemType": type_value(list_records.item_type(item)),
                "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner}
+        if sources := investigation_search(item, members):
+            row["investigations"] = sources
         if item.title != text.title:
             row["displayTitle"] = item.title
         if text.request:
@@ -5705,7 +7363,7 @@ def closed_version(filter_rows: str, today: datetime, *, pictures: PictureLinkSt
                    facts: Mapping[str, the_list.StudioRowFacts]) -> str:
     """Change when a Closed row, its picture, or the day changes."""
     revisions = tuple((entry.key, facts[entry.key]["revision"],
-                       closed_picture_versions(pictures, facts[entry.key]["picture_urls"])) for entry in closed)
+                       picture_versions(pictures, entry.keeper, entry.item.id, facts[entry.key]["picture_urls"])) for entry in closed)
     return hashlib.sha256(f"{today.date()}\n{filter_rows}\n{revisions!r}".encode()).hexdigest()[:24]
 
 
@@ -5723,11 +7381,19 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
             for link in item_url_matches(source.text):
                 if has_picture_link_text(link.text):
                     pictures[link.text] = None
+    notices = tuple(the_list.feedback_requests(item).values())
+    missing = notice_failures(notices)
     feedback = ("", "", "")
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver())[-1]
-        if notice.state == "alerted" and not notice.studio_save_notice:
-            feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
+        latest = next((notice for notice in reversed(notices) if notice.can_deliver() and not notice.assignment_notice), None)
+        if latest is not None and latest.state == "alerted" and not latest.retry_after_alert:
+            feedback = (sent.isoformat(), latest.recipient_id(keeper), latest.alerted_to)
+    if not feedback[0]:
+        for notice in reversed(notices):
+            if notice.failed_recipients and notice.state == "alerted" and notice.alerted_to:
+                # The failure line already names the missing recipients.
+                feedback = ("", "", notice.alerted_to)
+                break
     question_kind = the_list.question_item(item)
     question_updates = (the_list.question_row_updates(item)
                         if isinstance(question_kind, list_records.QuestionItemKind) else ())
@@ -5752,6 +7418,9 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "follow_scheduled": the_list.follow_scheduled(item) is not None,
         "repair_step": bool(progress.repair_producer_html),
         "feedback": feedback,
+        "answer_deliveries": tuple(ask.go_id for ask in item.asks if ask.go_id),
+        "choice_names": missing,
+        "choice_failures": tuple(missing),
         "review_version": html.unescape(review_version(item)),
         "question_review_key": the_list.original_question_link(item),
         "prose_numbers": numbers,
@@ -5762,7 +7431,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "replies": replies,
         "search_words": search_words_for_item(item),
         "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
-                                 for notice in the_list.feedback_requests(item).values()),
+                                 for notice in notices) or bool(the_list.open_questions_back(item)),
     }
     if item.state is not list_records.ItemState.CLOSED:
         return facts, None
@@ -5777,6 +7446,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_read_updates": question_read_updates,
         "review_keys": linked_review_keys(item),
         "feedback": feedback,
+        "choice_failures": facts["choice_failures"], "choice_names": facts["choice_names"],
         "prose_numbers": numbers,
         "prose_tags": tags,
         "picture_urls": tuple(pictures),
@@ -5784,7 +7454,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
 
 
 def projected_replies(facts: the_list.StudioRowFacts, changes: ItemChangesSection) -> UnreadItemReplies:
-    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.items
+    linked = tuple(LinkedChangeReply(change, answer) for change, _ in changes.linked
                    for answer in review_page.unread_linked_change_answers(change))
     visible = {(reply.change.key, reply.answer.time,
                 hashlib.sha256(reply.answer.words.removeprefix("Answer: ").encode()).hexdigest()) for reply in linked}
@@ -5796,7 +7466,7 @@ def projected_replies(facts: the_list.StudioRowFacts, changes: ItemChangesSectio
     return UnreadItemReplies(times, linked)
 
 
-def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> (
+def picture_versions(pictures: PictureLinkStore, keeper: staff.StaffId, item_id: str, urls: Iterable[str]) -> (
         tuple[tuple[str, tuple[tuple[str, str], ...], str], ...]):
     versions: dict[str, tuple[str, tuple[tuple[str, str], ...], str]] = {}
     for url in urls:
@@ -5807,20 +7477,25 @@ def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> 
                 continue
             if not isinstance(record, image_store.PictureUnavailable):
                 versions[record["id"]] = (record["id"], images.shown_files(record), record["title"])
+    for record in pictures.linked_to(keeper, item_id):
+        versions[record["id"]] = (record["id"], images.shown_files(record), record["title"])
     return tuple(versions.values())
 
 
-def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *, verdicts: Mapping[str, str],
+def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *, model: list_settings.Model,
+               verdicts: Mapping[str, str],
                names: staff_names.StaffNames, today: datetime, secret: str,
                owner_display: OwnerDisplay, links: ListLinks,
-               pictures: PictureLinkStore) -> str:
+               pictures: PictureLinkStore, definition: workflow.Definition, change_keys: frozenset[str]) -> str:
     item = row.summary
     owner_cell, owner_sort, owner_search = owner_display(row)
     producer = owner_name(names.members, item.producer)
     unread = display["unread_at"]
     pill = ListChip.CLOSED if display["question_kind"] or item.kind is list_records.ItemType.QUESTION else None
-    values = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
+    values: tuple[object, ...] = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
               item.state.value.casefold(), "", datetime.fromisoformat(unread).timestamp() if unread else 0)
+    if model is list_settings.Model.NEW:
+        values += (None,)
     attributes = {
         "key": item.key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(item.kind), "state": item.state.value, "marks": "[]", "unread": str(bool(unread)).lower(),
@@ -5831,6 +7506,8 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
         "unread-answer": "false", "title": normalize_search_text(item.title), "owner-name": owner_search,
         "order": str(CLOSED_ROW_ORDER + index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if sources := investigation_search(row.studio.display, names.members):
+        attributes["investigations"] = sources
     if item.producer == item.keeper:
         attributes["keeper-produces"] = "true"
     if display["report"]:
@@ -5840,6 +7517,10 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
                            "question-read-updates": json.dumps(display["question_read_updates"])})
     if display["review_keys"]:
         attributes["list-review-keys"] = json.dumps(display["review_keys"], ensure_ascii=False)
+    imported = the_list.projected_import(item.keeper, item.id, row.studio.facts)
+    shows_reviews = not imported and any(key not in change_keys for key in display["review_keys"])
+    if shows_reviews:
+        attributes["closed-review-version"] = row.studio.facts["review_version"]
     if row.tags:
         attributes["tags"] = json.dumps(row.tags, ensure_ascii=False)
     row_id = item.key.replace("/", "-")
@@ -5848,45 +7529,48 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     number = page_frame.list_row_toggle(str(item.number), f"Show item {item.number}",
                                         aria_controls=panel, id=f"list-toggle-{row_id}",
                                         **({"aria_description": created} if created else {}))
-    title = type_icon(item.kind) + '<strong>' + html.escape(item.title) + '</strong>'
-    state = item_state_badges(item, pill, show_saved_answer=False)
+    title = type_icon(item.kind, model=model, definition=definition) + '<strong>' + html.escape(item.title) + '</strong>'
+    state = item_state_badges(item, pill, show_saved_answer=False, definition=definition)
     if display["report"] and display["report_since"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(display["report_since"]), today) + '</small>'
-    if the_list.projected_import(item.keeper, item.id, row.studio.facts):
+    if imported:
         if item.reviews:
             state += verdicts.get(item.reviews[0], "")
-    elif display["review_keys"]:
-        state += '<small data-list-review-summary>' + REVIEW_UNAVAILABLE + '</small>'
-    sent, recipient_id, alerted_to = display["feedback"]
-    if sent:
-        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
-        alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
-        state += ('<small data-feedback-notice>not sent to ' + recipient + "; " + alert + ", "
-                  + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
+    elif shows_reviews:
+        state += CHECKING_REVIEWS
+    state += choice_failure_line(display.get("choice_failures", ()), names, display.get("choice_names", {}))
+    state += feedback_notice_html(display["feedback"], names, today)
     eta = (f'<span class="list-eta" id="list-eta-{html.escape(row_id)}" tabindex="0" title="—">'
            '<span class="list-eta-text">—</span><span class="list-eta-full" aria-hidden="true">—</span></span>')
-    cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta,
+    cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta,
              title + row_tags(row.tags), state, "—")
     targets = resolve_prose_targets(item.keeper, links, display["prose_numbers"], display["prose_tags"])
     prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
-    version_data = (display["revision"], sequence, closed_picture_versions(pictures, display["picture_urls"]), prose_version)
+    sequence = links.sequence_version(item, today, model=model)
+    version_data = (display["revision"], sequence, picture_versions(pictures, item.keeper, item.id, display["picture_urls"]), prose_version)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
-    return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True)
+    if model is list_settings.Model.NEW:
+        cells = (*cells[:2], "", *cells[2:])
+    return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True,
+                           labels=RANK_HEADERS if model is list_settings.Model.NEW else HEADERS)
 
 
-def linked_closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, today: datetime, secret: str,
-               owner_display: OwnerDisplay, links: ListLinks,
-               pictures: PictureLinkStore, facts: the_list.StudioRowFacts) -> str:
+def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Model,
+                      names: staff_names.StaffNames, today: datetime, secret: str,
+                      owner_display: OwnerDisplay, links: ListLinks,
+                      pictures: PictureLinkStore, facts: the_list.StudioRowFacts, definition: workflow.Definition,
+                      reviews: ReviewDisplay = LinkedReviewRead.AFTER_RENDER,
+                      change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     owner_cell, owner_sort, owner_search = owner_display(entry)
     reply = ListReply(ListChip.CLOSED, reply_pill(entry.item, ListChip.CLOSED))
     return item_rows(
-        entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
+        entry, names, today, CLOSED_ROW_ORDER + index, secret, reviews, model=model, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
-        open_question=False, open_followup=False, open_ask=False,
+        open_question=False, open_followup=False, open_ask=False, needs_me=False,
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
-        mark=TopPriorityMark.HIDDEN, hidden=True,
-        links=links, reply=reply, unparked_reply=reply, facts=facts)
+        mark=TopPriorityMark.HIDDEN, hidden=True, step=list_records.NoStep.ABSENT,
+        links=links, reply=reply, unparked_reply=reply, facts=facts, definition=definition,
+        change_keys=change_keys)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -5934,11 +7618,15 @@ def closed_reviews(root: Path, closed: Sequence[the_list.ListProjection], member
             key = owner + "/" + fields["#"]
             if key in imports and (verdict := fields.get("Verdict")):
                 verdicts[key] = f"<small>{html.escape(verdict)}</small>"
+    for path in tables.keys() - {path for path, _ in sources.change_lists}:
+        verdicts.update((key, f"<small>{REVIEW_UNAVAILABLE}</small>") for key in imports.intersection(tables[path]))
     return changes, verdicts
 
 
+@change_store.session
 def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None = None) -> bytes:
     """Render the Closed rows that the page reads after its first paint."""
+    definition = workflow.read()
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
     scan = the_list.list_projections()
@@ -5949,15 +7637,17 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     secret = form_secret(root)
     owner_display = owner_displays(names, {})
     folder_identity = cache(list_records.list_folder_identity)
-    folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
+    folder_links = projected_folder_links(scan, held_unlinks, folder_identity, {})
     pictures = PictureLinkStore(root)
     changes, verdicts = closed_reviews(root, closed, members, zone)
-    selected = ((row, row.closed) for row in closed if row.closed is not the_list.NoClosedRow.OPEN
-                and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
-                            for _ in review_page.unread_linked_change_answers(change)))
-    body = ''.join(closed_row(row, display, index, verdicts=verdicts, names=names, today=today, secret=secret,
-                              pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)])
-                   for index, (row, display) in enumerate(selected)).encode()
+    linked = ((row, _linked_changes(row.summary.keeper, row.summary, changes)) for row in closed)
+    selected = ((row, row.closed, section.keys) for row, section in linked if row.closed is not the_list.NoClosedRow.OPEN
+                and not any(True for change, _ in section.linked for _ in review_page.unread_linked_change_answers(change)))
+    model = studio_model(members)
+    body = ''.join(closed_row(row, display, index, model=model, verdicts=verdicts, names=names, today=today, secret=secret,
+                              pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)],
+                              definition=definition, change_keys=change_keys)
+                   for index, (row, display, change_keys) in enumerate(selected)).encode()
     if scan.unindexed:
         body += b"<template data-closed-rows-pending></template>"
     return page_frame.complete_detail(body)
@@ -5965,7 +7655,8 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
 
 def projected_folder_links(scan: the_list.ListProjectionScan,
                            held_unlinks: HeldSequenceUnlinks | None,
-                           folder_identity: Callable[[staff.StaffId], Path]) -> dict[Path, ListLinks]:
+                           folder_identity: Callable[[staff.StaffId], Path],
+                           closed_imports: Mapping[Path, Collection[int]]) -> dict[Path, ListLinks]:
     by_folder: dict[Path, list[the_list.ListProjection]] = {}
     versions = dict(scan.link_versions)
     published: dict[Path, tuple[the_list.ListLinkVersion, the_list.ListProjectionLinks]] = {}
@@ -5976,8 +7667,8 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         index = the_list.projection_links(tuple(grouped))
         if folder in versions:
             published[folder] = versions[folder], index
-        held = () if held_unlinks is None else held_unlinks.get(folder, ())
-        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
+        held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
+        links[folder] = ListLinks.projected(index, held, closed_imports.get(folder, ()))
     with _link_lock:
         _published_links.clear()
         _published_links.update(published)
@@ -5988,7 +7679,7 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
     + '<a data-record-jump></a><div class="list-top-next"></div></div>'
     + '<div class="list-top-meta"><small></small></div>')
 # The Item column takes the remaining width.
-LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col class="list-producer-column">'
+LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owner-column">{}<col class="list-producer-column">'
                 '<col class="list-eta-column"><col><col class="list-state-column"><col class="list-next-step-column">'
                 '</colgroup>')
 
@@ -5999,6 +7690,7 @@ class StudioRows(Enum):
 
 
 @record_store.shared_record_folders()
+@change_store.session
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False, defer_links: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
@@ -6006,7 +7698,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
            source_stamps: dict[Path, record_store.FileStamp] | None = None,
            request_token: str = "") -> bytes:
     """Render the Studio page."""
+    definition = workflow.read()
     started, read_at = time.perf_counter(), time.time()
+    zone = user_zone()
+    today = datetime.fromtimestamp(read_at, zone)
     pictures = PictureLinkStore(root)
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
@@ -6015,6 +7710,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_identity = cache(list_records.list_folder_identity)
     show_closed = settings_page.studio_shows_closed(root)
     imports: the_list.DeferredImports = {}
+    model = studio_model(members)
+    work = model is list_settings.Model.NEW
+    steps: dict[str, list_records.WorkStep | list_records.NoStep] = {}
+    plans: dict[str, plan_panel.PlanView] = {}
+    summaries: list[list_records.ListSummary] = []
+    closed_imports: dict[Path, set[int]] = {}
     if rows_from is StudioRows.PUBLISHED:
         fields = parse_qs(query)
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
@@ -6022,6 +7723,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
+        if work:
+            summaries = [row.summary for row in scan.rows]
+            for keeper, identities in imports.items():
+                closed_imports.setdefault(folder_identity(keeper), set()).update(int(identity[1:]) for identity in identities)
+            steps = {row.summary.key: row.summary.step for row in scan.rows}
+            plans = plan_panel.page_views(((row.summary.key, row.summary.keeper, row.summary, row.studio.facts)
+                                           for row in scan.rows), folder_identity, today)
         requested = set(fields.get("item", []) + fields.get("key", []))
         for keeper, identities in imports.items():
             aliases_for_folder = folder_aliases.get(folder_identity(keeper), [keeper])
@@ -6032,25 +7740,35 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                 item = list_records.load(keeper, identity)
                 entry = ListRecord(keeper, item)
                 snapshot.append(entry)
+                if work:
+                    steps[entry.key] = list_records.shown_step(item)
                 facts[entry.key] = project_studio_row(keeper, item, hashlib.sha256(repr(item).encode()).hexdigest())[0]
-        folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
+        folder_links = projected_folder_links(scan, held_unlinks, folder_identity, closed_imports)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
         search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
         unindexed = scan.unindexed
     else:
         snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
+        if work:
+            summaries = [the_list.list_summary(entry.keeper, entry.item) for entry in snapshot]
         facts = {entry.key: project_studio_row(entry.keeper, entry.item,
                                               hashlib.sha256(repr(entry.item).encode()).hexdigest())[0]
                  for entry in snapshot}
+        if work:
+            steps = {entry.key: list_records.shown_step(entry.item) for entry in snapshot}
+            plans = plan_panel.page_views(((entry.key, entry.keeper, entry.item, facts[entry.key])
+                                           for entry in snapshot), folder_identity, today)
         folder_links = ListLinks.of_records(snapshot, held_unlinks)
         request_text = row_search_words(snapshot)
         search_url = ""
         unindexed = False
+    if plans:
+        snapshot = [ListRecord(entry.keeper, plans[entry.key].shown(entry.item)) if entry.key in plans else entry
+                    for entry in snapshot]
     shared_folders = {keeper: keepers for keepers in folder_aliases.values() if len(keepers) > 1
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
-    zone = user_zone()
     changes = list_changes(root, snapshot, members, zone)
     closed = [entry for entry in snapshot if entry.item.state is list_records.ItemState.CLOSED
               and not projected_replies(facts[entry.key], item_changes(entry, changes))]
@@ -6075,7 +7793,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         except (OSError, ValueError, change_review.ChangeReviewError):
             review_links_unavailable = True
             defer_reviews = True
-    today = datetime.fromtimestamp(read_at, zone)
     ordered_items = [(entry, the_list.parking_active(entry.item.parked_until, today),
                       schedule_display(entry.item)) for entry in items]
     def row_order(row: tuple[ListRecord, bool, DisplayedSchedule]) -> tuple[int, float]:
@@ -6092,17 +7809,19 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
     untyped = any(isinstance(list_records.item_type(entry.item), list_records.NoItemType) for entry in (*items, *closed))
-    selection = ListQuery.read(query, items, producers, aliases, untyped=untyped)
+    queued = (owner_work.queued_work(summaries, today, zone, closed_imports=chain.from_iterable(closed_imports.values()))
+              if work else {})
+    selection = ListQuery.read(query, items, producers, aliases, untyped=untyped, model=model)
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     search = normalize_search_text(selection.words.strip(QUERY_WHITESPACE))
+    labels = search_labels(definition)
     owners: set[list_records.ItemOwner] = set()
     rows: list[str] = []
     linked_row = ''
     deferred_links = False
     shown = 0
     top_items: list[ListRecord] = []
-    go_cards: list[GoCard] = []
     settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
 
@@ -6121,12 +7840,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         replies = projected_replies(row_facts, linked_changes)
         change_keys = linked_changes.keys
         asked_after_park = parked and row_facts["asked_after_park"]
+        needs_me = the_list.needs_nate(entry.item, members, parked=parked, asked_after_park=asked_after_park)
         open_ask = bool(the_list.needs_me_asks(entry.item, members))
-        agent_question = the_list.has_open_question_to_nate(entry.item)
+        agent_question = the_list.question_needs_nate(entry.item)
         open_followup = row_facts["followup"]
         answered_to_nate = the_list.answered_question_to_nate(entry.item)
         unread_reply = bool(replies)
-        go_cards.extend(GoCard(entry, ask, unread_reply) for ask in the_list.go_requests(entry.item, members))
         reply = item_reply(entry.item, parked=parked and not asked_after_park, unread_reply=unread_reply,
                            open_question=open_question, open_ask=open_ask, agent_question=agent_question,
                            open_followup=open_followup, answered_to_nate=answered_to_nate)
@@ -6141,11 +7860,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        late_reason = the_list.late_reason(entry.item, today, zone=zone)
+        late_reason = "" if entry.key in plans else the_list.late_reason(entry.item, today, zone=zone, model=model, followup=open_followup)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
-            and selection.eligible(entry, search_text, search, parked=parked, pill=reply.state_pill)
-            and count_list_row(entry, chip, selection.selected, chip_totals, open_ask=open_ask,
+            and selection.eligible(entry, search_text, search, labels, members=members, parked=parked, pill=reply.state_pill,
+                                   new_answer=shows_new_answer(entry.item, reply, replies))
+            and count_list_row(entry, chip, selection.selected, chip_totals, needs_me=needs_me, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
                                parked=parked and not asked_after_park,
                                matches_tags=matches_tags, late=bool(late_reason)))
@@ -6162,16 +7882,21 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         ):
             row_reviews = LinkedReviewRead.AFTER_RENDER
             deferred_links = True
-        row = item_rows(entry, names, today, index, secret, row_reviews, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
-                        search_text=search_text, parked=parked, asked_after_park=asked_after_park,
+        row = item_rows(entry, names, today, index, secret, row_reviews, model=model, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
+                        search_text=search_text, parked=parked, needs_me=needs_me, asked_after_park=asked_after_park,
                         open_question=open_question, open_followup=open_followup,
-                        open_ask=open_ask, agent_question=agent_question, visibility=visibility,
+                        open_ask=open_ask, agent_question=agent_question, visibility=visibility, source_stamps=source_stamps,
                         replies=replies, schedule=schedule, mark=mark,
-                        hidden=not (visible or linked),
+                        hidden=not (visible or linked), queued=queued.get(entry.key, owner_work.NoWork.NOT_IN_WORK),
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
-                        change_keys=change_keys, change_versions=linked_changes.items,
+                        step=steps[entry.key] if work else list_records.NoStep.ABSENT,
+                        plan=plans.get(entry.key, plan_panel.NoPanel.ABSENT),
+                        document_version=plan_panel.document_version(
+                            entry.keeper, entry.item, published=rows_from is StudioRows.PUBLISHED, sources=source_stamps
+                        ) if entry.key in plans else (),
+                        change_keys=change_keys, change_versions=linked_changes.linked,
                         inline_targets=inline_question_targets(entry, review_records),
-                        reply=reply, unparked_reply=unparked_reply, facts=row_facts, late_reason=late_reason)
+                        reply=reply, unparked_reply=unparked_reply, facts=row_facts, late_reason=late_reason, definition=definition)
         if linked:
             linked_row = row
         else:
@@ -6182,7 +7907,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text), search, parked=False):
+        if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text),
+                                              search, labels, members=members, parked=False):
             _ = record_table.count_filter_row(
                 FILTER_FACETS, {"itemType": type_value(list_records.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
@@ -6190,15 +7916,16 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         # A link can open its Closed item before the Closed rows load.
         if (folder_identity(entry.keeper), entry.item.number) in targets or selection.reveals(entry, False):
             row_owners.add(entry.item.owner)
-            rows.append(linked_closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
+            rows.append(linked_closed_row(entry, index, model=model, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
                                    links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
-                                   facts=facts[entry.key]))
+                                   facts=facts[entry.key], definition=definition))
     owner_labels = json.dumps(sorted(owner_name(members, owner) for owner in row_owners))
-    closed_rows = closed_filter_rows(closed, owner_display, request_text)
+    closed_rows = closed_filter_rows(closed, owner_display, members, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
-                       show_closed=show_closed)
+                       show_closed=show_closed, questions_to_me=model is list_settings.Model.NEW, definition=definition)
+    types = type_chips(chip_totals["type"], untyped=untyped, model=model, definition=definition)
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
     producer_chips = staff_chips(members, producers, chip_totals["producer"])
     owner_selected = f'staff:{selection.selected["owner"]}' if selection.selected["owner"] else "all"
@@ -6212,16 +7939,18 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     producer_label = FIELD_LABELS["producer"]
     eta_label = FIELD_LABELS["eta"]
     producer_color = names.label_color("producer")
+    headings = RANK_HEADERS if work else HEADERS
+    columns = LIST_COLUMNS.format('<col class="list-rank-column">' if work else '')
     headers = ''.join(
         f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}'
         + f'{" data-list-eta" if label == eta_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
-        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS)
+        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(headings)
     )
     colored_producer = names.role_label("producer", producer_label)
     linked_headers = ''.join(f'<th scope="col"{" data-list-eta" if label == eta_label else ""}>'
                              + f'{colored_producer if label == producer_label else label}</th>'
-                             for label in HEADERS)
+                             for label in headings)
     request_timeout = settings.whole("page_request_timeout_seconds")
     action_hover_hold = settings.whole("studio_action_hover_hold_ms")
     undo_seconds = settings_page.undo_seconds(root, settings)
@@ -6247,7 +7976,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
+    script, version = (WORK_SCRIPT, WORK_VERSION) if work else (SCRIPT, SCRIPT_VERSION)
+    if definition != workflow.FIXED:
+        script = list_script(definition, work=work)
+        version = list_script_version(script, work=work)
+    content = (STYLE + studio_page.STYLE + (MOCKUP_STYLE + plan_panel.STYLE if work else "") + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
                + (f' data-delivery-seen-token="{html.escape(request_token, quote=True)}"' if request_token else '')
@@ -6268,32 +8001,34 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-row-search-version="{search_version}"'
                + search_url
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
+               + f' data-closed-reviews-url="{studio_page.PAGE_PATH}?{CLOSED_REVIEWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
-               + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
+               + page_frame.title(studio_page.TITLE, "studio", version, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch(), warning=change_record_alert.studio_line())
-               + go_box(go_cards, secret, names, today)
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, selection.tags)
-               + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
+               + record_table.chip_row('Type', types, selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
-               + _delivered_news_markup() + (GO_SHOW_NOTE if go_cards else '') + '</div>'
+               + _delivered_news_markup() + '</div>'
                + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
-               + top_bands(top_items, today, names, producers) + read_status
+               + top_bands(top_items, today, names, producers, definition=definition) + read_status
                + '<p data-list-linked-read-failure role="status" hidden>Linked Review records are unavailable. '
                + '<button type="button" data-retry-linked-read>Retry</button></p>'
                + '<template data-top-item-band>' + TOP_ITEM_BAND_TEMPLATE + '</template>'
                + f'<template data-top-item-mark><span {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span></template>'
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
-               + '<div class="list-table">' + studio_page.LIST_TABLE_START + LIST_COLUMNS + '<thead><tr>' + headers + '</tr></thead>'
+               + for_you_page.stops_section()
+               + '<h2 class="stops-group" data-waits-heading hidden>Waits for you · <span data-waits-count>0</span> · oldest first</h2>'
+               + '<div class="list-table">' + studio_page.LIST_TABLE_START + columns + '<thead><tr>' + headers + '</tr></thead>'
                + ''.join(rows) + '</table>'
                + f'<p data-empty{hide_empty}>No items in this view.</p></div>'
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
-               + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + LIST_COLUMNS
+               + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
-               + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
+               + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + script + '</script>')
     page = page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
     return page_frame.complete_detail(page)
 
@@ -6308,46 +8043,9 @@ DIALOGS = (VALUE_PICKER_TEMPLATE + OPEN_TAG_EDITOR_TEMPLATE
            + '<div data-list-card-undo aria-live="polite"></div></dialog>'
            + record_table.render_inline_detail())
 
-SCHEDULE_TEMPLATES = """
-<template id="list-custom-repeat">
-<dialog class="list-schedule-dialog" aria-label="Custom recurrence" data-custom-repeat>
-<h3>Custom recurrence</h3>
-<div class="list-repeat-line">
-<label>Repeat every <input data-repeat-interval type="number" min="1" max="2147483647" value="1"></label>
-<select data-repeat-frequency aria-label="Repeat unit">
-<option value="DAILY">day</option><option value="WEEKLY">week</option>
-<option value="MONTHLY">month</option><option value="YEARLY">year</option>
-</select>
-</div>
-<div data-repeat-week class="list-repeat-line" role="group" aria-label="Repeat on" hidden>
-<span>Repeat on</span>
-""" + ''.join(
-    f'<button type="button" data-weekday="{day}" aria-label="{day.name.title()}" aria-pressed="false">'
-    + day.name[0] + '</button>'
-    for day in (repeat_rule.Weekday.SUNDAY, *tuple(repeat_rule.Weekday)[:6])
-) + """
-</div>
-<label data-repeat-month hidden>Repeat on
-<select data-repeat-month-day><option value="date"></option><option value="weekday"></option></select></label>
-<fieldset><legend>Ends</legend>
-<label><input type="radio" name="repeat-end" value="never" checked> Never</label>
-<div class="list-repeat-line">
-<label><input type="radio" name="repeat-end" value="date"> On a date</label>
-<input type="date" aria-label="End date" data-repeat-end-date>
-</div>
-<div class="list-repeat-line">
-<label><input type="radio" name="repeat-end" value="count"> After</label>
-<label><input type="number" min="1" max="2147483647" value="13" data-repeat-count aria-label="Occurrences"> occurrences</label>
-</div>
-</fieldset>
-<p role="status" data-repeat-start-status></p>
-<p role="status" data-dialog-status></p>
-<div class="list-repeat-buttons"><button type="button" data-change-start hidden>Change start date</button>
-<button type="button" data-cancel>Cancel</button>
-<button type="button" class="primary" data-done>Done</button></div>
-</dialog></template>
+SCHEDULE_TEMPLATES = schedule_controls.ASSETS + """
 <template id="list-repeat-scope">
-<dialog class="list-schedule-dialog" aria-labelledby="list-scope-title">
+<dialog class="schedule-dialog" aria-labelledby="list-scope-title">
 <h3 id="list-scope-title">Change the repeated item</h3>
 <fieldset aria-label="Which runs">
 <label data-scope-this><input type="radio" name="scope-choice" value="this"> This run</label>
@@ -6356,7 +8054,7 @@ SCHEDULE_TEMPLATES = """
 </fieldset>
 <p data-scope-rule hidden>To change the repeat rule, select future runs or all runs.</p>
 <p id="list-scope-park" data-scope-park hidden>Parking applies to the item.</p>
-<div class="list-repeat-buttons"><button type="button" data-cancel>Cancel</button>
+<div class="schedule-buttons"><button type="button" data-cancel>Cancel</button>
 <button type="button" class="primary" data-done>OK</button></div>
 </dialog></template>
 """
@@ -6480,6 +8178,23 @@ min-height:0;border:0}
 [data-list-review-dialog][data-fullscreen]{width:100vw;height:calc(100dvh - var(--page-window-top,0px));border:0;
 max-height:none;border-radius:0;margin:var(--page-window-top,0px) 0 0}
 [data-list-review-dialog][data-fullscreen] iframe{flex:1;height:0}
+[data-list-review-dialog][data-ask-box][open]{display:grid;grid-template-columns:1fr auto auto;gap:12px;align-items:center;
+width:min(560px,calc(100% - 24px));height:fit-content;margin:0;padding:16px;border:1px solid var(--line);border-radius:12px}
+[data-ask-box] .list-review-heading,[data-ask-box] [data-list-linked-overlay],
+[data-ask-box] [data-list-linked-overlay] :has([data-ask-keep]){display:contents!important}
+[data-ask-box] [data-list-linked-overlay] :not(:has([data-ask-keep]),[data-ask-keep],[data-ask-keep] *,
+[data-ask-keep]~:is(.paste-image-previews,.paste-image-status,.paste-image-errors),
+[data-ask-keep]~:is(.paste-image-previews,.paste-image-status,.paste-image-errors) *){display:none!important}
+[data-list-review-dialog][data-ask-box] .list-review-heading h2{position:static;order:0;grid-column:1/-1;width:auto;height:auto;margin:0;overflow:visible;clip:auto;clip-path:none;white-space:normal;
+font-size:14px;line-height:20px;font-weight:600;color:var(--ink-2)}
+[data-list-review-dialog][data-ask-box] textarea[data-ask-keep]{order:1;grid-column:1/-1;box-sizing:border-box;width:100%;min-height:96px;margin:0;padding:12px 14px;
+border:1px solid #4a4944;border-radius:8px;background:var(--bg);color:var(--ink)}
+[data-ask-box] [data-ask-keep]~:is(.paste-image-previews,.paste-image-status,.paste-image-errors){order:2;grid-column:1/-1;margin:0}
+[data-ask-box] [data-send-status][data-ask-keep]{order:3;margin:0}
+[data-ask-box] .list-review-close{order:4;grid-column:2}
+[data-ask-box] button[data-ask-keep]{order:5;grid-column:3;margin:0}
+[data-list-review-dialog][data-ask-box] :is(.list-review-close,button[data-ask-keep]){min-height:36px;padding:4px 14px;font-size:14px;line-height:20px}
+[data-ask-box=loading]::before{content:'Loading the item…';color:var(--ink-2)}
 [data-record-filters] .record-filter-row button{max-width:100%;overflow-wrap:anywhere}
 .list-show-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-bottom:8px}
 .list-show-controls .record-filter-row{min-width:0;margin-bottom:0}
@@ -6524,7 +8239,6 @@ background:light-dark(#fdf3dc,rgb(237 196 109/.1));line-height:1.45}
 font-weight:700}
 .list-item-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
 .list-item-fields section{grid-column:span 2}
-.list-item-fields .list-field-eta{grid-column:auto}
 @media(min-width:961px) and (max-height:650px){
  .list-item-fields :is(.list-field-next_step,.list-field-done_when){grid-column:auto}
  .list-item-fields h3{margin-top:8px}
@@ -6558,62 +8272,8 @@ font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)
 background:none;color:var(--ink-3);cursor:pointer}
 :is([data-unlink-item],[data-delete-picture]) svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 :is([data-unlink-item],[data-delete-picture]):hover{color:#e5675c}
-[data-unlink-error]{color:var(--error);font-size:13px}
-.link-add{display:flex;margin:0;padding:0 0 46px}
-.link-add[hidden]{display:none}
-.link-add-field{position:relative;flex:1;min-width:0}
-.link-add input{box-sizing:border-box;width:100%;min-height:30px;padding:4px 10px;border:1px solid var(--line);border-radius:6px;
-background:var(--card);color:var(--ink);font:inherit;font-size:13px}
-.link-add-matches{position:absolute;z-index:4;left:0;right:0;top:calc(100% + 4px);max-height:280px;overflow:auto;margin:0;
-padding:4px 0;list-style:none;border:1px solid var(--line);border-radius:8px;background:var(--card);
-box-shadow:0 8px 24px rgb(0 0 0 / .35);font-size:13px}
-.link-add-matches li{padding:7px 12px;cursor:pointer;overflow-wrap:anywhere}
-.link-add-matches li:hover,.link-add-matches li[aria-selected="true"]{background:var(--hover)}
-.link-add-matches b{margin-right:6px;color:var(--accent)}
 [data-list-waits],[data-start-delay-note]{display:block;font-size:12px;color:var(--ink-3)}
-.link-order{min-height:26px;margin:0;padding:0 6px;border:1px solid var(--line);border-radius:5px;
-background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
-.link-order:disabled{cursor:default;opacity:.6}
-.item-sequence{margin-block:16px;container-type:inline-size}
-.list-panel-column .item-sequence h3{margin-top:0}
-.item-sequence h3>span{font-weight:400}
-.sequence-note{margin:0 0 8px;color:var(--ink-3);font-size:13px}
-.sequence-line{display:flex;align-items:stretch;list-style:none;padding:0 34px 0 0;margin:0;gap:16px 44px;flex-wrap:wrap}
-.sequence-step{position:relative;display:flex;flex-direction:column;gap:6px;flex:1 1 0;min-width:160px;
-padding-left:8px;border-left:2px solid var(--accent)}
-.sequence-step:has(>ol>li:nth-child(2 of :not([hidden]))){flex-grow:1.25}
-.sequence-line[hidden],.sequence-step[hidden],.sequence-item[hidden]{display:none}
-.sequence-parallel{min-height:13px;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-3)}
-.sequence-parallel-mark{display:none}
-.sequence-step:has(>ol>li:nth-child(2 of :not([hidden]))) .sequence-parallel-mark{display:inline}
-.sequence-step>ol{display:flex;flex-direction:column;gap:6px;list-style:none;padding:0;margin:0}
-.sequence-item{display:flex;flex-direction:column;gap:5px;min-width:0;padding:6px 9px;border:1px solid var(--line);
-border-radius:6px;font-size:13px}
-.sequence-item.here{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
-.sequence-top{display:flex;align-items:center;gap:6px}
-.sequence-top>a{font-size:14px}
-.sequence-top .list-type{margin:0}
-.sequence-top [data-unlink-item]{flex:none;min-height:26px;margin-left:auto}
-.sequence-here+[data-unlink-item]{margin-left:0}
-.sequence-here{margin-left:auto;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
-color:var(--accent)}
-.sequence-title,.sequence-details{overflow-wrap:anywhere}
-.sequence-title{max-inline-size:70ch}
-.sequence-details{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;
-font-size:12px;color:var(--ink-2)}
-.sequence-state{display:flex;flex-wrap:wrap;align-items:center;gap:6px;grid-column:1/-1}
-.sequence-item .list-state{font-size:10.5px;padding:0 6px}
-.sequence-add{display:inline-grid;place-items:center;width:28px;height:28px;min-height:28px;padding:0;border:1px solid var(--ink-3);
-border-radius:7px;background:var(--card);color:var(--ink);font:inherit;font-size:18px;line-height:1;cursor:pointer}
-.sequence-add:is(:hover,:focus-visible,[aria-expanded="true"]){border-color:var(--accent);color:var(--accent)}
-.sequence-add[data-sequence-add="after"]{position:absolute;top:34px;left:calc(100% + 8px)}
-.sequence-tools{display:flex;justify-content:center;margin-block-start:auto}
-.sequence-start{display:flex;flex-wrap:wrap;align-items:center;gap:5px;font-size:12px;color:var(--ink-2)}
-.sequence-start>svg{flex:none;width:14px;height:14px;fill:none;stroke:var(--ink-3);stroke-width:2;stroke-linecap:round;
-stroke-linejoin:round}
-.sequence-start .link-order{width:auto;max-width:105px;padding:3px 4px;font-size:12px}
-@container(max-width:640px){.sequence-line{flex-direction:column;flex-wrap:nowrap}
- .sequence-add,.sequence-top [data-unlink-item]{min-height:44px}}
+''' + sequence_view.STYLE + '''
 :is(.list-changes,.list-investigations){margin-block:16px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 section:is(.list-changes,.list-investigations)>h3{margin-top:0}
 section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
@@ -6654,7 +8314,7 @@ section:is(.list-changes,.list-investigations)>:last-child{margin-bottom:0}
  font-size:12px;white-space:nowrap;box-shadow:0 3px 12px rgb(0 0 0 / .25)}
 .list-changes li:last-child .change-verdict-tip{top:calc(100% + 4px);bottom:auto}
 .change-verdict-choice:is(:hover,:focus-within)>.change-verdict-tip{display:block}
-@media(pointer:coarse){.link-order,.change-verdicts button{min-height:44px}}
+@media(pointer:coarse){.change-verdicts button{min-height:44px}}
 @media(max-width:640px){.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto}
  .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
@@ -6693,17 +8353,12 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
  [data-feedback-form]:has([value="read"]):has(:is([value="top"],[value="clear-top"]))
  .list-actions:not(.list-repair-actions){column-gap:6px}
 .list-tell>[data-send-status]:empty{display:none}
-.list-toggle[aria-description],[data-feedback-form] button[value="read"][aria-description],
-[data-sequence] :is(.list-type,button[data-unlink-item],[data-sequence-add="related"])[aria-description]{position:relative}
-[data-sequence] [aria-description]{--list-tooltip-z-index:5}
-:is(.list-toggle,[data-feedback-form] button[value="read"],[data-delete-picture],
-    [data-sequence] [aria-description])[aria-description]:is(:hover,:focus-visible)::after{
+.list-toggle[aria-description],[data-feedback-form] button[value="read"][aria-description]{position:relative}
+:where(.list-toggle,[data-feedback-form] button[value="read"],[data-delete-picture])[aria-description]:is(:hover,:focus-visible)::after{
  content:attr(aria-description);position:absolute;z-index:var(--list-tooltip-z-index,3);right:0;bottom:calc(100% + 6px);
  white-space:nowrap;padding:6px 8px;background:var(--card);color:var(--ink);
  border:1px solid var(--ink-3);border-radius:6px;font-size:13px;font-weight:normal;pointer-events:none
 }
-[data-sequence] .list-type[aria-description]::after{left:0;right:auto;bottom:calc(100% + 3px);width:max-content}
-[data-sequence] [data-sequence-add="related"]::after{left:50%;right:auto;width:max-content;translate:-50% 0}
 .list-toggle[aria-description]::after{
  right:auto;bottom:auto;inset-inline-start:calc(100% + 6px);inset-block-start:50%;transform:translateY(-50%);
  width:max-content;max-width:calc(100vw - 90px);white-space:normal;box-shadow:0 3px 10px #0006
@@ -6712,45 +8367,14 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask h3{color:var(--warning);margin:0 0 8px}
 .list-ask dl{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:4px 12px;margin:0 0 10px}
 .list-ask dt{color:var(--ink-3)}.list-ask dd{margin:0;overflow-wrap:anywhere}
-.list-ask form{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
-.list-ask button{min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
+.list-ask form:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.list-ask button:where(:not([name="answer"])){min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
 .list-go-sent b{color:var(--done)}
-.go-box{border:1px solid var(--warning);border-radius:14px;padding:10px 16px;margin:0 0 18px}
-.go-box[open]{padding-bottom:16px}
-.go-box summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:1.02rem;font-weight:700;color:var(--warning);
-cursor:pointer;list-style:none}
-.go-box summary::-webkit-details-marker{display:none}
-.go-box .go-count{padding:0 10px;border-radius:999px;background:var(--warning);color:#1b1503;font-size:.88rem}
-.go-box summary small{color:var(--ink-3);font-weight:400;font-size:.86rem}
-.go-toggle{margin-inline-start:auto;color:var(--accent);font-size:.88rem;font-weight:600}
-.go-toggle::after{content:"Show"}.go-box[open] .go-toggle::after{content:"Hide"}
-.go-box ol{display:grid;gap:10px;margin:12px 0 0;padding:0;list-style:none}
-.go-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;align-items:start;padding:13px 16px;
-border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:10px}
-.go-box[hidden]{display:none}
-.go-card h3{margin:0;font-size:1.06rem;overflow-wrap:anywhere}
-.go-who{margin:0 0 6px;color:var(--ink-2);font-size:.9rem}
-.go-card dl{display:grid;grid-template-columns:62px minmax(0,1fr);gap:3px 10px;margin:0;font-size:.92rem}
-.go-card dt{color:var(--ink-3)}.go-card dd{margin:0;overflow-wrap:anywhere}
-.go-answer{display:flex;flex-wrap:wrap;gap:4px 10px;margin:0 0 6px;font-size:.9rem}
-.go-answer span{color:var(--done);font-weight:700}.go-answer span::before{content:"● "}
-.go-item,.go-ask{display:block;margin-top:9px;font-size:.88rem}
-.go-side{text-align:right}
-.go-waits{margin:0 0 10px;color:var(--warning);font-size:.88rem;font-variant-numeric:tabular-nums}
-.go-side form{display:inline}
-.go-side button{min-height:36px;padding:8px 26px;border:0;border-radius:9px;background:var(--accent);color:#fff;font-weight:700;cursor:pointer}
-.go-side [data-go-box-form="no"] button{margin-left:8px;padding:8px 16px;border:1px solid var(--line);background:none;color:var(--ink-2);font-weight:600}
-.go-side button:disabled{opacity:.45;cursor:default}
-.go-side small{display:block;margin-top:8px;color:var(--ink-3);font-size:.8rem}
-.go-failure{margin:8px 0 0;color:var(--error)}
-.go-pending{margin:8px 0 0;color:var(--warning);font-weight:600}
-.list-show-note{color:var(--ink-3);font-size:.86rem}
-@media (max-width:700px){.go-card{grid-template-columns:minmax(0,1fr)}.go-side{text-align:left}}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note],[data-start-delay-note]){display:none}
@@ -6777,35 +8401,12 @@ border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:
 .list-park [data-later-menu] [data-later-preset]{display:block;width:calc(100% - 12px);margin:6px 6px 4px}
 .list-park [data-later-custom]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px;align-items:start}
 .list-park[data-park-only] [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
+.list-park [data-later-custom][data-schedule-picker]:not([hidden]){width:min(390px,calc(100vw - 54px));grid-template-columns:minmax(0,1fr);gap:12px}
 .list-park .later-save{grid-column:1 / -1}
+.list-table [data-state="Scheduled"] .list-eta-text{white-space:normal;overflow:visible}
 .list-schedule-fields{display:grid;gap:6px;min-width:0}
 .list-schedule-fields small{color:var(--ink-2);contain:inline-size;overflow-wrap:anywhere}
 .list-schedule-fields textarea{width:100%;box-sizing:border-box;margin:0;resize:vertical}
-:is(.list-schedule-fields,.list-schedule-dialog) :is(select,input:not([type=radio])){
- font:inherit;padding:5px 7px;min-width:0;max-width:100%;border:1px solid var(--line);
- border-radius:8px;background:var(--bg);color:var(--ink)
-}
-.list-schedule-dialog{width:min(26rem,calc(100vw - 32px));max-height:calc(100dvh - 32px);
- box-sizing:border-box;overflow:auto;padding:16px;border:1px solid var(--line);
- border-radius:12px;color:var(--ink);background:var(--card);box-shadow:0 10px 32px #0006}
-.list-schedule-dialog::backdrop{background:#0005}
-@media(min-width:1100px){
- .list-schedule-dialog[data-beside-picker]{margin:0;inset:auto;left:var(--schedule-left);top:var(--schedule-top)}
-}
-.list-table [data-state="Scheduled"] .list-eta-text{white-space:normal;overflow:visible}
-.list-schedule-dialog [hidden]{display:none!important}
-.list-schedule-dialog h3{margin:0 0 12px;font-size:1rem}
-.list-schedule-dialog fieldset{display:grid;gap:8px;margin:12px 0;padding:0;border:0}
-.list-schedule-dialog [data-scope-this]:has(input:disabled){opacity:.6}
-.list-schedule-dialog legend{padding:0 0 6px;color:var(--ink-2)}
-.list-repeat-line,.list-repeat-buttons{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
-.list-repeat-buttons{justify-content:flex-end;margin-top:12px}
-.list-schedule-dialog button{font:inherit;border:1px solid var(--line);border-radius:8px;min-height:34px;
- padding:4px 10px;background:var(--bg);color:var(--ink);cursor:pointer}
-.list-schedule-dialog :is(.primary,[aria-pressed=true]){background:var(--accent);color:#fff}
-.list-schedule-dialog [type=number]{width:4rem}
-.list-schedule-dialog [data-weekday]{border-radius:50%;min-width:34px}
-:is([data-schedule-status],[data-dialog-status],[data-repeat-start-status]):empty{display:none}
 @media(max-width:1100px){
  .list-park [data-later-custom]:not([hidden]){grid-template-columns:minmax(0,1fr)}
 }
@@ -6876,13 +8477,20 @@ width:max-content;max-width:min(28rem,calc(100vw - 4rem));padding:6px 8px;backgr
 border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta:focus-visible .list-eta-full{display:block}
 /* List 1088: the approved Studio design of the List rows and the open item. */
+.list-rank-column{width:76px}
+.list-table td[data-list-rank]{font-variant-numeric:tabular-nums}
 .list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:103px}
 @media(min-width:961px){
 .list-number-column{width:70px}
 .list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
-}''' + record_table.ITEM_VIEW_STYLE + '''
+}''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + needs_me_items.STYLE + waiting_presses.STYLE + '''
+[data-answer-notice]{margin:8px 0 0;overflow-wrap:anywhere}
+.go-failure{color:var(--error)}
+[data-stops-now]:not([hidden]):has([data-action]:not([hidden])) + [data-waits-heading]:not([hidden])
+ + .list-table :is([data-empty-result],[data-empty]){display:none}
+.wait-item .for-you-notice[role=status]{color:var(--ink)}
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
 .list-eta.warning .list-eta-text small{color:var(--warning)}
@@ -6894,30 +8502,31 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-changes .link-table>li.link-head{font-size:12px;font-weight:400;letter-spacing:0;
  text-transform:none;color:var(--ink-3);padding:2px 0 7px}
 .link-table .link-eta{font-size:13px;line-height:17px;color:var(--ink-2);white-space:nowrap}
-.start-delay-custom{display:inline-flex;align-items:center;gap:8px}
-.start-delay-custom[hidden]{display:none}
-.start-delay-custom input{box-sizing:border-box;width:64px;min-height:28px;padding:0 8px;border:1px solid var(--line);
- border-radius:7px;background:var(--card);color:var(--ink);font:inherit;font-size:13px}
 .list-composer{border:1px solid #4a4944;border-radius:10px;background:var(--card);overflow:visible}
+[data-agent-reply] textarea{width:100%;box-sizing:border-box;padding:12px 14px}
 [data-feedback-form] .list-composer textarea{display:block;width:100%;min-height:92px;margin:0;padding:12px 14px;border:0;
  border-radius:10px 10px 0 0;background:transparent;font-size:15px;line-height:23px;outline:0}
-.list-composer .paste-image-previews{margin:0 14px 8px}
+.list-composer :is(.paste-image-previews,.paste-image-status){margin:0 14px 8px}
+.list-composer .paste-image-errors>div{margin:0 14px 8px}
 .list-composer-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--line);
  border-radius:0 0 10px 10px;background:light-dark(#f4f3f0,#1f1f1d)}
 .list-composer-bar .list-actions{margin:0;gap:8px}
 .list-composer-bar .list-parking-actions{align-items:center;margin:0;padding-left:14px;border-left:1px solid var(--line)}
 .list-composer-bar .list-parking-actions:not(:has(>:not([hidden]))){display:none}
+.list-composer-bar .list-parking-actions:first-child{padding-left:0;border-left:0}
 .list-composer-bar [data-parked-detail]{margin:0 2px 0 0;font-size:13px;color:var(--ink-2);white-space:nowrap}
 .list-composer-bar .list-tell{margin-left:auto;gap:8px}
 [data-feedback-form] .list-composer-bar :is(button,[data-later-toggle]){min-height:32px;padding:0 12px;border-radius:8px;
  font-size:14px;font-weight:500}
+[data-agent-reply] button:not([data-suggested],[data-answer="words"]),
 [data-feedback-form] .list-composer-bar :is(.list-actions,.list-parking-actions)>button,
 [data-feedback-form]:where(:not([data-closed-actions])) .list-repair-actions>button,
 [data-waiting-actions]:where(:not([data-closed-actions])) :is(.list-actions,.list-parking-actions)>button,
 [data-feedback-form] .list-park [data-later-toggle],
 [data-feedback-form] .list-tell>button[value="read"]{
  border-color:var(--ink-3);background:color-mix(in srgb,var(--ink) 14%,transparent);color:var(--ink);font-weight:600}
-.list-tell [value="tell"],[data-feedback-form] :is(.list-actions,.list-tell)>button[data-suggested]{
+[data-agent-reply] button{border-width:1px;border-style:solid}
+[data-agent-reply] button:is([data-suggested],[data-answer="words"]),.list-tell [value="tell"],[data-feedback-form] :is(.list-actions,.list-tell)>button[data-suggested]{
  border-color:var(--filled-accent);background:var(--filled-accent);color:var(--filled-accent-ink)}
 .list-composer-bar .list-tell [value="question"]{border:1px solid #55534d;background:var(--hover);color:var(--ink)}
 .list-composer-bar .list-tell [value="tell"]{font-weight:600}
@@ -6938,13 +8547,27 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-table .list-row td[data-label="Producer"]{font-size:inherit}.list-table .list-row td[data-label="Item"]{font-size:17px}
 .list-table .list-row td:is([data-label="Item"],[data-label="State"])::before{content:none}
 .list-table [data-keeper-produces=true] .list-row td[data-label="Producer"]{display:none}
+.list-table .list-row td[data-list-rank]:empty{display:none}
 .list-table .list-row td[data-label="ETA"]{display:flex;gap:4px}
 .list-eta-text{white-space:normal;overflow:visible}
-.list-table .list-row td:is([data-label="Producer"],[data-label="ETA"],[data-label="Next step"])::before{
+.list-table .list-row td:is([data-list-rank],[data-label="Producer"],[data-label="ETA"],[data-label="Next step"])::before{
 content:attr(data-label) ': ';color:var(--ink-3)}
 .list-table .list-row td[data-label="Producer"]::before{color:var(--producer-label-color,var(--ink-3))}
 }
 </style>'''
+
+MOCKUP_STYLE = """<style>
+.list-state:has(+ .list-step){margin-inline-end:7px}
+.list-step{font-size:12px;color:var(--ink-3)}
+[data-feedback-form] .record-filter-row:has(.mockup-setting):not([hidden]){display:flex;align-items:center;gap:14px;margin:0 0 14px}
+[data-feedback-form] .record-filter-row:has(.mockup-setting)>span{text-transform:uppercase;font-size:11px}
+[data-feedback-form] .mockup-setting{gap:8px}
+[data-feedback-form] .mockup-setting button{font:inherit;font-size:14px;min-height:32px;padding:4px 14px;
+border-radius:999px;border:1px solid var(--line);color:var(--ink-2);background:transparent}
+[data-feedback-form] .mockup-setting button[aria-pressed=true]{background:var(--filter-selected-bg);
+border-color:var(--filter-selected-bg);color:var(--filter-selected-ink)}
+</style>"""
+
 
 TAG_SCRIPT = r"""
 const undoNotices=document.querySelector('#list-tag-notices');
@@ -7247,8 +8870,10 @@ document.addEventListener('click',event=>{
 },true);
 function listTagEditor(item){return item?.querySelector('.list-row [data-tag-editor]');}
 function tagRequest(key,keeper,id){
- const form=recordDetails(rowIn(content,key))?.querySelector('[data-feedback-form]');
+ const row=rowIn(content,key);
+ const form=recordDetails(row)?.querySelector('[data-feedback-form]');
  if(form) return {request:form.elements.request.value,token:form.elements.token.value};
+ if(row?.dataset.titleRequest) return {request:row.dataset.titleRequest,token:row.dataset.titleToken};
  if(!tagRequests.has(key)){
   const query=new URLSearchParams({'tag-fields':id,keeper});
   tagRequests.set(key,fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()})
@@ -7343,7 +8968,58 @@ function updateListTags(item,tags){
  if(tags.length) item.dataset.tags=JSON.stringify(tags);
  else delete item.dataset.tags;
 }
-function placeUndoNotices(){
+function placeChoiceFailure(row,message){
+ if(!row) return;
+ const state=row.querySelector('.list-row [data-label="State"]');
+ if(!state) return;
+ const card=activeListCard()?.item;
+ const dialog=card?.dataset.key===row.dataset.key ? recordDetails(card) : null;
+ const source=state.querySelector('[data-choice-failure]');
+ if(message===undefined) message=source?.textContent ?? '';
+ for(const host of [row,dialog]) host?.querySelector('[data-choice-alert]')?.remove();
+ if(!message){source?.remove();return;}
+ const line=source ?? document.createElement('small');
+ line.dataset.choiceFailure='';
+ line.setAttribute('role','alert');
+ line.textContent=message;
+ if(!source) state.append(line);
+ const detail=dialog ?? (recordIsOpen(row) ? recordDetails(row) : null);
+ const target=detail?.querySelector('[data-feedback-form]') ??
+  (!waitsHeading().hidden && row.querySelector('.wait-item'));
+ line.hidden=Boolean(target);
+ if(target){
+  const copy=document.createElement('p');
+  copy.dataset.choiceAlert='';
+  copy.setAttribute('role','alert');
+  copy.textContent=message;
+  target.append(copy);
+ }
+}
+// These people get their last missing message when the words of this record arrive.
+const reachedPeople=record=>(record?.failed ?? []).filter(name=>!record.preview?.still_missing?.includes(name));
+// A person leaves "Not sent to" while the page sends the words again.
+function missingPeople(row){
+ const missing=new Set(JSON.parse(row.querySelector('[data-choice-failure]')?.dataset.missing ?? '[]'));
+ const records=[...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].filter(record=>!record.go);
+ for(const record of records) if(record.sending) for(const name of reachedPeople(record)) missing.delete(name);
+ for(const {sending,failed} of records) if(!sending) for(const name of failed ?? []) missing.add(name);
+ return [...missing];
+}
+function placeMissingPeople(row){
+ const missing=missingPeople(row);
+ placeChoiceFailure(row,missing.length ? 'Not sent to '+missing.join(', ')+'.' : '');
+}
+// The saved row still names the people of these words until the next page refresh.
+function dropMissingPeople(key,delivered=[]){
+ const line=rowIn(content,key)?.querySelector('[data-choice-failure]');
+ if(line?.dataset.missing) line.dataset.missing=JSON.stringify(JSON.parse(line.dataset.missing).filter(name=>!delivered.includes(name)));
+}
+function placeListNotices(){
+ for(const line of content.querySelectorAll('[data-choice-failure]')){
+  const row=line.closest('[data-list-item]');
+  if(row && line.dataset.missing) placeMissingPeople(row);else placeChoiceFailure(row);
+ }
+ for(const key of answerNotices.keys()) placeAnswerNotice(key);
  for(const [notice,{key,fixed}] of undoItems){
   const place=fixed && activeListCard()?.item?.dataset.key===key
    ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices;
@@ -7361,7 +9037,7 @@ function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
  notice.className='list-tag-notice';
  if(fixed) notice.classList.add('list-action-notice');
  undoItems.set(notice,{key,fixed});
- placeUndoNotices();
+ placeListNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
  const remove=()=>{undoItems.delete(notice);notice.remove();};
  void fade.finished.then(remove,remove);
@@ -7383,24 +9059,30 @@ function freshListRequest(prefix){
 function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  const edit={action,words:tag,query};
  const draft=tagDrafts.get(key);
- const queue=tagSaves.get(key) ?? {tail:Promise.resolve(),edits:[]};
+ const queue=tagSaves.get(key) ?? {edits:[]};
  tagSaves.set(key,queue);
  queue.edits.push(edit);
+ queue.latest=edit;
  tagErrors.delete(key);
  startListSave();
  syncTagEditors(key);
- queue.tail=queue.tail.then(()=>saveListTag(key,edit,draft,undo)).finally(()=>{
-  queue.edits.shift();
+ return saveListTag(key,edit,draft,undo).finally(()=>{
+  queue.edits.splice(queue.edits.indexOf(edit),1);
   if(!queue.edits.length) tagSaves.delete(key);
   syncTagEditors(key);
   saving--;
   refreshAfterListSave(true);
  });
- return queue.tail;
 }
-async function readTagResult(response){
+function listItemName(key){
+ return rowIn(content,key)?.querySelector('[data-label="Item"] strong')?.textContent.trim() || key;
+}
+async function readTagResult(response,receipt=false){
  const result=await response.json();
+ if(result.applied===false) return result;
+ if(response.status===202 && result.reason) return {held:result.reason};
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+ if(receipt && result.state==='saved' && result.tags===undefined) return result;
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
  return result;
@@ -7409,35 +9091,44 @@ async function saveListTag(key,edit,draft,undo){
  const [keeper,id]=key.split('/');
  const {action,words,query}=edit;
  const fields=tagRequest(key,keeper,id);
- let request='',result,saved=false;
+ let request='',result,saved=false,message;
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
-  request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
+  request=freshListRequest(signed.request);
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
-  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,signal:listRequestSignal()}));
+  result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
+   slot:'tags/'+key,itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}),true);
+  if(result.applied===false) return false;
+  if(result.held){
+   if(tagSaves.get(key).latest===edit) tagErrors.set(key,result.held);
+   return true;
+  }
   saved=true;
  }catch(error){
-  let message=error.message;
-  if(request){
-   const query=new URLSearchParams({'item-state':id,keeper});
-   if(action==='remove-tag'){
-    query.set('tag-removal-request',request);
-    query.set('tag-removal',words);
-   }
-   try{
-    result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
-   }catch{
-    message+=' The current tags could not be read.';
-   }
+  message=error.message;
+ }
+ if(request && !result?.tags){
+  const query=new URLSearchParams({'item-state':id,keeper});
+  if(action==='remove-tag'){
+   query.set('tag-removal-request',request);
+   query.set('tag-removal',words);
   }
-  if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
+  try{
+   result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
+  }catch{
+   if(!saved) message+=' The current tags could not be read.';
+  }
+ }
+ if(!saved){
+  if(tagSaves.get(key).latest===edit) tagErrors.set(key,message);
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
  }
  const tags=result?.tags;
  if(saved && action==='add-tag' && !undo && tagDrafts.get(key)===draft) tagDrafts.delete(key);
- if(tags) tableView.preserveRecordRowTop(()=>{
+ const queue=tagSaves.get(key);
+ if(tags && (saved || queue.edits.includes(queue.latest))) tableView.preserveRecordRowTop(()=>{
   for(const row of tagRows(key)) updateListTags(row,tags);
   tableView.apply();
  });
@@ -7451,15 +9142,42 @@ async function saveListTag(key,edit,draft,undo){
 """
 
 
-# Use the Python case-folding table for browser search.
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
+
+class WorkPreview(str):
+    """Include this script section only on the new page. Keep the old page bytes unchanged."""
+
+
+def list_script_parts(definition: workflow.Definition) -> tuple[str, ...]:
+    # Keep the search keys and the saved values in the browser. Translate only the text of a pill.
+    labels = {member.value: definition.word(member)
+              for member in (*list_records.ItemState, *list_records.ItemMark, list_records.ItemType.QUESTION)
+              if definition.word(member) != member.value}
+
+    def pill_text(expression: str) -> str:
+        if not labels:
+            return expression
+        words = json.dumps(labels).replace("<", r"\u003c")
+        return f"{words}[{expression}] ?? {expression}"
+
+    search = search_labels(definition)
+
+    def quoted_text(member: workflow.Member) -> str:
+        return json.dumps(definition.word(member))[1:-1].replace("'", r"\u0027").replace("<", r"\u003c")
+
+    working_label = quoted_text(list_records.ItemState.WORKING)
+    # Type labels in the HTML also need a new script version when an open tab refreshes.
+    types = {kind.name: definition.word(kind) for kind in list_records.ItemType if definition.word(kind) != kind.value}
+    stamp = ""
+    if types:
+        stamp = "/* types " + hashlib.sha256(json.dumps(types).encode()).hexdigest()[:16] + " */"
+    return (stamp + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
           + page_frame.LIST_ROW_TOGGLE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
           + fuzzy_search.HIGHLIGHT_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
-''' + for_you_page.GO_SCRIPT + TAG_SCRIPT + '''
-const newAnswerMarkup=''' + json.dumps(question_path.NEW_ANSWER_HTML) + ''';
+''' + waiting_presses.script((PAGE_PATH, studio_page.PAGE_PATH)) + for_you_page.STOPS_SCRIPT + TAG_SCRIPT + '''
+const newAnswerMarkup=''' + json.dumps(new_answer_html(definition)) + ''';
 const etaLines=new RegExp(''' + json.dumps("^" + ETA_LINES.pattern + "$") + r''');
 function showEtaLines(span,text){
  const match=etaLines.exec(text);
@@ -7480,8 +9198,8 @@ const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
 const staffFilters=''' + json.dumps(STAFF_FILTERS) + r''';
 const linkRevealFields=''' + json.dumps(LINK_REVEAL_FIELDS) + r''';
 const parkedSearchLabel=''' + json.dumps(PARKED_SEARCH_LABEL) + r''';
-const stateSearchText=''' + json.dumps(STATE_SEARCH_TEXT) + r''';
-const markSearchText=''' + json.dumps(MARK_SEARCH_TEXT) + r''';
+const stateSearchText=''' + json.dumps(search.states).replace("<", r"\u003c") + r''';
+const markSearchText=''' + json.dumps(search.marks).replace("<", r"\u003c") + r''';
 const [foldRanges,searchCaseFold]=''' + json.dumps(
     (search_fold.RANGES, search_fold.EXCEPTIONS), ensure_ascii=False, separators=(",", ":")) + r''';
 for(const [start,end,step,offset] of foldRanges)
@@ -7502,6 +9220,7 @@ const searchNumberPrefix=new RegExp(''' + json.dumps(SEARCH_NUMBER_PREFIX) + r''
 const deliveryParking=''' + json.dumps(list_records.ParkUntilDelivered.DELIVERED) + r''';
 const questionFromNate=''' + json.dumps(list_records.QuestionItemKind.FROM_NATE) + r''';
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
+const closedItemText=''' + json.dumps(CLOSED_ITEM_TEXT) + r''';
 const isParked=data=>data.parked==='true' || data.parked===deliveryParking;
 const itemMarks=data=>JSON.parse(data.marks || '[]');
 const chipByMark=''' + json.dumps(CHIP_BY_MARK) + r''';
@@ -7514,33 +9233,79 @@ function primaryMark(state,marks){
 }
 const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
+let stopQuestions=new Set();
+/** Find a press when the presses that wait answer each question of this row. */
+function savedRow(data){
+ if(data.needsMe!=='true' || data.waitAsks===undefined || !waitingRows.any() ||
+    isParked(data) && data.askedAfterPark!=='true') return;
+ const asks=JSON.parse(data.waitAsks).map(ask=>waitingRows.find(data.key,ask));
+ return asks.every(Boolean) ? asks[0] : undefined;
+}
 function listRowChip(data){
  if(data.state==='Closed') return data.replyChip==='answered' ? 'answered' : 'closed';
- if(data.replyChip) return data.replyChip;
+ if(data.replyChip && data.replyChip!=='needs-me') return data.replyChip;
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(parked) return 'parked';
- return itemMarks(data).map(mark=>chipByMark[mark]).find(Boolean) ?? chipByState[data.state];
+ if(data.needsMe==='true' && !savedRow(data)) return 'needs-me';
+ return itemMarks(data).map(mark=>chipByMark[mark]).find(value=>value && value!=='needs-me') ?? chipByState[data.state];
 }
 // Keep the row in place, but count it under its current state.
 function listFilterMatch(data,chips,show){
- if(chips.length && data.unparkShow===show) return data.unparkMatch;
+ if(chips.length && data.keptShow===show) return data.keptMatch;
+ // Needs me keeps a saved row below the rows that wait, but no chip counts it.
+ if(show==='needs-me' && chips.length && !stopQuestions.has(data.key) && savedRow(data)) return show;
  return chips.includes(show) ? show : chips[0];
 }
+function keepInShow(item){
+ const show=closedRowsSelection?.active.show;
+ if(!show || show==='all') return;
+ item.dataset.keptShow=show;
+ item.dataset.keptMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
+}
+function releaseFromShow(item){
+ delete item.dataset.keptShow;
+ delete item.dataset.keptMatch;
+}
+const selectedShowIs=(...shows)=>shows.includes(closedRowsSelection?.active.show);
+// Words for a request in Needs me leave the List. Other words keep the item in its place.
+// All shows each item, so all words keep the item there.
+const sendKeepsRow=item=>selectedShowIs('all') || !['needs-me','question'].includes(listRowChip(item.dataset));
+// An open question keeps the item only where the question is the reason for its place.
+const workQuestionKeepsRow=item=>item.dataset.workQuestion==='true' && selectedShowIs('all','question');
+const studioQuestionKeepsRow=(item,answered)=>selectedShowIs('all','question','needs-me') &&
+ [...recordDetails(item).querySelectorAll('[data-studio-question-card]:not([data-send-pending])')].some(card=>card!==answered);
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
  const chips=data.lateReason && data.state==='Working' ? [chip,'late'] : [chip];
- if(data.conversationChip || data.state==='Closed') return chips;
- const parked=isParked(data) && data.askedAfterPark!=='true';
- if(data.agentQuestion==='true'){
-  if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
-  else if(chip==='answered' && (data.openAsk==='true' || !parked)){
-   chips[0]='question';
-   if(data.openAsk==='true') chips.push('needs-me');
+ if(data.state==='Closed') return chips;
+ if(!data.conversationChip){
+  const parked=isParked(data) && data.askedAfterPark!=='true';
+  if(data.agentQuestion==='true'){
+   if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
+   else if(chip==='answered' && (data.openAsk==='true' || !parked)
+   || chip==='parked' && data.replyChip==='needs-me' && data.openAsk==='true') chips[0]='question';
   }
+  if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
  }
- if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
+ if(data.workQuestion==='true' && !chips.includes('question')) chips.push('question');
+ if(data.needsMe==='true' && chip!=='parked' && !savedRow(data)){
+  // A refusal has its own question row. A Go on the same item is a separate decision.
+  if(stopQuestions.has(data.key)) return chips.filter(value=>value!=='needs-me');
+  if(!chips.includes('needs-me')) chips.push('needs-me');
+ }
  return chips;
+}
+const newAnswerMark=''' + json.dumps(list_records.ItemMark.NEW_ANSWER) + r''';
+const showsNewAnswer=data=>listRowChip(data)==='answered' ||
+ Boolean(data.hasConversation || data.conversationChip) && data.unreadAnswer==='true';
+// Give the reply pill and the marks that a row shows. The row and the search use them.
+function rowMarks(data){
+ const saved=itemMarks(data),hiddenState=statePillHidingMarks.find(mark=>saved.includes(mark));
+ const reply=hiddenState ? undefined : replyPills[data.replyPill];
+ const marks=reply ? [] : saved.filter(mark=>mark!==newAnswerMark);
+ if(showsNewAnswer(data)) marks.push(newAnswerMark);
+ return {reply,hiddenState,marks};
 }
 const questionType=''' + json.dumps(type_value(list_records.ItemType.QUESTION)) + r''';
 const replyPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
@@ -7597,6 +9362,28 @@ function decodeListKeys(list){
   row.dataset.key=decodeURIComponent(row.dataset.key);
 }
 decodeListKeys(content);
+const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key),changed:ended=>{
+ tableView.apply(false);
+ markSavedAnswers();
+ if(ended) void pageRefresh.refresh(true);
+}});
+waitingRows.read(content.dataset.waitingPresses,-Infinity);
+/** Show the text in place of the buttons in the open item. */
+function markSavedAnswers(items=[tableView.openItem,activeListCard()?.item]){
+ for(const item of items){
+  const detail=item && recordDetails(item);
+  if(!detail) continue;
+  const find=answer=>waitingRows.any() ? waitingRows.find(item.dataset.key,answer) : undefined;
+  for(const box of detail.querySelectorAll('.list-ask[data-ask]')) showSavedAnswer(box,find(box.dataset.ask));
+  for(const form of detail.querySelectorAll('.list-ask:not([data-ask]) form[data-agent-reply]'))
+   showSavedAnswer(form.closest('.list-ask'),find(form.dataset.agentReply));
+  for(const card of detail.querySelectorAll('[data-studio-question-card]')) showSavedAnswer(card,find(card.dataset.studioQuestionCard));
+  const marked=detail.querySelector('.list-ask[data-saved-answer],[data-studio-question-card][data-saved-answer]');
+  // Nate can still write in the item, so its composer stays.
+  for(const form of detail.querySelectorAll('[data-feedback-form]'))
+   showSavedAnswer(form,marked ? undefined : find(''),line=>form.before(line));
+ }
+}
 
 // Each pending row has a position in the sorted table and the same filter data as its rendered row.
 const studioRowsURL=location.pathname+location.search;
@@ -7675,12 +9462,15 @@ function finishStudioPointerHold(event){
 for(const event of ['pointerup','pointercancel']) document.addEventListener(event,finishStudioPointerHold,true);
 document.documentElement.addEventListener('pointerleave',finishStudioPointerHold);
 window.addEventListener('blur',()=>clearStudioPointerHold(studioPointerHold));
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden) clearStudioPointerHold(studioPointerHold);
+});
 async function waitForStudioPointerHold(){
  while(studioPointerHold) await studioPointerHold.promise;
 }
 
 const actionPath=content.dataset.listPath || location.pathname;
-const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
+const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''',goWordsPath=''' + json.dumps(go_ledger.GO_WORDS_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
 function knownClosedRows(list){
  const keys=new Set(closedFilterRows(list).map(row=>row.key));
@@ -7691,7 +9481,7 @@ const hasClosedRow=(list,key)=>knownClosedRows(list).has(resolveListKey(list,key
 // The switch hides the Closed chip and its rows. Answered rows stay visible.
 const closedShown=()=>content.dataset.showClosed!=='false';
 const closedHidden=data=>!closedShown() && listRowChip(data)==='closed' &&
- data.key!==tableView.linkedItem && !tableView.opened.has(data.key);
+ data.key!==tableView.linkedItem && !tableView.opened.has(data.key) && !itemHasWords(data.key);
 let closedKeys=knownClosedRows(content);
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
@@ -7727,7 +9517,7 @@ async function resolveMissingRow(key){
  try{
   const query=new URLSearchParams({item:key,detail:'1'});
   const template=document.createElement('template');
-  template.innerHTML=await readStudioDetail(actionPath+'?'+query);
+  template.innerHTML=await readUntilLoaded(()=>readStudioDetail(actionPath+'?'+query),()=>true);
   row=template.content.querySelector('[data-linked-row]')?.content.querySelector('[data-list-item]');
   if(row){
    row.dataset.key=decodeURIComponent(row.dataset.key);
@@ -7735,7 +9525,11 @@ async function resolveMissingRow(key){
    recordDetails(row).innerHTML=template.content.querySelector('[data-list-card-detail]').innerHTML;
   }
  }catch(_){row=null;}
- if(tableView.linkedItem!==key || rowIn(content,key)){missingRows.delete(key);return;}
+ await waitForStudioPointerHold();
+ const linked=tableView.linkedItem===key,old=rowIn(content,key);
+ if((!linked && !new Set(draftKeys()).has(key)) || (old && (!row || !needsClosedRow(old))) || pendingStudioRows.has(key)){
+  missingRows.delete(key);return;
+ }
  if(!row){
   missingRows.set(key,'Item #'+key.split('/L').pop()+' is not on the List');
   tableView.apply(false);
@@ -7744,8 +9538,29 @@ async function resolveMissingRow(key){
  missingRows.delete(key);
  closedKeys.add(key);
  row.dataset.closedRow='exact';
- content.querySelector('.list-table table').append(row);
- tableView.followItemLink({inheritFilters:true});
+ const restoreFocus=closedRowFocus();
+ if(old) old.replaceWith(row);
+ else content.querySelector('.list-table table').append(row);
+ closedPending=pendingClosedRows(content);
+ if(rowHasWords(row)) retainedRows.add(key);
+ if(linked) tableView.followItemLink({inheritFilters:true});
+ else{
+  tableView.apply(false);
+  restoreFocus();
+ }
+}
+// A new copy of a Closed row, or its new status, takes the focus of the part that it replaces.
+function closedRowFocus(){
+ const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
+ const key=recordFromDetail(field)?.dataset.key;
+ const link=key && field.matches('[data-list-review-card],[data-list-linked-card]') ? reviewLinkPlace(field) : null;
+ return ()=>{
+  if(!key || field.isConnected) return;
+  if(link) return restoreReviewLink(link);
+  const row=rowIn(content,key);
+  const control=row && !row.hidden && (field.id && document.getElementById(field.id) || row.querySelector('.list-toggle'));
+  (control || content.querySelector('#list-search')).focus({preventScroll:true});
+ };
 }
 function loadClosedRows(){
  const readFrom=content,version=readFrom.dataset.closedVersion;
@@ -7776,6 +9591,7 @@ function loadClosedRows(){
   const linked=tableView.linkedItem;
   // A link clicked before this read names a row that arrives now; the page goes to it.
   const linkedArrives=Boolean(linked && closedKeys.has(linked) && !rowIn(list,linked));
+  const restoreFocus=closedRowFocus();
   for(const row of rows.content.querySelectorAll('[data-list-item]')){
    if(row.dataset.key.includes('%')) row.dataset.key=decodeURIComponent(row.dataset.key);
    if(!closedKeys.has(row.dataset.key)) continue;
@@ -7783,9 +9599,10 @@ function loadClosedRows(){
    row.dataset.closedRow='';
    // The open row keeps its card; the server rows of linked items are already current.
    if(!existing) table.append(row);
-   else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
+   else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem && !rowHasWords(existing)) existing.replaceWith(row);
   }
   closedPending=pendingClosedRows(list);closedRowsLoaded=true;
+  for(const row of table.querySelectorAll('[data-closed-row]')) void followRunningSend(row);
   if(closedPending.length || rows.content.querySelector('[data-closed-rows-pending]')){
    closedRowsRetry=setTimeout(()=>{
     closedRowsRetry=null;
@@ -7795,7 +9612,11 @@ function loadClosedRows(){
   // A link that named a closed item before its row loaded opens the item now.
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
-  else tableView.preserveRecordRowTop(()=>tableView.apply(false));
+  else{
+   tableView.preserveRecordRowTop(()=>tableView.apply(false));
+   showClosedReviews(shownClosedReviewRows());
+   restoreFocus();
+  }
  })().finally(()=>{
   closedRowsRead=null;
   if(version!==content.dataset.closedVersion) loadClosedRowsWhenShown();
@@ -7808,7 +9629,7 @@ function closedRowsShown(){
  if(!closedRowsSelection) return false;
  const {active,matches,count}=closedRowsSelection;
  // A direct lookup already supplied its row and detail.
- const needsRows=key=>closedKeys.has(key) && rowIn(content,key)?.dataset.closedRow!=='exact';
+ const needsRows=key=>closedKeys.has(key) && !retainedRows.has(key) && rowIn(content,key)?.dataset.closedRow!=='exact';
  if(needsRows(tableView.linkedItem) || [...active.keys].some(needsRows)) return true;
  if(!closedShown() || !closedPending.some(entry=>matches(entry,active))) return false;
  return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
@@ -7817,6 +9638,7 @@ function closedRowsShown(){
 // A row that closed on this page stays in place until the read replaces it.
 function loadClosedRowsWhenShown(){
  if(closedRowsLoaded || content.querySelector('[data-closed-row=""]') || closedRowsShown()) void loadClosedRows();
+ loadClosedReviews();
 }
 const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
  if(!entries.some(entry=>entry.isIntersecting)) return;
@@ -7840,7 +9662,7 @@ function keepClosedRows(fresh){
  const closed=knownClosedRows(fresh);
  const present=new Set(Array.from(fresh.querySelectorAll('[data-list-item]'),row=>row.dataset.key));
  for(const row of content.querySelectorAll('[data-list-item]')){
-  if(!closed.has(row.dataset.key) || present.has(resolveListKey(fresh,row.dataset.key))) continue;
+  if(!closed.has(row.dataset.key) || rowHasWords(row) || present.has(resolveListKey(fresh,row.dataset.key))) continue;
   row.dataset.closedRow='';
   table.append(row);
   present.add(row.dataset.key);
@@ -7895,7 +9717,9 @@ async function readStudioBatches(){
      row.hidden=item.hidden;
      item.anchor.replaceWith(row);
      item.loaded=row;
+     if(answerNotices.has(key)) placeAnswerNotice(key);
      pendingStudioRows.delete(key);
+     void followRunningSend(row);
      if(key===tableView.linkedItem) linked=true;
      if(tableView.opened.has(key)) opened=true;
     }
@@ -7948,6 +9772,11 @@ function syncPriorityButton(item,form){
  button.disabled=closedKeys.has(item.dataset.key) || clearsAwaitingSnapshot.has(item.dataset.key) ||
   closingListForms.has(form) || prioritySaves.has(item.dataset.producer) ||
   (top && (!signedClearButtons.has(button) || Boolean(form.dataset.sending)));
+}
+function setClosedFormButtons(form,controls=form){
+ delete form.dataset.sending;
+ // A Closed answered question keeps its work item menu (List 1677).
+ controls.querySelectorAll('button').forEach(button=>button.disabled=!button.closest('[data-work-item-menu]'));
 }
 function priorityBand(producer){
  return content.querySelector('[data-top-band='+CSS.escape('staff:'+producer)+']');
@@ -8003,7 +9832,8 @@ function syncPriorityRows(rows,topNumber){
    if(flag){
     flag.classList.add('list-top-mark');
     row.querySelector('[data-label="Item"] > :is([data-title-controls],strong)')?.before(flag);
-   }
+''', WorkPreview(r'''    row.querySelector('[data-label="Item"] > .list-type')?.before(flag);
+'''), r'''   }
   }
   syncPriorityButton(row,recordDetails(row)?.querySelector('[data-feedback-form]'));
  }
@@ -8011,7 +9841,16 @@ function syncPriorityRows(rows,topNumber){
 function beginPrioritySave(item,action){
  const {producer,number}=item.dataset;
  const previous=priorityBand(producer),oldNumber=priorityBandNumber(previous);
- const preview=action==='top' ? previewPriorityBand(item) : null;
+''', WorkPreview(r'''
+ const detail=recordDetails(item);
+ const starts=action==='top' && detail?.querySelector('[value="work-on-now"]');
+ const state=item.dataset.state,marks=item.dataset.marks;
+ const controls=starts ? detail.querySelectorAll('[value="work-on-now"],[value="add-to-queue"],[value="unpause"],.record-filter-row:has(.mockup-setting)') : [];
+ if(starts){
+  showListState(item,'Working',JSON.stringify(itemMarks(item.dataset).filter(mark=>mark!=='Paused')));
+  for(const control of controls) control.hidden=true;
+ }
+'''), r''' const preview=action==='top' ? previewPriorityBand(item) : null;
  const rows=priorityRows(producer,[number,oldNumber]);
  rows.add(item);
  const syncRows=()=>syncPriorityRows(rows,priorityBandNumber(priorityBand(producer)));
@@ -8019,7 +9858,8 @@ function beginPrioritySave(item,action){
  showPriorityBand(producer,preview);
  syncRows();
  return {
-  confirm(result){
+''', WorkPreview(r'''  starts, started:false,
+'''), r'''  confirm(result){
    if(action!=='top' || priorityBand(producer)!==preview || closedKeys.has(item.dataset.key) ||
       typeof result.top_band_html!=='string') return;
    const band=new DOMParser().parseFromString(result.top_band_html,'text/html').querySelector('[data-top-band]');
@@ -8033,7 +9873,12 @@ function beginPrioritySave(item,action){
    }
   },
   finish(saved){
-   prioritySaves.delete(producer);
+''', WorkPreview(r'''
+   if(starts && !saved && !this.started){
+    showListState(item,state,marks);
+    for(const control of controls) control.hidden=false;
+   }
+'''), r'''   prioritySaves.delete(producer);
    if(!saved && priorityBand(producer)===(preview ?? null)){
     const closed=[...rows].some(row=>row.dataset.number===oldNumber && closedKeys.has(row.dataset.key));
     if(!closed) showPriorityBand(producer,previous);
@@ -8083,6 +9928,12 @@ function refreshAfterListSave(needed){
  if(savedReviews.size) void refreshSavedReview();
  else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);
 }
+// A check found the save. End only the reason that the page could not confirm it.
+function endUnconfirmedSave(notices){
+ for(const notice of document.querySelectorAll(notices))
+  if(notice.textContent===reviewUnconfirmedSave) showActionFailure(notice);
+ refreshAfterListSave(true);
+}
 let parkExpiryTimer,parkExpiryOwed=false;
 const parkExpiryObserver=new MutationObserver(refreshAfterParkExpiry);
 function parkPickerBlocksRefresh(){
@@ -8115,17 +9966,148 @@ function scheduleParkExpiry({readAt},requestStarted){
  schedule();
 }
 const logFolds = createCountedFolds(button => recordFromDetail(button)?.dataset.key);
-const drafts=new Map();
+const drafts=new Map(),agentDrafts=new Map(),retainedRows=new Set(),linkedReviewDrafts=new Map();
+const studioDraftKey='studio-words:'+location.pathname;
+const hasText=draft=>Boolean(draft?.words?.trim() || draft?.schedule?.words?.trim());
+// The browser stored this answer, so the question of the agent has no more work for nate.
+const answersQuestion=draft=>Boolean(draft?.sending && draft.stored && draft.answer!=='question');
+// An answer that waits for its save counts as given. The words of a refused answer have no question.
+function waitsForAnswer(item){
+ const forms=[...recordDetails(item).querySelectorAll('[data-agent-reply]')];
+ return !forms.length || forms.some(form=>!form.refused && !answersQuestion(agentDrafts.get(item.dataset.key+'/'+form.dataset.agentReply)));
+}
+function* draftKeys({unsentOnly=false}={}){
+ // A saved Not fixed request holds its words until the delivery ends.
+ for(const [key,draft] of drafts) if(hasText(draft) && !repairRequests.holds(key,draft)) yield key;
+ for(const [key,draft] of agentDrafts) if(hasText(draft) && !(unsentOnly && answersQuestion(draft))) yield key.slice(0,key.lastIndexOf('/'));
+ for(const map of [reviewDrafts,linkedReviewDrafts]){
+  for(const [key,{edit}] of map) if(edit?.draft.feedback?.trim() || edit?.draft.later) yield edit.itemKey ?? key;
+ }
+}
+const rowHasWords=row=>Boolean(row && itemHasWords(row.dataset.key));
+function itemHasWords(itemKey,options){
+ for(const key of draftKeys(options)) if(key===itemKey) return true;
+ return false;
+}
+function releaseDraftRows(){
+ for(const key of retainedRows){
+  const row=rowIn(content,key);
+  if(rowHasWords(row)) continue;
+  retainedRows.delete(key);
+  if(tableView.openItem===row) tableView.closeCard(key);
+  row?.remove();
+  closedPending=pendingClosedRows(content);
+  if(closedPending.length) closedRowsVersion=null;
+  tableView.replace();
+  tableView.apply(false);
+ }
+}
+reviewDraftsChanged=()=>queueMicrotask(releaseDraftRows);
+const sentWords=[];
+try{
+ const saved=JSON.parse(sessionStorage.getItem(studioDraftKey) || '{}');
+ sentWords.push(...saved.sent ?? []);
+ for(const [key,draft] of saved.words ?? []){
+  if(draft.schedule?.requestId){
+   sentWords.push([key,draft.schedule,'schedule']);
+   delete draft.schedule;
+  }
+  if(draft.requestId){
+   sentWords.push([key,{requestId:draft.requestId,words:draft.words},'words']);
+   delete draft.requestId;
+   draft.words='';
+  }
+  if(hasText(draft)) drafts.set(key,draft);
+ }
+ for(const [key,draft] of saved.agents ?? []){
+  if(draft.requestId) sentWords.push([key,draft,'agents']);
+  else agentDrafts.set(key,draft);
+ }
+ for(const [kind,map] of [['review',reviewDrafts],['linked',linkedReviewDrafts]]){
+  for(const [key,edit] of saved[kind] ?? []){
+   if(edit.requestId) sentWords.push([key,edit,kind]);
+   else map.set(key,{edit,message:''});
+  }
+ }
+}catch{}
+addEventListener('pagehide',()=>{
+ const edits=map=>[...map].filter(([,record])=>record.edit?.draft.feedback || record.edit?.draft.later)
+  .map(([key,{edit}])=>[key,edit]);
+ const fields=map=>[...map].filter(([,draft])=>hasText(draft)).map(([key,{words,stamp,schedule,requestId}])=>
+  [key,{words,stamp,schedule,requestId}]);
+ try{sessionStorage.setItem(studioDraftKey,JSON.stringify({sent:sentWords,words:fields(drafts),agents:fields(agentDrafts),
+  review:edits(reviewDrafts),linked:edits(linkedReviewDrafts)}));}catch{}
+});
+function studioCopies(key){
+ return [...new Set([rowIn(content,key),activeListCard()?.item,activeDialogCard?.returnEditor?.card.item,
+  activeDialogCard?.previousList?.card.item])].filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
+}
+function returnStudioWords([id,sent,kind],message){
+ const key=sent.itemKey ?? (kind==='agents' ? id.slice(0,id.lastIndexOf('/')) : id);
+ const copies=studioCopies(key);
+ if(kind==='linked'){
+  const record=returnReviewWords(linkedReviewDrafts,id,sent,message);
+  for(const frame of reviewDialog.querySelectorAll('iframe')) frame.reviewDraft?.returned(id,record);
+ }else if(kind==='review'){
+  const record=returnReviewWords(reviewDrafts,id,sent,message);
+  for(const item of copies) for(const form of recordDetails(item).querySelectorAll('[data-review-form]')){
+   if(reviewFormKey(form)===id) showReturnedReview(form,record);
+  }
+ }else if(kind==='agents'){
+  const words=appendWords(agentDrafts.get(id)?.words,sent.words);
+  agentDrafts.set(id,{words,error:message});
+  for(const item of copies){
+   const form=recordDetails(item).querySelector('[data-agent-reply="'+CSS.escape(id.slice(key.length+1))+'"]');
+   form?.restoreReply?.();
+  }
+ }else{
+  const latest=drafts.get(key);
+  const draft={...latest,stamp:(latest?.stamp ?? 0)+1,error:message};
+  if(kind==='schedule'){
+   draft.words??='';
+   draft.schedule={...sent,...latest?.schedule,words:appendWords(latest?.schedule?.words,sent.words)};
+   delete draft.schedule.requestId;
+  }else{
+   draft.words=appendWords(latest?.words,sent.words);
+   // A newer save must not discard the returned words.
+   delete draft.requestId;
+  }
+  drafts.set(key,draft);
+  for(const item of copies) recordDetails(item).querySelector('[data-feedback-form]')?.restoreWords?.(draft);
+ }
+ if(kind==='review' || kind==='agents') restoreMissingAnswers(copies[0]);
+}
+function restoreStudioDrafts(){
+ followSentWords(sentWords,(entry,message)=>{
+  if(message===null) return;
+  returnStudioWords(entry,message);
+  loadDraftRows();
+  tableView.apply(false);
+ });
+ loadDraftRows();
+}
+const syncOpenForm=()=>recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.syncRepair?.();
+// A row that stays for its words shows the state from before the item closed. Read it again when its card is not open.
+const needsClosedRow=row=>retainedRows.has(row.dataset.key) && row.dataset.state!=='Closed' && row!==tableView.openItem;
+function loadDraftRows(){
+ for(const key of new Set(draftKeys())){
+  const row=rowIn(content,key);
+  if(!pendingStudioRows.has(key) && (!row || needsClosedRow(row)) && !missingRows.has(key)){
+   missingRows.set(key,'');
+   void resolveMissingRow(key);
+  }
+ }
+}
+
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
- const storageError='The browser cannot store Not fixed. Check browser storage and try again.';
  let readable=true;
  function restore(key,serialized){
   if(serialized===null){records.delete(key);return;}
   const record=JSON.parse(serialized);
   if(typeof record?.payload?.body!=='string' || typeof record.payload.request!=='string' ||
-     !/^[a-f0-9]{24}$/.test(record.hold) || typeof record.draft?.words!=='string') throw new Error(storageError);
+     !/^[a-f0-9]{24}$/.test(record.hold) || typeof record.draft?.words!=='string') return;
   records.set(key,record);
   if(!drafts.has(key)) drafts.set(key,record.draft);
  }
@@ -8137,17 +10119,14 @@ const repairRequests=(()=>{
  addEventListener('storage',event=>{
   if(!event.key?.startsWith(namespace)) return;
   try{restore(event.key.slice(namespace.length),event.newValue);}catch{readable=false;}
-  recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.syncRepair?.();
+  syncOpenForm();
  });
  function stored(key){
-  try{restore(key,sessionStorage.getItem(namespace+key));}catch{throw new Error(storageError);}
+  if(readable) try{restore(key,sessionStorage.getItem(namespace+key));}catch{readable=false;}
   return records.get(key);
  }
  function save(key,record){
-  try{
-   if(!readable) throw new Error(storageError);
-   sessionStorage.setItem(namespace+key,JSON.stringify(record));
-  }catch{throw new Error(storageError);}
+  if(readable) try{sessionStorage.setItem(namespace+key,JSON.stringify(record));}catch{readable=false;}
   records.set(key,record);
  }
  function rememberDraft(key,draft){
@@ -8162,7 +10141,7 @@ const repairRequests=(()=>{
  function complete(key,id,delivered){
   const record=stored(key);
   if(record?.payload.request!==id) return false;
-  try{sessionStorage.removeItem(namespace+key);}catch{throw new Error(storageError);}
+  try{sessionStorage.removeItem(namespace+key);}catch{readable=false;}
   records.delete(key);
   const draft=drafts.get(key);
   const clearDraft=delivered && draft?.stamp===record.payload.stamp && draft.words===record.payload.words;
@@ -8189,7 +10168,7 @@ const repairRequests=(()=>{
   save(key,{payload,hold:heldFetch.newId(),undoEndsRequest:true,accepted:false,draft:draftFields});
   return {payload,resume:false};
  }
- async function send(key,url,hold,resume){
+ async function send(key,url,hold,resume,onStored){
   const record=records.get(key),id=record.payload.request;
   if(active.has(key)) throw new Error('This Not fixed request is still sending.');
   active.add(key);
@@ -8253,7 +10232,7 @@ const repairRequests=(()=>{
     update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
-    allowUndo:!accepted,onPending:pending},record.payload.receiver,holdId);
+    itemName:listItemName(key),buttonName:'Not fixed',hasWords:Boolean(record.payload.words.trim()),allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -8265,7 +10244,11 @@ const repairRequests=(()=>{
   }).finally(()=>active.delete(key));
   return await Promise.race([delivery,saved.then(result=>({result,delivered:false,clearDraft:false,delivery}))]);
  }
- return {get:key=>records.get(key),sending:key=>active.has(key),begin,rememberDraft,send};
+ function holds(key,draft){
+  const sent=records.get(key)?.payload;
+  return Boolean(sent) && !draft.schedule?.words?.trim() && draft.words===sent.words;
+ }
+ return {get:key=>records.get(key),sending:key=>active.has(key),holds,begin,rememberDraft,send};
 })();
 const unparkMessages={
  cleared:'Unparked',
@@ -8302,7 +10285,7 @@ function rowSearchValues(data){
 }
 function loadRowSearch(active){
  const url=content.dataset.rowSearchUrl,version=content.dataset.rowSearchVersion;
- const nextStep=content.querySelector('#list-sort-6')?.parentElement;
+ const nextStep=content.querySelector('thead th:last-child [data-sort]')?.parentElement;
  if(!url || rowSearchRead || rowSearch?.version===version ||
     !(active.query || closedRowsLoaded && nextStep?.getAttribute('aria-sort')!=='none')) return;
  rowSearchRead=(async()=>{
@@ -8317,13 +10300,16 @@ function loadRowSearch(active){
  })();
 }
 function matchesWords(data,search){
+ if(data.investigations){
+  for(const source of data.investigations.split('\n')){
+   const slash=source.lastIndexOf('/'),owner=source.slice(0,slash),number=source.slice(slash+1);
+   if([number,owner,source,owner+' '+number,number+' '+owner].includes(search)) return true;
+  }
+ }
  // Most short searches match the title. Avoid reading the other fields for these rows.
  if(data.title?.includes(search)) return true;
- const savedMarks=itemMarks(data);
- const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
- const pill=hiddenStateMark ? undefined : replyPills[data.replyPill];
- const marks=pill ? [] : savedMarks;
- const state=pill?.[0] ?? primaryMark(data.state,marks) ?? hiddenStateMark ?? data.state;
+ const {reply,hiddenState,marks}=rowMarks(data);
+ const state=reply?.[0] ?? primaryMark(data.state,marks) ?? hiddenState ?? data.state;
  const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
   field==='state' ? stateSearchText[state] :
   field==='marks' ? marks.map(mark=>markSearchText[mark]).join(' ') :
@@ -8393,6 +10379,8 @@ function markListItem(item,highlight=listHighlighter()){
 function highlightItemFields(item,highlight){
  const row=item.querySelector('.list-row');
  highlight.number(row.querySelector('.list-toggle-number'));
+ for(const number of row.querySelectorAll('.wait-item .stop-number a')) highlight.number(number);
+ highlight.fields(row,'[data-wait-title]');
  highlight.fields(row,'[data-label="Item"] strong,.list-owner-name,[data-label="State"] .list-state');
  const detail=recordDetails(item);
  if(detail?.firstChild) highlight.fields(detail,'[data-description-text] > *');
@@ -8416,12 +10404,15 @@ function syncSuggestedAction(item,form){
   button.toggleAttribute('data-suggested',button.value===action);
  }
 }
+function lastStateBadge(cell){
+ return [...cell.querySelectorAll(':scope > .list-state,:scope > [data-item-step]')].at(-1);
+}
 function syncNewAnswer(item){
  const state=item.querySelector('.list-row [data-label="State"]');
  const answerMark=state.querySelector('[data-new-answer]');
- if(listRowChip(item.dataset)==='answered' || (item.dataset.conversationChip && item.dataset.unreadAnswer==='true')){
+ if(showsNewAnswer(item.dataset)){
   if(!answerMark){
-   const after=state.querySelector('[data-list-waits]') ?? [...state.querySelectorAll('.list-state')].at(-1);
+   const after=state.querySelector('[data-list-waits]') ?? lastStateBadge(state);
    after.insertAdjacentHTML('afterend',newAnswerMarkup);
   }
  }else answerMark?.remove();
@@ -8454,37 +10445,145 @@ function syncUnread(item,form,unread,unreadSort){
  }
  syncSuggestedAction(item,form);
 }
-function installListDetail(item,view=tableView){
+const approvalStates=new WeakMap();
+const answerNotices=new Map();
+function restoreMissingAnswers(item){
+ const detail=recordDetails(item);
+ const box=detail?.querySelector('[data-feedback-form] textarea[name=words]');
+ if(!box) return;
+ const key=item.dataset.key;
+ for(const [id,draft] of agentDrafts){
+  if(!id.startsWith(key+'/') || draft.sending || draft.requestId ||
+     detail.querySelector('[data-agent-reply="'+CSS.escape(id.slice(key.length+1))+'"]')) continue;
+  returnStudioWords([key,draft,'words'],draft.error);
+  agentDrafts.delete(id);
+ }
+ for(const [id,{edit,message}] of reviewDrafts){
+  if(edit?.itemKey!==key || edit.requestId || !edit.draft.feedback ||
+     detail.querySelector('[data-studio-question-card="'+CSS.escape(id)+'"],[data-studio-change="'+CSS.escape(id)+'"]')) continue;
+  document.movePastedPictures?.('words-'+id,box);
+  returnStudioWords([key,{words:edit.draft.feedback},'words'],message);
+  reviewDrafts.delete(id);
+ }
+}
+function restoreAnswerFailures(rows=content.querySelectorAll('[data-answer-failures]')){
+ for(const row of rows){
+  for(const [ask,message] of Object.entries(JSON.parse(row.dataset.answerFailures ?? '{}'))){
+   // The notice of words that the server does not have stays, because only checkGoWords can end it.
+   // While the page sends the words again, the card shows the pending text.
+   if([...(unresolvedActionWords.get(row.dataset.key)?.values() ?? [])].some(record=>record.go && record.data.get('ask')===ask &&
+    (record.sending || !message && (record.unsaved || record.lost==='unsent')))) continue;
+   if(message || answerNotices.get(row.dataset.key)?.get(ask)?.saved) answerNotice(row,message,true,ask,true);
+  }
+ }
+}
+''' + sequence_view.SCRIPT, WorkPreview(plan_panel.SCRIPT), r'''function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
   }
+  const key=item.dataset.key,controls=detail.querySelector('[data-draft-controls]')?.content;
+  if(controls && rowHasWords(item)){
+   const panel=detail.querySelector('[data-list-item-content]');
+   if([...linkedReviewDrafts.values()].some(record=>record.edit?.itemKey===key))
+    panel.append(controls.querySelector('[data-list-review-links]'));
+   if(hasText(drafts.get(key)) || [...agentDrafts.keys()].some(id=>id.startsWith(key+'/')) ||
+      [...reviewDrafts.values()].some(record=>record.edit?.itemKey===key)){
+    const composer=controls.querySelector('[data-feedback-form]');
+    panel.querySelector('[data-feedback-form]')?.remove();
+    panel.append(composer);
+   }
+   detail.querySelector('[data-draft-controls]').remove();
+  }
+  approvalStates.get(view===tableView ? item : rowIn(content,item.dataset.key))?.sync(item);
+  placeAnswerNotice(item.dataset.key);
+  for(const reply of detail.querySelectorAll('[data-agent-reply]')) bindAgentReply(reply,item,view);
   hidePendingPictureRows(detail);
   if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
-  const sequence=detail.querySelector('[data-sequence]');
-  if(sequence) installSequenceHolds(sequence);
+  installSequence(detail,view);
+  keepSequenceState(item,view);
   if(!form){
    bindActionWordsRetries(item,view);
    const notice=detail.querySelector('[data-send-status]');
    if(notice) showActionFailure(notice,view.actionNotice(item));
   }
-  void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
+  void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'),undefined,view);
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
+  restoreMissingAnswers(item);
+  if(item.hasAttribute('data-focus-answer')){
+   const source=item.dataset.focusAnswer;
+   const target=source && detail.querySelector('[data-studio-question-card="'+CSS.escape(source)+'"]');
+   form?.querySelector('textarea[name=words]')?.focus();
+   if(target) focusQuestionAnswer(target);
+   delete item.dataset.focusAnswer;
+  }
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
+  markSavedAnswers([item]);
+  const old=detail.querySelector('[data-old-detail]');
+  if(old) void replaceOldDetail(key,view,old);
 }
-
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
-''' + page_frame.DETAIL_END_SCRIPT + r'''
-const studioDetailFailure='The item could not load. Close and open it to try again.';
-async function readStudioDetail(url,unavailable='The item is unavailable.'){
- const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
- if(!response.ok) throw new Error(unavailable);
- return await readCompleteDetail(response,unavailable);
+// A verdict shows at the press. A card that loads during the save shows the same verdict.
+const pendingChangeVerdicts=new Map(),changeVerdictUndo=new WeakMap();
+const changeVerdictAction=button=>button.dataset.changeVerdict ?? button.dataset.changeOpen;
+function showChangeVerdict(card,action){
+ const buttons=[...card.querySelectorAll('.change-verdicts button')];
+ if(!buttons.some(button=>changeVerdictAction(button)===action)) return;
+ const title=card.querySelector('summary .list-chevron+span'),section=card.closest('.list-changes');
+ const before=buttons.find(button=>button.getAttribute('aria-pressed')==='true'),wasClosed=title.classList.contains('change-closed');
+ const show=(pressed,closed)=>{
+  for(const button of buttons) button.setAttribute('aria-pressed',String(button===pressed));
+  title.classList.toggle('change-closed',closed);
+  const total=section.querySelectorAll('[data-studio-change]').length;
+  section.querySelector(':scope>h3').textContent='Changes · '+section.querySelectorAll('.change-closed').length+' of '+total+' closed';
+ };
+ show(buttons.find(button=>changeVerdictAction(button)===action),action==='works');
+ changeVerdictUndo.set(card,()=>{show(before,wasClosed);changeVerdictUndo.delete(card);});
 }
+function setChangeSaving(card,saving){
+ if(saving) card.dataset.changeSaving='true';else delete card.dataset.changeSaving;
+ for(const button of card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])')) button.disabled=saving;
+}
+const changeCards=key=>document.querySelectorAll('[data-studio-change="'+CSS.escape(key)+'"]');
+''' + page_frame.DETAIL_END_SCRIPT + r'''
+// A 404 says that the record does not exist. The page repeats each other read that fails.
+class DetailUnavailable extends Error {}
+const detailRetryMs=2000;
+async function readUntilLoaded(read,wanted){
+ while(wanted()){
+  try{return await read();}
+  catch(error){if(error instanceof DetailUnavailable) throw error;}
+  await new Promise(resolve=>setTimeout(resolve,detailRetryMs));
+ }
+ return null;
+}
+// A 202 means that the server still reads. Its header continues the same read in the next request.
+async function continuedFetch(url,headers,wanted,whileWaiting=()=>{},send=fetch){
+ headers={...headers,'X-Studio-Refresh':'new'};
+ while(true){
+  const signal=listRequestSignal();
+  const response=await send(url,{cache:'no-store',signal,headers});
+  if(response.status!==202) return {response,signal};
+  if(!wanted()) return null;
+  const continuation=response.headers?.get('X-Studio-Refresh');
+  if(continuation) headers={...headers,'X-Studio-Refresh':continuation};
+  await whileWaiting(response);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  if(!wanted()) return null;
+ }
+}
+async function readDetailAnswer(url,unavailable='The item is unavailable.'){
+ const send=(address,options)=>readReviewPage(address,options,listRequestSignal);
+ const {response}=await continuedFetch(url,{},()=>true,undefined,send);
+ if(response.status===404) throw new DetailUnavailable(unavailable);
+ if(!response.ok) throw new Error(unavailable);
+ return {text:await readCompleteDetail(response,unavailable),headers:response.headers};
+}
+async function readStudioDetail(url,unavailable){return (await readDetailAnswer(url,unavailable)).text;}
 function readLinkedChange(item,card){
  const query=new URLSearchParams({'change-card':card.dataset.studioChange,item:item.dataset.key});
  return readStudioDetail(actionPath+'?'+query,'The change could not load.');
@@ -8511,13 +10610,14 @@ function bindLinkedChange(card,view){
   const current=()=>active() && view.openSession===session;
   slot.textContent='Loading the change…';
   try{
-   const body=await readLinkedChange(item,card);
-   if(!current() || !details.open) return;
+   const wanted=()=>current() && details.open;
+   const body=await readUntilLoaded(()=>readLinkedChange(item,card),wanted);
+   if(body===null || !wanted()) return;
    view.preserveRecordRowTop(()=>{slot.innerHTML=body;});
    if(view!==tableView) nameOverlayFields(item);
    bindForm();
-  }catch(_){
-   if(current()) slot.textContent='The change could not load. Close and open it to try again.';
+  }catch(error){
+   if(current()) slot.textContent=error.message;
   }finally{
    if(slot.dataset.session===String(session)) delete slot.dataset.session;
   }
@@ -8527,6 +10627,10 @@ function bindLinkedChange(card,view){
  const notice=card.querySelector('[data-change-notice]');
  const showNotice=text=>showActionFailure(notice,text);
  const quick=card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])');
+ if(pendingChangeVerdicts.has(card.dataset.studioChange)){
+  showChangeVerdict(card,pendingChangeVerdicts.get(card.dataset.studioChange));
+  setChangeSaving(card,true);
+ }
  const send=async(form,data,button,control=button)=>{
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
@@ -8535,48 +10639,64 @@ function bindLinkedChange(card,view){
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
-  const hold=holdCard(card);
+  const action=data.get('outcome');
+  const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
+  const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
+  const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){undoAll();return showAll;}});
+  bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
   const focus=control===document.activeElement ? control : null;
-  let refresh=false;
+  const unchanged=[...card.querySelectorAll('.change-verdicts [aria-pressed=true]')].some(button=>changeVerdictAction(button)===action);
+  let refresh=false,saved=false;
   startListSave();
   showNotice('');
   const refused=async reason=>{
    refresh=true;
+   // A card that loads after the refusal shows the saved verdict and accepts a new one.
+   pendingChangeVerdicts.delete(key);undoAll();
    showNotice(reason);
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
-   confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
-   sending:()=>{
-    card.dataset.changeSaving='true';
-    hold.preview();
-    setCardSubmitting(form,true);quick.forEach(control=>control.disabled=true);
+   confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
+   sending:stored=>{
+    if(stored){pendingChangeVerdicts.set(key,action);showAll();}
+    setChangeSaving(card,true);
+    setCardSubmitting(form,true);
    },
    confirmedSave:result=>{
     refresh=true;
+    saved=true;
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
+   },
+   kept:()=>{
+    refresh=true;
+    // A fresh card shows the saved verdict and accepts a new one.
+    pendingChangeVerdicts.delete(key);undoAll();
+    return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
+   foundSaved:()=>endUnconfirmedSave('[data-studio-change="'+CSS.escape(key)+'"] [data-change-notice]'),
    finished:()=>{
     saving--;
-    // saveReviewAction restores the controls on failure or Undo. Only a fresh card can submit after success.
-    if(hold.pending) return refreshAfterListSave(refresh);
-    delete card.dataset.changeSaving;
-    setCardSubmitting(form,false);
-    form.syncSendLabels?.();
-    quick.forEach(control=>control.disabled=false);
+    pendingChangeVerdicts.delete(key);
+    if(!saved) undoAll();
+    for(const shown of changeCards(key)) if(shown!==card) setChangeSaving(shown,false);
+    // After a new verdict, only a fresh card can submit. The same verdict again gives no fresh card.
+    if(!saved || unchanged){
+     setChangeSaving(card,false);
+     setCardSubmitting(form,false);
+     form.syncSendLabels?.();
+    }
     refreshAfterListSave(refresh);
    },
   });
  };
  const sendQuick=button=>{
   const action=button.dataset.changeVerdict,form=slot.querySelector('[data-review-form]') ?? quickForm;
-  const source=action==='not works' ? recordDetails(item).querySelector('[data-feedback-form]') : form;
-  if(source && window.deferPasteSend?.(source,()=>sendQuick(button))) return;
   const data=form===quickForm
    ? new URLSearchParams({...JSON.parse(quickForm.dataset.changeQuick),outcome:action,feedback:reviewDraftWords(card.dataset.studioChange)})
    : reviewActionData(form,action);
@@ -8594,10 +10714,42 @@ function bindLinkedChange(card,view){
  void load();
 }
 
+function refreshQueuedWork(item,snapshot){
+ const rank=item.querySelector('.list-row [data-list-rank]'),next=snapshot.querySelector('.list-row [data-list-rank]');
+ if(!rank || !next) return;
+ const state=row=>row.querySelector('.list-row [data-label="State"]');
+ const lines=row=>[...state(row).querySelectorAll('[data-list-readiness],[data-start-delay-note],[data-list-waits]')];
+ const before=lines(item),after=lines(snapshot);
+ const values=JSON.parse(item.dataset.sortValues),value=JSON.parse(snapshot.dataset.sortValues)[8];
+ if(rank.isEqualNode(next) && before.length===after.length && before.every((line,i)=>line.isEqualNode(after[i])) &&
+    JSON.stringify(values[8])===JSON.stringify(value)) return;
+ rank.replaceWith(next.cloneNode(true));
+ for(const line of before) line.remove();
+ const cell=state(item),anchor=cell.querySelector(':scope > :not(.list-state,[data-item-step],[data-plan-count])');
+ for(const line of after) cell.insertBefore(line.cloneNode(true),anchor);
+ values[8]=value;
+ item.dataset.sortValues=JSON.stringify(values);
+}
+
+const itemReplyFields=['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
+ 'waitingForAnswer','openAsk','agentQuestion','workQuestion','openFollowup','replyChip','replyPill','conversationChip','hasConversation','questionUpdate',
+ 'questionReadUpdates','unparkReplyChip','unparkReplyPill','step'];
+const itemStateFields=[...itemReplyFields,'needsMe','parked','askedAfterPark','unparkNeedsMe','unread','lateReason','itemType','questionItem',
+ 'undoPending','sortValues'];
+function copyRowFields(from,to,names){
+ for(const name of names){
+  if(name in from.dataset) to.dataset[name]=from.dataset[name];
+  else delete to.dataset[name];
+ }
+}
 async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){
  if(view.openItem!==item) return;
  const request=view.startItemRequest(item.dataset.key);
  if(snapshot){
+  // The saved status belongs to one version of a Closed item; a reopened item has none.
+  if('closedReviewVersion' in snapshot.dataset) item.dataset.closedReviewVersion=snapshot.dataset.closedReviewVersion;
+  else delete item.dataset.closedReviewVersion;
+  loadClosedReviews();
   const shown=recordDetails(item),incoming=recordDetails(snapshot);
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
   const previousLinks=itemLinksBox(shown),nextLinks=itemLinksBox(incoming);
@@ -8610,14 +10762,26 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
                      nextLinks?.querySelector('[data-links-revision]')?.dataset.linksRevision;
   const sequenceChanged=shown.querySelector('[data-sequence]')?.dataset.sequenceVersion!==
    incoming.querySelector('[data-sequence]')?.dataset.sequenceVersion;
-  const replaceDetails=answersChanged || sequenceChanged || proseChanged;
-  if(!replaceDetails && !changesChanged && !linksChanged) return;
-  const deferForPark=()=>{
-   if(!dateTimePickerOpen(shown)) return false;
+  const asks=detail=>[...detail.querySelectorAll('[data-ask]')].map(box=>box.dataset.ask).join();
+  const replaceDetails=answersChanged || sequenceChanged || proseChanged || ''', WorkPreview(r'''
+   (incoming.querySelector('[data-plan-items]') && snapshot.dataset.listCardVersion!==item.dataset.listCardVersion) ||
+   '''), r'''asks(shown)!==asks(incoming);
+  if(!replaceDetails) markSavedAnswers([item]);
+''', WorkPreview(r'''  if(!replaceDetails && snapshot.dataset.step!==item.dataset.step){
+   if('step' in snapshot.dataset) item.dataset.step=snapshot.dataset.step;
+   else delete item.dataset.step;
+   showListState(item,snapshot.dataset.state,snapshot.dataset.marks);
+  }
+'''), r'''  if(!replaceDetails && !changesChanged && !linksChanged){
+   refreshQueuedWork(item,snapshot);
+   return;
+  }
+  const deferForField=()=>{
+   if(!dateTimePickerOpen(shown)) return sequenceFieldHoldsRefresh(view);
    overlayParkRefreshes.add(item);
    return true;
   };
-  if(deferForPark()) return;
+  if(deferForField()) return;
   if(next && (replaceDetails || changesChanged)){
    const opened=openLinkedChanges(previous);
    // Keep the current fields editable until the refreshed cards are ready.
@@ -8627,7 +10791,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     }));
   }
   await waitForStudioPointerHold();
-  if(!current() || !view.currentItemRequest(request) || deferForPark()) return;
+  if(!current() || !view.currentItemRequest(request) || deferForField()) return;
   const focused=document.activeElement;
   const readFocused=replaceDetails && focused===form?.querySelector('[value="read"]');
   const focusChanged=replaceDetails ? shown.contains(focused) :
@@ -8635,22 +10799,22 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const restoreFocus=focusChanged ? restoreFocusAfterRefresh() : null;
   const revision=replaceDetails || linksChanged ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
   view.installOwnItemResult(request,revision,(row,detail)=>{
+   refreshQueuedWork(row,snapshot);
    restoreLinkedChanges(next,openLinkedChanges(previous));
    if(replaceDetails){
     form?.retainDraft?.();
+    rememberSequence(detail);
     detail.replaceChildren(...incoming.childNodes);
     logFolds.restore(detail);
     row.dataset.detailRevision=revision;
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
-    for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','agentQuestion','openFollowup','replyChip','replyPill','conversationChip','questionUpdate',
-        'questionReadUpdates','unparkReplyChip','unparkReplyPill']){
-     if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
-     else delete row.dataset[name];
-    }
+    copyRowFields(snapshot,row,itemReplyFields);
     showListState(row,snapshot.dataset.state,snapshot.dataset.marks);
-    syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
+''', WorkPreview(r'''    if(detail.querySelector('[data-plan-items]')){
+     showPlanCount(row.querySelector('.list-row [data-label="State"]'),snapshot.querySelector('[data-plan-count]')?.textContent);
+    }
+'''), r'''    syncUnread(row,null,snapshot.dataset.unread==='true',JSON.parse(snapshot.dataset.sortValues)[7]);
     installListDetail(row,view);
     return;
    }
@@ -8723,8 +10887,11 @@ async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason
 }
 
 function applyListReply(item,result){
+ if(typeof result.needs_me==='string') item.dataset.needsMe=result.needs_me;
+ if(typeof result.unpark_needs_me==='string') item.dataset.unparkNeedsMe=result.unpark_needs_me;
  if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
- if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
+''', WorkPreview(r''' if(typeof result.step==='string') item.dataset.step=result.step;
+'''), r''' if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
  if(typeof result.conversation_chip==='string') item.dataset.conversationChip=result.conversation_chip;
  if(typeof result.reply_pill==='string') item.dataset.replyPill=result.reply_pill;
 }
@@ -8732,24 +10899,30 @@ function applyListReply(item,result){
 function showListState(item,value,marks=item.dataset.marks){
  item.dataset.state=value;
  if(marks!==undefined) item.dataset.marks=marks;
- if(value==='Closed' || value==='Delivered') item.dataset.marks='[]';
+ if(value==='Closed' || ''', WorkPreview("item.dataset.itemType!=='plan' && "), r'''value==='Delivered') item.dataset.marks='[]';
  const cell=item.querySelector('.list-row [data-label="State"]');
- const savedMarks=itemMarks(item.dataset);
- const hiddenStateMark=statePillHidingMarks.find(mark=>savedMarks.includes(mark));
- const visibleReply=hiddenStateMark ? undefined : replyPills[item.dataset.replyPill];
- const primary=primaryMark(value,savedMarks);
+ const {reply:visibleReply,hiddenState:hiddenStateMark,marks:shownMarks}=rowMarks(item.dataset);
+ const primary=primaryMark(value,shownMarks);
  const pills=document.createDocumentFragment();
  if(primary || !hiddenStateMark){
   const pill=document.createElement('span');
   pill.className='list-state '+(visibleReply?.[1] ?? markTones[primary] ?? (''' + json.dumps(STATE_TONES) + r'''[value] || 'muted'));
-  pill.textContent=visibleReply?.[0] ?? primary ?? value;
+  pill.textContent=''' + pill_text("visibleReply?.[0] ?? primary ?? value") + r''';
   pills.append(pill);
  }
- for(const mark of visibleReply ? [] : savedMarks){
-  if(mark===primary || mark==='New answer') continue;
+''', WorkPreview(r''' cell.querySelector('[data-item-step]')?.remove();
+ if(value==='Working' && !primary && !visibleReply && !hiddenStateMark && item.dataset.step){
+  const step=document.createElement('span');
+  step.className='list-step';
+  step.dataset.itemStep='';
+  step.textContent=item.dataset.step;
+  pills.append(step);
+ }
+'''), r''' for(const mark of shownMarks){
+  if(mark===primary || mark===newAnswerMark) continue;
   const pill=document.createElement('span');
   pill.className='list-state '+markTones[mark];
-  pill.textContent=mark;
+  pill.textContent=''' + pill_text("mark") + r''';
   pill.dataset.itemMark='';
   pills.append(pill);
  }
@@ -8764,11 +10937,18 @@ function showListState(item,value,marks=item.dataset.marks){
  }
  cell.prepend(pills);
  const note=cell.querySelector('[data-state-note]');
- if(note) note.hidden=Boolean(visibleReply) || !savedMarks.includes(note.dataset.stateNote);
+ if(note) note.hidden=!shownMarks.includes(note.dataset.stateNote);
+ const rank=item.querySelector('.list-row [data-queued-work]');
  const waits=cell.querySelector('[data-list-waits]');
- if(waits) waits.hidden=!savedMarks.includes('Blocked');
+ if(waits) waits.hidden=''', WorkPreview(r'''value!=='New' && value!=='Queued' && '''), r'''!itemMarks(item.dataset).includes('Blocked');
  syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
+ if(rank){
+  rank.textContent=value==='Queued' ? rank.dataset.listRank : '';
+  sortValues[8]=rank.textContent ? [Number(rank.textContent),sortValues[1]] : null;
+  for(const line of cell.querySelectorAll('[data-list-readiness]'))
+   line.hidden=value!=='Queued' || (line.hasAttribute('data-ready') && Boolean(hiddenStateMark));
+ }
  sortValues[5]=(visibleReply?.[0] ?? primary ?? hiddenStateMark ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return cell;
@@ -8880,6 +11060,13 @@ function releaseClosedQuestionUpdate(){
  if(focused) latest.querySelector('.list-toggle').focus({preventScroll:true});
  queueMicrotask(()=>{if(latest.isConnected) tableView.apply();});
 }
+function focusQuestionAnswer(card){
+ const field=card.querySelector('textarea[name=feedback],textarea');
+ if(field){
+  delete card.dataset.focusPending;
+  field.focus();
+ }else card.dataset.focusPending='';
+}
 async function loadStudioQuestion(item,card,view){
  if(card.dataset.loaded==='loading') return;
  const session=view.openSession;
@@ -8888,7 +11075,8 @@ async function loadStudioQuestion(item,card,view){
  const notice=card.querySelector('[data-send-status]');
  card.dataset.loaded='loading';
  try{
-  const text=await readStudioDetail(studioCardPath+'?'+query);
+  const text=await readUntilLoaded(()=>readStudioDetail(studioCardPath+'?'+query),current);
+  if(text===null) return;
   const template=document.createElement('template');
   template.innerHTML=text;
   const form=template.content.querySelector('[data-review-form]');
@@ -8898,6 +11086,8 @@ async function loadStudioQuestion(item,card,view){
   card.dataset.loaded='ready';
   if(view!==tableView) nameOverlayFields(item);
   bindStudioQuestion(item,card,form,view);
+  markSavedAnswers([item]);
+  if(card.hasAttribute('data-focus-pending')) focusQuestionAnswer(card);
  }catch(error){
   if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
  }finally{
@@ -8907,55 +11097,108 @@ async function loadStudioQuestion(item,card,view){
 function bindStudioQuestion(item,card,form,view){
  const questionKey=card.dataset.studioQuestionCard;
  const showNotice=text=>showActionFailure(card.querySelector('[data-send-status]'),text);
- showNotice(tableView.actionNotice(item,questionKey));
+ showNotice(reviewDrafts.get(questionKey)?.message || tableView.actionNotice(item,questionKey));
  const send=async(action,data,_label,button)=>{
   if(view.openItem!==item || cardSubmitBlocked(form,view.rowFading(item.dataset.key))) return;
   const key=item.dataset.key;
   const draftKey=reviewFormKey(form);
   const submittedDraft=rememberReviewDraft(form,true);
-  const closes=action==='answer';
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
+  const asks=action==='question',closes=action==='answer' || asks;
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
-  tableView.startAction(resultItem,{questionKey});
-  let saved=false;
+  // The item stays for a different open question.
+  const staysInPlace=workQuestionKeepsRow(resultItem) || (asks ? sendKeepsRow(resultItem) : studioQuestionKeepsRow(item,card));
+  const preview=!staysInPlace && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
+  const replyPill=resultItem.dataset.replyPill;
+  const showPill=pill=>{
+   for(const row of new Set([resultItem,item])){row.dataset.replyPill=pill;showListState(row,row.dataset.state);}
+  };
+  const showAnswer=()=>{
+   hold.preview(card);
+   if(closes) showPill('answering');
+  };
+  const returnAnswer=()=>{
+   hold.restore();
+   if(closes) showPill(replyPill);
+  };
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!staysInPlace,undoPressed(){
+   if(staysInPlace) returnAnswer();
+   if(!asks) return staysInPlace ? showAnswer : undefined;
+   stops.askEnded(key,false);
+   preview?.restore();
+   tableView.applyAction();
+   return ()=>{stops.ask(key);if(staysInPlace) showAnswer();preview?.hide();};
+  }});
   startListSave();
+  // The item closes at the press. Its row shows the result of the save.
+  if(asks) view.closeCard(key);
+  const submission=tableView.startAction(resultItem,{questionKey});
+  let saved=false;
   showNotice('');
+  if(asks){
+   stops.ask(key);
+   if(!staysInPlace) (preview ?? hold).hide();
+   focusAfterAsk(key);
+  }
   const refuse=async reason=>{
-   const message='Not saved: '+reason;
-   tableView.showActionResult(resultItem,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
-   if(view!==tableView){
-    showNotice(message);
+   // The reason stays above the rows when the item is closed or a different item is open.
+   const label='Item '+item.dataset.number;
+   tableView.showActionResult(resultItem,asks ? submission : undefined,label,
+    {kind:'failure',message:reason,questionKey,hiddenMessage:label+': '+reason});
+   if(view!==tableView && !asks){
+    showNotice(reason);
     await refreshRefusedListOverlay(item,view,{questionKey});
    }
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
-   sending:()=>{setCardSubmitting(form,true);hold.preview();},
+   sending:stored=>{
+    setCardSubmitting(form,true);
+    if(!stored) return;
+    if(staysInPlace) showAnswer();
+    else{hold.hide();preview?.hide();}
+   },
    confirmedSave:result=>{
     saved=true;
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
     if(action==='answer' && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
    },
+   kept:result=>{
+    saved=true;
+    if(closes && result.words_saved && parent!==window) parent.postMessage('for-you-completed',location.origin);
+    return closes ? undefined : loadStudioQuestion(item,card,view);
+   },
    saved:()=>closes ? undefined : loadStudioQuestion(item,card,view),
    refused:()=>{},
-   failed:refuse,unconfirmed:reason=>showNotice('Not saved: '+reason),
+   failed:refuse,unconfirmed:asks ? refuse : showNotice,
    undone:message=>{
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
    displayFailed:()=>showNotice('Saved; the item could not refresh.'),
+   foundSaved:result=>{
+    if(asks && !result.words_saved) return;
+    tableView.clearQuestionNotice(resultItem,questionKey,reviewUnconfirmedSave);
+    if(asks){stops.ask(key);void stops.askEnded(key,true);}
+    endUnconfirmedSave('[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]');
+   },
    recover:async reason=>{
-    if(view===tableView) await loadStudioQuestion(item,card,view);
+    if(view===tableView && !asks) await loadStudioQuestion(item,card,view);
     await refuse(reason);
    },
    finished:()=>{
+    if(staysInPlace && !saved) returnAnswer();
     hold.restore();
+    // After a save, the row stays away until the next refresh brings its saved state.
+    if(staysInPlace){if(saved && action==='answer') card.remove();}
+    else if(!saved) preview?.restore();
+    else if(closes && !preview) holdCard(resultItem).hide();
     saving--;
     view.preserveRecordRowTop(()=>{
-     if(saved && closes){
-      view.closeCard(key,{focusShow:true});
-     }else if(!saved && form.isConnected){setCardSubmitting(form,false);form.syncSendLabels();}
+     if(saved && closes && !asks){
+      if(!staysInPlace) view.closeCard(key,{focusShow:true});
+     }else if(!saved && (asks || form.isConnected)){setCardSubmitting(form,false);form.syncSendLabels();}
      view.applyAction();
     });
+    if(asks) void stops.askEnded(key,saved);
     refreshAfterListSave(saved);
    },
   });
@@ -8963,24 +11206,53 @@ function bindStudioQuestion(item,card,form,view){
  bindReviewForm(form,{zone:()=>content.dataset.zone,settings:()=>JSON.parse(content.dataset.parking),send});
 }
 const listDetailRequests=new Map();
-function readListDetail(key,version){
+// The last details that this page read, with the newest at the end.
+const keptListDetails=new Map(),keptListDetailCount=20;
+function keepListDetail(key,detail,saveVersion){
+ keptListDetails.delete(key);
+ keptListDetails.set(key,{detail,saveVersion});
+ if(keptListDetails.size>keptListDetailCount) keptListDetails.delete(keptListDetails.keys().next().value);
+}
+// A copy from before a save can show an item that the user answered.
+function keptListDetail(key){
+ const kept=keptListDetails.get(key);
+ return kept?.saveVersion===listSaveVersion ? kept.detail : null;
+}
+// An old detail is a copy. The first element carries its revision until the page has the current detail.
+function markOldDetail({html,revision}){
+ const template=document.createElement('template');
+ template.innerHTML=html;
+ template.content.firstElementChild.dataset.oldDetail=revision;
+ return template.innerHTML;
+}
+function requestListDetail(key,version,{copy=false}={}){
+ if(copy) version+=':copy';
  const pending=listDetailRequests.get(key);
  if(pending) return pending.version===version ? pending.result :
-  pending.result.catch(()=>{}).then(()=>readListDetail(key,version));
- const query=new URLSearchParams({item:key,detail:'1'});
+  pending.result.catch(()=>{}).then(()=>requestListDetail(key,version,{copy}));
+ const query=new URLSearchParams({item:key,detail:'1',...(copy ? {copy:'1'} : {})});
+ const saveVersion=listSaveVersion;
  const result=Promise.resolve().then(async()=>{
-  const text=await readStudioDetail(actionPath+'?'+query);
+  const {text,headers}=await readDetailAnswer(actionPath+'?'+query);
   const template=document.createElement('template');
   template.innerHTML=text;
   const body=template.content.querySelector('[data-list-card-detail]');
   if(!body?.firstElementChild) throw new Error('The item is unavailable.');
-  return body.innerHTML;
+  const detail={html:body.innerHTML,revision:headers?.get('X-Detail-Revision') ?? '',old:headers?.get('X-Detail-Copy')==='1'};
+  keepListDetail(key,detail,saveVersion);
+  return detail;
  }).finally(()=>listDetailRequests.delete(key));
  listDetailRequests.set(key,{version,result});
  return result;
 }
+async function readListDetail(key,version){return (await requestListDetail(key,version)).html;}
+function showLoadedDetail(item,view,detail,version){
+ view.retainLoadedDetail?.(version,detail.html);
+ view.presentItemRevision(item,version,renderListDetail(version,detail.html,{view}),{initial:true});
+}
 async function loadListDetail(item,view){
- const key=item.dataset.key,version=item.dataset.listCardVersion;
+ const key=item.dataset.key,kept=keptListDetail(key);
+ if(kept){showOldDetail(item,view,kept);return;}
  const session=view.openSession;
  const loading=document.createElement('p');
  loading.dataset.listLoading='';
@@ -8989,20 +11261,85 @@ async function loadListDetail(item,view){
  recordDetails(item).replaceChildren(loading);
  const current=()=>view.openItem===item && view.openSession===session && recordDetails(item).contains(loading);
  try{
-  const text=await readListDetail(key,version);
-  if(!current()) return;
-  if(item.dataset.listCardVersion!==version){void loadListDetail(item,view);return;}
-  view.retainLoadedDetail?.(version,text);
-  view.preserveRecordRowTop(()=>view.presentItemRevision(item,version,renderListDetail(version,text,{view}),{initial:true}));
- }catch(_){
-  if(current()){
-   loading.className='record-row-status';
-   showActionFailure(loading,studioDetailFailure);
-   if(view===tableView) view.itemError(studioDetailFailure);
+  while(current()){
+   const version=item.dataset.listCardVersion,saveVersion=listSaveVersion;
+   const detail=await readUntilLoaded(()=>requestListDetail(key,version,{copy:true}),current);
+   if(!detail || !current()) return;
+   if(detail.old){
+    if(saveVersion!==listSaveVersion) continue;
+    view.preserveRecordRowTop(()=>showOldDetail(item,view,detail));
+    return;
+   }
+   if(item.dataset.listCardVersion!==version) continue;
+   view.preserveRecordRowTop(()=>showLoadedDetail(item,view,detail,version));
   }
+ }catch(error){
+  if(!current()) return;
+  loading.className='record-row-status';
+  showActionFailure(loading,error.message);
+  if(view===tableView) view.itemError(error.message);
  }
 }
+// installListDetail starts the read of the current detail.
+function showOldDetail(item,view,detail){
+ const version=item.dataset.listCardVersion;
+ view.presentItemRevision(item,version,renderListDetail(version,markOldDetail(detail),{view}),{initial:true});
+}
+const oldDetailReads=new WeakMap();
+const typingPauseInDetail=pageTypingPause(
+ JSON.parse(document.querySelector('[data-page-status]')?.dataset.statusOptions ?? '{}').typingQuietSeconds || 0);
+async function replaceOldDetail(key,view,old){
+ const session=view.openSession;
+ if(oldDetailReads.get(old)===session) return;
+ oldDetailReads.set(old,session);
+ // A refresh of the table can move the old detail to a new row.
+ const shown=()=>{
+  const row=view.openItem;
+  return row?.dataset.key===key && view.openSession===session && old.hasAttribute('data-old-detail') &&
+   recordDetails(row).contains(old) ? row : null;
+ };
+ const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
+ try{
+  while(shown()){
+   const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
+   const detail=await readUntilLoaded(()=>requestListDetail(key,version),shown);
+   if(!detail) return;
+   const unchanged=detail.revision && detail.revision===old.dataset.oldDetail;
+   if(!unchanged){
+    // A press can start during one of these waits. Its button stays until the save ends.
+    do{
+     await waitForStudioPointerHold();
+     await typingPauseInDetail(shown);
+     while(shown() && inUse(shown())) await new Promise(resolve=>setTimeout(resolve,200));
+    }while(shown() && studioPointerHold);
+   }
+   const item=shown();
+   if(!item) return;
+   if(item.dataset.listCardVersion!==version || saveVersion!==listSaveVersion) continue;
+   if(unchanged){
+    delete old.dataset.oldDetail;
+    view.retainLoadedDetail?.(version,detail.html);
+    return;
+   }
+   const restoreFocus=recordDetails(item).contains(document.activeElement) ? restoreFocusAfterRefresh() : null;
+   recordDetails(item).querySelector('[data-feedback-form]')?.retainDraft?.();
+   view.preserveRecordRowTop(()=>showLoadedDetail(item,view,detail,version));
+   restoreFocus?.();
+  }
+ }catch(error){
+  // The item does not exist now, so its copy goes away.
+  const item=shown();
+  if(item){
+   const status=document.createElement('p');
+   status.dataset.listLoading='';status.role='status';status.className='record-row-status';
+   showActionFailure(status,error.message);
+   recordDetails(item).replaceChildren(status);
+   if(view===tableView) view.itemError(error.message);
+  }
+ }finally{if(oldDetailReads.get(old)===session) oldDetailReads.delete(old);}
+}
 function replaceListDetail(detail,text,{retainSequence=true}={}){
+ rememberSequence(detail);
  const sequence=retainSequence ? detail.querySelector('[data-sequence]') : null;
  const opened=openLinkedChanges(detail);
  detail.innerHTML=text;
@@ -9028,11 +11365,79 @@ function presentListDetail(item,result,view=tableView){
  if(revision && typeof text==='string')
   view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,view}));
 }
+// Keep the default order for the return from Needs me. A refresh can change the unread ranks.
+let beforeWaiting;
+function waitingPriority(active,items){
+''', WorkPreview(r''' if(closedRowsSelection){
+  const plan=tableView.openItem;
+  if(plan?.dataset.itemType==='plan' && plan.dataset.keptShow){
+   const previous=closedRowsSelection.active;
+   if(!tableView.opened.has(plan.dataset.key) || active.show!==previous.show || active.type!==previous.type ||
+      active.owner!==previous.owner || active.query!==previous.query || active.filters.producer!==previous.filters.producer ||
+      active.filters.tag!==previous.filters.tag) releaseFromShow(plan);
+  }
+ }
+'''), r''' if(active.show!=='needs-me'){
+  beforeWaiting=undefined;
+  return;
+ }
+ if(!beforeWaiting) beforeWaiting=new Map(items.map(item=>[item.dataset.key,item.dataset.order]));
+ else if(items.length===beforeWaiting.size && items.every(item=>beforeWaiting.has(item.dataset.key))){
+  for(const item of items){
+   const order=beforeWaiting.get(item.dataset.key);
+   if(item.dataset.order!==order) item.dataset.order=order;
+  }
+ }
+ const rank=item=>item.dataset.waitStart===undefined ? 2 : Number(Boolean(savedRow(item.dataset)));
+ return (a,b)=>rank(a)-rank(b) || Number(a.dataset.waitStart ?? Infinity)-Number(b.dataset.waitStart ?? Infinity);
+}
+const waitsHeading=()=>content.querySelector('[data-waits-heading]');
+let markedWaitRows=false;
+/** Show the text in place of the buttons in the rows of the Needs me view. */
+function markWaitRows(items){
+ const any=waitingRows.any();
+ if(!any && !markedWaitRows) return;
+ markedWaitRows=any;
+ for(const item of items){
+  if(item.anchor || item.dataset.waitAsks===undefined) continue;
+  for(const wait of item.querySelectorAll('[data-wait-cell]>.wait-item'))
+   showSavedAnswer(wait,any ? waitingRows.find(item.dataset.key,wait.dataset.waitAsk) : undefined,
+    line=>wait.querySelector('.stop-main').append(line));
+ }
+}
+const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
+ openItem:link=>{
+  const key=new URLSearchParams(new URL(link.href).hash.slice(1)).get('item');
+  if(!key) return;
+  const ask=link.hasAttribute('data-list-ask') ? {link,question:link.closest('[data-action]').dataset.action} : undefined;
+  void showListCard(key,link.textContent,{key,restore:()=>link.focus({preventScroll:true})},{readMissing:true,ask});
+ },
+ itemKey:key=>resolveListKey(content,key),
+ itemRoot:()=>listOverlay,dialog:()=>reviewDialog,seconds:()=>content.dataset.refreshSeconds,
+ // A Studio card host shows one item, so it reads no rows.
+ enabled:!window.frameElement?.hasAttribute('data-studio-card-host'),
+ savedGo:(key,result)=>{
+  const row=rowIn(content,key) ?? pendingStudioRows.get(resolveListKey(content,key));
+  if(!row) return;
+  applyListReply(row,result);
+  if(typeof result.item_marks==='string') row.dataset.marks=result.item_marks;
+  if(typeof result.open_ask==='string') row.dataset.openAsk=result.open_ask;
+ },
+ changed:({held,questions})=>{
+  stopQuestions=new Set(questions.map(key=>resolveListKey(content,key)));
+  tableView.apply(false);
+  window.frameElement?.dispatchEvent(new CustomEvent('for-you-snapshot',{bubbles:true,detail:{held}}));
+ },
+});
 const tableView=createRecordTable({content:()=>content,
- pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,
+ pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,rowPriority:waitingPriority,rowControl:visibleRowControl,
  sortValues:data=>{
   const values=Array.isArray(data.sortValues) ? data.sortValues : JSON.parse(data.sortValues);
   if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
+  if(values.length===9){
+   const rank=values[8];
+   return [values[0],values[1],rank && {value:rank[0],secondary:rank[1]},...values.slice(2,8)];
+  }
   return values;
  },
  shows,
@@ -9070,11 +11475,13 @@ const tableView=createRecordTable({content:()=>content,
   }
   owner.focusValuePicker();
  },
- closeHiddenItem:changingFilters=>changingFilters || !saving,
+ // A pressed action sends the words with it, so its row can leave.
+ keepVisible:row=>row.dataset.undoPending!=='true' && row.dataset.sendHeld===undefined &&
+  itemHasWords(row.dataset.key,{unsentOnly:true}),
+ closeHiddenItem:changingFilters=>!rowHasWords(tableView.openItem) && (changingFilters || !saving),
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
-  if(!tableView.opened.has(item.dataset.key)) clearReviewReadFailure(item.dataset.key);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   if(!recordIsOpen(item)){
    unmountTitleControls(item);
@@ -9118,6 +11525,43 @@ const tableView=createRecordTable({content:()=>content,
     if(delta) filterControl.setCount(button,Number(button.dataset.filterCount)+delta);
    }
   }
+  const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
+  const waiting=active.show==='needs-me';
+  const table=studioTable(content);
+  const wide=waiting ? items.filter(item=>!item.hidden && item.dataset.waitStart &&
+   (item.anchor ?? item).parentNode===table) : [];
+  const saved=wide.filter(item=>savedRow(item.dataset)),wideCount=wide.length-saved.length;
+  markWaitRows(items);
+  let byKey;
+  const producerRow=filterControl.row(content,'producer'),typeRow=filterControl.row(content,'type');
+  function addCount(row,value,change){
+   for(const button of filterControl.buttons(row)){
+    if(['all',value].includes(filterControl.value(button))) filterControl.setCount(button,Number(button.dataset.filterCount)+change);
+   }
+  }
+  // Count one row in the Producer and Type chips, and tell if it passes both filters.
+  function countRow(data,change){
+   const producerMatches=!active.filters.producer || active.filters.producer===decodeURIComponent(data?.producer ?? '');
+   const typeMatches=!active.type || active.type===data?.itemType;
+   if(change && typeMatches) addCount(producerRow,data && staffChipPrefix+data.producer,change);
+   if(change && producerMatches) addCount(typeRow,data?.itemType,change);
+   return producerMatches && typeMatches;
+  }
+  if(waiting && waitingRows.any()){
+   const wider={...active,show:'all',type:'',filters:{...active.filters,producer:''}};
+   for(const row of rows)
+    if(savedRow(row.dataset) && listFilterMatch(row.dataset,listFilterChips(row.dataset),'needs-me')==='needs-me' &&
+       matches(row,wider)) countRow(row.dataset,-1);
+  }
+  const visibleStops=stops.show(waiting,(key,counted)=>{
+   byKey ??= new Map(rows.map(row=>[row.dataset.key,row.dataset]));
+   return countRow(byKey.get(resolveListKey(content,key)),Number(waiting && counted));
+  });
+  if(needsMe && visibleStops) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+visibleStops);
+  waitsHeading().hidden=!waiting;
+  stops.placeSaved(saved.length,saved.find(item=>!item.anchor)?.querySelector('[data-wait-cell]'),table?.closest('.list-table'));
+  waitsHeading().toggleAttribute('data-none',!wideCount && Boolean(content.querySelector('[data-saved-answers]')));
+  waitsHeading().querySelector('[data-waits-count]').textContent=String(wideCount);
   showQuestionChips(active.type);
   queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
@@ -9138,7 +11582,7 @@ const tableView=createRecordTable({content:()=>content,
     if(org) markOrgSearch(org,listHighlighter(textSelection));
    }
   }
-  placeUndoNotices();
+  placeListNotices();
  },
  eligibleChip:(data,search,{filters,show})=>{
   if(closedHidden(data) || search && !matchesWords(data,search)) return;
@@ -9150,10 +11594,16 @@ const tableView=createRecordTable({content:()=>content,
   return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,
- counts:(items,count,{counts,keys})=>
-  count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
-   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+
-   ((counts.show['needs-me'] ?? 0)+(counts.show.question ?? 0)+(counts.show.answered ?? 0))+' need you',
+ counts:(items,count,{show,keys})=>{
+  const now=stops.count(),waiting=show==='needs-me';
+  const waits=items.filter(item=>listFilterChips(item.dataset).includes('needs-me')).length;
+  const total=now+waits;
+  const urgent=now ? ' · '+now+' stop work now' : '';
+  if(waiting) return (total===1 ? '1 thing needs you' : total+' things need you')+urgent;
+  const all=items.filter(item=>!closedHidden(item.dataset)).length+
+   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length);
+  return count+' of '+all+' items shown · '+total+' need you'+urgent;
+ },
 });
 function listOwnsFocus(){
  if(parent===window || document.hasFocus()) return true;
@@ -9161,13 +11611,23 @@ function listOwnsFocus(){
  return frame!==null && frame.ownerDocument.activeElement===frame;
 }
 let pendingQuestionFocus=null;
+function visibleRowControl(row,previous){
+ const title=row.querySelector('[data-wait-title]');
+ if(!title?.getClientRects().length) return row.querySelector('.list-toggle');
+ if(previous?.hasAttribute('data-wait-answer')){
+  const source=CSS.escape(previous.dataset.waitAnswer);
+  return row.querySelector('[data-wait-answer="'+source+'"]') ?? title;
+ }
+ if(previous?.hasAttribute('data-wait-open')) return row.querySelector('[data-wait-open]') ?? title;
+ return title;
+}
 function resumeQuestionFocus(){
  const pending=pendingQuestionFocus;
  if(!pending || pendingStudioRows.has(pending.key)) return;
  pendingQuestionFocus=null;
  if(document.activeElement!==pending.focus || !listOwnsFocus()) return;
  const row=rowIn(content,pending.key);
- if(row && !row.hidden) row.querySelector('.list-toggle')?.focus();
+ if(row && !row.hidden) visibleRowControl(row)?.focus();
  else focusAfterQuestion(pending.source && rowIn(content,pending.source));
 }
 function focusAfterQuestion(item){
@@ -9180,7 +11640,7 @@ function focusAfterQuestion(item){
    pendingQuestionFocus={key:row.dataset.key,source:item?.dataset.key,focus:document.activeElement};
    return;
   }
-  const toggle=row.querySelector('.list-toggle');
+  const toggle=visibleRowControl(row);
   if(toggle?.getClientRects().length){
    toggle.focus();
    if(document.activeElement===toggle) return;
@@ -9202,13 +11662,14 @@ function sizeListColumns(){
  }
  // Studio redesign: the Item column is the widest. Owner, State and Next step share the room
  // that the fixed columns leave, so Item stays the widest at each desktop width.
+ const rankWidth=table.querySelector('.list-rank-column')?.getBoundingClientRect().width ?? 0;
  const fixedWidth=['number','producer','eta'].reduce((sum,name)=>
-  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,0);
+  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,rankWidth);
  const ownerWidth=Math.min(ownerName,(tableWidth-fixedWidth)*.25);
  const room=tableWidth-fixedWidth-ownerWidth;
  content.style.setProperty('--list-owner-width',ownerWidth+'px');
- content.style.setProperty('--list-state-width',room*.24+'px');
- content.style.setProperty('--list-next-width',room*.36+'px');
+ content.style.setProperty('--list-state-width',room*(rankWidth ? .20 : .24)+'px');
+ content.style.setProperty('--list-next-width',room*(rankWidth ? .29 : .36)+'px');
 }
 addEventListener('resize',sizeListColumns);
 const seenDeliveries=new Set();
@@ -9267,18 +11728,17 @@ async function markDeliveredSeen(){
   const keys=[...pendingDeliveries];
   try{
    const body=JSON.stringify({token:content.dataset.deliverySeenToken,keys});
-   const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
-    method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:body.length<60000,
-    signal:listRequestSignal(),
+   const response=await heldFetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
+    method:'POST',headers:{'Content-Type':'application/json'},body,allowUndo:false,
+    itemName:document.title,buttonName:'Delivered',requestTimeoutSeconds:listRequestSeconds(),
    });
-   if(!response.ok) throw Error();
+   if(!response.ok) throw new Error((await response.json()).reason);
    for(const key of keys){
     seenDeliveries.add(key);
     deliverySaveFailures.delete(key);
    }
   }catch(error){
-   const message=(saveTimeoutWords(error) || saveFailureMessage)+' Click Delivered to retry.';
-   for(const key of keys) deliverySaveFailures.set(key,message);
+   for(const key of keys) deliverySaveFailures.set(key,error.message);
   }
   for(const key of keys) pendingDeliveries.delete(key);
   drawDeliveredMark();
@@ -9327,131 +11787,16 @@ function listPickerSummary(zone){
   return parts.month+' '+parts.day+' '+parts.hour+':'+parts.minute+' '+parts.timeZoneName;
  };
 }
-const weekdays=['SU','MO','TU','WE','TH','FR','SA'];
-const ordinalNames=['','first','second','third','fourth'];
-const weekdayName=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',weekday:'long'});
-const monthDayName=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',month:'long',day:'numeric'});
-function scheduleDate(wall){
- const date=parseDateTimeDraft(wall)?.date;
- if(!date) return null;
- const day=date.getUTCDate(),weekday=weekdays[date.getUTCDay()];
- const last=new Date(date);last.setUTCDate(day+7);
- const ordinal=last.getUTCMonth()!==date.getUTCMonth() ? -1 : Math.ceil(day/7);
- return {date,day,weekday,ordinal,monthly:(ordinal===-1 ? 'last' : ordinalNames[ordinal])+' '+weekdayName.format(date)};
-}
-function repeatChoices(start){
- return {
-  none:['Does not repeat',''],
-  daily:['Daily','FREQ=DAILY'],
-  weekly:['Weekly on '+weekdayName.format(start.date),'FREQ=WEEKLY;BYDAY='+start.weekday],
-  monthly:['Monthly on the '+start.monthly,'FREQ=MONTHLY;BYDAY='+start.ordinal+start.weekday],
-  yearly:['Annually on '+monthDayName.format(start.date),'FREQ=YEARLY'],
-  weekdays:['Every weekday (Monday to Friday)','FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR'],
- };
-}
-function repeatParts(rule){
- return Object.fromEntries(rule.split(';').filter(Boolean).map(part=>part.split('=')));
-}
-function repeatEndEpoch(until){
- return Date.parse(until.replace(/(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/,'$1-$2-$3T$4:$5:$6Z'));
-}
-function dateInZone(zone,epoch){
- const {year,month,day}=zoneParts(zone,epoch);
- return [year,month,day].map((value,index)=>String(value).padStart(index===0 ? 4 : 2,'0')).join('-');
-}
-function listScheduleDialog(template,parent){
- const dialog=document.getElementById(template).content.firstElementChild.cloneNode(true);
- parent.append(dialog);
- dialog.addEventListener('close',()=>dialog.remove(),{once:true});
- dialog.addEventListener('keydown',event=>{
-  event.stopPropagation();
-  if(event.key==='Enter' && event.target.matches('input')){
-   event.preventDefault();dialog.querySelector('[data-done]').click();
-  }
- });
- dialog.querySelector('[data-cancel]').onclick=()=>dialog.close();
- return dialog;
-}
-function customRepeat(parent,start,rule,zone){
- const dialog=listScheduleDialog('list-custom-repeat',parent);
- const field=name=>dialog.querySelector('[data-repeat-'+name+']');
- const parts=repeatParts(rule),frequency=field('frequency'),interval=field('interval');
- const days=[...field('week').querySelectorAll('button')],monthDay=field('month-day');
- const endDate=field('end-date'),count=field('count');
- const endRadio=value=>dialog.querySelector('[name=repeat-end][value="'+value+'"]');
- frequency.value=parts.FREQ ?? 'WEEKLY';interval.value=parts.INTERVAL ?? '1';
- const weeklyDays=parts.FREQ==='WEEKLY' && parts.BYDAY ? parts.BYDAY.split(',') : [start.weekday];
- for(const button of days) button.setAttribute('aria-pressed',String(weeklyDays.includes(button.dataset.weekday)));
- monthDay.options[0].textContent='Monthly on day '+start.day;
- monthDay.options[1].textContent='Monthly on the '+start.monthly;
- monthDay.value=parts.FREQ==='MONTHLY' && parts.BYDAY ? 'weekday' : 'date';
- const startDate=start.date.toISOString().slice(0,10);
- endDate.value=startDate;
- if(parts.UNTIL){
-  endDate.value=dateInZone(zone,repeatEndEpoch(parts.UNTIL));
-  endRadio('date').checked=true;
- }else if(parts.COUNT){
-  count.value=parts.COUNT;endRadio('count').checked=true;
- }
- const end=()=>dialog.querySelector('[name=repeat-end]:checked').value;
- const done=dialog.querySelector('[data-done]'),changeStart=dialog.querySelector('[data-change-start]');
- const startStatus=dialog.querySelector('[data-repeat-start-status]');
- const selectedDays=()=>days.filter(button=>button.getAttribute('aria-pressed')==='true').map(button=>button.dataset.weekday);
- const showFields=()=>{
-  field('week').hidden=frequency.value!=='WEEKLY';
-  field('month').hidden=frequency.value!=='MONTHLY';
-  endDate.disabled=end()!=='date';count.disabled=end()!=='count';
-  const selected=selectedDays(),weekly=frequency.value==='WEEKLY';
-  done.disabled=weekly && !selected.includes(start.weekday);
-  changeStart.hidden=!done.disabled || !selected.length;
-  startStatus.textContent=!weekly ? '' : !selected.length ? 'Select at least one repeat day.'
-   : done.disabled ? 'The start date must fall on a selected repeat day.' : '';
- };
- for(const button of days) button.onclick=()=>{
-  button.setAttribute('aria-pressed',String(button.getAttribute('aria-pressed')==='false'));
-  showFields();
- };
- dialog.addEventListener('change',showFields);
- showFields();
- return new Promise(resolve=>{
-  let result=null;
-  dialog.addEventListener('close',()=>resolve(result),{once:true});
-  const save=changeDate=>{
-   const status=dialog.querySelector('[data-dialog-status]');
-   const rule=['FREQ='+frequency.value];
-   if(!interval.value || !interval.validity.valid || end()==='count' && (!count.value || !count.validity.valid)){
-    status.textContent='Enter a positive whole number.';return;
-   }
-   if(interval.valueAsNumber!==1) rule.push('INTERVAL='+interval.valueAsNumber);
-   if(frequency.value==='WEEKLY'){
-    const order=[...weekdays.slice(1),weekdays[0]];
-    const selected=selectedDays();
-    rule.push('BYDAY='+order.filter(day=>selected.includes(day)).join(','));
-   }
-   if(frequency.value==='MONTHLY') rule.push(monthDay.value==='date' ? 'BYMONTHDAY='+start.day : 'BYDAY='+start.ordinal+start.weekday);
-   if(end()==='count') rule.push('COUNT='+count.valueAsNumber);
-   if(end()==='date'){
-    if(!endDate.value || endDate.value<startDate){status.textContent='Choose an end date on or after the start.';return;}
-    const date=new Date(endDate.value+'T00:00:00Z');
-    const local=zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),24*60)-1000;
-    rule.push('UNTIL='+new Date(local).toISOString().replace(/[-:]|\.\d{3}/g,''));
-   }
-   result={rule:rule.join(';'),changeDate};
-   dialog.close();
-  };
-  done.onclick=()=>save(false);
-  changeStart.onclick=()=>save(true);
-  dialog.showModal();
-  const picker=parent.getBoundingClientRect(),box=dialog.getBoundingClientRect();
-  if(innerWidth-picker.right>=box.width+32){
-   dialog.dataset.besidePicker='';
-   dialog.style.setProperty('--schedule-left',(picker.right+16)+'px');
-   dialog.style.setProperty('--schedule-top',Math.max(16,Math.min(picker.top,innerHeight-box.height-16))+'px');
-  }
- });
+function bindPictures(hold,selection){
+ if(!selection) return;
+ const post=hold.post;
+ hold.post=(url,options,...args)=>post(url,{...options,onRequestId(id){
+  options.onRequestId?.(id);
+  window.stagePastedPictures(id,selection);
+ }},...args);
 }
 function chooseScheduleScope(parent,{number,canEditFollowing,removing,parking,changingRule}){
- const dialog=listScheduleDialog('list-repeat-scope',parent);
+ const dialog=scheduleControls.dialog('list-repeat-scope',parent);
  if(removing) dialog.querySelector('h3').textContent='Close the repeated item';
  const thisRun=dialog.querySelector('[data-scope-this] input');
  const following=dialog.querySelector('[data-scope-following] input');
@@ -9532,121 +11877,61 @@ function trackParkMenu(menu,onClose=()=>{}){
 }
 function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
  const panel=form.querySelector('[data-schedule-template]').content.firstElementChild.cloneNode(true);
- const words=panel.querySelector('[data-schedule-words]'),select=panel.querySelector('[data-repeat]');
+ const words=panel.querySelector('[data-schedule-words]');
  const menu=form.querySelector('[data-later-menu]'),status=panel.querySelector('[data-schedule-status]');
  const picker=menu.querySelector('[data-later-custom]'),save=picker.querySelector('.later-save');
- const calendar=document.createElement('div');
- calendar.append(...[...picker.children].filter(child=>child!==save));
- picker.prepend(calendar);
- trackParkMenu(menu,()=>{panel.remove();onParkClose?.();});
- const custom=panel.querySelector('[data-edit-custom]');
- const label=panel.querySelector('[data-repeat-field]');
- const {start='',rule='',repeatStart,repeatText,repeatZone,repeatOffset,revision}=panel.dataset;
+ let datePicker;
+ trackParkMenu(menu,()=>{datePicker?.close();panel.remove();onParkClose?.();});
+ const {start='',rule='',revision}=panel.dataset;
  const number=Number(panel.dataset.run || 0);
  const savedWords=words.value;
  const currentDraft=draft?.revision===revision && draft.number===number ? draft : undefined;
  until.value=currentDraft?.until ?? start;
- words.value=currentDraft?.words ?? savedWords;
+ words.value=draft?.words ?? savedWords;
  let pickerUntil=until.value,editedUntil=currentDraft?.until;
  const draftUntil=()=>until.value===pickerUntil ? editedUntil : until.value;
  const startChanged=()=>!start || (draftUntil()!==undefined && start!==until.value);
- const initialDay=scheduleDate(start)?.date.getTime();
- const savedChoices=repeatStart ? repeatChoices(scheduleDate(repeatStart)) : {};
- const savedPreset=Object.keys(savedChoices).find(key=>savedChoices[key][1]===rule);
- let choice=currentDraft?.repeat?.choice ?? (savedPreset || (rule==='FREQ=WEEKLY' ? 'weekly' : rule ? 'custom' : 'none'));
- let customRule=currentDraft?.repeat?.rule ?? rule;
- let repeatEdited=Boolean(currentDraft?.repeat);
- const preset=(at,value)=>repeatChoices(at)[value]?.[1];
- const datePreset=()=>['weekly','monthly','yearly'].includes(choice);
- const savedOption=new Option(repeatText,'saved');
- savedOption.disabled=true;
- const customOption=select.querySelector('[value=custom]');
- function repeatChange(at){
-  if(!at) return undefined;
-  const candidate=choice==='custom' ? customRule : preset(at,choice);
-  const dateRuleChanged=datePreset() && repeatChoices(at)[choice][0]!==repeatText;
-  if(repeatEdited){
-   if(candidate!==rule || (rule && repeatZone!==zone) || dateRuleChanged) return candidate;
-  }else if(dateRuleChanged && startChanged() && at.date.getTime()!==initialDay){
-   return candidate;
-  }
- }
- function repeatStartError(repeat,changedStart){
-  if(!changedStart && repeat===undefined) return '';
-  const nextRule=repeatParts(repeat ?? rule);
-  if(!nextRule.BYDAY && !nextRule.BYMONTHDAY && !nextRule.UNTIL) return '';
-  const epoch=dateTimeDraftEpoch(zone,changedStart ? until.value : start);
-  if(!Number.isFinite(epoch)) return '';
-  if(nextRule.UNTIL && epoch>repeatEndEpoch(nextRule.UNTIL))
-   return 'Choose an end date on or after the start.';
-  const day=repeat!==undefined ? dateInZone(zone,epoch)
-   : repeatZone ? dateInZone(repeatZone,epoch)
-   : new Date(epoch+Number(repeatOffset)*1000).toISOString().slice(0,10);
-  const at=scheduleDate(day+'T00:00');
-  if(nextRule.FREQ==='WEEKLY' && nextRule.BYDAY && !nextRule.BYDAY.split(',').includes(at.weekday))
-   return 'The start date must fall on a selected repeat day.';
-  if(nextRule.FREQ==='MONTHLY'){
-   const ordinal=nextRule.BYDAY?.startsWith('-') ? at.ordinal : Math.ceil(at.day/7);
-   if((nextRule.BYMONTHDAY && Number(nextRule.BYMONTHDAY)!==at.day) ||
-      (nextRule.BYDAY && nextRule.BYDAY!==ordinal+at.weekday))
-    return 'The start date must match the monthly repeat day.';
-  }
-  return '';
- }
- function update(){
-  const at=scheduleDate(until.value);
-  select.hidden=label.hidden=!words.value.trim() || !at;
-  custom.hidden=select.hidden || choice!=='custom';
-  const repeat=repeatChange(at);
-  status.textContent=select.hidden ? '' : repeatStartError(repeat,startChanged());
-  if(!at) return;
-  const choices=repeatChoices(at);
-  for(const [value,[label]] of Object.entries(choices)) select.querySelector('[value='+value+']').textContent=label;
-  customOption.textContent=choice==='custom' && rule && customRule===rule ? 'Custom · '+repeatText : 'Custom…';
-  const showSaved=datePreset() && repeat===undefined && choices[choice][0]!==repeatText;
-  if(showSaved) select.prepend(savedOption);
-  else savedOption.remove();
-  select.value=showSaved ? 'saved' : choice;
-  select.querySelector('[value=weekdays]').disabled=['SU','SA'].includes(at.weekday) && choice!=='weekdays';
- }
- update();
+ const recurrence=scheduleControls.bindRepeat(panel,until,()=>zone,edit,()=>datePicker.openCalendar(),startChanged);
+ recurrence.restore(currentDraft?.repeat);
  words.addEventListener('input',()=>{
-  update();edit();
+  datePicker.setCompact(Boolean(words.value.trim()));
+  recurrence.update();edit();
   const summary=menu.querySelector('[data-later-summary]');
   summary.textContent=summary.textContent.replace(/^(Starts|Parks until) /,words.value.trim() ? 'Starts ' : 'Parks until ');
  });
+ words.addEventListener('read-draft',()=>form.readDraft());
  until.addEventListener('input',event=>{
   if(event.detail?.edited!==false && until.value!==pickerUntil) editedUntil=until.value;
   pickerUntil=until.value;
-  update();
- });
- const openCustom=async()=>{
-  const at=scheduleDate(until.value);
-  const saved=await customRepeat(menu,at,choice==='custom' ? customRule : preset(at,choice),zone);
-  if(saved){choice='custom';customRule=saved.rule;repeatEdited=true;edit();}
-  update();
-  if(saved?.changeDate) calendar.querySelector('[tabindex="0"]').focus();
-  else select.focus({preventScroll:true});
- };
- custom.addEventListener('click',openCustom);
- select.addEventListener('change',()=>{
-  status.textContent='';
-  if(select.value==='custom') void openCustom();
-  else{choice=select.value;repeatEdited=true;update();edit();}
+  recurrence.update();
  });
  return {
-  attach:()=>save.before(panel),
+  attach:control=>{
+   datePicker=control;
+   save.before(panel);
+   control.setCompact(Boolean(words.value.trim()));
+  },
   draft:()=>{
    const date=draftUntil();
    const changes={};
    if(date!==undefined && date!==start) changes.until=date;
    if(words.value!==savedWords) changes.words=words.value;
-   if(repeatEdited) changes.repeat={choice,rule:customRule};
+   if(recurrence.edited()) changes.repeat=recurrence.draft();
    if(Object.keys(changes).length) return {revision,number,...changes};
   },
+  restore:draft=>{
+   showWords(words,draft?.words ?? savedWords);
+   const date=draft?.until;
+   // Keep the date that an open picker shows when neither draft has a date.
+   if(date!==undefined || draftUntil()!==undefined){until.value=pickerUntil=date ?? start;editedUntil=date;}
+   recurrence.restore(draft?.repeat);
+  },
+  clearWords:()=>{words.value=savedWords;recurrence.update();},
+  // The closed picker is not in the form, but its box still has the draft key.
+  selectPictures:()=>window.selectPastedPictures?.(words),
   retainDate:()=>{pickerUntil=editedUntil=until.value;},
   data:(action)=>{
-   const repeat=action==='schedule' ? repeatChange(scheduleDate(until.value)) : undefined;
+   const repeat=action==='schedule' ? recurrence.change() : undefined;
    return {number,revision,scope:'',repeat,words:words.value.trim(),startChanged:startChanged()};
   },
   applySeriesRepeat:data=>{
@@ -9654,7 +11939,7 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
     data.repeat=undefined;
     return true;
    }
-   status.textContent=repeatStartError(data.repeat,data.startChanged);
+   status.textContent=recurrence.error(data.repeat,data.startChanged);
    return !status.textContent;
   },
   scheduled:!!(start || rule),
@@ -9663,9 +11948,131 @@ function bindScheduleFields(form,until,zone,draft,edit,onParkClose){
   scope:(action,data)=>chooseScheduleScope(menu.hidden ? form : menu,
    {number,canEditFollowing:panel.hasAttribute('data-following'),removing:action==='remove',
     parking:action==='park' || action==='park-until-delivered',
-    changingRule:action==='schedule' && repeatEdited && data.repeat!==undefined}),
+    changingRule:action==='schedule' && recurrence.edited() && data.repeat!==undefined}),
   showError:message=>{status.textContent=message;},
  };
+}
+const boundAgentReplies=new WeakSet();
+function bindAgentReply(form,item,view){
+ if(boundAgentReplies.has(form)) return;
+ boundAgentReplies.add(form);
+ const key=item.dataset.key+'/'+form.dataset.agentReply;
+ const field=form.elements.words,notice=form.querySelector('[role=alert]');
+ // While an answer waits for its reply, its words cannot change and no second press is possible.
+ const sync=()=>{
+  const waiting=Boolean(agentDrafts.get(key)?.sending);
+  field.readOnly=waiting;
+  for(const button of form.querySelectorAll('button[value]'))
+   button.disabled=waiting || (button.hasAttribute('data-needs-words') && !field.value.trim());
+ };
+ form.restoreReply=()=>{
+  const draft=agentDrafts.get(key);
+  field.value=draft?.words ?? '';
+  showActionFailure(notice,draft ? draft.error : tableView.actionNotice(item,form.dataset.agentReply));
+  form.hidden=Boolean(draft?.sending && draft.stored);
+  sync();
+ };
+ form.restoreReply();
+ // The row and an open item window can both show this form.
+ // The copy that nate types in keeps its cursor, because it does not change.
+ const showDraft=typed=>{
+  const shown=studioCopies(item.dataset.key).map(copy=>recordDetails(copy)
+   .querySelector('[data-agent-reply="'+CSS.escape(form.dataset.agentReply)+'"]'));
+  for(const copy of new Set([form,...shown])) if(copy!==typed) copy?.restoreReply?.();
+ };
+ field.addEventListener('input',()=>{
+  sync();
+  if(field.value) agentDrafts.set(key,{words:field.value});
+  else {agentDrafts.delete(key);queueMicrotask(releaseDraftRows);}
+  showDraft(form);
+ });
+ form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const button=event.submitter;
+  if(!button || button.disabled || hiddenListControl(form) || agentDrafts.get(key)?.sending) return;
+  if(button.hasAttribute('data-needs-words') && !field.value.trim()) return;
+  const data=new URLSearchParams(new FormData(form));
+  data.set('action',button.value);
+  if(button.dataset.answer) data.set('answer',button.dataset.answer);
+  const prior=agentDrafts.get(key);
+  const answer=button.dataset.answer ?? button.value;
+  const repeat=prior?.answer===answer && prior.words===field.value && prior.request;
+  const request=repeat ? prior.request : freshListRequest(data.get('request'));
+  if(repeat) data.set('token',prior.token);
+  data.set('request',request);
+  const pending={words:field.value,answer,request,token:data.get('token'),sending:true};
+  form.refused=false;
+  agentDrafts.set(key,pending);
+  showDraft();
+  const requestState=view.startItemRequest(item.dataset.key);
+  startListSave();
+  let saved=false,refresh=false,restoreLink;
+  const questionKey=form.dataset.agentReply;
+  const row=rowIn(content,item.dataset.key) ?? item;
+  const submission=tableView.startAction(row,{questionKey});
+  // The item stays in Questions to me while it has a question with no answer.
+  const syncQuestion=()=>{
+   const waits=waitsForAnswer(item);
+   for(const copy of new Set([row,item])){
+    copy.dataset.workQuestion=String(waits);
+    if(!waits) releaseFromShow(copy);
+   }
+   if(!waits) restoreLink??=tableView.releaseLink(item.dataset.key);
+   tableView.applyAction();
+  };
+  const showFailure=message=>{
+   const label='Item '+item.dataset.number;
+   tableView.showActionResult(row,submission,label,{kind:'failure',message,questionKey,hiddenMessage:label+': '+message});
+  };
+  const showStored=stored=>{
+   pending.stored=stored;
+   showDraft();
+   if(!answersQuestion(pending)) return;
+   syncQuestion();
+   if(row.hidden) focusAfterAsk(item.dataset.key);
+  };
+  try{
+   const {response,result}=await postListAction(data,{hasWords:Boolean(field.value.trim()),
+    buttonName:button.getAttribute('aria-label') || button.textContent.trim(),
+    onRequestId:id=>{pending.requestId=id;},onStored:showStored});
+   refresh=response.ok;
+   if(!response.ok || (result.applied===false && !result.words_saved)) throw new Error(result.reason || 'HTTP '+response.status);
+   saved=true;
+   if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
+   queueMicrotask(releaseDraftRows);
+   const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');
+   // The words are saved, so the box shows the reason of a refusal and does not offer the words again.
+   if(result.applied===false) showFailure(result.reason);
+   if(result.applied===false && button.value!=='question' && visible) visible.refused=true;
+   if(result.applied===false || button.value==='question') showDraft();
+   else visible?.closest('section').remove();
+   if(!visible || !view.currentItemRequest(requestState)) return;
+   const composer=recordDetails(item).querySelector('[data-feedback-form]');
+   composer?.retainDraft?.();
+   composer?.applySavedState?.(result,{hasDetail:Boolean(result.detail_html)});
+   if(result.detail_html) installSavedListDetail(requestState,result.detail_revision,result.detail_html,{retainLinks:true},view);
+   if(view===tableView && item.hidden && !rowHasWords(item)) view.closeCard(item.dataset.key);
+   view.applyAction();
+  }catch(error){
+   if(saved){
+    view.showActionResult(item,undefined,'Item '+item.dataset.number,
+     {kind:'failure',message:'The answer was saved. Refresh the item to see the result.'});
+    return;
+   }
+   pending.sending=false;
+   pending.error=error.message;
+   showDraft();
+   const current=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]') ?? form;
+   syncQuestion();
+   restoreLink?.();
+   showFailure(error.message);
+   if(document.activeElement===document.body) current.elements.words.focus({preventScroll:true});
+  }finally{
+   delete pending.requestId;
+   saving--;
+   refreshAfterListSave(refresh);
+  }
+ });
 }
 function bindFeedbackForm(form,view=tableView){
   let item=recordFromDetail(form);
@@ -9676,13 +12083,14 @@ function bindFeedbackForm(form,view=tableView){
   showListReadFailure(notice,linkedReviewDrafts.get(key));
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
-  const confirmation=()=>({state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
+  const confirmation=()=>({needsMe:item.dataset.needsMe,state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
    conversationChip:item.dataset.conversationChip,replyChip:item.dataset.replyChip,replyPill:item.dataset.replyPill,unread:item.dataset.unread==='true',
    unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
    unreadSort:JSON.parse(item.dataset.sortValues)[7]});
   let confirmed=confirmation();
   const syncConfirmed=(metadataOnly=false)=>{
    item.dataset.state=confirmed.state;
+   item.dataset.needsMe=confirmed.needsMe;
    if(confirmed.marks!==undefined) item.dataset.marks=confirmed.marks;
    item.dataset.parked=confirmed.parked;
    if(confirmed.conversationChip!==undefined) item.dataset.conversationChip=confirmed.conversationChip;
@@ -9698,6 +12106,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   const applySavedState=(result,{keepDetailFocus=false,hasDetail=false,metadataOnly=false}={})=>{
    delete item.dataset.listReviewVersion;
+  delete item.dataset.listReviewRead;
    if(typeof result.review_summary_html==='string'){
     const summary=item.querySelector('[data-list-review-summary]');
     if(summary) summary.innerHTML=result.review_summary_html;
@@ -9708,14 +12117,14 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
+   if(typeof result.needs_me==='string') confirmed.needsMe=result.needs_me;
    if(confirmed.state==='Closed' || result.parked==='true'){
-    delete item.dataset.unparkShow;
-    delete item.dataset.unparkMatch;
+    releaseFromShow(item);
    }
    if(confirmed.state==='Closed'){
     closedKeys.add(key);
-    if(!metadataOnly) view.closeCard(key);
-   }
+    if(!metadataOnly && !rowHasWords(item)) view.closeCard(key);
+   }else delete item.dataset.closedReviewVersion;
    const unread=result.unread==='true';
    if(['true','false'].includes(result.parked))
     confirmed.parked=result.parked_until===deliveryParking ? deliveryParking : result.parked;
@@ -9732,18 +12141,22 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(typeof result.reply_chip==='string') confirmed.replyChip=result.reply_chip;
    if(typeof result.reply_pill==='string') confirmed.replyPill=result.reply_pill;
+   if(typeof result.unpark_needs_me==='string') item.dataset.unparkNeedsMe=result.unpark_needs_me;
    if(typeof result.unpark_reply_chip==='string') item.dataset.unparkReplyChip=result.unpark_reply_chip;
    if(typeof result.unpark_reply_pill==='string') item.dataset.unparkReplyPill=result.unpark_reply_pill;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
+   if(['true','false'].includes(result.work_question))
+    item.dataset.workQuestion=String(result.work_question==='true' && waitsForAnswer(item));
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
    if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
-   syncConfirmed(metadataOnly);
+''', WorkPreview(r'''   if(typeof result.step==='string') item.dataset.step=result.step;
+'''), r'''   syncConfirmed(metadataOnly);
    const stateCell=showListState(item,confirmed.state,confirmed.marks);
    if(typeof result.sequence_state_html==='string'){
-    const currentStep=recordDetails(item).querySelector('[data-sequence-number][aria-current="true"] .sequence-state');
-    if(currentStep) currentStep.innerHTML=result.sequence_state_html;
+    updateSequenceState(recordDetails(item),confirmed.state,result.sequence_state_html);
    }
-   const lastPill=Array.from(stateCell.querySelectorAll(':scope > .list-state')).at(-1);
+''', WorkPreview(r'''   if(typeof result.plan_count==='string') showPlanCount(stateCell,result.plan_count);
+'''), r'''   const lastPill=lastStateBadge(stateCell);
    const stamp=item.querySelector('[data-list-state-time]');
    if(stamp && typeof result.state_time_html==='string') stamp.innerHTML=result.state_time_html;
    const sortValues=JSON.parse(item.dataset.sortValues);
@@ -9822,7 +12235,10 @@ function bindFeedbackForm(form,view=tableView){
      const field=keepDetailFocus && listOwnsFocus() && detail.contains(document.activeElement)
       ? document.activeElement : null;
      const reviewLink=field?.matches('[data-list-review-card]') ? reviewLinkPlace(field) : null;
-     view.updateItemDetail(item,detail=>replaceListDetail(detail,result.waiting_details_html));
+     view.updateItemDetail(item,detail=>{
+      replaceListDetail(detail,result.waiting_details_html);
+      installSequence(detail,view);
+     });
      if(reviewLink) restoreReviewLink(reviewLink);
      else if(field?.id && field!==unpark) document.getElementById(field.id)?.focus({preventScroll:true});
      return detail.querySelector('[data-feedback-form]');
@@ -9839,6 +12255,10 @@ function bindFeedbackForm(form,view=tableView){
   const bugVerdicts=form.hasAttribute('data-bug-verdicts');
   const syncTell=()=>{
    const closed=closedKeys.has(key);
+   // An old card has no note that the item is closed.
+   if(closed && words.value.trim() && !recordDetails(item).querySelector('[data-closed-note]')){
+    if(!notice.textContent) showActionFailure(notice,closedItemText);
+   }else if(notice.textContent===closedItemText) showActionFailure(notice);
    if(view===tableView && studioQuestionReadNeedsUpdate(item)){
     const read=form.querySelector('[value="read"]');
     if(read) read.disabled=true;
@@ -9875,14 +12295,14 @@ function bindFeedbackForm(form,view=tableView){
    tell.dataset.sendReceiver=name;
    words.placeholder=wordsLabel;
    words.setAttribute('aria-label',wordsLabel);
-   tell.disabled=closed || Boolean(form.dataset.sending) || !words.value.trim();
+   tell.disabled=Boolean(form.dataset.sending) || !words.value.trim();
    if(ask){
     if(ask.hasAttribute('data-followup')) ask.textContent=split ? 'Ask a follow-up '+askReceiver : 'Ask a follow-up';
     else ask.textContent=split ? 'Ask '+askReceiver : 'Ask question';
     if(askReceiver==null) ask.removeAttribute('data-send-receiver');
     else ask.dataset.sendReceiver=askReceiver;
     updateSendLabel(ask);
-    ask.disabled=tell.disabled;
+    ask.disabled=closed || tell.disabled;
    }
   };
   // Keep the signed update and recipient from the rendered form.
@@ -9890,24 +12310,33 @@ function bindFeedbackForm(form,view=tableView){
    changeRead:form.elements.change_read?.value,
    tellLabel:tell?.textContent,askReceiver:sendReceiver(ask),
    showAskName:form.hasAttribute('data-studio-question')};
-  let fresh=signed;
-  const newRequest=()=>({
-   ...signed,
-   request:signed.request+'.'+Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join(''),
-  });
-  const draft=drafts.get(key);if(draft) words.value=draft.words;
+  // An item can open again from the same page text, so each new send has its own number, also the first one.
+  const newRequest=()=>({...signed,request:freshListRequest(signed.request)});
+  let fresh=newRequest();
+  const draft=drafts.get(key);if(draft) showWords(words,draft.words);
   let draftStamp=draft?.stamp ?? 0;
   const unconfirmed=draft?.unconfirmed ?? new Set();
   const parkSettings=()=>JSON.parse(content.dataset.parking);
+  // A card and its dialog show the same draft.
+  const showDraftInCopies=()=>{
+   for(const copy of studioCopies(key)){
+    const other=recordDetails(copy).querySelector('[data-feedback-form]');
+    if(other!==form) other?.restoreWords?.(drafts.get(key));
+   }
+  };
   const edit=()=>{
    words.removeAttribute('data-send-pending');
    draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;
    retain();persistDraft();
+   showDraftInCopies();
+   if(!words.value.trim()) queueMicrotask(releaseDraftRows);
   };
   const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
   const scheduleEditor=form.querySelector('[data-schedule-template]')
    ? bindScheduleFields(form,until,zone,draft?.schedule,edit,onParkClose) : null;
-  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>attempt.words===words.value &&
+  const matching=(action,scheduleKey)=>[...unconfirmed].findLast(attempt=>''', WorkPreview(r'''
+   attempt.action==='approve-plan' ? action===attempt.action && scheduleKey===attempt.scheduleKey :
+   '''), r'''attempt.words===words.value &&
    (attempt.action==='park-until-delivered' || attempt.until===until.value) &&
    (scheduleKey===undefined || attempt.scheduleKey===scheduleKey) &&
    (action===undefined || attempt.action===action));
@@ -9920,11 +12349,11 @@ function bindFeedbackForm(form,view=tableView){
    const priority=beginPrioritySave(item,'top');
    let saved=false;
    try{
-    const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
-    const result=await response.json();
+    const {response,result}=await postListAction(data,{buttonName:'Top'});
+    if(result.applied===false) return;
     if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
-    saved=true;
-    priority.confirm(result);
+    saved=result.applied!==false;
+    if(saved) priority.confirm(result);
    }catch(error){
     showActionFailure(notice,error.message);
    }finally{
@@ -9932,20 +12361,33 @@ function bindFeedbackForm(form,view=tableView){
     refreshAfterListSave(true);
    }
   }
-  let retiredDraft=false;
   const retainDraft=()=>{
    const latest=drafts.get(key);
-   if(retiredDraft || latest?.stamp>draftStamp) return;
-   drafts.set(key,{words:waitingForm ? latest?.words ?? '' : words.value,
-    stamp:draftStamp,unconfirmed,schedule:waitingForm ? latest?.schedule : scheduleEditor?.draft()});
+   if(latest?.stamp>draftStamp) return;
+   const schedule=waitingForm ? latest?.schedule : scheduleEditor?.draft();
+   if(schedule && schedule.words===latest?.schedule?.words) schedule.requestId=latest?.schedule?.requestId;
+   drafts.set(key,{error:latest?.stamp===draftStamp ? latest.error : undefined,words:waitingForm ? latest?.words ?? '' : words.value,stamp:draftStamp,unconfirmed,schedule,
+    requestId:latest?.stamp===draftStamp ? latest.requestId : undefined});
    identity(matching() ?? fresh);
   };
   const retain=()=>{retainDraft();syncTell();};
   form.retainDraft=retainDraft;
+  // A refusal can return words to the draft while the form is not on the page.
+  form.readDraft=()=>{const latest=drafts.get(key);if(latest) form.restoreWords(latest);};
+  form.restoreWords=latest=>{
+   draftStamp=latest.stamp;
+   showWords(words,latest.words);
+   scheduleEditor?.restore(latest.schedule);
+   // An edit in one copy keeps the reason of the last refusal in the other copy.
+   if(latest.error) showActionFailure(notice,latest.error);
+   syncTell();
+  };
+  if(draft?.error) showActionFailure(notice,draft.error);
   bindActionWordsRetries(item,view);
   form.syncRepair=syncTell;
   form.applySavedState=applySavedState;
-  if((closedKeys.has(key) && item.dataset.replyChip!=='answered') || clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
+  if(clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
+  else if(closedKeys.has(key) && !itemHasWords(key) && item.dataset.replyChip!=='answered') setClosedFormButtons(form);
   syncPriorityButton(item,form);
   retain();
   const persistDraft=()=>{
@@ -9953,8 +12395,10 @@ function bindFeedbackForm(form,view=tableView){
    catch(error){showActionFailure(notice,error.message);}
   };
   form.clearSentWords=(stamp,sent)=>{
-   if(draftStamp!==stamp || words.value!==sent) return;
-   words.value='';syncTell();
+   // The server removes outer spaces from the words that it sends.
+   // A send from the other box can take the picture out of this box first. The buttons follow this box also then.
+   if(words.value.trim()===sent?.trim() && (stamp===undefined || draftStamp===stamp)) showWords(words,'');
+   syncTell();
   };
   const clearSentDraftFields=(stamp,sent)=>{
    form.clearSentWords(stamp,sent);
@@ -9968,17 +12412,32 @@ function bindFeedbackForm(form,view=tableView){
   };
   const clearSavedDraft=(stamp,sent)=>{
    const latest=drafts.get(key);
-   if(latest?.stamp!==stamp || latest.words!==sent) return;
+   if(latest?.words!==sent || (stamp!==undefined && latest.stamp!==stamp)) return;
    drafts.set(key,{...latest,words:''});
    clearSentDraftFields(stamp,sent);
+   queueMicrotask(releaseDraftRows);
    persistDraft();
   };
   form.captureWords=()=>{
    retainDraft();
    const stamp=draftStamp,sent=words.value;
-   return {words:sent,clear:()=>clearSavedDraft(stamp,sent)};
+   let requestId;
+   const returned=()=>{
+    const latest=drafts.get(key);
+    if(requestId && latest?.requestId===requestId) delete latest.requestId;
+   };
+   return {words:sent,returned,
+    // A reload follows the sent words. It does not show them as unsent.
+    sending:id=>{
+     const latest=drafts.get(key);
+     if(!sent.trim() || latest?.stamp!==stamp || latest.words!==sent) return;
+     requestId=id;
+     latest.requestId=id;
+    },
+    clear:()=>{returned();clearSavedDraft(stamp,sent);}};
   };
   words.addEventListener('input',edit);until.addEventListener('input',edit);
+  words.addEventListener('read-draft',form.readDraft);
   const parkToggle=form.querySelector('[data-later-toggle]');
   const formatParkingTime=listPickerSummary(zone);
   if(scheduleEditor) bindDateTimePicker(form,{zone,settings:parkSettings,summaryPrefix:'',
@@ -9996,9 +12455,15 @@ function bindFeedbackForm(form,view=tableView){
    const formKey=form.elements.keeper.value+'/'+form.elements.id.value;
    const current=recordFromDetail(form);
    const buttonAction=submitter?.value || 'tell';
-   const makesWorkItem=buttonAction.startsWith(''' + json.dumps(WORK_ITEM_ACTION_PREFIX) + r''');
+   const makesWorkItem=buttonAction==='turn-into' || buttonAction.startsWith(''' + json.dumps(WORK_ITEM_ACTION_PREFIX) + r''');
    const closedRead=buttonAction==='read' && current?.dataset.replyChip==='answered';
-   if((closedKeys.has(key) && !closedRead && !makesWorkItem) || clearsAwaitingSnapshot.has(key) ||
+   const sendsDraft=hasText(drafts.get(key)) && (buttonAction==='tell' || buttonAction==='park' ||
+    buttonAction==='park-until-delivered' || submitter?.dataset.laterPreset);
+   if(closedKeys.has(key) && !closedRead && !makesWorkItem && !sendsDraft){
+    if(!cardSubmitBlocked(form,view.rowFading(key)) && !closingListForms.has(form)) showActionFailure(notice,closedItemText);
+    return;
+   }
+   if(clearsAwaitingSnapshot.has(key) ||
     !view.canSubmit(form,formKey) || current!==view.openItem || !form.isConnected || view.rowFading(key)) return;
    if(buttonAction==='top' || buttonAction==='clear-top'){
     if(submitter.disabled || closingListForms.has(form) || prioritySaves.has(current.dataset.producer)) return;
@@ -10038,19 +12503,33 @@ function bindFeedbackForm(form,view=tableView){
    const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
    if(rejectsRepair && repairRequests.sending(key)) return;
+   let typedTell=false;
    const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
    if((action==='tell' || asksQuestion) && !submittedWords) return;
+   if(action==='tell'){
+    const pending=[...(unresolvedActionWords.get(key)?.values() ?? [])].find(record=>
+     record.typedTell && (record.data.get('words') ?? record.preview?.words)?.trim()===submittedWords);
+    if(pending){
+     if(pending.sending) bindActionWordsRetries(item,view);
+     else await checkActionWords(item,view.startAction(item),pending.data,{...pending,view,retry:true});
+     return;
+    }
+   }
    if(parkForDelivery && scheduleEditor?.words()){
     scheduleEditor.showError('Clear the instruction to park until delivery.');return;
    }
    const schedule=scheduleEditor?.data(action);
    if(scheduleEditor?.repeating && (changesParking || action==='remove')){
     schedule.scope=action==='start-now' ? 'this' : await scheduleEditor.scope(action,schedule);
-    if(!schedule.scope || closedKeys.has(key) || !view.canSubmit(form,formKey) || !form.isConnected) return;
+    if(!schedule.scope || closedKeys.has(key) && !sendsDraft || !view.canSubmit(form,formKey) || !form.isConnected) return;
    }
+   const pictures=window.selectPastedPictures?.(action==='schedule' ? form.querySelector('[data-schedule-words]') : words);
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
-   const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : '';
+   const workAction=['work-on-now','add-to-queue','choose-mockup'].includes(action);
+   const choice=submitter?.dataset.target ?? submitter?.dataset.choice ?? '';
+   const scheduleKey=''', WorkPreview(r'''action==='approve-plan' ? submitter.dataset.revision+choice :
+    '''), r'''scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : choice;
    const clearsPriority=action==='clear-top';
    const changesPriority=clearsPriority || action==='top';
    const retry=changesPriority || (preset && !parkForDelivery) ? undefined : matching(action,scheduleKey);
@@ -10061,7 +12540,7 @@ function bindFeedbackForm(form,view=tableView){
     if(!parkingTime){showActionFailure(notice,'Choose a future parking time.');return;}
    }else if(action==='schedule'){
     if(!retry && (action==='schedule' || !/^\d{4}-\d{2}-\d{2}$/.test(parkingTime))){
-     const at=dateTimeDraftEpoch(zone,parkingTime);
+     const at=dateTimeDraftEpoch(zone,parkingTime,true);
      if(!(at>Date.now())){showActionFailure(notice,'Choose a future start time.');return;}
      parkingTime=new Date(at).toISOString();
     }
@@ -10070,7 +12549,9 @@ function bindFeedbackForm(form,view=tableView){
    const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
-   const makesTask=action==='work-item-task';
+   if(workAction) data.set('words',choice);
+   if(action==='turn-into'){data.set('target',choice);data.set('words','');}
+   const makesTask=action==='work-item-task' || action==='turn-into' && choice==='Task';
    if(makesTask) data.set('assignee_id',submitter.closest('[data-task-assignment]').dataset.assignee);
    else data.delete('assignee_id');
    if(action==='read' && attempt.changeRead) data.set('change_read',attempt.changeRead);
@@ -10083,18 +12564,24 @@ function bindFeedbackForm(form,view=tableView){
     data.set('schedule_words',schedule.words);
     if(schedule.repeat!==undefined) data.set('repeat',schedule.repeat);
    }
-   let repair;
+''', WorkPreview(r'''   if(action==='approve-plan'){
+    data.set('revision',submitter.dataset.revision);
+    data.set('words',choice);
+    data.set('until','');
+   }
+'''), r'''   let repair;
    if(rejectsRepair){
     data.set('words',submittedWords);
     retainDraft();
-    try{repair=repairRequests.begin(key,data,receiver,drafts.get(key));}
-    catch(error){showActionFailure(notice,error.message);return;}
+    repair=repairRequests.begin(key,data,receiver,drafts.get(key));
    }
    if(!retry){
      if(!changesPriority && !rejectsRepair && (!preset || parkForDelivery)) unconfirmed.add(attempt);
     fresh=newRequest();
    }
    if(action==='park' || (action==='schedule' && schedule.startChanged)) scheduleEditor?.retainDate();
+   // These actions end the instruction without its pictures. Take the pictures at the press, so no upload changes the draft during the save.
+   const endedPictures=action!=='schedule' && (scheduleWrite || schedule?.scope) ? scheduleEditor?.selectPictures()?.() : undefined;
    retainDraft();
    const bugWorks=bugVerdicts && action==='works';
    const carriesActionWords=(bugWorks || ['read','park','unpark','unpause','unschedule','top'].includes(action)) &&
@@ -10113,9 +12600,21 @@ function bindFeedbackForm(form,view=tableView){
     if(clearWords) words.value='';
     drafts.set(key,{...latest,words:clearWords ? '' : latest.words,
      schedule:clearSchedule ? undefined : latest.schedule});
-    retiredDraft=true;
+    // The form can stay on the page or get the path of a picture, so it shows the draft without the sent fields.
+    form.restoreWords(drafts.get(key));
+    showDraftInCopies();
     if(clearWords) persistDraft();
    };
+   startListSave();
+   if(asksQuestion){
+    // The item closes at the press. Its row shows the result of the save.
+    const row=view===tableView ? item : rowIn(content,key);
+    view.closeCard(key);
+    if(row){
+     if(row!==item){item=row;confirmed=confirmation();}
+     if(view!==tableView){view=tableView;view.closeCard(key);}
+    }
+   }
    const request=view.startItemRequest(key);
    latestListRequests.set(key,request);
    const latestRequest=()=>latestListRequests.get(key)===request;
@@ -10127,15 +12626,29 @@ function bindFeedbackForm(form,view=tableView){
     if(tableRow && tableView.actionNotice(tableRow)===previousReport.message)
      tableView.showActionResult(tableRow,undefined,'Item '+tableRow.dataset.number,{kind:'success',message:''});
    }
-   startListSave();
-   if(clearsPriority) clearsAwaitingSnapshot.add(key);
+''', WorkPreview(r'''   let planReleased=false,planReads=0;
+   const pendingPlan=async result=>{
+    if(!result.plan_pending){
+     // The server answers this read at once, so wait before the next one. A short pass ends before the second read.
+     if(planReads++) await new Promise(resolve=>setTimeout(resolve,1000));
+     return false;
+    }
+    if(!planReleased){
+     planReleased=true;
+     saving--;
+     pageRefresh.changed();
+     refreshAfterListSave(true);
+    }
+    return true;
+   };
+'''), r'''   if(clearsPriority) clearsAwaitingSnapshot.add(key);
    let priority=null;
    const hadFocus=asksQuestion && recordDetails(item).contains(document.activeElement);
    const focus=submitter===document.activeElement ? submitter : null;
    let focusChoice;
    const trackFocus=event=>{if(event.target!==document.body) focusChoice=event.target;};
    if(hadFocus) document.addEventListener('focusin',trackFocus);
-   let saved=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
+   let saved=false,applied=false,notApplied=false,refused=false,retried=false,stale=false,focusParkedAfterClose=false,focusDraft=false,nextForm;
    let keptByFilter=false;
    let removeConfirmedClosed=false;
    let refreshQuestionUpdate=false,linkedAnswerChanged=false;
@@ -10146,35 +12659,36 @@ function bindFeedbackForm(form,view=tableView){
    const unreadBefore=item.dataset.unread,wasVisible=!item.hidden;
    const unparking=action==='unpark';
    const releasesLink=action==='read' || parks || scheduleWrite || rejectsRepair || action==='remove';
+   // The List shows the same item behind the item window.
+   const listed=view===tableView ? null : rowIn(content,key),listRow=listed ?? item;
    const parkedNote=item.querySelector('[data-parked-note]');
    const removing=action==='remove' && schedule?.scope!=='this';
    const parking=parks && action!=='schedule';
    let restoreLink;
    const previewUnpark=()=>{
     // Keep the row in the selected Show filter until fresh rows arrive.
-    const show=closedRowsSelection?.active.show;
-    if(view===tableView && show && show!=='all'){
-     item.dataset.unparkShow=show;
-     item.dataset.unparkMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
-    }
+    keepInShow(listRow);
     unpark.hidden=true;
     if(parkedDetail) parkedDetail.hidden=true;
     if(parkedNote) parkedNote.hidden=true;
     item.dataset.parked='false';
+    item.dataset.needsMe=item.dataset.unparkNeedsMe;
     item.dataset.replyChip=item.dataset.unparkReplyChip;
     item.dataset.replyPill=item.dataset.unparkReplyPill;
     showListState(item,item.dataset.state);
    };
    const restoreParking=(metadataOnly=false)=>{
-    delete item.dataset.unparkShow;
-    delete item.dataset.unparkMatch;
+    releaseFromShow(listRow);
     if(parkedNote) parkedNote.hidden=false;
     if(parkedDetail) parkedDetail.hidden=!parkedDetail.textContent;
     syncConfirmed(metadataOnly);
     showListState(item,confirmed.state,confirmed.marks);
    };
-   const startSubmission=()=>{
-    setCardSubmitting(form,true,recordDetails(item));
+''', WorkPreview(r'''
+   const chips=action==='choose-mockup' ? form.querySelectorAll('.mockup-setting button') : [];
+   for(const chip of chips) chip.setAttribute('aria-pressed',String(chip===submitter));
+'''), r'''   const startSubmission=()=>{
+    ''', WorkPreview(r'''if(action!=='approve-plan') '''), r'''setCardSubmitting(form,true,asksQuestion ? form : recordDetails(item));
     if(closesItem) closingListForms.add(form);
     else if(changesPriority) priority=beginPrioritySave(item,action);
     else syncPriorityButton(item,form);
@@ -10204,15 +12718,78 @@ function bindFeedbackForm(form,view=tableView){
     if(releasesLink) restoreLink=view.releaseLink(key);
     return view.startAction(item,{redraw:!changesPriority});
    };
+   const keepChoiceDraft=action==='tell' && recordDetails(item).querySelector('.list-ask [name="answer"]');
+   const staysInPlace=keepChoiceDraft || (action==='tell' || asksQuestion) &&
+    (sendKeepsRow(item) || workQuestionKeepsRow(item) || !asksQuestion && studioQuestionKeepsRow(item));
+   // The item stays for a different open question and for words that this save does not send.
+   const hasMore=!saveAction && !usesWords && (workQuestionKeepsRow(item) || studioQuestionKeepsRow(item) ||
+    !carriesActionWords && itemHasWords(key,{unsentOnly:true}));
+   // A mockup choice changes only its button.
+   const changesPlace=!staysInPlace && !rejectsRepair && !unparking && !changesPriority && !hasMore''', WorkPreview(r''' &&
+    action!=='approve-plan' && !chips.length'''), r''';
+   // Without Undo, a row of the List shows the new state of Park, Close and Mark read.
+   const leaves=changesPlace && (!saveAction || scheduleWrite || action==='works');
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   let stateBeforeRepair;
-   const hold=holdCard(item,(hidden,undoEnded)=>{
-    // Change a Delivered row to Working when the Undo window ends.
-    if(undoEnded && rejectsRepair && item.dataset.state==='Delivered'){
-     stateBeforeRepair=item.dataset.state;showListState(item,'Working');
+   // A question closes its item. Without a row, the reason of a failed save shows above the rows.
+   const resultView=asksQuestion ? tableView : view;
+   const showUnsaved=(message,undone,shownSubmission)=>{
+    const label='Item '+item.dataset.number;
+    // The reason stays above the rows when a different item is open.
+    const result={kind:undone ? 'undone' : 'failure',message,hiddenMessage:undone ? undefined : label+': '+message};
+    resultView.showActionResult(item,shownSubmission,label,result);
+    if(listed && resultView!==tableView) tableView.showActionResult(listed,undefined,label,result);
+   };
+''', WorkPreview(r'''   if(action==='approve-plan'){
+    if(view===tableView) keepInShow(item);
+    startRunningPlan(notice,submitter.textContent);
+   }
+   showRunningPlan(form);
+'''), r'''   const showAnswering=()=>{
+    // Keep the row in the selected Show filter until the save result arrives.
+    keepInShow(listRow);
+    const data=item.dataset,question=data.questionItem!==undefined || data.itemType===questionType;
+    if(data.state==='Closed' ? asksQuestion && question : asksQuestion || !isParked(data)){
+     if(isParked(data)) data.askedAfterPark='true';
+     data.replyChip='answering';
+     data.replyPill=question || !itemMarks(data).some(mark=>mark!=='New answer') ? 'answering' : '';
+     showListState(item,asksQuestion && question && ['Answered','Closed'].includes(data.state) ? 'Working' : data.state);
     }
-    if(hidden || rejectsRepair) view.applyAction();
-   },{hideDuringUndo:!unparking,releaseAtUndoEnd:rejectsRepair,undoPressed(){
+    view.applyAction();
+   };
+   const restoreAnswering=()=>{
+    releaseFromShow(listRow);
+    syncConfirmed(stale);
+    showListState(item,confirmed.state,confirmed.marks);
+    view.applyAction();
+   };
+   let stateBeforeRepair;
+   const showRepair=()=>{
+    // Change a Delivered row to Working at the press.
+    if(item.dataset.state==='Delivered'){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
+    view.applyAction();
+   };
+   const listedHold=listed && holdCard(listed,()=>tableView.applyAction());
+   const hold=holdCard(item,hidden=>{
+    if(hidden){
+     view.applyAction();
+     if(leaves) listedHold?.hide();
+    }else if(!saved) listedHold?.restore();
+   },{hideDuringUndo:!unparking && !rejectsRepair && !staysInPlace,undoPressed(){
+    if(asksQuestion){
+     stops.askEnded(key,false);
+     if(staysInPlace) restoreAnswering();
+     else view.applyAction();
+     return ()=>{
+      stops.ask(key);
+      if(staysInPlace) showAnswering();
+     };
+    }
+    if(staysInPlace){restoreAnswering();return showAnswering;}
+    if(rejectsRepair){
+     if(stateBeforeRepair!==undefined) showListState(item,stateBeforeRepair);
+     view.applyAction();
+     return showRepair;
+    }
     if(!heldSave || !latestRequest()) return;
     delete item.dataset.undoPending;
     if(unparking) restoreParking();
@@ -10228,21 +12805,30 @@ function bindFeedbackForm(form,view=tableView){
      if(releasesLink) restoreLink=view.releaseLink(key);
     };
    }});
-   let questionIcon;
-   if(makesTask){
-    hold.preview(recordDetails(item));
-    const icon=item.querySelector('[data-label="Item"] [data-item-type]');
-    questionIcon=icon.outerHTML;
-    icon.outerHTML=''' + json.dumps(type_icon(list_records.ItemType.TASK)) + r''';
-    item.dataset.replyPill='';
-    item.dataset.unreadAnswer='false';
-    showListState(item,'Working');
-   }else if(action==='tell' && view===tableView){
-    // Hide the submitted words but keep the priority action available.
-    hold.preview(words);
-   }else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
-      action==='unpause' || action==='works')) hold.preview();
-   const hidUnread=clearsUnread && wasVisible && item.hidden;
+   if(action==='schedule' || action==='remove' || usesWords || carriesActionWords) bindPictures(hold,pictures);
+   if(asksQuestion){
+    stops.ask(key);
+    if(staysInPlace) showAnswering();
+    else hold.hide();
+    focusAfterAsk(key);
+   }
+   let hidUnread=false,showsTask=false;
+   const previewSave=stored=>{
+    if(!stored) return;
+    if(rejectsRepair) showRepair();
+    else if(staysInPlace){
+     if(!keepChoiceDraft) hold.preview(words);
+     showAnswering();
+    }else if(leaves || changesPlace && view!==tableView) hold.hide();
+    else if(makesTask){
+     showsTask=true;
+     item.dataset.replyPill='';
+     item.dataset.unreadAnswer='false';
+     showListState(item,'Working');
+     view.applyAction();
+    }
+    hidUnread=clearsUnread && wasVisible && item.hidden;
+   };
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
     const undoConfirms=heldSave && result.unpark_outcome==='cleared';
@@ -10265,7 +12851,7 @@ function bindFeedbackForm(form,view=tableView){
      showUnparkResult(result);
     }else if(rejectsRepair){
      showRepairDelivery(item,view,result,repairDelivered);
-    }else if(action==='tell' && !stale){
+    }else if(action==='tell' && !stale && !typedTell){
      view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message:''});
     }else view.applyAction();
    };
@@ -10290,7 +12876,7 @@ function bindFeedbackForm(form,view=tableView){
      failure_attempt:saveAttempt,reason:error.message});
     const edit={draft:{feedback:data.get('words')}};
     if(latestRequest()){
-     const draft={edit,failureAttempt:saveAttempt,message:reviewSaveUnknown,listRead:true,request,
+     const draft={edit,failureAttempt:saveAttempt,message:'',listRead:true,request,
       settle(result){
        if(!latestRequest()) return;
        const card=activeListCard()?.item?.dataset.key===key ? activeListCard() : null;
@@ -10304,8 +12890,8 @@ function bindFeedbackForm(form,view=tableView){
        const currentForm=recordDetails(row)?.querySelector('[data-feedback-form]');
        if(!reviewReceiptSavedWords(result)){
         if(result.outcome==='missing' || result.outcome==='refused'){
-         draft.message=saveFailureMessage;
-         const message=draft.saveFault || draft.message;
+         draft.message=result.reason || '';
+         const message=draft.message;
          showResult({kind:'failure',message,hiddenMessage:label+': '+message});
         }
         if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
@@ -10322,7 +12908,7 @@ function bindFeedbackForm(form,view=tableView){
    };
    const post=async()=>{
     if(repair){
-     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume);
+     const outcome=await repairRequests.send(key,actionPath,hold,repair.resume,previewSave);
      if(outcome.refusal){refused=true;throw new Error(outcome.refusal);}
      if(outcome.error) throw new Error(outcome.error);
      repairDelivered=outcome.delivered;
@@ -10333,12 +12919,20 @@ function bindFeedbackForm(form,view=tableView){
      if(!latestRequest()) return;
      return outcome.result;
     }
-    const options={method:'POST',body:data};
+    const options={method:'POST',body:data,onRequestId:id=>{
+     const draft=drafts.get(key);
+     if(draft?.stamp!==stampAtSubmit) return;
+     if(action==='schedule' && draft.schedule) draft.schedule.requestId=id;
+     else if(data.get('words') && data.get('words')===draft.words) draft.requestId=id;
+    }};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
-    const response=await (action==='works' || usesWords || heldSave
-     ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
-     : fetch(actionPath,{...options,signal:listRequestSignal()}));
+''', WorkPreview(r'''    if(action==='approve-plan') options.onPending=pendingPlan;
+'''), r'''    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,onStored:previewSave,
+     itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
+     hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
+     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
+    applied=response.ok;
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -10354,6 +12948,20 @@ function bindFeedbackForm(form,view=tableView){
     if(questionRead && response.status===404 && result?.hold_state===reviewHeldUndone) throw new SendUndone();
     if(questionRead) refused=holdRefused || (!response.ok && response.status<500 &&
      !listHoldMissing(response,result) && !result?.failure_attempt);
+    if(response.ok && result?.applied===false){
+     // The item keeps these words with the reason that the action was not applied.
+     saved=true;applied=false;
+     if(questionRead && latestRequest()) linkedReviewDrafts.delete(key);
+     if(priorityWithWords){
+      forgetPriorityWords(key,data.get('request'));
+      bindActionWordsRetries(item,view);
+     }
+     // Some actions send no typed words. Those words stay in the form.
+     if(action==='schedule'){
+      if(drafts.get(key)?.stamp===stampAtSubmit) scheduleEditor.clearWords();
+     }else if(!workAction && data.get('words').trim()) clearSavedDraft(stampAtSubmit,attempt.words);
+     return result;
+    }
     if(questionRead && response.ok && result?.words_saved!==true){
      throw new Error(reviewUnreadableSave);
     }
@@ -10369,9 +12977,16 @@ function bindFeedbackForm(form,view=tableView){
        result.reason===''' + json.dumps(the_list.NEW_ANSWER_REFUSAL) + r''');
      throw new Error(result.reason || 'HTTP '+response.status);
     }
-    if(saved && (usesWords || questionRead)) clearSavedDraft(stampAtSubmit,attempt.words);
+    typedTell=action==='tell' && result?.words_receipt===true;
+    // After the receipt, the server keeps the words and offers a failed delivery again.
+    if(saved && !typedTell && (usesWords || questionRead) || carriesActionWords && result?.words_receipt===true)
+     clearSavedDraft(stampAtSubmit,attempt.words);
     stale=!currentRequest();
-    if(!latestRequest()) return;
+    if(!latestRequest()){
+     // A later action does not hide the reason of a failed save.
+     if(!response.ok) throw new Error(result?.reason || 'HTTP '+response.status);
+     return;
+    }
     delete item.dataset.undoPending;
     if(priorityWithWords){
      const matches=result?.priority_request===data.get('request');
@@ -10390,9 +13005,10 @@ function bindFeedbackForm(form,view=tableView){
      throw new Error(result.reason || 'The server has not confirmed the priority save.');
     return result;
    };
-   const readSavedItem=async()=>{
-    const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),
-     'park-request':attempt.request});
+   // Without the receipt, the reply also carries the detail of a Closed item.
+   const readSavedItem=async({receipt=true}={})=>{
+    const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper')});
+    if(receipt) query.set('park-request',attempt.request);
     try{
      const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
      if(response.ok) return await response.json();
@@ -10404,12 +13020,40 @@ function bindFeedbackForm(form,view=tableView){
     catch(error){
      if((!parkingReceipt && !clearsPriority) || refused || error instanceof SendUndone) throw error;
      if(parkingReceipt) await new Promise(resolve=>setTimeout(resolve,Number(content.dataset.parkRetrySeconds)*1000));
-     if(clearsPriority && !latestRequest()) return;
+     applied=false;
+     // After a later action, this action is not sent again. Its reason shows.
+     if(!latestRequest()) throw error;
      retried=true;
      result=await post();
     }
-    if(!latestRequest()) return;
+    const showOlderResult=()=>{if(result?.applied===false && result.reason) showUnsaved(result.reason);};
+    if(!latestRequest()){showOlderResult();return;}
     saved=true;
+    if(result?.applied===false){
+     notApplied=true;
+     delete item.dataset.undoPending;
+     const current=await readSavedItem({receipt:false});
+     if(!latestRequest()){showOlderResult();return;}
+     stale=!currentRequest();
+     clearConfirmedDraft();
+     hold.restore();
+     view.preserveRecordRowTop(()=>{
+      if(staysInPlace) restoreAnswering();
+      if(unparking) restoreParking(stale);
+      if(current) applySavedState(current,{metadataOnly:true});
+      else{syncConfirmed(stale);showListState(item,confirmed.state,confirmed.marks);}
+      removeConfirmedClosed=action==='remove' && confirmed.state==='Closed';
+      if(confirmed.state!=='Closed') restoreLink?.();
+      if(current && !stale) presentListDetail(item,current,view);
+      view.applyAction();
+      // The open item shows the reason in its note.
+      const label='Item '+item.dataset.number;
+      const notice={kind:'success',message:'',hiddenMessage:result.reason ? label+': '+result.reason : undefined};
+      view.showActionResult(item,submission,label,notice);
+      if(listed) tableView.showActionResult(listed,undefined,label,notice);
+     });
+     return;
+    }
     if(makesWorkItem){
      closedKeys.delete(key);
      item.removeAttribute('data-closed-row');
@@ -10444,8 +13088,10 @@ function bindFeedbackForm(form,view=tableView){
     removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
     priority?.confirm(result);
-    if(result.words_receipt){
-     void checkActionWords(item,submission,data,{check:result.delivery});
+    if(staysInPlace) releaseFromShow(listRow);
+    // A kept reply has no receipt, so the check reads it.
+    if(result.words_receipt || carriesActionWords && result.kept){
+     void checkActionWords(item,submission,data,{check:result.delivery,typedTell,view});
     }else if(result.send_failure && carriesActionWords){
      hold.restore();
      applySavedState(result,{metadataOnly:true});
@@ -10462,6 +13108,8 @@ function bindFeedbackForm(form,view=tableView){
      view.preserveRecordRowTop(()=>{
       const currentForm=reopened && recordDetails(view.openItem)?.querySelector('[data-feedback-form]');
       (currentForm?.applySavedState ?? applySavedState)(result,{metadataOnly:!reopened});
+      // The item closed at the press. Its next opening shows the saved question.
+      if(asksQuestion && !reopened) presentListDetail(item,result,view);
       showSavedActionResult(result);
      });
      return;
@@ -10503,10 +13151,10 @@ function bindFeedbackForm(form,view=tableView){
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     const show=item.dataset.unparkShow;
-     keptByFilter=unparking && show!==undefined && show===item.dataset.unparkMatch &&
+     const show=item.dataset.keptShow;
+     keptByFilter=unparking && show!==undefined && show===item.dataset.keptMatch &&
       show===closedRowsSelection?.active.show && !listFilterChips(item.dataset).includes(show);
-     if(wasVisible && (item.hidden || keptByFilter) && view.opened.has(key)){
+     if(wasVisible && !rowHasWords(item) && (item.hidden || keptByFilter) && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);
       focusParkedAfterClose=focusUnpark && (inside || focus===document.body);
@@ -10520,8 +13168,14 @@ function bindFeedbackForm(form,view=tableView){
     // An undone send saved nothing, so the item returns to its state before Send and keeps the words.
     const undone=error instanceof SendUndone;
     const unknownRead=questionRead && !saved && !refused && !undone;
+    const showOlderFailure=()=>{
+     // The later action owns the state of the row.
+     hold.restore();
+     showUnsaved(error.message,undone);
+    };
     if(!latestRequest()){
      if(unknownRead) reportReadFailure(error);
+     else if(!saved) showOlderFailure();
      return;
     }
     delete item.dataset.undoPending;
@@ -10543,12 +13197,26 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-    const wasHidden=item.hidden;
+''', WorkPreview(r'''
+    if(action==='top' && priority?.starts){
+     const current=await readSavedItem();
+     if(!latestRequest()){showOlderFailure();return;}
+     stale=!currentRequest();
+     if(current?.item_state==='Working'){
+      priority.started=true;
+      applySavedState(current,{metadataOnly:true});
+      error.message='The item is ''' + working_label + r'''. The top priority save failed.';
+     }
+    }
+'''), r'''    const wasHidden=item.hidden;
     let current;
     if((!refused || retried) && (parkingReceipt || action==='remove')){
      current=await readSavedItem();
      stale=!currentRequest();
-     if(!latestRequest()) return;
+     if(!latestRequest()){
+      if(!(action==='remove' ? current?.remove_request_saved : current?.park_request_saved)) showOlderFailure();
+      return;
+     }
      // A failed read back after a retry does not show that the server refused the park.
      if(retried && !current) refused=false;
     }
@@ -10556,11 +13224,7 @@ function bindFeedbackForm(form,view=tableView){
      void checkActionWords(item,submission,data,{unknown:current?.park_request_saved!==true});
     hold.restore();
     view.preserveRecordRowTop(()=>{
-     if(questionIcon){
-      item.querySelector('[data-label="Item"] [data-item-type]').outerHTML=questionIcon;
-      syncConfirmed(stale);
-      showListState(item,confirmed.state,confirmed.marks);
-     }
+     if((staysInPlace || showsTask) && !saved) restoreAnswering();
      if(stateBeforeRepair!==undefined && !saved){
       // A Not fixed that the server did not save keeps the row in its earlier state.
       showListState(item,stateBeforeRepair);
@@ -10575,7 +13239,7 @@ function bindFeedbackForm(form,view=tableView){
        confirmedByReadback=receipt===true || !scopedRemove && confirmed.state==='Closed';
        restore=!confirmedByReadback && confirmed.state!=='Closed';
        if(confirmedByReadback){
-        saved=true;
+        saved=applied=true;
         const reopened=stale && view.openItem?.dataset.key===key;
         if(action!=='remove' || (receipt===true && !reopened)) clearConfirmedDraft();
        }
@@ -10593,21 +13257,14 @@ function bindFeedbackForm(form,view=tableView){
      if(restore) restoreLink?.();
      if(!confirmedByReadback){
       refreshRefusal=refused && !undone;
-      if(!stale && (refused || hidUnread) && !view.opened.size) view.openCard(key);
+      if(!stale && !asksQuestion && (refused || hidUnread) && !view.opened.size) view.openCard(key);
       const refusedWords=data.get('words') || data.get('schedule_words');
       if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim() ||
        error.message===''' + json.dumps(the_list.QUESTION_CHANGED_REFUSAL) + r'''){
-       const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
-        ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
-       const label='Item '+item.dataset.number;
-       if(unknownRead){
-        // Keep the message with the item so a save receipt can clear it.
-        view.showActionResult(item,undefined,label,
-         {kind:'failure',message:reviewSaveUnknown,hiddenMessage:label+': '+reviewSaveUnknown});
-       }else{
+       const prefix=repairRequests.get(key)?.accepted && rejectsRepair && !refused ? 'Delivery not confirmed: ' : '';
+       if(!unknownRead){
         const reason=refused ? unsentListWords(error.message,refusedWords) : error.message;
-        const message=undone ? error.message : prefix+reason;
-        view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
+        showUnsaved(undone ? error.message : prefix+reason,undone,submission);
        }
       }
      }
@@ -10617,28 +13274,36 @@ function bindFeedbackForm(form,view=tableView){
     if(unknownRead) reportReadFailure(error);
    }
    finally{
-    if(hold.restore()) view.applyAction();
+    if(hold.restore() || listed) view.applyAction();
+    listedHold?.restore();
+    if(asksQuestion) void stops.askEnded(key,saved && !notApplied);
+    const submitted=drafts.get(key);
+    if(submitted?.stamp===stampAtSubmit){
+     if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
+     // A reload must still follow a Tell that waits for its delivery.
+     else if(!saved || !typedTell) delete submitted.requestId;
+    }
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
+    if(!applied) endedPictures?.restore();
     view.preserveRecordRowTop(()=>{
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
-     priority?.finish(saved);
+''', WorkPreview(r'''
+     if(action==='approve-plan') form.querySelector('[data-plan-running]')?.remove();
+     if(!saved || notApplied) for(const chip of chips) chip.setAttribute('aria-pressed',String(chip!==submitter));
+'''), r'''     priority?.finish(saved && !notApplied);
+     if(listed && priority) view.applyAction();
      if(!clearsAwaitingSnapshot.has(key)){
       const closed=closedKeys.has(key) && item.dataset.replyChip!=='answered';
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
       const controls=stale && !closed ? form : (recordDetails(active) ?? form);
-      if(closed){
-       delete form.dataset.sending;
-       // A closed answered question keeps its "Make it a work item" menu (List 1677).
-       controls.querySelectorAll('button').forEach(button=>button.disabled=!button.closest('[data-work-item-menu]'));
-      }else setCardSubmitting(form,false,controls);
-      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
+      if(closed && !hasText(drafts.get(key))) setClosedFormButtons(form,controls);
+      else setCardSubmitting(form,false,controls);
+''', WorkPreview(r'''      showRunningPlan(controls);
+'''), r'''      syncPriorityButton(active,controls.querySelector('[data-feedback-form]') ?? form);
       (controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();
      }
-     if(!stale){
-      if(retiredDraft) identity(fresh);
-      else retainDraft();
-     }
+     if(!stale) retainDraft();
      if(nextForm && !stale){
       bindFeedbackForm(nextForm,view);
       if(currentRequest())
@@ -10676,21 +13341,27 @@ function bindFeedbackForm(form,view=tableView){
     if(!stale && hadFocus && !item.hidden && document.activeElement===document.body)
      await view.rowSettled(item);
     if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
-    saving--;pageRefresh.changed();
-    if(hadFocus){
+    ''', WorkPreview(r'''if(planReleased){
+     listSaveVersion++;
+     pageRefresh.abandon();
+     refreshNeeded=true;
+    }else '''), r'''saving--;pageRefresh.changed();
+    if(hadFocus || (notApplied && focus)){
      document.removeEventListener('focusin',trackFocus);
      if(!stale && listOwnsFocus()){
       if(item.hidden && (!focusChoice || recordDetails(item).contains(focusChoice))) focusAfterQuestion(item);
       else if(!item.hidden && (!focusChoice?.isConnected || focusChoice===submitter) &&
        (document.activeElement===document.body || document.activeElement===submitter)){
-       const target=!saved && submitter?.matches(':enabled') ? submitter : item.querySelector('.list-toggle');
+       const again=notApplied ? recordDetails(item).querySelector('[data-feedback-form] button[value="'+CSS.escape(action)+'"]') : submitter;
+       const target=(!saved || notApplied) && again?.matches(':enabled') ? again : item.querySelector('.list-toggle');
        target.focus({preventScroll:true});
       }
      }
     }
     if(refreshRefusal && view!==tableView && currentRequest()) await refreshRefusedListOverlay(item,view,{focus});
-    refreshAfterListSave(latestRequest() && (refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
-      (saved && (changesParking || item.dataset.waitingForAnswer!=='true')) ||
+    // After an older action with no confirmed save, the refresh shows the saved state of the row.
+    refreshAfterListSave(!saved && !latestRequest() || latestRequest() && (notApplied || refreshListToken || refreshQuestionUpdate || linkedAnswerChanged || refreshRefusal && view!==tableView || changesPriority || action==='remove' || stale || Boolean(view.deliveryRequest()) ||
+      (saved && (listed || changesParking || item.dataset.waitingForAnswer!=='true')) ||
       (!saved && (refused && asksQuestion || !refused && (parkingReceipt || action==='remove')))));
    }
   };
@@ -10713,6 +13384,7 @@ const latestActionWordsChecks=new Map();
 const priorityWordsStorage='studio-priority-words/';
 function retainPriorityWords(data){
  const key=data.get('keeper')+'/'+data.get('id'),identity=data.get('request');
+ readingSavedWords.get(key)?.add(identity);
  const records=unresolvedActionWords.get(key) ?? new Map();
  records.set(identity,{data,path:actionPath,priority:true});
  unresolvedActionWords.set(key,records);
@@ -10728,28 +13400,131 @@ function forgetPriorityWords(key,identity){
  if(!records?.size) unresolvedActionWords.delete(key);
  try{sessionStorage.removeItem(priorityWordsStorage+key+'/'+identity);}catch(_){}
 }
-try{
- for(const name of Object.keys(sessionStorage)){
-  if(!name.startsWith(priorityWordsStorage)) continue;
-  const data=new URLSearchParams(sessionStorage.getItem(name));
-  if(data.get('action')==='top' && data.has('keeper') && data.has('id') &&
-     data.has('request') && data.has('token')) retainPriorityWords(data);
+function restorePriorityWords(){
+ try{
+  for(const name of Object.keys(sessionStorage)){
+   if(!name.startsWith(priorityWordsStorage)) continue;
+   const data=new URLSearchParams(sessionStorage.getItem(name));
+   if(data.get('action')==='top' && data.has('keeper') && data.has('id') &&
+      data.has('request') && data.has('token')) retainPriorityWords(data);
+  }
+ }catch(_){}
+}
+restorePriorityWords();
+// The words of a Go stay in the browser until the server has them or the words field shows them.
+const goWordsStorage='studio-go-words/';
+// Each ask, answer and text has its own record, so other words never replace these words.
+const goWordsId=data=>[data.get('ask'),data.get('answer') ?? '',data.get('words')?.trim() ?? ''].join('\n');
+const goWordsName=data=>goWordsStorage+data.get('keeper')+'/'+data.get('id')+'/'+goWordsId(data);
+function keepGoWords(data){
+ if(!data.get('words')?.trim()) return;
+ try{localStorage.setItem(goWordsName(data),data.toString());}catch(_){}
+}
+function forgetGoWords(data){
+ try{localStorage.removeItem(goWordsName(data));}catch(_){}
+}
+function restoreGoWords(){
+ try{
+  for(const name of Object.keys(localStorage)){
+   if(!name.startsWith(goWordsStorage)) continue;
+   const data=new URLSearchParams(localStorage.getItem(name));
+   if(goWordsName(data)!==name || !data.get('token') || !data.get('words')?.trim()) continue;
+   const key=resolveListKey(content,data.get('keeper')+'/'+data.get('id')),records=unresolvedActionWords.get(key) ?? new Map();
+   records.set(goWordsId(data),{data,path:goPath,go:true});
+   unresolvedActionWords.set(key,records);
+  }
+ }catch(_){}
+}
+restoreGoWords();
+function dropGoWords(item,id,record,key=item.dataset.key){
+ const records=unresolvedActionWords.get(key);
+ forgetGoWords(record.data);
+ if(records?.get(id)===record) records.delete(id);
+ if(!records?.size) unresolvedActionWords.delete(key);
+ answerNotice(item,'',true,record.data.get('ask'),true);
+}
+// The server does not have these words. The page keeps them until the words field shows them.
+function unsentGoWords(item,data,refused){
+ if(!data.get('words')?.trim()) return;
+ const key=item.dataset.key,records=unresolvedActionWords.get(key) ?? new Map();
+ records.set(goWordsId(data),{data,path:goPath,go:true,unsaved:true,refused});
+ unresolvedActionWords.set(key,records);
+ bindOpenActionWordsRetries(key);
+}
+function openWordsDetail(key){
+ // Only the card body of an open item has this button. A body from before the item opened again does not count.
+ return [rowIn(content,key),tableView.openItem,activeListCard()?.item].filter(item=>item?.dataset.key===key)
+  .map(recordDetails).find(detail=>detail?.querySelector('[data-edit-description]'));
+}
+function cardWithoutField(key){
+ const detail=openWordsDetail(key);
+ return Boolean(detail) && !detail.querySelector('[data-feedback-form] textarea[name="words"]');
+}
+// A closed item has no words field. An item that waits for an answer can also have none.
+// The server says if the item is closed and if it has a words field, because the page can have no row of it, or an old card.
+function noWordsField(item,record){
+ return record.closed || !record.wordsField && cardWithoutField(item.dataset.key);
+}
+// Unsent words show the word "Picture" in place of their image lines.
+function wordsWithoutImages(words){
+ const line=new RegExp(''' + json.dumps(pasted_image.LINE_PATTERN) + r''');
+ const lines=words.split('\n'),kept=lines.filter(text=>!line.test(text));
+ return kept.length===lines.length ? words : [...kept,'Picture'].join('\n').trim();
+}
+// Without a row or a words field on the shown card, the notice shows all unsent words of the ask.
+function unsentGoNotice(item,record,reason){
+ const {key,questionItem}=item.dataset,ask=record.data.get('ask');
+ const waits=!openWordsDetail(key) && (!item.isConnected || questionItem!==undefined && questionItem!==questionFromNate);
+ const words=!record.closed && !cardWithoutField(key) && !waits ? [] : [...(unresolvedActionWords.get(key)?.values() ?? [])]
+  .filter(other=>other===record || other.go && other.data.get('ask')===ask && (other.unsaved || other.lost==='unsent'))
+  .map(other=>'“'+wordsWithoutImages(other.data.get('words').trim())+'”');
+ record.reason=reason;
+ answerNotice(item,'Not sent: '+reason+(words.length ? ' You wrote: '+words.join(' and ') : ''),true,ask,true);
+}
+// An empty words field gets the unsent words back. Their notice then keeps only the reason. A newer notice stays.
+function returnGoWords(item,records,field){
+ if(!field) return;
+ for(const [id,record] of [...(records ?? [])]){
+  const words=record.unsaved && record.data.get('words');
+  if(!words || (field.value.trim() && field.value.trim()!==words.trim())) continue;
+  if(!field.value.trim()){field.value=words;field.dispatchEvent(new Event('input'));}
+  forgetGoWords(record.data);
+  records.delete(id);
+  const ask=record.data.get('ask'),message='Not sent: '+record.reason;
+  if(answerNotices.get(item.dataset.key)?.get(ask)?.message.startsWith(message)) answerNotice(item,message,true,ask,true);
  }
-}catch(_){}
+}
 function bindActionWordsRetries(item,view){
+ const rowHost=rowIn(content,item.dataset.key) ?? item;
+ const records=unresolvedActionWords.get(item.dataset.key);
+ placeMissingPeople(rowHost);
  const detail=recordDetails(item);
  const source=detail?.querySelector('[data-saved-words-retries]');
  const host=detail?.querySelector('[data-feedback-form]') ?? source?.parentElement;
  if(!host) return;
- host.querySelector('[data-action-words-retries]')?.remove();
- const records=unresolvedActionWords.get(item.dataset.key);
- if(!records?.size) return;
+ returnGoWords(rowHost,records,host.querySelector('textarea[name="words"]'));
+ const previous=host.querySelector('[data-action-words-retries]');
  const works=source?.dataset.worksRetryRequests?.split(' ');
  const closed=item.dataset.state==='Closed' || Boolean(works);
+ const signature=JSON.stringify([closed,works,...Array.from(records ?? [],([id,r])=>
+  [id,Boolean(r.sending),Boolean(r.typedTell),Boolean(r.go),r.data.has('answer'),r.data.get('words'),r.preview,r.failed,r.saved,r.stored,r.lost])]);
+ if(previous?.retrySignature===signature) return;
+ previous?.remove();
+ if(!records?.size) return;
  const controls=document.createElement('ul');
  controls.dataset.actionWordsRetries='';
+ controls.retrySignature=signature;
  for(const [request,retry] of records){
-  if(retry.sending || (closed && !works?.includes(request))) continue;
+  if(closed && !works?.includes(retry.go ? retry.data.get('ask') : request)) continue;
+  // The server has no save of a lost Go, and it did not confirm the save of an unknown priority.
+  const pending=retry.sending && !retry.lost && (!retry.priority || retry.saved || retry.preview);
+  if(pending || retry.typedTell && !retry.failed?.length){
+   const status=document.createElement('li');
+   status.setAttribute('role','status');
+   status.textContent=pending ? 'Saved. Delivery is pending.' : 'The sender has not confirmed delivery.';
+   controls.append(status);
+  }
+  if(retry.sending) continue;
   const row=document.createElement('li');
   row.dataset.wordsRetry='';
   const context=document.createElement('div');
@@ -10769,17 +13544,26 @@ function bindActionWordsRetries(item,view){
   }
   const words=document.createElement('div');
   words.dataset.wordsRetryText='';
-  words.textContent=retry.preview?.words ?? retry.data.get('words') ?? '';
+  words.textContent=wordsWithoutImages(retry.preview?.words ?? retry.data.get('words') ?? '');
   context.append(words);
   const button=document.createElement('button');
   button.type='button';
-  button.textContent=retry.go ? 'Retry Go delivery' : 'Retry words';
+  button.textContent=retry.data.has('answer') ? 'Retry answer delivery' : retry.go ? 'Retry Go delivery' : 'Retry words';
   button.setAttribute('aria-describedby',context.id);
   button.onclick=async()=>{
-   if(!row.isConnected || records.get(request)!==retry) return;
-   await checkActionWords(item,view.startAction(item),retry.data,{...retry,view,retry:true});
+   const current=unresolvedActionWords.get(item.dataset.key)?.get(request);
+   if(!row.isConnected || !current || current.sending) return;
+   if(current.lost){await sendLostGoWords(item,true);return;}
+   if(current.go) answerNotice(item,'',true,current.data.get('ask'),true);
+   await checkActionWords(item,view.startAction(item),current.data,{...current,view,retry:true});
   };
-  row.append(context,button);
+  row.append(context);
+  if(retry.stored){
+   const status=document.createElement('div');
+   status.setAttribute('role','status');
+   status.textContent='Saved. Delivery is pending.';
+   row.append(status);
+  }else if(retry.lost!=='unsent' && (!retry.go || retry.saved || retry.preview || retry.lost)) row.append(button);
   controls.append(row);
  }
  if(!controls.childElementCount) return;
@@ -10792,194 +13576,608 @@ function bindOpenActionWordsRetries(key){
   if(item?.dataset.key===key) bindActionWordsRetries(item,view);
  }
 }
-async function restoreSavedWordsRetries(item,source){
+function clearSavedWords(key,record){
+ // The saved words can name the pictures that the box shows only as pictures.
+ const sent=record.data.get('words') ?? record.preview?.words;
+ if(!sent) return;
+ const draft=drafts.get(key);
+ const clear=draft?.words?.trim()===sent.trim();
+ let notice;
+ for(const item of new Set([rowIn(content,key),tableView.openItem,activeListCard()?.item])){
+  if(item?.dataset.key!==key) continue;
+  const detail=recordDetails(item);
+  const form=detail?.querySelector('[data-feedback-form]');
+  form?.clearSentWords?.(undefined,sent);
+  notice ??= form?.querySelector('[data-send-status]');
+  if(clear) detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
+ }
+ if(!clear) return;
+ drafts.set(key,{...draft,words:'',requestId:undefined});
+ // The unsent words kept this row on the page.
+ queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
+ try{repairRequests.rememberDraft(key,drafts.get(key));}
+ catch(error){if(notice) showActionFailure(notice,error.message);}
+}
+const followedTells=new Set();
+// The server can deliver the words after the first status read, also when the card is closed.
+function followTell(item,key,identity,reads=0){
+ if(!reads && followedTells.has(identity)) return;
+ followedTells.add(identity);
+ setTimeout(async()=>{
+  const record=unresolvedActionWords.get(key)?.get(identity);
+  if(!record || record.failed?.length){followedTells.delete(identity);return;}
+  if(!record.sending && !pageRefresh.pageHidden())
+   await restoreSavedWordsRetries(rowIn(content,key) ?? item,undefined,record);
+  followTell(item,key,identity,reads+1);
+ },[500,1000,2000,5000,10000][reads] ?? 15000);
+}
+const listCardIsOpen=key=>[tableView.openItem,activeListCard()?.item].some(item=>item?.dataset.key===key);
+async function restoreSavedWordsRetries(item,source,retry,view=tableView,runningOnly=false){
  const key=item.dataset.key;
- if(!source || source.hasAttribute('data-loaded') || readingSavedWords.has(key)) return;
+ if(readingSavedWords.has(key) || (!retry && (!source || source.hasAttribute('data-loaded')))) return;
+ if(!source && retry.go) return;
  const checked=new Set();
  readingSavedWords.set(key,checked);
  const query=new URLSearchParams({'words-retries':'1'});
- for(const field of source.content.querySelectorAll('input')) query.set(field.name,field.value);
+ if(source){
+  for(const field of source.content.querySelectorAll('input')) query.set(field.name,field.value);
+ }else{
+  for(const name of ['keeper','id','request','token']) query.set(name,retry.data.get(name));
+ }
  query.set('item-state',query.get('id'));
  try{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) return;
-  const {words_retries:retries}=await response.json();
+  const {words_retries:retries,complete,missing=[],lost=[]}=await response.json();
   if(!Array.isArray(retries)) return;
-  source.setAttribute('data-loaded','');
+  source?.toggleAttribute('data-loaded',complete===true);
   const records=unresolvedActionWords.get(key) ?? new Map();
-  for(const {kind,fields,preview} of retries){
-   const go=kind==='go',priority=kind==='priority',identity=go ? fields.ask : fields.request;
+  const pendingIds=new Set(),running=[];
+  for(const {kind,fields,preview,delivery} of retries){
+   const go=kind==='go',priority=kind==='priority',identity=go ? goWordsId(new URLSearchParams(fields)) : fields.request;
+   pendingIds.add(identity);
    const existing=records.get(identity);
-   if(existing){existing.preview ??= preview;continue;}
-   if(checked.has(identity)) continue;
+   if(checked.has(identity) || existing?.sending) continue;
+   // This page made the send and waits for its result already.
+   if(delivery && latestActionWordsChecks.has(key+'\n'+identity)) continue;
+   if(delivery) running.push([identity,delivery]);
+   else if(runningOnly && !retries.some(retry=>retry.delivery) && !listCardIsOpen(key)) continue;
+   if(go && (delivery || preview.failed?.length))
+    answerNotice(item,delivery ? '' : goMissing(preview),true,fields.ask,true);
+   if(existing){
+    Object.assign(existing,{lost:false,stored:false,unsaved:false,refused:'',preview});
+    if(complete===true || preview.failed?.length) existing.failed=preview.failed;
+    continue;
+   }
    const data=new URLSearchParams(fields);
    if(go) data.set('page',location.href);
-   records.set(identity,{data,path:go ? goPath : actionPath,go,priority,preview});
+   const typedTell=kind==='tell';
+   if(typedTell) data.set('words',preview.words);
+   if(go) keepGoWords(data);
+   records.set(identity,{data,path:go ? goPath : actionPath,go,priority,preview,typedTell,failed:preview.failed});
   }
-  if(!records.size) return;
-  unresolvedActionWords.set(key,records);
+  const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
+  if(complete===true){
+   for(const [id,record] of records){
+    if(record.sending || checked.has(id) || pendingIds.has(id)) continue;
+    if(record.go && lost.includes(record.data.get('ask')) && !record.refused){record.lost=true;continue;}
+    // The server did not list this Go, or refused its words. checkGoWords reads the state.
+    if(record.go && (!record.preview || record.refused)) continue;
+    if(record.priority){
+     if(!latestActionWordsChecks.has(key+'\n'+id))
+      void checkActionWords(item,null,record.data,{priority:true});
+     continue;
+    }
+    if(record.typedTell) clearSavedWords(key,record);
+    if(record.go){forgetGoWords(record.data);answerNotice(item,'',true,record.data.get('ask'),true);}
+    records.delete(id);
+   }
+   const host=rowIn(content,key) ?? item;
+   placeChoiceFailure(host,missing.length ? 'Not sent to '+missing.join(', ')+'.' : '');
+   const line=host.querySelector('[data-choice-failure]');
+   if(line) line.dataset.missing=JSON.stringify(missing);
+  }
+  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
+  const pending=retries.findLast(record=>record.kind==='tell' && !checked.has(record.fields.request));
+  if(pending && field && !field.value && !drafts.get(key)?.stamp){
+   field.value=pending.preview.words;
+   field.dispatchEvent(new Event('input'));
+  }
+  // The send of these words runs now, so the page waits for its result.
+  for(const [identity,check] of running){
+   const record=records.get(identity);
+   void checkActionWords(item,undefined,record.data,{...record,view,check,sending:true,unknown:false});
+  }
   bindOpenActionWordsRetries(key);
+  void sendLostGoWords(item);
  }catch(_){}finally{
   readingSavedWords.delete(key);
  }
 }
-async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,
- priority=data.get('action')==='top'}={}){
- const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
+// A send can still run after a page load. The row of a closed card then waits for the result of that send.
+const sendsRead=new Set();
+async function followRunningSend(row){
+ const key=row.dataset.key;
+ if(sendsRead.has(key) || !row.querySelector('[data-choice-failure]') &&
+  !Object.values(JSON.parse(row.dataset.answerFailures ?? '{}')).some(Boolean)) return;
+ sendsRead.add(key);
+ try{
+  const detail=document.createElement('template');
+  detail.innerHTML=await readStudioDetail(actionPath+'?'+new URLSearchParams({item:key,detail:'1'}));
+  // An open card reads the saved delivery itself.
+  if(listCardIsOpen(key)) return;
+  await restoreSavedWordsRetries(rowIn(content,key) ?? row,detail.content.querySelector('[data-saved-words-retries]'),undefined,tableView,true);
+  placeMissingPeople(rowIn(content,key) ?? row);
+ }catch(_){sendsRead.delete(key);}
+}
+// The words of a lost Go, and unsent words that no field can take, go to the item's producer. They never count as a Go.
+async function sendLostGoWords(item,pressed=false){
+ const key=item.dataset.key;
+ for(const [id,record] of [...(unresolvedActionWords.get(key) ?? [])]){
+  if(!record.lost || record.sending || !record.data.get('words')?.trim()) continue;
+  // The server can have stored the last send of unsent words, so a read of the state comes first.
+  if(record.lost==='unsent' && !record.read) continue;
+  // The outbox sends these words again until the server answers, so only a refusal ends this send without a save.
+  Object.assign(record,{sending:true,read:false});
+  bindOpenActionWordsRetries(key);
+  const body=new URLSearchParams(record.data);
+  const unsent=record.lost==='unsent';
+  body.set('delivery-mode',unsent ? 'unsent' : 'lost');
+  let refused=false;
+  try{
+   const response=await heldFetch(record.path,{method:'POST',body,signal:listRequestSignal(),keepalive:false,
+    allowUndo:false,itemName:listItemName(key),buttonName:'Send words',requestTimeoutSeconds:listRequestSeconds()});
+   refused=response.status>=400 && response.status<500;
+   const reason=response.ok ? '' : (await response.json().catch(()=>null))?.reason || 'HTTP '+response.status;
+   // A refusal can mean that the record is back, so checkGoWords reads the state once more. It never sends the words again.
+   if(refused) Object.assign(record,unsent ? {lost:false,keepRefused:true} : {lost:false,refused:reason});
+   if(reason) throw new Error(reason);
+   dropGoWords(item,id,record);
+   record.confirmed?.();
+   refreshAfterListSave(true);
+  }catch(error){
+   record.sending=false;
+   if(pressed || !refused) answerNotice(item,'Not sent: '+error.message,true,record.data.get('ask'),!pressed);
+  }
+  bindOpenActionWordsRetries(key);
+ }
+}
+// The outbox repeats a Go until the server answers, so these words can still arrive with their Go.
+function savingGoWords(data){
+ const identity=goWordsId(data);
+ return [...saveOutbox.active.values()].some(entry=>{
+  if(entry.final || entry.confirmed || !entry.body || entry.path!==new URL(goPath,location.href).pathname) return false;
+  const body=new URLSearchParams(entry.body);
+  return !body.has('delivery-mode') && goWordsId(body)===identity;
+ });
+}
+// One request reads the state of all Go words that the page keeps.
+let readingGoWords=false;
+async function checkGoWords(){
+ if(readingGoWords) return;
+ const held=[];
+ for(const [key,records] of unresolvedActionWords){
+  const item=rowIn(content,key) ?? {dataset:{key,number:key.split('/L').at(-1)}};
+  for(const [id,record] of records){
+   if(!record.go || record.sending || !record.data.get('words')?.trim()) continue;
+   // The retry list of the open card reads this Go now.
+   if(record.preview && readingSavedWords.has(key)) continue;
+   held.push({key,item,id,record});
+  }
+ }
+ if(held.length){
+  const body=new URLSearchParams();
+  for(const {record} of held){
+   const signed=new URLSearchParams({page:''});
+   for(const name of ['keeper','id','ask','token','words','answer']) if(record.data.has(name)) signed.set(name,record.data.get(name));
+   body.append('go-words',signed);
+  }
+  readingGoWords=true;
+  try{
+   const response=await fetch(goWordsPath,{method:'POST',body,signal:listRequestSignal()});
+   const {go_words:states=[],closed=[],words_field:fields=[]}=response.ok ? await response.json() : {};
+   const read=held.map((entry,index)=>({...entry,state:states[index],closed:closed[index]===true,
+    wordsField:fields[index]===true})).filter(({key,id,record})=>
+    unresolvedActionWords.get(key)?.get(id)===record && !record.sending);
+   // Remove the delivered words first. A failure of other words of the same ask then stays on the page.
+   for(const {key,item,id,record,state,closed,wordsField} of read){
+    Object.assign(record,{closed,wordsField,read:false});
+    if(state==='delivered'){
+     dropGoWords(item,id,record,key);
+     record.confirmed?.();
+     bindOpenActionWordsRetries(key);
+    }else if(state==='waiting' || state==='stored'){
+     if(record.unsaved || record.unknown || record.lost || state==='stored' && !record.stored)
+      answerNotice(item,state==='stored' ? 'Saved. Delivery is pending.' : 'The sender has not confirmed delivery.',true,record.data.get('ask'),true);
+     Object.assign(record,{saved:state==='waiting',stored:state==='stored',lost:false,unsaved:false,unknown:false,absent:false,refused:''});
+     bindOpenActionWordsRetries(key);
+    }else if(state==='lost' && !record.refused) record.lost=true;
+   }
+   for(const {key,item,record,state} of read){
+    if(!['lost','other','unsaved'].includes(state) || record.lost===true || saving || savingGoWords(record.data)) continue;
+    // The first read can come before the save of a Go that another tab sent.
+    if(!record.absent && !record.unsaved && !record.refused){record.absent=true;continue;}
+    // An item can open again after a failed send, so each read decides again where the words go.
+    Object.assign(record,{unsaved:true,lost:false,stored:false,saved:false,unknown:false});
+    if(!record.keepRefused && noWordsField(item,record)){Object.assign(record,{unsaved:false,lost:'unsent',read:true});continue;}
+    const kind=record.data.has('answer') ? 'answer' : 'Go';
+    unsentGoNotice(item,record,record.refused ||
+     (state==='other' ? 'Your words are not in the saved '+kind+'.' : 'The '+kind+' could not be saved. Try again.'));
+    bindOpenActionWordsRetries(key);
+   }
+  }catch(_){}finally{readingGoWords=false;}
+ }
+ for(const item of new Map(held.map(({key,item})=>[key,item])).values()) void sendLostGoWords(item);
+}
+const goMissing=({what,failed})=>what+' Not sent to '+failed.join(', ')+'.';
+async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,confirmed,
+ typedTell=false,sending=false,priority=data.get('action')==='top'}={}){
+ sending||=retry || typedTell;
+ const key=item.dataset.key,identity=go ? goWordsId(data) : data.get('request'),ask=go ? data.get('ask') : identity;
+ const replied=Boolean(check);
+ readingSavedWords.get(key)?.add(identity);
+ if(go) keepGoWords(data);
  const latestKey=key+'\n'+identity,latest={};
  latestActionWordsChecks.set(latestKey,latest);
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
  const previous=previousRecords.get(identity);
- const checking=priority || previous ? {data,path,go,priority,preview:previous?.preview,sending:retry} : undefined;
+ const checking=priority || previous || typedTell || go && unknown ?
+  {data,path,go,priority,typedTell,unknown:go && unknown,confirmed:confirmed ?? previous?.confirmed,preview:previous?.preview,failed:previous?.failed,saved:previous?.saved,
+   sending:sending || Boolean(previous?.sending)} : undefined;
  if(checking){
   previousRecords.set(identity,checking);
   unresolvedActionWords.set(key,previousRecords);
-  if(retry) bindOpenActionWordsRetries(key);
+  if(sending) bindOpenActionWordsRetries(key);
  }
- let options={signal:listRequestSignal()};
- if(go || retry){
-  const request=new URLSearchParams(data);
-  request.set(go ? 'delivery-mode' : 'action',go ? (retry ? 'retry' : 'status') : 'retry-words');
-  if(priority && retry) request.set('priority-words','1');
-  if(check) request.set('delivery',check);
-  options={...options,method:'POST',body:request};
- }else{
+ const readResult=retry=>{
+  const options={signal:listRequestSignal()};
+  if(go || retry){
+   const request=new URLSearchParams(data);
+   request.set(go ? 'delivery-mode' : 'action',go ? (retry ? 'retry' : 'status') : 'retry-words');
+   if(priority && retry) request.set('priority-words','1');
+   if(check) request.set('delivery',check);
+   return heldFetch(path,{...options,method:'POST',body:request,keepalive:false,allowUndo:false,
+    itemName:listItemName(key),buttonName:retry ? 'Retry' : data.get('answer'),requestTimeoutSeconds:listRequestSeconds()});
+  }
   const query=new URLSearchParams({'item-state':data.get('id'),'words-status':'1'});
   for(const field of ['keeper','id','request','token']) query.set(field,data.get(field));
   if(check) query.set('delivery',check);
-  path+='?'+query;
-  options.cache='no-store';
- }
- let result={},error='';
+  return fetch(path+'?'+query,{...options,cache:'no-store'});
+ };
+ let result={},error='',neverSaved=false;
  try{
-  const response=await fetch(path,options);
-  const payload=await response.json();
-  if(!payload || typeof payload!=='object' || Array.isArray(payload))
-   throw new Error('The saved words status is unavailable.');
-  result=payload;
-  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+  let response=await readResult(retry);
+  for(;;response=await readResult(false)){
+   const payload=await response.json();
+   if(!payload || typeof payload!=='object' || Array.isArray(payload))
+    throw new Error('The saved words status is unavailable.');
+   result=payload;
+   neverSaved=go && unknown && response.status>=400 && response.status<500;
+   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+   // The send still runs. Read its result with the delivery key.
+   if(result.words_delivery!=='pending') break;
+   if(latestActionWordsChecks.get(latestKey)!==latest) return;
+   check=result.delivery ?? check;
+   if(checking?.sending && !checking.saved){checking.saved=true;bindOpenActionWordsRetries(key);}
+  }
   if(priority && response.status!==200) throw new Error('The priority result is unavailable.');
+  if(go && !result.send_failure && !['delivered','lost'].includes(result.words_delivery)) throw new Error('The sender has not confirmed delivery.');
   if(!Object.hasOwn(result,'words_receipt')){
-   if(checking) throw new Error('The saved words status is unavailable.');
+   if(checking || go) throw new Error('The saved words status is unavailable.');
    return;
   }
  }catch(failure){error=failure.message;}
  if(latestActionWordsChecks.get(latestKey)!==latest) return;
  latestActionWordsChecks.delete(latestKey);
  const records=unresolvedActionWords.get(key) ?? new Map();
- if(checking && records.get(identity)!==checking) return;
+ // checkGoWords can remove the Go words before this answer arrives. Another send of these words replaces the record.
+ if(checking && records.get(identity)!==checking && (!go || error || records.has(identity))) return;
  readingSavedWords.get(key)?.add(identity);
+ if(go && result.words_delivery==='lost'){
+  records.set(identity,{data,path,go,preview:previous?.preview,failed:previous?.failed,confirmed:confirmed ?? previous?.confirmed,lost:true});
+  unresolvedActionWords.set(key,records);
+  await sendLostGoWords(item,retry);
+  return;
+ }
+ if(go && !error && !result.send_failure) forgetGoWords(data);
  const priorityProof=priority && !error && result.priority_request===identity;
  const priorityRefused=priorityProof && result.priority_outcome==='not_saved' && result.words_receipt===false;
  const prioritySaved=priorityProof && result.priority_outcome==='saved' && result.words_receipt===true;
  const priorityDelivered=prioritySaved && result.words_delivery==='delivered';
  const saveUnconfirmed=priority && !prioritySaved && !priorityRefused;
- const message=priorityRefused ? 'Not saved. The priority request did not apply.' :
+ // A lost reply left the words in the box. This check can prove their save.
+ if(!go && !typedTell && !replied && (priority ? prioritySaved : result.words_receipt)) clearSavedWords(key,{data});
+ const message=priorityRefused ? 'The priority request did not apply.' :
   saveUnconfirmed ? 'The server has not confirmed the priority save.' :
   prioritySaved && !priorityDelivered ? (result.send_failure || 'The sender has not confirmed delivery.') :
   (unknown && !priority ? 'The action result is unknown. ' : '')+
    (error || result.send_failure || (result.words_receipt ? '' : 'No saved words delivery was found.'));
- const keep=priority ? !priorityRefused && !priorityDelivered :
-  (error || result.send_failure) && (result.words_receipt || check || retry);
+ const keep=typedTell ? result.words_delivery!=='delivered' : priority ? !priorityRefused && !priorityDelivered :
+  (error || result.send_failure) && (result.words_receipt || check || retry || go && unknown);
  if(keep){
   const preview=result.words_retry_preview ?? records.get(identity)?.preview;
-  records.set(identity,{data,path:go ? path : actionPath,go,priority,preview});
- }else if(priority || result.words_receipt || !error)
+  const failed=!go && result.words_delivery==='failed' ?
+   (preview?.failed ?? result.send_failure?.replace(/^Delivery failed: /,'').split(', ') ?? preview?.recipients) : previous?.failed;
+  records.set(identity,{data,path:go ? path : actionPath,go,priority,preview,confirmed,typedTell,failed,unknown,absent:neverSaved,
+   saved:Boolean(previous?.saved || check || result.words_receipt)});
+ }else if(priority || result.words_receipt || !error){
+  if(!go && result.words_delivery==='delivered') dropMissingPeople(key,reachedPeople(checking));
   records.delete(identity);
+ }
  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
  if(priorityRefused || priorityDelivered) forgetPriorityWords(key,identity);
  if(priority && (unknown || retry)) refreshAfterListSave(true);
  const active=view.openItem?.dataset.key===key ? view.openItem : item;
  bindOpenActionWordsRetries(key);
  if(view.openItem!==active) bindActionWordsRetries(active,view);
+ if(typedTell){
+  if(!keep){
+   clearSavedWords(key,checking);
+   refreshAfterListSave(true);
+  }else{
+   // followTell repeats a failed status read, so only a Retry that the server did not take shows its error.
+   if(error && retry && !result.words_receipt) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
+   followTell(item,key,identity);
+  }
+  return;
+ }
+ if(go){
+  if(message.trim()){
+   const preview=result.words_retry_preview;
+   // A failed Retry shows the same text as before the press.
+   answerNotice(item,sending && preview?.failed?.length ? goMissing(preview) : goDeliveryNotice(result,message.trim()),
+    true,ask,Boolean(result.send_failure));
+   if(neverSaved || result.hold) void checkGoWords();
+   return;
+  }
+  answerNotice(item,'',true,ask,true);
+  confirmed?.();
+ }
+ if(submission===null) return;
  if(message.trim())
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:message.trim()});
- else if(retry && (!priority || priorityDelivered))
+ else if(sending && (!priority || priorityDelivered))
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
 }
 
-// The Go box is one closed line. The Go entry of the menu opens the Studio at #go-requests, and the box opens there.
-function openGoBox(){
- if(location.hash==='#go-requests') content.querySelector('[data-go-box]')?.setAttribute('open','');
+document.addEventListener('keydown',event=>{
+ const link=event.target.closest?.('[data-wait-cell] a');
+ if(link && event.key===' '){event.preventDefault();if(!event.repeat) link.click();}
+});
+document.addEventListener('click',event=>{
+ const button=event.target.closest?.('[data-wait-title],[data-wait-answer],[data-wait-open]');
+ if(!button || event.defaultPrevented) return;
+ const item=recordFromDetail(button),key=item.dataset.key;
+ if(button.hasAttribute('data-wait-title')){
+  item.querySelector('.list-toggle').click();
+  return;
+ }
+ void showListCard(key,'#'+item.dataset.number+' '+item.querySelector('[data-wait-title]').textContent,
+  {key,restore:()=>button.focus({preventScroll:true})},{answer:button.dataset.waitAnswer});
+});
+function placeAnswerNotice(key){
+ const notices=answerNotices.get(key);
+ if(notices) for(const notice of notices.values()) placeOneAnswer(key,notice);
 }
-openGoBox();
-addEventListener('hashchange',openGoBox);
-function goNotice(data,message){
- const line=document.createElement('p');
- line.className='go-failure';
- line.setAttribute('role','alert');
- line.textContent=message+' ('+data.get('id')+')';
- content.before(line);
+function placeOneAnswer(key,notice){
+ const ask=notice.ask;
+ const row=rowIn(content,key),dialog=activeListCard()?.item;
+ const card=dialog?.dataset.key===key ? dialog : null;
+ const wide=[...row?.querySelectorAll('.wait-item') ?? []].find(node=>
+  node.querySelector('[data-go-form]')?.elements.ask.value===ask)?.querySelector('.for-you-notice');
+ const state=row?.querySelector('.list-row [data-label="State"]');
+ const success=!notice.failure;
+ const detail=recordDetails(card) ?? (recordIsOpen(row) ? recordDetails(row) : null);
+ const visible=row && !row.hidden && !row.closest('[hidden]');
+ const useWide=visible && !detail && !waitsHeading().hidden && wide;
+ if(wide){
+  showActionFailure(wide,success || useWide ? notice.message : '');
+  wide.setAttribute('role',success ? 'status' : 'alert');
+ }
+ if(success){
+  const places=new Set([state,recordDetails(row),detail]);
+  for(const place of places) place?.querySelector('[data-answer-notice]')?.remove();
+  for(const place of places){
+   if(!place || (place!==state && !place.firstElementChild)) continue;
+   const line=document.createElement('p');
+   line.dataset.answerNotice='';
+   line.setAttribute('role','status');
+   line.textContent=notice.message;
+   if(place===state) state.append(line);
+   else (place.querySelector('.list-asks') ?? place).prepend(line);
+  }
+  return;
+ }
+ const line=notice.line;
+ if(useWide){
+  line.remove();
+  return;
+ }
+ const cell=visible && !waitsHeading().hidden ? row.querySelector('[data-wait-cell]') : null;
+ const target=detail?.querySelector('[data-ask='+CSS.escape(ask)+']') ?? detail ?? cell ?? (visible ? state : null);
+ const message=target ? notice.message : notice.message+' (item '+notice.number+')';
+ if(line.textContent!==message) line.textContent=message;
+ if(target){
+  if(line.parentNode!==target) target===detail ? detail.prepend(line) : target.append(line);
+ }else if(line.parentNode!==content.parentNode) content.before(line);
+}
+function answerNotice(item,message,failure=true,ask='',saved=false){
+ const {key,number}=item.dataset;
+ const notices=answerNotices.get(key) ?? new Map();
+ const previous=notices.get(ask);
+ if(saved && previous?.message===message) return;
+ if(!saved && !message && previous?.saved) return;
+ if(!failure && [...notices.values()].some(other=>other.failure && other.ask!==ask)) return;
+ for(const host of [rowIn(content,key),activeListCard()?.item]){
+  if(host?.dataset.key===key) host.querySelectorAll('[data-answer-notice]').forEach(line=>line.remove());
+ }
+ for(const [id,old] of notices){
+  if(id!==ask && (old.saved || saved)) continue;
+  old.line?.remove();
+  for(const node of rowIn(content,key)?.querySelectorAll('.wait-item') ?? [])
+   if(node.querySelector('[data-go-form]')?.elements.ask.value===id) showActionFailure(node.querySelector('.for-you-notice'),'');
+  notices.delete(id);
+ }
+ if(message){
+  const line=document.createElement('p');
+  line.className='go-failure';
+  line.setAttribute('role','alert');
+  notices.set(ask,{message,failure,number,line,ask,saved});
+ }
+ if(notices.size) answerNotices.set(key,notices);else answerNotices.delete(key);
+ placeAnswerNotice(key);
+}
+// A card can load while its approval is in flight. Keep the waits until the server accepts them.
+function approvalState(row){
+ if(!approvalStates.has(row)){
+  const waits=new Set(row.querySelectorAll('[data-wait-cell] .wait-item'));
+  const blocked=new Map();
+  let before=null;
+  // An item with no other wait is out of Needs me while its last answer is saved.
+  function showWaits(){
+   if([...waits].some(node=>node.parentNode)){
+    if(before) Object.assign(row.dataset,before);
+    before=null;
+    return;
+   }
+   before={needsMe:row.dataset.needsMe,openAsk:row.dataset.openAsk};
+   row.dataset.needsMe=row.dataset.openAsk='false';
+  }
+  function sync(item){
+   for(const box of recordDetails(item)?.querySelectorAll('[data-ask]') ?? []){
+    const copies=blocked.get(box.dataset.ask);
+    if(copies) detach(box,copies);
+    else if(blocked.has(box.dataset.ask)) box.remove();
+   }
+  }
+  function detach(box,copies){
+   const place=document.createComment('Approval');
+   box.replaceWith(place);
+   copies.set(box,place);
+  }
+  function begin(id){
+   if(blocked.has(id)) return;
+   const copies=new Map();
+   blocked.set(id,copies);
+   const wait=[...waits].find(node=>node.querySelector('[data-go-form]')?.elements.ask.value===id);
+   if(wait) detach(wait,copies);
+   sync(row);
+   const dialog=activeListCard()?.item;
+   if(dialog?.dataset.key===row.dataset.key) sync(dialog);
+   if(wait && !row.querySelector('.wait-item')){
+    if(!waitsHeading().hidden && !row.hidden) row.dataset.sendHeld='';
+    showWaits();
+    tableView.applyAction();
+   }
+   return saved=>{
+    if(saved){
+     waits.delete(wait);
+     for(const place of copies.values()) place.remove();
+     blocked.set(id,null);
+    }else{
+     blocked.delete(id);
+     for(const [box,place] of copies) place.replaceWith(box);
+     if(wait) showWaits();
+    }
+    const remaining=[...waits];
+    if(remaining.length){
+     row.dataset.waitStart=String(Math.min(...remaining.map(node=>Number(node.dataset.waitStart))));
+     row.dataset.waitAsks=JSON.stringify(remaining.map(node=>node.dataset.waitAsk));
+    }else{
+     delete row.dataset.waitStart;
+     delete row.dataset.waitAsks;
+    }
+    if(!remaining.length || remaining.some(node=>node.parentNode)) delete row.dataset.sendHeld;
+    return {needs_me:String(remaining.length>0),open_ask:String(remaining.some(node=>node.querySelector('[data-go-form]')))};
+   };
+  }
+  approvalStates.set(row,{begin,sync,showWaits});
+ }
+ return approvalStates.get(row);
 }
 document.addEventListener('submit',async event=>{
- const form=event.target instanceof Element ? event.target.closest('form[data-go-form],form[data-go-box-form]') : null;
+ const form=event.target instanceof Element ? event.target.closest('form[data-go-form]') : null;
  if(!form) return;
  const view=listOverlay.contains(form) ? activeListCard()?.view : tableView;
  if(!view || (view===tableView && !content.contains(form))) return;
  event.preventDefault();
- const card=form.closest('[data-go-card]'),box=card ?? form.closest('[data-ask]');
- const data=new URLSearchParams(new FormData(form)),path=form.action;
+ const wide=form.closest('.wait-item');
+ const box=wide ?? form.closest('[data-ask]');
+ const data=new URLSearchParams(new FormData(form,event.submitter)),path=form.action;
  data.set('page',location.href);
- if(card && window.frameElement && !window.frameElement.dispatchEvent(new CustomEvent('studio-go',{
-  cancelable:true,detail:{path,body:data.toString()}
- }))) return;
- const item=card ? null : recordFromDetail(form),key=item?.dataset.key;
- const hadFocus=box.contains(document.activeElement),asks=box.parentElement;
- const group=card?.closest('[data-go-box]');
- const placeholder=document.createComment('Go');
- const pending=card?.querySelector('.go-pending');
- const failure=box.querySelector('.go-failure');
- if(item){
-  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
-  data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
- }
- function countRequests(){
-  if(!group) return;
-  const count=group.querySelectorAll('[data-go-card]').length;
-  group.querySelector('.go-count').textContent=String(count);
-  group.hidden=!count;
- }
+ const item=recordFromDetail(form),key=item.dataset.key;
+ const hadFocus=box.contains(document.activeElement);
+ const row=view===tableView ? item : rowIn(content,key) ?? item;
+ const dialog=activeListCard()?.item;
+ const card=dialog?.dataset.key===key ? dialog : !wide || recordIsOpen(item) ? item : null;
+ const feedback=recordDetails(card)?.querySelector('[data-feedback-form]');
+ const draft=feedback?.captureWords?.();
+ data.set('words',draft?.words ?? '');
+ const pressed=event.submitter;
+ const ask=data.get('ask');
+ answerNotice(item,'',true,ask);
+ const finish=approvalState(row).begin(ask);
+ if(!finish) return;
  startListSave();
- const submission=item && view.startAction(item);
+ keepGoWords(data);
+ // The window item still has the state before this answer, so it does not change the List row.
+ const submission=view.startAction(item,{redraw:view===tableView});
  let refreshListToken=false,result;
  try{
-  result=await sendGoAnswer(path,data,()=>{
-   if(failure) failure.hidden=true;
-   if(pending) pending.textContent=form.dataset.goBoxForm==='go' ? 'Sending your Go…' : 'Sending your No…';
-   box.replaceWith(placeholder);
-   countRequests();
-  },(reason,refused)=>{
-   placeholder.replaceWith(box);
-   countRequests();
-   if(!box.isConnected) goNotice(data,'Not sent: '+reason);
-   else if(failure){
-    failure.textContent='Not sent: '+reason;
-    failure.hidden=false;
-   }else{
-    refreshListToken=refused && reason===listTokenRefusal;
-    view.showActionResult(item,submission,'Item '+item.dataset.number,
-     {kind:'failure',message:'Not sent: '+unsentListWords(reason,data.get('words'))});
-   }
-   if(item && !refused && data.get('words').trim())
+  result=await sendGoAnswer(path,data,()=>{},(reason,refused)=>{
+   finish(false);
+   if(refused) draft?.returned();
+   refreshListToken=refused && (reason===listTokenRefusal || reason==='This question changed. Your answer was not sent.');
+   const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
+    'Not sent: '+unsentListWords(reason,data.get('words'));
+   tableView.applyAction();
+   answerNotice(item,message,true,ask);
+   if(hadFocus) void view.settled().then(()=>{
+    if(listOwnsFocus() && document.activeElement===document.body) pressed?.focus();
+   });
+   if(refused) unsentGoWords(item,data,reason);
+   else if(data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
-  },message=>goNotice(data,message));
+  },message=>answerNotice(item,message,true,ask,true),listItemName(key),
+   pressed?.textContent.trim() || data.get('answer'),draft?.sending);
   if(!result) return;
-  placeholder.remove();
-  if(card) return;
-  if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
-  view.preserveRecordRowTop(()=>{
-   if(!asks.childNodes.length) asks.remove();
-   recordDetails(item).querySelector('[data-feedback-form]')?.applySavedState?.(result);
-   view.applyAction();
-   if(item.hidden && view.opened.has(key)){view.closeCard(key);view.applyAction();}
+  if(result.applied===false){
+   finish(false);
+   // The item holds the words of an action that did not apply.
+   if(result.words_saved) draft?.clear();else draft?.returned();
+   tableView.applyAction();
+   return;
+  }
+  const state=finish(true);
+  const confirmed=()=>{
+   draft?.clear();
+   if(result.saved_answer) answerNotice(item,'You answered '+result.saved_answer+'.',false,ask);
+  };
+  if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery,confirmed});
+  else if(result.words_saved || !data.get('words').trim()) forgetGoWords(data);
+  else void checkActionWords(item,submission,data,{path,go:true,unknown:true,confirmed});
+  if(!(result.words_receipt || data.get('words').trim() && !result.words_saved)) confirmed();
+  tableView.preserveRecordRowTop(()=>{
+   const updated={...result,...state};
+   if(result.item_state==='Closed' || result.parked==='true' || result.needs_me==='false') updated.needs_me='false';
+   applyListReply(row,updated);
+   row.dataset.openAsk=state.open_ask;
+   for(const target of new Set([row,item])){
+    recordDetails(target)?.querySelector('[data-feedback-form]')?.applySavedState?.(updated);
+   }
+   approvalState(row).showWaits();
+   tableView.applyAction();
+   if(row.hidden && !rowHasWords(row) && tableView.opened.has(key)){tableView.closeCard(key);tableView.applyAction();}
   });
   if(hadFocus && listOwnsFocus()){
-   if(item.hidden) focusAfterQuestion(item);
+   if(item.hidden) focusAfterQuestion(wide ? null : item);
+   else if(wide) visibleRowControl(item)?.focus();
    else (recordDetails(item)?.querySelector('[data-go-form] button') ?? item.querySelector('.list-toggle')).focus();
   }
  }finally{
   saving--;
-  refreshAfterListSave(Boolean(result) || refreshListToken);
+  if(refreshListToken && view!==tableView) void pageRefresh.refresh(true);
+  else refreshAfterListSave(Boolean(result) || refreshListToken);
  }
 });
 let listCounts=null,reviewSaveVersion=0;
@@ -11000,70 +14198,146 @@ function loadListCounts(){
  listCounts=refreshListCounts(source);
  return listCounts;
 }
-async function readListCounts(source){
+async function readListAnswer(url){
  try{
-  return await readStudioDetail(source.dataset.listCountsUrl);
+  const answer=await continuedFetch(url,{},()=>!pageRefresh.pageHidden());
+  if(answer?.response.ok) return await readCompleteDetail(answer.response,'The counts are unavailable.');
  }catch(_){}
  return undefined;
 }
 async function refreshListCounts(source){
  const pendingRows=()=>[...content.querySelectorAll('[data-list-review-version]')];
  const versions=new Map(pendingRows().map(row=>[row.dataset.key,row.dataset.listReviewVersion]));
- const saveVersion=reviewSaveVersion;
- const wasRequested=row=>saveVersion===reviewSaveVersion &&
-  versions.get(row.dataset.key)===row.dataset.listReviewVersion;
+ const saveVersion=reviewSaveVersion,listVersion=listSaveVersion,savingAtStart=saving;
+ let updates=new Map();
+ const covers=row=>{
+  if(saveVersion!==reviewSaveVersion) return false;
+  const {key,listReviewVersion:version}=row.dataset;
+  if(versions.get(key)===version) return true;
+  // A row that came during the read takes the answer for its version if no save ran.
+  return !savingAtStart && !saving && listVersion===listSaveVersion &&
+   updates.get(key)?.dataset.listReviewVersion===version;
+ };
  try{
-  const markup=await readListCounts(source);
+  const markup=await readListAnswer(source.dataset.listCountsUrl);
   await waitForStudioPointerHold();
   // A failed read keeps the rows on Checking; the next page refresh reads them again.
-  if(source!==listCountsSource() || markup===undefined) return;
-  const rows=pendingRows().filter(wasRequested);
+  if(markup===undefined) return;
+  // A refresh during a slow read replaces the source. Show the status that the read found and read again.
+  const latest=source===listCountsSource();
   const failure=content.querySelector('[data-list-linked-read-failure]');
   tableView.preserveRecordRowTop(()=>{
-   const updates=fillListCounts(source,markup);
-   if(failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
-   updateLinkedRows(rows,updates);
+   updates=fillListCounts(source,markup);
+   // The page snapshot does not include a status that it did not wait for, so each later answer replaces that status.
+   for(const row of content.querySelectorAll('[data-list-review-read]')){
+    const version=row.dataset.listReviewRead;
+    if(updates.get(row.dataset.key)?.dataset.listReviewVersion===version) row.dataset.listReviewVersion=version;
+   }
+   const rows=pendingRows().filter(covers);
+   if(latest && failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
+   updateLinkedRows(rows,updates,latest);
   });
-  return true;
+  return latest;
  }catch(_){}finally{
   listCounts=null;
-  if(source!==listCountsSource() || pendingRows().some(row=>!wasRequested(row))) await loadListCounts();
+  if(source!==listCountsSource() || pendingRows().some(row=>!covers(row))) await loadListCounts();
  }
 }
-function fillListCounts(footer,markup){
- footer.innerHTML=markup;
- for(const retry of footer.querySelectorAll('[data-retry-list-read]'))
-  retry.onclick=()=>void retryListRead(retry,loadListCounts);
+// The Closed rows that show now get their linked Review status from their own read, so the counts never wait for them.
+// Keep the latest answer: a new copy of a row, the open item and a row that shows later all take it at once.
+let closedReviews=new Map(),closedReviewsRead=null,closedReviewsFor='',closedReviewTurn=0;
+const closedReviewId=row=>JSON.stringify([row.dataset.key,row.dataset.closedReviewVersion]);
+function shownClosedReviewRows(){
+ const rows=[...content.querySelectorAll('[data-closed-review-version]:not([hidden])')],overlay=activeListCard()?.item;
+ return overlay?.dataset.closedReviewVersion ? [...rows,overlay] : rows;
+}
+function showClosedReviews(rows){
+ const changed=rows.map(row=>[row.querySelector('[data-list-review-summary]'),closedReviews.get(closedReviewId(row))])
+  .filter(([summary,status])=>summary && status!==undefined && summary.innerHTML!==status);
+ if(!changed.length) return;
+ const restoreFocus=closedRowFocus();
+ tableView.preserveRecordRowTop(()=>{
+  for(const [summary,status] of changed) summary.innerHTML=status;
+ });
+ restoreFocus();
+}
+function loadClosedReviews(){
+ const rows=shownClosedReviewRows();
+ showClosedReviews(rows);
+ // Each page refresh and each saved review asks for one new read while a Closed row shows.
+ const wanted=reviewSaveVersion+'/'+closedReviewTurn;
+ if(closedReviewsRead || !rows.length || !content.dataset.closedReviewsUrl ||
+    (closedReviewsFor===wanted && rows.every(row=>closedReviews.has(closedReviewId(row))))) return;
+ closedReviewsFor=wanted;
+ closedReviewsRead=readClosedReviews(new Set(rows.map(closedReviewId)),reviewSaveVersion).catch(()=>false).then(read=>{
+  closedReviewsRead=null;
+  if(read || closedReviewsFor!==reviewSaveVersion+'/'+closedReviewTurn) loadClosedReviews();
+ });
+}
+// A failed read keeps the rows as they are; the next page refresh reads them again.
+async function readClosedReviews(asked,saveVersion){
+ const markup=await readListAnswer(content.dataset.closedReviewsUrl);
+ await waitForStudioPointerHold();
+ if(markup===undefined || saveVersion!==reviewSaveVersion) return false;
+ const answer=document.createElement('template');
+ answer.innerHTML=markup;
+ const latest=new Map();
+ for(const [key,update] of takeReviewUpdates(answer.content))
+  latest.set(JSON.stringify([key,update.dataset.listReviewVersion]),
+   update.content.querySelector('[data-list-review-summary]').innerHTML);
+ for(const row of shownClosedReviewRows()){
+  const id=closedReviewId(row),summary=row.querySelector('[data-list-review-summary]');
+  // A status that the answer lacks stays as it is, so the row asks for no more reads now.
+  if(asked.has(id) && !latest.has(id))
+   latest.set(id,closedReviews.get(id) ?? (summary?.dataset.listReviewSummary || summary?.innerHTML || ''));
+ }
+ closedReviews=latest;
+ return true;
+}
+function takeReviewUpdates(answer){
  const updates=new Map();
- for(const update of footer.querySelectorAll('template[data-list-review-key]')){
+ for(const update of answer.querySelectorAll('template[data-list-review-key]')){
   updates.set(decodeURIComponent(update.dataset.listReviewKey),update);
   update.remove();
  }
  return updates;
 }
-function updateLinkedRows(rows,updates){
+function fillListCounts(footer,markup){
+ footer.innerHTML=markup;
+ for(const retry of footer.querySelectorAll('[data-retry-list-read]'))
+  retry.onclick=()=>void retryListRead(retry,loadListCounts);
+ return takeReviewUpdates(footer);
+}
+function updateLinkedRows(rows,updates,latest){
  const overlay=activeListCard()?.item;
  for(const row of rows){
   const version=row.dataset.listReviewVersion;
   if(!version) continue;
   const update=updates.get(row.dataset.key);
-  applyLinkedReviewUpdate(row,update,tableView);
-  if(overlay?.dataset.key===row.dataset.key && overlay.dataset.listReviewVersion===version)
-   applyLinkedReviewUpdate(overlay,update,activeListCard().view);
+  applyLinkedReviewUpdate(row,update,tableView,latest);
+  if(overlay?.dataset.key===row.dataset.key &&
+     (overlay.dataset.listReviewVersion ?? overlay.dataset.listReviewRead)===version)
+   applyLinkedReviewUpdate(overlay,update,activeListCard().view,latest);
  }
 }
-function applyLinkedReviewUpdate(row,update,view){
+function applyLinkedReviewUpdate(row,update,view,latest){
  const summary=row.querySelector('[data-list-review-summary]');
- if(!update || update.dataset.listReviewVersion!==row.dataset.listReviewVersion){
-  if(summary) summary.textContent=summary.dataset.listReviewSummary;
+ const version=row.dataset.listReviewVersion ?? row.dataset.listReviewRead;
+ if(!update || update.dataset.listReviewVersion!==version){
+  if(latest && summary?.dataset.listReviewSummary) summary.textContent=summary.dataset.listReviewSummary;
   return;
  }
  if(summary){
-  summary.replaceChildren(...update.content.querySelector('[data-list-review-summary]').cloneNode(true).childNodes);
-  summary.dataset.listReviewSummary='';
+  const status=update.content.querySelector('[data-list-review-summary]').innerHTML;
+  // The same status keeps the link that has the focus.
+  if(summary.innerHTML!==status) summary.innerHTML=status;
+  if(latest) summary.dataset.listReviewSummary='';
  }
  presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);
- if(!update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
+ if(latest && !update.hasAttribute('data-list-review-read-incomplete')){
+  delete row.dataset.listReviewVersion;
+  row.dataset.listReviewRead=version;
+ }
 }
 function keepRowBelowHeader(update){
  if(!tableView.openItem) return update();
@@ -11149,9 +14423,10 @@ function patchStudioList(fresh){
 }
 function finishListRefresh(){
  void loadListCounts();
+ closedReviewTurn++;
  loadClosedRowsWhenShown();
  activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
- if(!reviewReadFailure || reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
+ showActionFailure(reviewRefreshError);
 }
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const saveVersion=listSaveVersion,savingAtStart=saving;
@@ -11160,7 +14435,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   refreshAfterListSave(true);
   return false;
  };
- const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
  const params=new URLSearchParams();
  if(delivery) params.set('delivery',delivery.delivery);
@@ -11168,10 +14442,25 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeDialogCard &&
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
- const headers=etag ? {'If-None-Match':etag} : undefined;
+ const headers=etag ? {'If-None-Match':etag} : {};
  if(shown?.rows && !pendingStudioRows.size) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
- const response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
+ async function applyDelivery(response){
+  const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
+  const finished=delivery && response.headers?.get('X-Item-Delivery-Pending')==='false';
+  if(seenHeader){
+   await waitForStudioPointerHold();
+   if(!current() || pageRefresh.pageHidden()) return;
+   applyDeliveredSeen(seenHeader);
+  }
+  if(finished){
+   if(!seenHeader) await waitForStudioPointerHold();
+   if(current() && !pageRefresh.pageHidden()) tableView.finishDeliveryWindow(delivery);
+  }
+ }
+ const answer=await continuedFetch(location.pathname+query,headers,()=>current() && !pageRefresh.pageHidden(),applyDelivery);
+ if(!answer) return;
+ const {response,signal}=answer;
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
@@ -11179,7 +14468,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const timing=response.headers?.get("''' + studio_page.RENDER_HEADER + r'''");
  const [seconds,renderMedian,renderCount]=timing?.split(',') ?? [];
  const requestFacts=timing ? {renderSeconds:Number(seconds),renderMedian,renderCount} : {};
- const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
@@ -11192,12 +14480,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- if(seenHeader){
-  await waitForStudioPointerHold();
-  if(!current()) return;
-  applyDeliveredSeen(seenHeader);
- }
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen());
+ await applyDelivery(response);
+ if(!current() || pageRefresh.pageHidden()) return;
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen() ||
+  sequenceFieldInUse(tableView.openItem));
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
  let rows;
@@ -11205,37 +14491,64 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   rows=delta ? applyStudioDelta(fresh,shown,delta) : studioRows(fresh,freshEtag);
  }catch(error){refreshNeeded=true;throw error;}
  if(fresh) decodeListKeys(fresh);
+ const currentCard=activeListCard()?.item ?? tableView.openItem;
+ if(currentCard){
+  const retry=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>!record.sending && !record.lost);
+  void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry,activeListCard()?.view);
+  void sendLostGoWords(currentCard);
+ }
+ void checkGoWords();
+ const readPresses=()=>waitingRows.read(response.headers?.get("''' + waiting_presses.HEADER + r'''"),requestStarted);
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
   if(!item) return;
+  closedReviewTurn++;
+  loadClosedReviews();
   const revision=item.dataset.detailRevision;
   const overlayCurrent=()=>current() && saveAllowsApply() && view.openItem===item &&
-   item.dataset.detailRevision===revision && !listEditorOpen(item);
+   item.dataset.detailRevision===revision;
   let snapshot=fresh && rowIn(fresh,item.dataset.key);
   if(!snapshot && fresh && hasClosedRow(fresh,item.dataset.key)){
    try{snapshot=await readListRow(item.dataset.key,signal);}catch(_){return;}
   }
   if(!snapshot || !overlayCurrent()) return;
+  if(listEditorOpen(item)){
+   refreshQueuedWork(item,snapshot);
+   return;
+  }
+  // The rows show the change after the dialog closes.
+  if(readPresses()) refreshNeeded=true;
+  restoreAnswerFailures([snapshot]);
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
-   if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
+   if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion){
+    markSavedAnswers([item]);
+    return;
+   }
    try{recordDetails(snapshot).innerHTML=await readListDetail(snapshot.dataset.key,snapshot.dataset.listCardVersion);}
    catch(_){return;}
-   if(!overlayCurrent()) return;
+   if(!overlayCurrent() || listEditorOpen(item)) return;
   }
-  await refreshListOverlay(item,view,{snapshot,current:overlayCurrent});
+  await refreshListOverlay(item,view,{snapshot,current:()=>overlayCurrent() && !listEditorOpen(item)});
   return;
  }
  const held=()=>!saveAllowsApply() || editorHoldsRefresh() ||
-  document.querySelector('.list-schedule-dialog[open]') ||
-  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() ||
+  document.querySelector('.schedule-dialog[open]') ||
+  parkPickerBlocksRefresh() || listOverlayBlocksRefresh() || sequenceFieldHoldsRefresh(tableView) ||
   (!_supersede && document.activeElement?.closest('[data-studio-question-card]') &&
    !hasStudioQuestionUpdate(tableView.openItem,fresh && tableView.openItem &&
     rowIn(fresh,tableView.openItem.dataset.key)));
  if(held()) return newer;
  if(unchanged){
+  if(readPresses()){
+   tableView.apply(false);
+   markSavedAnswers();
+  }
+  loadDraftRows();
   if(closedRowsFailed) loadClosedRowsWhenShown();
   if(content.querySelector('[data-list-review-version]')) void loadListCounts();
+  closedReviewTurn++;
+  loadClosedReviews();
   activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
   return {...shown.facts,...requestFacts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
  }
@@ -11274,17 +14587,30 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const facts={...pageRefreshFacts(page),...requestFacts};
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
+ readPresses();
+ // The next refresh repeats a failed read of the closed row or its detail.
+ const closedReadFailed=Boolean(open && open.dataset.state!=='Closed' && hasClosedRow(fresh,open.dataset.key) &&
+  !recordDetails(rowIn(fresh,open.dataset.key))?.firstElementChild);
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
- refreshNeeded=false;
+ markSavedAnswers();
+ if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
+ refreshNeeded=closedReadFailed;
  resumeQuestionFocus();
  shownVersion=studioVersion(freshEtag,facts,rows);
  finishListRefresh();
- if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
-  tableView.finishDeliveryWindow(delivery);
  scheduleParkExpiry(facts,requestStarted);
  return {...facts,answeredAt:shownVersion ? answeredAt : undefined,aroundStatusDraw:keepRowBelowHeader};
 }
 function applyListSnapshot(fresh){
+ replaceListRows(fresh);
+ restoreAnswerFailures();
+ for(const key of answerNotices.keys()){
+  const row=rowIn(content,key);
+  if(row || [...answerNotices.get(key).values()].some(notice=>notice.failure)) placeAnswerNotice(key);
+  else answerNotices.delete(key);
+ }
+}
+function replaceListRows(fresh){
  // A row edit usually leaves every control in place. Keep focus, drafts and scroll in the live tree.
  if(fresh.sameShell && fresh.studioUpdates && !clearsAwaitingSnapshot.size &&
     !fresh.querySelector('[data-closed-row]') && fresh.studioUpdates.every(([old,row])=>
@@ -11292,6 +14618,7 @@ function applyListSnapshot(fresh){
   for(const [old,row] of fresh.studioUpdates) old.replaceWith(row);
   content.dataset.rowSearchVersion=fresh.dataset.rowSearchVersion;
   tableView.apply(false);
+  loadDraftRows();
   return;
  }
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
@@ -11303,9 +14630,13 @@ function applyListSnapshot(fresh){
  const topLink=field?.matches('[data-top-band] .list-top-link') ? field.getAttribute('href') : null;
  const action=field?.matches('button[name="action"]') ? field.value : '';
  const copyCommand=field?.matches('.list-command [data-copy-code]');
- const focusedRow=action || copyCommand || field?.matches('.list-toggle') ? recordFromDetail(field) : null;
+ const focusedRow=action || copyCommand || field?.matches('.list-toggle,[data-wait-title],[data-wait-answer],[data-wait-open]') ? recordFromDetail(field) : null;
  const copyInDetail=copyCommand && recordDetails(focusedRow)?.contains(field);
- recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.retainDraft?.();
+ const openDetail=recordDetails(tableView.openItem);
+ if(openDetail){
+  rememberSequence(openDetail);
+  openDetail.querySelector('[data-feedback-form]')?.retainDraft?.();
+ }
  tableView.holdLog();
  const footer=content.querySelector('[data-list-counts-url]'),nextFooter=fresh.querySelector('[data-list-counts-url]');
  if(footer && nextFooter && !nextFooter.childNodes.length)
@@ -11316,7 +14647,8 @@ function applyListSnapshot(fresh){
  }
  restoreEvidenceDetails(fresh);
  logFolds.restore(fresh);
- if(content.querySelector('[data-go-box]')?.open) fresh.querySelector('[data-go-box]')?.setAttribute('open','');
+ // The rows that stop work now keep their own state across a Studio refresh.
+ fresh.querySelector('[data-stops-now]')?.replaceWith(stops.section);
  const linked=tableView.linkedItem;
  const missingLink=linked && !rowIn(content,linked);
  const freshOwnersChanged=fresh.dataset.ownerLabels!==content.dataset.ownerLabels;
@@ -11336,11 +14668,31 @@ function applyListSnapshot(fresh){
  }else{
   installStudioRows(fresh);
   keepClosedRows(fresh);
+  for(const row of content.querySelectorAll('[data-list-item]')){
+   const key=row.dataset.key;
+   if(!rowHasWords(row)) continue;
+   const next=rowIn(fresh,key);
+   if(next && next.dataset.state!=='Closed'){
+    retainedRows.delete(key);
+    continue;
+   }
+   // A closed card with draft controls takes the words.
+   if(!next) studioTable(fresh).append(row);
+   else if(!recordDetails(next).querySelector('[data-draft-controls]')) next.replaceWith(row);
+   retainedRows.add(key);
+  }
  }
  const linkedArrives=missingLink && rowIn(fresh,linked);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
- if(nextItem && !recordDetails(nextItem).firstElementChild){
+''', WorkPreview(r''' if(nextItem?.dataset.itemType==='plan' && nextItem.dataset.state!=='Closed' && tableView.opened.has(key)){
+  const previous=tableView.openItem.dataset;
+  if(previous.keptShow){
+   nextItem.dataset.keptShow=previous.keptShow;
+   nextItem.dataset.keptMatch=previous.keptMatch;
+  }
+ }
+'''), r''' if(nextItem && !recordDetails(nextItem).firstElementChild){
   const item=tableView.openItem;
   nextItem.dataset.detailRevision=item.dataset.detailRevision;
   if(recordDetails(item).querySelector('[data-list-item-content]'))
@@ -11362,6 +14714,9 @@ function applyListSnapshot(fresh){
  closedKeys=knownClosedRows(content);
  closedPending=pendingClosedRows(content);
  bindListControls(!patch || freshOwnersChanged);tableView.replace();
+ restoreSequence(recordDetails(tableView.openItem));
+ syncOpenForm();
+ loadDraftRows();
  if(linkedArrives){
   tableView.followItemLink({inheritFilters:true,revealInView:true});
   if(tableView.openItem?.dataset.key===linked) tableView.releaseLink(linked);
@@ -11375,7 +14730,8 @@ function applyListSnapshot(fresh){
   const form=detail?.querySelector('[data-feedback-form][data-sending]');
   if(!form) continue;
   setCardSubmitting(form,false,detail);
-  form.syncRepair?.();
+''', WorkPreview(r'''  showRunningPlan(detail);
+'''), r'''  form.syncRepair?.();
  }
  clearsAwaitingSnapshot.clear();
  if(overlaySnapshot && recordDetails(overlaySnapshot).firstElementChild){
@@ -11409,7 +14765,7 @@ function applyListSnapshot(fresh){
   const scope=copyInDetail ? recordDetails(row) : row?.querySelector('[data-label="Next step"]');
   const button=copyCommand ? scope?.querySelector('.list-command [data-copy-code]') :
    action && recordDetails(row)?.querySelector('button[name="action"][value="'+CSS.escape(action)+'"]:enabled');
-  (button || row?.querySelector('.list-toggle') || content.querySelector('#list-search')).focus({preventScroll:true});
+  (button || (row && visibleRowControl(row,field)) || content.querySelector('#list-search')).focus({preventScroll:true});
  }
  watchClosedRowsEnd();
 }
@@ -11422,13 +14778,14 @@ const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
 let activeDialogCard=null,restoreDialogHost,refreshingReview=false;
+restoreAnswerFailures();
 function activeListCard(){return activeDialogCard?.kind==='list' ? activeDialogCard : null;}
 function activeReview(){return activeDialogCard?.kind==='review' ? activeDialogCard : null;}
-const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
+const savedReviews=new Set(),returnedReviews=[];
 const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
  if(!draft?.listRead || latestListRequests.get(draft.request.key)!==draft.request) return;
- showActionFailure(notice,draft.saveFault || draft.message);
+ showActionFailure(notice,draft.message);
 }
 const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listRequestSignal,(key,draft,result)=>{
  if(draft.listRead){draft.settle(result);return;}
@@ -11436,13 +14793,6 @@ const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listReq
 });
 addEventListener('online',()=>void linkedReviewSaveReports.flush());
 const reviewRefreshError=document.querySelector('[data-review-refresh-error]');
-let reviewReadFailure;
-function clearReviewReadFailure(key,href){
- if(!reviewReadFailure || resolveListKey(content,reviewReadFailure.key)!==resolveListKey(content,key) ||
-    (href && reviewReadFailure.href!==href)) return;
- reviewReadFailure=undefined;
- if(reviewRefreshError.textContent===studioDetailFailure) showActionFailure(reviewRefreshError);
-}
 const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
 const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
  '[open][data-fullscreen]',['open','data-fullscreen']);
@@ -11465,6 +14815,7 @@ function pushOverlay(){
  overlayURL=location.href;
 }
 function showListReviewDialog(){
+ endAskBox();
  if(reviewDialog.open) return;
  pushOverlay();
  restoreDialogHost=fitReviewDialog();
@@ -11472,6 +14823,7 @@ function showListReviewDialog(){
  syncReviewOpen();syncReviewFullscreen();
 }
 function closeListReviewDialog(){
+ endAskBox();
  // An immediate replacement keeps the entry and its new frame navigation.
  if(overlayURL) queueMicrotask(()=>{
   if(reviewDialog.open || !overlayURL) return;
@@ -11623,6 +14975,7 @@ async function refreshSavedReview(){
  }
  for(const card of cards){
   savedReviews.delete(card);
+  if(card.frame.reviewDraft?.hasDraft()) continue;
   if(activeDialogCard===card)
    void reviewMotion.switchCard(card.frame,null,()=>{if(activeDialogCard===card) closeActiveDialogCard();});
   else card.frame.remove();
@@ -11641,6 +14994,7 @@ function closeActiveDialogCard(options){
 bindConsoleDialog(reviewDialog,closeActiveDialogCard);
 reviewDialog.addEventListener('keydown',event=>{
  if(activeListCard() && event.key==='Escape' && !event.target.closest('[data-title-editor],[data-description-editor]')){
+  if(reviewDialog.querySelector('.schedule-dialog[open],[data-schedule-picker] :popover-open,:is([data-repeat]:open)')) return;
   event.preventDefault();
   closeActiveDialogCard();
  }
@@ -11654,7 +15008,6 @@ function clearListOverlay(){
 function closeListCard({resume=true}={}){
  const card=activeListCard();
  if(!card) return;
- clearReviewReadFailure(card.item?.dataset.key);
  clearListOverlay();
  finishDialogCard(card);
  if(resume && !activeDialogCard){
@@ -11672,7 +15025,7 @@ function finishDialogCard(card){
   reviewClose.disabled=false;
   listOverlay.hidden=false;
   listOverlay.scrollTop=previous.scroll;
-  placeUndoNotices();
+  placeListNotices();
   return;
  }
  const editor=card.returnEditor;
@@ -11683,7 +15036,7 @@ function finishDialogCard(card){
  }
  activeDialogCard=null;
  closeListReviewDialog();
- placeUndoNotices();
+ placeListNotices();
  if(card.kind==='list'){
   scrollTo({top:card.scrollTop,behavior:'instant'});
   card.returnFocus.restore();
@@ -11719,12 +15072,20 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
   // Console selects the tab after it applies the link.
   queueMicrotask(()=>{if(activeDialogCard===card && !listHost.hidden) focus();});
  }else focus();
- placeUndoNotices();
+ placeListNotices();
 }
 
 const linkedListDetails=new WeakMap();
 function listOverlayView(item,source){
  let request,actionMessage='';
+ const showInList=()=>{
+  const row=rowIn(content,item.dataset.key);
+  // A newer action on the item owns the row.
+  if(!row || !request || latestListRequests.get(item.dataset.key)!==request) return;
+  copyRowFields(item,row,itemStateFields);
+  showListState(row,item.dataset.state,item.dataset.marks);
+  tableView.applyAction();
+ };
  const current=()=>activeListCard()?.item===item;
  const notice=message=>{
   actionMessage=message;
@@ -11751,11 +15112,17 @@ function listOverlayView(item,source){
   installOwnItemResult:(saved,_revision,render)=>{if(current() && request===saved) update(render);},
   startItemRequest:key=>(request={key}),
   currentItemRequest:saved=>current() && request===saved,
-  startAction:()=>notice(''),
+  // The rows can show an old reason of the item.
+  startAction:(_item,{redraw=true}={})=>{
+   notice('');
+   const submission=tableView.startAction(rowIn(content,item.dataset.key) ?? item,{redraw:false});
+   if(redraw) showInList();
+   return submission;
+  },
   showActionResult:(_item,_submission,_label,result)=>{if(current()) notice(result.message);},
   savedItemError:()=>notice('Saved; the item could not refresh.'),
   closeCard:()=>{if(current()) closeListCard();},
-  applyAction:()=>{},
+  applyAction:showInList,
   releaseLink:()=>{},
   openCard:()=>{},
   startDeliveryWindow:()=>{},
@@ -11794,7 +15161,90 @@ async function readListRow(key,signal=listRequestSignal()){
  return rowIn(list,key);
 }
 
-async function showListCard(key,label,returnFocus,{readMissing=false}={}){
+// The question box is the item dialog with only the words and the question button of the item.
+let askBox=null;
+function startAskBox({link,question}){
+ const row=link.closest('.wait-item,[data-action]') ?? link;
+ const {left,bottom}=link.getBoundingClientRect(),{top}=row.getBoundingClientRect();
+ // The heading names the item, because the box covers other rows.
+ reviewTitle.textContent=row.querySelector('h2')?.textContent.trim() || reviewTitle.textContent;
+ askBox={left,top,bottom,question,form:null,words:null,observer:new MutationObserver(drawAskBox)};
+ reviewDialog.dataset.askBox='loading';
+ reviewClose.textContent='Cancel';
+ askBox.observer.observe(listOverlay,{childList:true,subtree:true,attributes:true,attributeFilter:['data-loaded']});
+ placeAskBox();
+}
+function placeAskBox(){
+ const place=(start,size,space)=>Math.max(12,Math.min(start,space-size-12))+'px';
+ reviewDialog.style.left=place(askBox.left,reviewDialog.offsetWidth,innerWidth);
+ const height=reviewDialog.offsetHeight,below=askBox.bottom+8,above=askBox.top-height-8;
+ // The box opens above its row if the space below the link is too small.
+ reviewDialog.style.top=place(below+height+12>innerHeight && above>=12 ? above : below,height,innerHeight);
+}
+function askForm(detail,question){
+ const asks=form=>form?.querySelector('button[value="question"]') ? form : null;
+ const card=question ? detail.querySelector('[data-studio-question-card="'+CSS.escape(question)+'"]') : null;
+ // The card of the question has its own form. Wait for it.
+ if(card?.dataset.loaded==='loading') return null;
+ return asks(card?.querySelector('[data-review-form]')) ?? asks(detail.querySelector('[data-feedback-form]')) ??
+  asks([...detail.querySelectorAll('[data-studio-question-card] [data-review-form]')].find(asks));
+}
+function drawAskBox(){
+ if(!askBox || askBox.form?.isConnected) return;
+ const item=activeListCard()?.item;
+ if(!item) return;
+ const detail=recordDetails(item),form=askForm(detail,askBox.question);
+ if(!form){
+  if(detail.querySelector('[data-list-loading]:not(.record-row-status),[data-loaded="loading"]')) return;
+  // Without a question form, the item shows in full.
+  moveAskWords(detail.querySelector('[data-feedback-form] textarea[name="words"]'));
+  endAskBox();
+  return;
+ }
+ const words=form.elements.words ?? form.elements.feedback;
+ moveAskWords(words);
+ askBox.form=form;
+ askBox.words=words;
+ const editor=form.querySelector('[data-refusal-editor]');
+ if(editor) editor.hidden=false;
+ const status=form.querySelector('[data-send-status]') ?? form.closest('[data-studio-question-card]')?.querySelector('[data-send-status]');
+ for(const part of [words,form.querySelector('button[value="question"]'),status]) part?.setAttribute('data-ask-keep','');
+ reviewDialog.dataset.askBox='ready';
+ placeAskBox();
+ words.focus({preventScroll:true});
+}
+/** Put the words and the cursor of a replaced form in the field of the current detail. */
+function moveAskWords(field){
+ const old=askBox.words;
+ if(!old || !field) return;
+ // A different form can have its own words, and they stay first. It can also have the old words as a draft.
+ let value=field.name===old.name ? old.value : field.value;
+ if(!value.includes(old.value)) value+=(value.trim() ? '\n\n' : '')+old.value;
+ if(field.value!==value){
+  field.value=value;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+ const start=value.lastIndexOf(old.value);
+ field.setSelectionRange(start+old.selectionStart,start+old.selectionEnd);
+}
+function endAskBox(){
+ if(!askBox) return;
+ askBox.observer.disconnect();
+ askBox=null;
+ delete reviewDialog.dataset.askBox;
+ reviewDialog.style.left=reviewDialog.style.top='';
+ for(const part of listOverlay.querySelectorAll('[data-ask-keep]')) part.removeAttribute('data-ask-keep');
+ reviewClose.textContent='Close';
+}
+/** Move the focus from a question that left to its item, or to the next item. */
+function focusAfterAsk(key){
+ const active=document.activeElement;
+ if(!listOwnsFocus() || activeDialogCard || active!==document.body && active.getClientRects().length) return;
+ const row=rowIn(content,key);
+ if(row && !row.hidden) visibleRowControl(row)?.focus({preventScroll:true});
+ else focusAfterQuestion(row);
+}
+async function showListCard(key,label,returnFocus,{readMissing=false,answer,ask}={}){
  const previous=activeDialogCard,previousReview=activeReview();
  if(previousReview?.frame.hasAttribute('data-saving')) return;
  const removePreviousReview=()=>{
@@ -11810,7 +15260,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false}={}){
   }
   return;
  }
- let source=rowIn(content,key),unavailable=false;
+ let source=rowIn(content,key);
  if(!previous) pageRefresh.abandon();
  const card={kind:'list',returnFocus:previous?.returnFocus ?? returnFocus,returnEditor,
   scrollTop:previous?.scrollTop ?? scrollY,item:null,view:null};
@@ -11822,26 +15272,37 @@ async function showListCard(key,label,returnFocus,{readMissing=false}={}){
  reviewTitle.textContent=label;
  reviewClose.disabled=false;
  showListReviewDialog();
+ if(ask) startAskBox(ask);
  reviewClose.focus({preventScroll:true});
  if(!source && (readMissing || closedKeys.has(resolveListKey(content,key)))){
   const status=document.createElement('p');
   status.role='status';
   status.textContent='Loading the item…';
   listOverlay.append(status);
-  try{source=await readListRow(key);}catch(_){unavailable=true;}
-  if(activeDialogCard!==card || !status.isConnected) return;
+  const current=()=>activeDialogCard===card && status.isConnected;
+  source=await readUntilLoaded(()=>readListRow(key),current);
+  if(!current()) return;
   status.remove();
  }
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);
+  delete item.dataset.sendHeld;
   const openDetails=source.openDetails;
   if(openDetails) detail.replaceChildren(...[...openDetails.childNodes].map(node=>node.cloneNode(true)));
+  // placeListNotices moves each current failure to the dialog.
+  for(const line of item.querySelectorAll('.go-failure')) line.remove();
+  // The buttons of a copied picture do nothing. The form draws its saved pictures again.
+  document.restorePastedImagePreviews?.(detail);
+  // Only the row keeps the words of its open add box.
+  closeSequencePicker(detail);
+  // The dialog adds its own line for a saved answer.
+  for(const line of detail.querySelectorAll('[data-saved-text]')) line.remove();
   if(!detail.querySelector('[data-list-item-content]')){
    const cached=linkedListDetails.get(source);
    detail.innerHTML=cached && cached.version===source.dataset.listCardVersion ? cached.text : '';
   }
-  const fallback=detail.querySelector('[data-studio-question-card]');
-  if(fallback?.dataset.loaded==='loading') delete fallback.dataset.loaded;
+  const questions=detail.querySelectorAll('[data-studio-question-card]');
+  for(const question of questions) if(question.dataset.loaded==='loading') delete question.dataset.loaded;
   item.hidden=false;
   mountTitleControls(item);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
@@ -11855,19 +15316,25 @@ async function showListCard(key,label,returnFocus,{readMissing=false}={}){
   listOverlay.append(table);
   card.item=item;
   card.view=listOverlayView(item,source);
+  if(answer!==undefined) item.dataset.focusAnswer=answer;
   mountOpenTagEditor(item);
   installListDetail(item,card.view);
+  loadClosedReviews();
   showDescriptionAvailability(item);
-  const question=fallback?.querySelector('[data-review-form]');
-  if(fallback?.dataset.loaded==='ready' && question) bindStudioQuestion(item,fallback,question,card.view);
+  for(const question of questions){
+   const form=question.querySelector('[data-review-form]');
+   if(question.dataset.loaded==='ready' && form) bindStudioQuestion(item,question,form,card.view);
+  }
+  drawAskBox();
  }else{
+  endAskBox();
   const notice=document.createElement('p');
   notice.role='status';
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
-  notice.textContent=number && !unavailable ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
+  notice.textContent=number ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
   listOverlay.append(notice);
  }
- placeUndoNotices();
+ placeListNotices();
 }
 function studioReviewCard(link,row){
  const marked=link.hasAttribute('data-list-review-card');
@@ -11944,6 +15411,12 @@ function reachTitleEditor(form){
  form.style.setProperty('--title-reach',reach+'px');
 }
 addEventListener('resize',()=>document.querySelectorAll('[data-title-editor]:not([hidden])').forEach(reachTitleEditor));
+function syncEditorSave(field){
+ field.form.querySelector('button[type=submit]').disabled=!field.value.trim();
+}
+document.addEventListener('input',event=>{
+ if(event.target.matches?.('[data-title-editor] input,[data-description-editor] textarea')) syncEditorSave(event.target);
+});
 function showTitleEditor(button){
  const item=recordFromDetail(button),line=button.closest('[data-title-line]');
  if(!recordIsOpen(item) || titleSaves.has(item.dataset.key)) return;
@@ -11957,6 +15430,7 @@ function showTitleEditor(button){
  };
  const failed=failedTitles.get(item.dataset.key);
  input.value=failed?.draft ?? line.querySelector('strong').textContent;
+ syncEditorSave(input);
  if(failed){
   form.nextElementSibling.textContent=failed.message;
   form.nextElementSibling.hidden=false;
@@ -11976,6 +15450,7 @@ function showListTitle(key,title,titleSort){
   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
    if(!item) continue;
    setTitleText(item.querySelector('[data-label="Item"] strong'),title);
+   for(const button of item.querySelectorAll('[data-wait-title]')) button.textContent=title;
    item.dataset.title=normalizeWords(title);
    if(listSearchQuery) markListItem(item);
    const sort=JSON.parse(item.dataset.sortValues);
@@ -11994,8 +15469,13 @@ async function saveListTitle(key,signed,before,title){
  startListSave();
  let saved=false;
  try{
-  const result=await postListEdit(body,'The title could not be saved.',reason=>
-   item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined);
+  const result=await postListEdit(body,'The title could not be saved.',{hasWords:Boolean(title.trim()),refused:reason=>
+   item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined});
+  if(result.applied===false){
+   saved=true;
+   if(item?.dataset.key===key && view!==tableView) await refreshRefusedListOverlay(item,view);
+   return null;
+  }
   if(typeof result.title!=='string' || typeof result.title_sort!=='string')
    throw new Error('The saved title could not be read.');
   saved=true;
@@ -12087,8 +15567,9 @@ function setWorkItemMenu(menu,open){
   panel.picker?.showAssigneeChoices(false);
   panel.hidePopover();
   panel.hidden=true;
-  panel.querySelector('[data-task-choice]').setAttribute('aria-expanded','false');
-  panel.querySelector('[data-task-assignment]').hidden=true;
+  panel.querySelector('[data-task-choice]')?.setAttribute('aria-expanded','false');
+  const assignment=panel.querySelector('[data-task-assignment]');
+  if(assignment) assignment.hidden=true;
  }
 }
 function moveOpenWorkItemMenu(event){
@@ -12156,6 +15637,7 @@ function showDescriptionEditor(button){
  if(activeDialogCard?.returnEditor || descriptionSaves.has(recordFromDetail(button).dataset.key)) return;
  const section=button.closest('[data-description]'),form=section.querySelector('[data-description-editor]');
  form.elements.description.value=section.dataset.description;
+ syncEditorSave(form.elements.description);
  section.querySelector('[data-description-text]').hidden=true;
  button.hidden=true;form.hidden=false;
  form.elements.description.focus();
@@ -12187,7 +15669,14 @@ async function submitDescriptionEditor(form){
   const [keeper,id]=key.split('/');
   const body=new URLSearchParams({keeper,id,request:freshListRequest(form.dataset.request),token:form.dataset.token,
    action:'edit-description',words:JSON.stringify([before,words]),until:''});
-  const result=await postListEdit(body,'The description could not be saved.');
+  const result=await postListEdit(body,'The description could not be saved.',{hasWords:Boolean(words.trim())});
+  if(result.applied===false){
+   saved=true;
+   text.replaceChildren(...previous);
+   const card=activeListCard();
+   if(card?.item===item && card.view!==tableView) await refreshRefusedListOverlay(item,card.view);
+   return;
+  }
   if(typeof result.description!=='string' || typeof result.description_html!=='string')
    throw new Error('The saved description could not be read.');
   saved=true;
@@ -12227,68 +15716,19 @@ document.addEventListener('keydown',event=>{
  if(!form.elements.description.disabled){resetDescriptionEditor(form,true);refreshAfterListSave(false);}
 });
 
-const linkedItemSaves=new Set(),pendingSequenceRemovals=new Map(),observedSequenceHolds=new Set();
-function sequenceKey(section){
- return recordFromDetail(section)?.dataset.key.split('/')[0]+'/'+section.dataset.sequenceLinks;
+async function postListAction(body,options){
+ const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,
+  itemName:listItemName(body.get('keeper')+'/'+body.get('id')),requestTimeoutSeconds:listRequestSeconds(),...options});
+ return {response,result:await response.json()};
 }
-function sequenceHolds(section){
- return JSON.parse(section.dataset.sequenceHolds || '[]');
-}
-function sequenceIsSaving(section,key){
- return linkedItemSaves.has(key) || pendingSequenceRemovals.has(sequenceKey(section)) || sequenceHolds(section).length>0;
-}
-function sequenceError(section,message){
- const error=section.querySelector('[data-unlink-error]');
- error.textContent=message;error.hidden=!message;
-}
-function signedSequence(section){
- return {request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken};
-}
-async function postListEdit(body,failure,refused){
- const post=async()=>{
-  const response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
-  return {response,result:await response.json()};
- };
- // The request receipt makes a retry safe when the reply is lost.
- const {response,result}=await post().catch(post);
+async function postListEdit(body,failure,{refused,hasWords=false}={}){
+ const {response,result}=await postListAction(body,{buttonName:'Save',hasWords});
  if(!response.ok){
   const reason=result.reason || failure;
   await refused?.(reason);
   throw new Error(reason);
  }
  return result;
-}
-async function saveLinkedItem(key,signed,action,words,request,showError,submit){
- if(linkedItemSaves.has(key)) return false;
- const view=activeListCard()?.item?.dataset.key===key ? activeListCard().view : tableView;
- const reading=view.openItem?.dataset.key===key ? view.startItemRequest(key) : null;
- const [keeper,id]=key.split('/');
- const body=new URLSearchParams({keeper,id,request,token:signed.token,action,words,until:''});
- linkedItemSaves.add(key);
- startListSave();
- let saved=false;
- try{
-  const result=await (submit ? submit(body) : postListEdit(body,'The link could not be saved.'));
-  if(result.sequence_key && result.sequence_key!==key){
-   const text=await readListDetail(key,'action:'+request);
-   const detail=document.createElement('template');detail.innerHTML=text;
-   result.sequence_html=detail.content.querySelector('[data-sequence]')?.outerHTML;
-  }
-  if(typeof result.sequence_html!=='string') throw new Error('The saved Sequence could not be displayed.');
-  saved=true;
-  if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
-   const current=detail.querySelector('[data-sequence]');
-   const template=document.createElement('template');template.innerHTML=result.sequence_html;
-   if(current) current.replaceWith(...template.content.childNodes);
-   else detail.querySelector('.list-item-fields')?.after(template.content);
-  });
- }catch(error){if(!(error instanceof SendUndone)) showError?.(error.message,error.sequenceRestoreFailed);}
- finally{
-  linkedItemSaves.delete(key);
-  saving--;
-  refreshAfterListSave(saved);
- }
- return saved;
 }
 const pendingPictureDeletes=new Map();
 function itemLinksBox(root){return root.querySelector('.item-links:not([data-linked-items])');}
@@ -12318,7 +15758,7 @@ function deleteListPicture(button){
  const body=new URLSearchParams({keeper,id,request:freshListRequest(request),token,
   action:'delete-picture',words:picture,until:''});
  void finishPictureDelete(picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
-  headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
+  itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),hasWords:false,headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);
    return `Picture deleted. ${remaining} second${remaining===1 ? '' : 's'} left.`;
@@ -12376,238 +15816,6 @@ async function finishPictureDelete(picture,send,button){
   refreshAfterListSave(saved);
  }
 }
-function showSequenceRemoval(section,number,hidden){
- const card=section.querySelector('[data-sequence-number="'+number+'"]');
- if(!card) return;
- card.hidden=hidden;
- const steps=[...section.querySelectorAll('.sequence-step')];
- let count=0,current=0;
- for(const step of steps){
-  step.hidden=!step.querySelector('[data-sequence-number]:not([hidden])');
-  if(step.hidden) continue;
-  step.querySelector('[data-step-number]').textContent=String(++count);
-  if(step.querySelector('[aria-current="true"]:not([hidden])')) current=count;
-  for(const button of step.querySelectorAll('[data-sequence-add]')){
-   const suffix=button.dataset.sequenceAdd==='after' ? 'after step ' : 'in parallel to step ';
-   const label='Add an existing item '+suffix+count;
-   button.setAttribute('aria-label',label);button.setAttribute('aria-description',label);
-  }
- }
- section.querySelector('[data-sequence-place]').textContent=current ? '· step '+current+' of '+count : '';
-}
-function projectSequenceRemoval(group,number,hidden){
- for(const section of document.querySelectorAll('[data-sequence][data-linked-items]'))
-  if(sequenceKey(section)===group) showSequenceRemoval(section,number,hidden);
-}
-function sequenceHoldSections(group,hold){
- return [...document.querySelectorAll('[data-sequence][data-linked-items]')].filter(section=>
-  sequenceKey(section)===group || (hold && sequenceHolds(section).some(([id])=>id===hold)));
-}
-function showSequenceHoldFailure(group,hold,message,restoreFailed){
- for(const section of sequenceHoldSections(group,hold)){
-  if(restoreFailed) section.querySelector('.sequence-line').hidden=true;
-  sequenceError(section,message);
- }
-}
-async function readSequenceHold(response){
- const result=await response.json();
- if(!response.ok) throw Object.assign(new Error(result.reason || 'The unlink could not be saved.'),
-  {sequenceRestoreFailed:result.sequence_restore_failed===true});
- return result;
-}
-function sequenceUndoLabel(number){return 'Undo unlink of #'+number;}
-function sequenceUndoText(number,seconds){return 'Unlinked #'+number+'. '+Math.ceil(seconds)+' seconds left.';}
-function clearSequenceHold(group,hold,number,restore){
- for(const section of sequenceHoldSections(group,hold)){
-  const remaining=sequenceHolds(section).filter(([id])=>id!==hold);
-  section.dataset.sequenceHolds=JSON.stringify(remaining);
-  if(restore && !remaining.some(([,target])=>String(target)===String(number)))
-   showSequenceRemoval(section,number,false);
- }
-}
-function installSequenceHolds(section){
- const group=sequenceKey(section),own=pendingSequenceRemovals.get(group);
- if(own) showSequenceRemoval(section,own.number,true);
- for(const [hold,number,until] of sequenceHolds(section)){
-  if(observedSequenceHolds.has(hold) || [...pendingSequenceRemovals.values()].some(({id})=>id===hold)) continue;
-  observedSequenceHolds.add(hold);
-  void followSequenceHold(group,hold,number,until);
- }
-}
-async function followSequenceHold(group,hold,number,until){
- const seconds=Math.max(0,until-Date.now()/1000);
- const undo=seconds && heldFetch.showSaved({hold,seconds,reason:sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)});
- let saved=false,restoreFailed=false;
- try{
-  if(undo) void undo.done.catch(()=>{});
-  await readSequenceHold(await heldFetch.resume(hold,{requestTimeoutSeconds:listRequestSeconds()}));
-  saved=true;
- }catch(error){
-  restoreFailed=error.sequenceRestoreFailed;
-  if(!(error instanceof SendUndone)) showSequenceHoldFailure(group,hold,error.message,restoreFailed);
- }finally{
-  undo?.close?.();
-  clearSequenceHold(group,hold,number,!saved && !restoreFailed);
-  if(saved) void pageRefresh.refresh(true);
- }
-}
-async function unlinkListItem(button){
- const key=recordFromDetail(button)?.dataset.key,section=button.closest('[data-sequence]');
- if(!key || sequenceIsSaving(section,key)) return;
- const number=button.dataset.unlinkItem,group=sequenceKey(section),signed=signedSequence(section);
- const words=JSON.stringify([Number(number),JSON.parse(section.dataset.sequenceLinks)]);
- const request=freshListRequest(signed.request),id=heldFetch.newId();
- sequenceError(section,'');
- pendingSequenceRemovals.set(group,{number,id});
- projectSequenceRemoval(group,number,true);
- let restoreFailed=false;
- const saved=await saveLinkedItem(key,signed,'sequence-unlink',words,request,(message,failed)=>{
-  restoreFailed=failed;
-  showSequenceHoldFailure(group,pendingSequenceRemovals.get(group)?.id,message,failed);
- },async body=>{
-  const response=await heldFetch(actionPath,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
-   joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
-   hold=>pendingSequenceRemovals.set(group,{number,id:hold}),id);
-  return readSequenceHold(response);
- });
- const hold=pendingSequenceRemovals.get(group)?.id ?? id;
- pendingSequenceRemovals.delete(group);
- clearSequenceHold(group,hold,number,!saved && !restoreFailed);
-}
-async function previewSequenceEdit(editor,label,save){
- const preview=document.createElement('span');
- preview.textContent=label;
- editor.before(preview);
- editor.hidden=true;
- try{await save();}
- finally{preview.remove();editor.hidden=false;}
-}
-function toggleSequencePicker(button){
- const section=button.closest('[data-sequence]'),add=section.querySelector('[data-link-add]');
- if(sequenceIsSaving(section,recordFromDetail(button).dataset.key)) return;
- const previous=section.querySelector('[data-sequence-add][aria-expanded="true"]');
- previous?.setAttribute('aria-expanded','false');
- add.hidden=previous===button;
- if(add.hidden){hideLinkMatches(add);return;}
- button.setAttribute('aria-expanded','true');
- button.closest('.sequence-step').querySelector('.sequence-tools').before(add);
- const input=add.querySelector('[data-link-add-input]');
- input.value='';input.focus({preventScroll:true});
- showLinkMatches(input);
-}
-/** Item 1089: show the page rows that match the typed number or words, without the item and its links. */
-function showLinkMatches(input,retain=false){
- const add=input.closest('[data-link-add]'),box=add.querySelector('[data-link-add-matches]');
- const words=input.value.trim().toLowerCase().replace(/^#/,'');
- const own=recordFromDetail(input)?.dataset.number;
- const section=add.closest('[data-sequence]');
- const linked=new Set([...section.querySelectorAll('[data-sequence-number]')].map(card=>card.dataset.sequenceNumber));
- const selected=retain && box.querySelector('[aria-selected="true"]')?.dataset.linkAddNumber;
- const found=new Map();
- const rows=words ? studioItems().concat(closedPending) : [];
- const titleOf=row=>!row.querySelector ? row.dataset.displayTitle ?? row.dataset.title :
-  row.querySelector('td[data-label="Item"] strong')?.textContent ?? '';
- const exact=rows.find(row=>row.dataset.number===words);
- if(exact && words!==own && !linked.has(words)) found.set(words,titleOf(exact));
- for(const row of rows){
-  const number=row.dataset.number;
-  if(!number || number===own || linked.has(number) || found.has(number)) continue;
-  const title=titleOf(row);
-  if(number.startsWith(words) || title.toLowerCase().includes(words)) found.set(number,title);
-  if(found.size===8) break;
- }
- const chosen=found.has(selected) ? selected : found.keys().next().value;
- box.replaceChildren(...[...found].map(([number,title])=>{
-  const option=document.createElement('li'),mark=document.createElement('b');
-  option.setAttribute('role','option');option.setAttribute('aria-selected',String(number===chosen));
-  option.dataset.linkAddNumber=number;mark.textContent='#'+number;option.append(mark,title);
-  return option;
- }));
- box.hidden=!found.size;
- input.setAttribute('aria-expanded',String(!box.hidden));
-}
-function hideLinkMatches(add){
- const box=add.querySelector('[data-link-add-matches]');
- box.hidden=true;box.replaceChildren();
- add.querySelector('[data-link-add-input]').setAttribute('aria-expanded','false');
-}
-function moveLinkMatch(add,step){
- const options=[...add.querySelectorAll('[data-link-add-number]')];
- if(!options.length) return;
- const current=options.findIndex(option=>option.getAttribute('aria-selected')==='true');
- const next=(current+step+options.length)%options.length;
- options.forEach((option,index)=>option.setAttribute('aria-selected',String(index===next)));
- options[next].scrollIntoView({block:'nearest'});
-}
-async function linkListItem(add,picked=null){
- const input=add.querySelector('[data-link-add-input]');
- const chosen=picked ?? add.querySelector('[data-link-add-number][aria-selected="true"]');
- const typed=input.value.trim().replace(/^#/,'');
- const number=chosen ? Number(chosen.dataset.linkAddNumber) : (/^[0-9]+$/.test(typed) ? Number(typed) : 0);
- const section=add.closest('[data-sequence]');
- if(!number){sequenceError(section,'Type an item number or choose a match.');return;}
- const key=recordFromDetail(add)?.dataset.key;
- const button=section.querySelector('[data-sequence-add][aria-expanded="true"]');
- if(!key || !button || sequenceIsSaving(section,key)) return;
- const signed=signedSequence(section),order=button.dataset.sequenceAdd;
- const column=[...add.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
-  .map(card=>Number(card.dataset.sequenceNumber));
- sequenceError(section,'');hideLinkMatches(add);
- await previewSequenceEdit(add,'#'+number,()=>saveLinkedItem(key,signed,'sequence-add',JSON.stringify([number,order,column]),
-  freshListRequest(signed.request),message=>sequenceError(section,message)));
-}
-document.addEventListener('input',event=>{
- const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');
- if(input instanceof HTMLInputElement) showLinkMatches(input);
-});
-document.addEventListener('keydown',event=>{
- const input=event.target instanceof Element && event.target.closest('[data-link-add-input]');
- if(!(input instanceof HTMLInputElement)) return;
- const add=input.closest('[data-link-add]');
- if(event.key==='ArrowDown' || event.key==='ArrowUp'){event.preventDefault();moveLinkMatch(add,event.key==='ArrowDown' ? 1 : -1);}
- else if(event.key==='Enter'){event.preventDefault();void linkListItem(add);}
- else if(event.key==='Escape'){
-  const button=add.closest('[data-sequence]').querySelector('[data-sequence-add][aria-expanded="true"]');
-  if(button){event.preventDefault();event.stopPropagation();toggleSequencePicker(button);button.focus();}
- }
-});
-document.addEventListener('mousedown',event=>{
- if(event.target instanceof Element && event.target.closest('[data-link-add-number]')) event.preventDefault();
-});
-/** List 1126: the item starts a set time after the items before it are complete. */
-async function saveStartDelay(line,hours){
- const item=recordFromDetail(line),key=item?.dataset.key,section=line.closest('[data-sequence]');
- const shown=Number(line.dataset.startDelay),choice=line.querySelector('[data-start-delay-choice]');
- const custom=line.querySelector('[data-start-delay-custom]');
- const reset=()=>{
-  const preset=[...choice.options].some(option=>option.value===String(shown));
-  choice.value=preset ? String(shown) : 'custom';custom.hidden=preset;
- };
- if(!key || hours===shown){reset();return;}
- if(sequenceIsSaving(section,key)){reset();return;}
- const signed=signedSequence(section);
- const unit=custom.querySelector('[data-start-delay-unit]');
- const label=choice.value==='custom' ? custom.querySelector('input').value+' '+unit.selectedOptions[0].textContent+' later'
-  : choice.selectedOptions[0].textContent;
- sequenceError(section,'');
- await previewSequenceEdit(line,'Starts '+label,()=>saveLinkedItem(key,signed,'start-delay',
-  JSON.stringify([shown,hours]),freshListRequest(signed.request),message=>{reset();sequenceError(section,message);}));
-}
-document.addEventListener('change',event=>{
- const control=event.target instanceof Element && event.target.closest('[data-start-delay] :is(select,input)');
- if(!control) return;
- const line=control.closest('[data-start-delay]'),choice=line.querySelector('[data-start-delay-choice]');
- const custom=line.querySelector('[data-start-delay-custom]');
- if(control===choice){
-  custom.hidden=choice.value!=='custom';
-  if(choice.value==='custom') custom.querySelector('input').focus();
-  else void saveStartDelay(line,Number(choice.value));
-  return;
- }
- const count=Number(custom.querySelector('[data-start-delay-count]').value);
- const unit=Number(custom.querySelector('[data-start-delay-unit]').value);
- if(Number.isInteger(count) && count>0) void saveStartDelay(line,count*unit);
-});
 document.addEventListener('click',event=>{
  if(!(event.target instanceof Element) || !hiddenListControl(event.target)) return;
  event.preventDefault();
@@ -12616,14 +15824,8 @@ document.addEventListener('click',event=>{
 document.addEventListener('click',event=>{
  const titleButton=event.target instanceof Element && event.target.closest('[data-edit-title]');
  if(titleButton && !event.defaultPrevented && event.button===0){showTitleEditor(titleButton);return;}
- const unlink=event.target instanceof Element && event.target.closest('[data-unlink-item]');
- if(unlink && !event.defaultPrevented && event.button===0){void unlinkListItem(unlink);return;}
  const picture=event.target instanceof Element && event.target.closest('[data-delete-picture]');
  if(picture && !event.defaultPrevented && event.button===0){deleteListPicture(picture);return;}
- const sequenceAdd=event.target instanceof Element && event.target.closest('[data-sequence-add]');
- if(sequenceAdd && !event.defaultPrevented && event.button===0){toggleSequencePicker(sequenceAdd);return;}
- const linkAdd=event.target instanceof Element && event.target.closest('[data-link-add-number]');
- if(linkAdd && !event.defaultPrevented && event.button===0){void linkListItem(linkAdd.closest('[data-link-add]'),linkAdd);return;}
  if(logFolds.handleClick(event)) return;
  const link=event.target instanceof Element && event.target.closest('a[href]');
  if(!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -12635,7 +15837,8 @@ document.addEventListener('click',event=>{
   const key=new URLSearchParams(link.hash.slice(1)).get('item');
   if(key){
    event.preventDefault();
-   void showListCard(key,link.textContent,reviewLinkFocus(link));
+   void showListCard(key,link.textContent,reviewLinkFocus(link),
+    {ask:link.hasAttribute('data-list-ask') ? {link,question:''} : undefined});
   }
   return;
  }
@@ -12643,12 +15846,9 @@ document.addEventListener('click',event=>{
  if(!href) return;
  event.preventDefault();
  if(activeReview() || [...reviewDialog.querySelectorAll('iframe[data-saving]')].some(frame=>frame.src===href)) return;
- tableView.itemLinkError('');
  const listCard=activeListCard();
  const returnFocus=listCard?.returnFocus ?? reviewLinkFocus(link);
  const returnEditor=dialogEditorToRestore(listCard);
- const editorNotice=returnEditor?.editor.closest('[data-description]')?.querySelector('[data-description-error]');
- if(editorNotice?.textContent===studioDetailFailure) showActionFailure(editorNotice);
  if(listCard) clearListOverlay();
  const title='Item '+row.dataset.number+' · '+row.querySelector('[data-label="Item"] strong').textContent;
  if(!listCard && !recordIsOpen(row)){
@@ -12656,13 +15856,14 @@ document.addEventListener('click',event=>{
   tableView.openCard(row.dataset.key);tableView.apply();
   scrollBy({top:row.getBoundingClientRect().top-top,behavior:'instant'});
  }
- openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listCard,sourceKey:row.dataset.key});
+ openReviewFrame(href,title,returnFocus,{returnEditor,listCard,sourceKey:row.dataset.key});
 });
-function openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listCard,sourceKey=returnFocus.key}={}){
+function openReviewFrame(href,title,returnFocus,{returnEditor,listCard,sourceKey=returnFocus.key}={}){
  const frame=document.createElement('iframe');
  frame.title='Review card';
  frame.consoleLinkHandler=window.frameElement?.consoleLinkHandler;
  frame.style.visibility='hidden';
+ frame.studioItemKey=sourceKey;
  frame.linkedReviewDrafts=linkedReviewDrafts;
  frame.linkedReviewSaveReports=linkedReviewSaveReports;
  frame.src=href;
@@ -12674,25 +15875,14 @@ function openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listC
   if(doc===parsed || doc?.URL==='about:blank') return;
   parsed=doc;
   if(!hasDetailEnd(doc?.body?.lastElementChild?.outerHTML ?? '')){
-   savedReviews.delete(card);
-   removeReviewOffer(card);
-   removeReviewFrame(card);
-   const wasActive=activeDialogCard===card;
-   if(wasActive) finishDialogCard(card);
-   const source=tableView.openItem;
-   if(editorNotice?.isConnected) showActionFailure(editorNotice,studioDetailFailure);
-   else if(source?.dataset.key===sourceKey && !source.hidden){
-    clearReviewReadFailure(sourceKey,href);
-    tableView.itemLinkError(studioDetailFailure);
-    if(wasActive) source.querySelector('[data-record-link-notice]:not([hidden])')?.scrollIntoView({block:'nearest',behavior:'instant'});
-   }
-   else{
-    reviewReadFailure={key:sourceKey,href};
-    showActionFailure(reviewRefreshError,studioDetailFailure);
-   }
+   // The answer is not complete. The hidden frame reads the card again until it is.
+   setTimeout(()=>{
+    if(!frame.isConnected) return;
+    parsed=undefined;
+    frame.contentWindow.location.replace(href);
+   },detailRetryMs);
    return;
   }
-  clearReviewReadFailure(sourceKey,href);
   frame.style.removeProperty('visibility');
   doc.addEventListener('keydown',event=>{
    if(event.key==='Escape' && !event.defaultPrevented && activeDialogCard===card){
@@ -12735,7 +15925,7 @@ function openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listC
  reviewDialog.append(frame);
  showReviewCard(card);
  if(listCard){
-  placeUndoNotices();
+  placeListNotices();
   reviewClose.focus({preventScroll:true});
  }
 }
@@ -12743,7 +15933,10 @@ function openStoredQuestion(key){
  const query=new URLSearchParams({'stored-question':key});
  openReviewFrame(studioCardPath+'?'+query,'Question',{key,restore:()=>content.querySelector('#list-search')?.focus({preventScroll:true})});
 }
+// The Go entry of an old console tab opens this place (List 5904).
+const goPlace=/#go-requests$/,needsMePlace='#show=needs-me';
 function expandStudioNumber(){
+ if(goPlace.test(location.hash)) history.replaceState(null,'',needsMePlace);
  const number=/^#L([1-9][0-9]*)$/.exec(location.hash)?.[1];
  if(!number) return;
  const keys=new Set([...pendingStudioRows.keys(),...closedKeys,
@@ -12755,6 +15948,7 @@ expandStudioNumber();
 const storedQuestion=recordPlaceParams().get('stored-question');
 const savedStudioTop=tableView.place({revealOnLoad:true});
 tableView.bind();bindListControls();tableView.apply(true);
+restoreStudioDrafts();
 if(pendingStudioRows.size){
  void loadStudioRows(savedStudioTop).catch(()=>{
   if(!pendingStudioRows.size) return;
@@ -12791,7 +15985,7 @@ addEventListener('popstate',event=>{
 });
 addEventListener('hashchange',event=>{expandStudioNumber();tableView.restorePlace(event);});
 window.consoleNavigate=place=>{
- const target=new URL(place,location.href);
+ const target=new URL(place.replace(goPlace,needsMePlace),location.href);
  const params=recordPlaceParams({},target);
  const question=params.get('stored-question');
  if(question){
@@ -12823,6 +16017,9 @@ window.consoleNavigate=place=>{
 };
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
+// The server sent a kept page that is out of date. This read waits for the new version.
+if(studioStatus.dataset.studioOld!==undefined)
+ void pageRefresh.refresh(true);
 restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;
@@ -12845,6 +16042,20 @@ void loadListCounts();
 // A new batch can move the end marker before the browser reports its position.
 if(!pendingStudioRows.size) watchClosedRowsEnd();
 loadClosedRowsWhenShown();
-''' + studio_page.ORG_SCRIPT + '''})();''')
+for(const row of content.querySelectorAll('[data-list-item]')) void followRunningSend(row);
+''' + studio_page.org_script(pill_text("state")) + '''})();''')
+
+
+def list_script(definition: workflow.Definition, *, work: bool) -> str:
+    return "".join(part for part in list_script_parts(definition) if work or not isinstance(part, WorkPreview))
+
+
+def list_script_version(script: str, *, work: bool) -> str:
+    return page_version.script_version(*VERSION_PARTS[:-1], *((MOCKUP_STYLE, plan_panel.STYLE) if work else ()), script)
+
+
+SCRIPT = list_script(workflow.FIXED, work=False)
+WORK_SCRIPT = list_script(workflow.FIXED, work=True)
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
+WORK_VERSION = list_script_version(WORK_SCRIPT, work=True)

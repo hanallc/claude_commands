@@ -16,7 +16,11 @@ from hashlib import file_digest, sha256
 import math
 import re
 import subprocess
+import threading
+import time
 
+from scripts.aws_target import style_tools
+from scripts.aws_target.spot_notice import SPOT_NOTICE_PREFIX as SPOT_NOTICE_PREFIX
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
@@ -79,6 +83,33 @@ def validate_paired_result(row: dict[str, object], request: dict[str, object], i
         raise ValueError('The paired result has no verdict')
 
 
+def validate_cargo_result(row: dict[str, object], task: dict[str, object]) -> None:
+    from scripts.aws_target import ledger
+    from scripts.aws_target.gpu_command_policy import nextest_allows_empty
+    from scripts.aws_target.gpu_trial_records import string_list
+    for key in ('attempt', 'commit', 'tree', 'cargo_commit', 'cargo_tree', 'arguments', 'nextest_version'):
+        if row.get(key) != task[key]:
+            raise ValueError('The Cargo result differs from ' + key)
+    for key in ('preparation_s', 'build_s', 'test_s', 'gate_s', 'memory_peak_bytes'):
+        value = row[key]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise ValueError('Invalid Cargo measurement for ' + key)
+    crates = ledger.mapping(row['crates'])
+    for key in ('passed', 'failed', 'skipped'):
+        counts = [ledger.mapping(item)[key] for item in crates.values()]
+        if (any(type(count) is not int or count < 0 for count in counts)
+                or type(row[key]) is not int or sum(cast(list[int], counts)) != row[key]):
+            raise ValueError('Invalid Cargo count for ' + key)
+    code = row['exit_code']
+    if type(code) is int:
+        if row['verdict'] == 'pass' and code == 0 and not row['failed'] and (
+                row['passed'] or nextest_allows_empty(string_list(task['arguments']))):
+            return
+        if row['verdict'] == 'fail' and (code == 101 or (code == 100 and row['failed'])):
+            return
+    raise ValueError('The Cargo result has no consistent verdict')
+
+
 # The candidate supplies the supervisor for both tested trees.
 PAIRED_GUEST = r'''from pathlib import Path
 import math, signal, tempfile
@@ -123,6 +154,7 @@ def paired_trial():
                     with tempfile.TemporaryDirectory(dir=root) as temporary:
                         work = Path(temporary)
                         environment = test_module_environment(work, dict(os.environ))
+                        environment = module_path(environment, Path('scripts') / gate_request['module'], variant)
                         if warming:
                             environment.pop('TEST_TIMES_OUT', None)
                         environment['CONF_DIR'] = str(repo / 'config')
@@ -351,6 +383,19 @@ def put(name, content=None, *, source=None):
 
 
 CANDIDATE_GUEST = r'''import contextlib, json, os, pathlib, subprocess, threading, time, traceback
+def run_test_suites(*args, **options):
+    # Import checks also use test_module_environment. Select the path at job launch.
+    start = gate_runner.start_gate_job
+    def launch(suite, path, argv, repo, environment, log, **job):
+        if job.get('kind', gate_runner.GateJobKind.TEST_MODULE) is gate_runner.GateJobKind.TEST_MODULE:
+            environment = module_path(environment, path.relative_to(repo))
+        return start(suite, path, argv, repo, environment, log, **job)
+    gate_runner.start_gate_job = launch
+    try:
+        return gate_runner.run_suites(*args, **options)
+    finally:
+        gate_runner.start_gate_job = start
+
 def busy_cpu_seconds():
     ticks = list(map(int, pathlib.Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
     return (sum(ticks) - ticks[3] - ticks[4] - ticks[7]) / os.sysconf('SC_CLK_TCK')
@@ -418,7 +463,7 @@ try:
             if 'imports' in gate_request:
                 from scripts.production.gate_modules import read_import_paths
                 import_options['imports'] = read_import_paths(gate_request['imports'])
-            gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
+            gate = run_test_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
                                         fail_fast=gate_request.get('fail_fast') is True,
@@ -436,7 +481,7 @@ try:
                 print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "
                       + f'of {len(measured)} modules', flush=True)
         else:
-            gate = gate_runner.run_suites(repo, full=True, machine=machine,
+            gate = run_test_suites(repo, full=True, machine=machine,
                                         suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
         result['max_running_jobs'] = getattr(gate, 'max_jobs', result['vcpus'])
@@ -486,11 +531,26 @@ finally:
 '''
 
 
+def module_path(root: Path, links: dict[str, object], request: dict[str, object],
+                environment: dict[str, str], module: Path, variant: str = 'changed') -> dict[str, str]:
+    if style_tools.STYLE not in links or (variant == 'base' and request.get('style_base_missing')):
+        return environment
+    name = style_tools.BASE if variant == 'base' and style_tools.BASE in links else style_tools.STYLE
+    folder = root / name
+    result = {**environment, 'PATH': str(folder) + os.pathsep + environment['PATH']}
+    if module.is_relative_to('scripts/style'):
+        binary = str(folder / style_tools.PROGRAM)
+        result.update(STYLE_READER_BINARY=binary, STYLE_TEST_FINDING_BINARY=binary)
+    return result
+
+
 def run_guest(root: Path, links: dict[str, object], result: dict[str, object]) -> None:
     """Run the verified candidate with its own suite and record code."""
     request = (cast(dict[str, object], json.loads((root / 'request.json').read_text()))
                if links.get('production') else {})
+    from functools import partial
     namespace: dict[str, object] = {
+        'module_path': partial(module_path, root, links, request),
         'root': root, 'links': links, 'result': result, 'log': root / 'gate.log', 'gate_request': request,
         'encode_run': encode_run, 'completion_record': completion_record,
     }
@@ -513,7 +573,7 @@ class GuestSourceRejected(ValueError):
 
 
 def restore_current_files(root: Path, links: Mapping[str, str], request: dict[str, object],
-                          get: Callable[[str, Path], None]) -> Path:
+                          get: Callable[[str, Path], None], *, cargo_source: bool = False) -> Path:
     """Verify the source and check out the requested trees."""
     repo = root / 'repo'
     package = root / 'current-files.pack'
@@ -527,6 +587,8 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
             raise GuestSourceRejected('GuestSourceRejected: the requested commit or tree differs')
 
     try:
+        if not cargo_source and not links.get('origin', '').strip():
+            raise GuestSourceRejected('GuestSourceRejected: missing origin URL')
         origin_main = str(request['origin_main'])
         revisions: dict[str, tuple[str, str]] = {}
         if request.get('task') == 'paired':
@@ -570,6 +632,8 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
                 # Share the objects and preserve the shallow history in each checkout.
                 _ = (checkout / '.git/objects/info/alternates').write_text(str(repo.resolve() / '.git/objects') + '\n')
                 _ = (checkout / '.git/shallow').write_text(shallow)
+            if not cargo_source:
+                _ = git(checkout, 'remote', 'add', '--', 'origin', links['origin'])
             _ = git(checkout, 'update-ref', 'refs/remotes/origin/main', origin_main)
             _ = git(checkout, 'checkout', '--detach', commit)
         return root / 'changed' if request.get('task') == 'paired' else repo
@@ -1056,6 +1120,56 @@ def wait_for_metadata(root: Path) -> None:
         fcntl.flock(metadata, fcntl.LOCK_SH)
 
 
+def start_browser_read(root: Path) -> threading.Thread:
+    """Read the files of the first Chromium start in the background.
+
+    A new disk loads each block from its snapshot at the first read.
+    Each thread is a daemon, so the guest can end during the read. An executor joins its threads at the exit.
+    """
+    from contextlib import suppress
+    import shutil
+    import signal
+
+    part_bytes = 8 * 1024 ** 2
+    sizes: list[int] = []
+
+    def read_parts(parts: list[tuple[Path, int]]) -> None:
+        with suppress(OSError):
+            for path, start in parts:
+                with path.open('rb', buffering=0) as source:
+                    _ = source.seek(start)
+                    sizes.append(len(source.read(part_bytes)))
+
+    def read_files() -> None:
+        started = time.monotonic()
+        try:
+            # The chromium command is a script that names the program file.
+            program = re.search(r'/[^" ]*/libexec/chromium/chromium', Path(shutil.which('chromium') or '').read_text())
+            if program is None:
+                return
+            files = [Path(program[0]).with_name(name) for name in ('chromium', 'resources.pak', 'icudtl.dat')]
+            parts = [(path, start) for path in files for start in range(0, path.stat().st_size, part_bytes)]
+            readers = [threading.Thread(target=read_parts, args=(parts[first::4],), daemon=True) for first in range(4)]
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join()
+            with (root / 'boot.log').open('a') as log:
+                _ = log.write(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                              + f' browser files read: {sum(sizes) // 1024 ** 2} MiB in {time.monotonic() - started:.1f} s\n')
+        except (OSError, ValueError):
+            pass
+
+    # The main thread receives each signal. The readers get this mask from their parent thread.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+    try:
+        reader = threading.Thread(target=read_files, daemon=True)
+        reader.start()
+    finally:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    return reader
+
+
 # The live bootstrap verifies the tree before it calls the candidate entry point.
 GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
@@ -1084,6 +1198,7 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
 ''' + GUEST_TRANSFERS + CURRENT_FILES_GUEST_SOURCE + '\n' + _SOURCE_COPY_GUEST
          + f'from pathlib import Path\nBOX_USAGE_LOG = {BOX_USAGE_LOG!r}\n'
          + inspect.getsource(log_box_end) + '\n' + inspect.getsource(wait_for_metadata) + '\n'
+         + 'import re, threading\n' + inspect.getsource(start_browser_read) + '\n'
          + r'''links['boot'] = 'warm' if (root / 'prepared').exists() else 'cold'
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
 if links.get('production') and links['step'] == 'size' and gate_request.get('task') != 'paired':
@@ -1120,6 +1235,8 @@ try:
             for name, version in zip(names, tools.map(tool_version, names)):
                 result['tools'][name] = version
         stage('tools checked')
+        if links.get('production') and gate_request.get('task') != 'cargo':
+            start_browser_read(root)
         result['tools']['python_sqlite'] = sqlite3.sqlite_version
     if links['step'] == 'start':
         result['tools_ready_at'] = time.time()
@@ -1191,7 +1308,11 @@ try:
         if timing_get is not None and timing_get.wait() == 0:
             # Keep the candidate's existing timing read and JSON check.
             links['module_seconds'] = timing_path.as_uri()
-        entry(root, links, result)
+        if gate_request.get('task') == 'cargo':
+            from scripts.aws_target import cargo_box
+            result.update(cargo_box.run_guest(root, gate_request, links, get))
+        else:
+            entry(root, links, result)
 except Exception as error:
     source_copy_reply(cancel=True)
     timing_transfer.close()
@@ -1313,11 +1434,6 @@ END {
 }'''
 
 
-# AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
-# so natedev starts the next box before AWS ends this one.
-SPOT_NOTICE_PREFIX = 'Spot notice: '
-
-
 def spot_notice_read() -> str:
     metadata = 'http://169.254.169.254/latest/'
     return f'''read_spot_notice() {{
@@ -1415,6 +1531,14 @@ trap boot_failed EXIT
 GATE_IMAGE_OWNER_TAG = 'cloud-claude-gate-image'
 
 
+STYLE_INSTALL = r"""
+printf '%s  %s\n' "$2" "$1" | sha256sum -c - || { echo "cargo-style sha256 failed" >&2; exit 21; }
+rm -rf -- "$3" && mkdir "$3" && tar -xzf "$1" -C "$3" || exit 22
+nix-store --import < "$3/closure" >/dev/null || exit 23
+rm "$3/closure" "$1"
+"""
+
+
 def user_data(links: dict[str, str], revision: str, lifetime_minutes: int, log_push_s: float,
               module_time_limit_s: float, *, tool_paths: tuple[str, ...] = ()) -> str:
     """Run directly in amazon-init on each boot."""
@@ -1438,7 +1562,7 @@ fi
         cold = warm = 'boot_error' if 'boot_error' in links else 'result'
     else:
         cold, warm = 'ready-cold', 'ready-warm'
-    shell_links = {'log', 'guest', 'request', cold, warm}
+    shell_links = {'log', 'guest', 'request', *style_tools.NAMES, cold, warm}
     signed = set(signed_urls(links))
     link_rows = '\n'.join(
         f'{json.dumps(key)}\t{int(key in shell_links)}\t{int(value in signed)}\t{json.dumps(value)}'
@@ -1446,6 +1570,30 @@ fi
     def download(key: str, name: str) -> str:
         return (f"gate_curl 'GET {key}' --config \"$box_dir/{key}.curl\" {shlex.join(BOX_CURL_RETRY)} "
                 f'--max-time 60 -o "$box_dir/{name}"\n')
+    starts = ends = ''
+    for name in style_tools.NAMES:
+        if name not in links:
+            continue
+        archive = name + '.tar.gz'
+        digest = shlex.quote(links[name + '_sha256'])
+        starts += f'''(
+{download(name, archive).rstrip()} || exit 20
+bash -ec {shlex.quote(STYLE_INSTALL)} install "$box_dir/{archive}" {digest} "$box_dir/{name}"
+) &
+{name}_pid=$!
+'''
+        ends += f'''wait "${name}_pid" || {{
+    case $? in
+        20) cause=download ;;
+        21) cause=sha256 ;;
+        22) cause=unpack ;;
+        23) cause=import ;;
+        *) cause=setup ;;
+    esac
+    echo "$(date --utc +%FT%TZ) stage=cargo-style $cause failed"
+    exit 1
+}}
+'''
     downloads = download('guest', 'guest.py')
     if 'request' in links:
         downloads = (downloads.rstrip() + ' &\nguest_pid=$!\nrequest_status=0\n'
@@ -1471,10 +1619,10 @@ fi
     cpu_work_unavailable = shlex.join(f'box_start {key}=unavailable' for key in BOX_CPU_WORK_FIELDS)
     session = '''set +x +v
 umask 022
-''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+''' + SHELL_CURL + starts + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 ''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
     printf '%s\\n' {cpu_work_unavailable} >> "$box_dir/boot.log" || :
-''' + box_metadata_log() + downloads
+''' + box_metadata_log() + downloads + ends
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=
 tool_outputs=$(readlink -f /etc/gate-tools/profile) || tool_outputs=
@@ -1503,7 +1651,8 @@ done
     printf '</fontconfig>\\n'
 } > "$box_dir/fonts.conf"
 '''
-    profile = f'''ln -sf "$(command -v bash)" /bin/bash
+    cargo_id = 'ln -sf "$(command -v id)" /usr/bin/id\n' if 'cargo_source' in links else ''
+    profile = f'''{cargo_id}ln -sf "$(command -v bash)" /bin/bash
 ln -sf "$(command -v zsh)" /bin/zsh
 mkdir -p "$box_dir/tool-profile"
 cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"

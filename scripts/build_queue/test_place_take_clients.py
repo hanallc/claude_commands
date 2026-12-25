@@ -12,12 +12,15 @@ import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_records as records
-from scripts.build_queue import first_step, memory_feed, placement, queue_place, test_memory_feed
+from scripts.build_queue import first_step, memory_feed, pending_replacement, placement, queue_place, test_memory_feed
+from scripts.build_queue import admission_service as service
+from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED
 from scripts.build_queue.admission_test_support import (
-    AdmissionFixture, Exchange, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes, wait_reply,
+    AdmissionFixture, Exchange, FixedSystemReader, GIB, ScriptedTransport, admitted_reply, publish_fixture_view, reply_bytes, wait_reply,
 )
-from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
-from scripts.build_queue.placement_test_support import local_candidate, placement_request
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON, NotReplaced
+from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+from scripts.build_queue.test_place_take import mac_step, unit_place, unit_request, wait_in_line
 from scripts.lib import build_folders
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -115,6 +118,25 @@ class ReplacedClientTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), errors_text)
             self.assertEqual(output.getvalue(), output_text)
 
+    def test_replace_refusal_prints_once_with_or_without_a_pin(self) -> None:
+        reason = "--replace 11:22 names no waiting run of unit queue in fixture; this run did not enter the line"
+        # A step that needs macos gets no mark for this refusal, so a held lint cannot hide it.
+        for flags in ([], ["--needs", "macos"], ["--pinned-refusals"]):
+            pinned = "--pinned-refusals" in flags
+            with self.subTest(flags=flags), AdmissionFixture() as fixture:
+                answer_with(fixture, Exchange(reply_bytes(wire.Refused(reason))))
+                request = placement_request(fixture)
+
+                def place(*_args: object) -> None:
+                    _ = client.request_placement(request, report_refusal=not pinned)
+
+                with mock.patch.object(client, "_place_step", side_effect=place), redirect_stderr(io.StringIO()) as errors, \
+                     redirect_stdout(io.StringIO()) as output:
+                    status = client.main(["place-step", "--since", "1", "--assignment-file", "/nonexistent/a", *flags])
+                self.assertEqual(status, 2)
+                self.assertEqual(errors.getvalue(), "" if pinned else reason + "\n")
+                self.assertEqual(output.getvalue(), f"refused\t{reason}\n" if pinned else "")
+
     def test_a_named_machine_refusal_reads_as_the_rule_not_an_outage(self) -> None:
         with AdmissionFixture() as fixture:
             answer_with(fixture, Exchange(reply_bytes(wire.Refused(NAMED_REASON))))
@@ -123,12 +145,15 @@ class ReplacedClientTests(unittest.TestCase):
             self.assertEqual(refused.exception.reason, NAMED_REASON)
             self.assertEqual(errors.getvalue(), NAMED_REASON + "\n")
         arguments = ["place-step", "--since", "1", "--assignment-file", "/nonexistent/assignment.json"]
-        for pinned, output_text in ((False, ""), (True, f"refused\t{NAMED_REASON}\n")):
-            with self.subTest(pinned=pinned), \
+        # A step that needs macos gets the reason as a mark, so its caller can tell it from a refused replacement.
+        for flags, output_text in (([], ""), (["--needs", "linux-only"], ""),
+                                   (["--needs", "macos"], f"refused\t{NAMED_REASON}\n"),
+                                   (["--pinned-refusals"], f"refused\t{NAMED_REASON}\n")):
+            with self.subTest(flags=flags), \
                  mock.patch.dict(os.environ, {client.RESERVED_STEP_ENV: ""}), \
                  mock.patch.object(client, "_place_step", side_effect=client.NamedMachinesRefused(NAMED_REASON)), \
                  redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
-                status = client.main([*arguments, *(["--pinned-refusals"] if pinned else [])])
+                status = client.main([*arguments, *flags])
             self.assertEqual(status, 2)
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual(output.getvalue(), output_text)
@@ -166,6 +191,65 @@ class ReplacedClientTests(unittest.TestCase):
                     CopyQueuePosition(request.episode, request.since),
                     wire.RunIdentity(request.owner.pid, request.owner.start_time), replaces=replaced)
                 self.assertEqual(program.refresh().identity.replaces, replaced)
+
+    def test_a_grant_ends_the_pending_ids_and_a_wait_or_a_refusal_keeps_them(self) -> None:
+        run, replaced = wire.RunIdentity(4242, "99"), (wire.RunIdentity(11, "22"),)
+        refusal = "--replace 11:22 names no waiting run of unit queue in fixture; this run did not enter the line"
+        for kind in ("refusal", "wait", "grant"):
+            with self.subTest(kind), AdmissionFixture() as fixture:
+                request = placement_request(fixture)
+                request = replace(request, run=run, identity=replace(request.identity, replaces=replaced))
+                answer = (wire.Refused(refusal) if kind == "refusal"
+                          else wire.PlacementWait(request.episode, request.since, 1, (), wire.PlacementResourceWait("mac", "busy"))
+                          if kind == "wait"
+                          else wire.Assignment(placement.PlacementAssignment(request.episode, "attempt",
+                              request.constraints.candidates[0].destination, request.constraints.source_key, request.owner,
+                              request.constraints.session, request.since)))
+                answer_with(fixture, Exchange(reply_bytes(answer)))
+                environment = pending_replacement.save(fixture.root / "pending.json",
+                                                       pending_replacement.PendingReplacement(run, replaced))
+                with mock.patch.dict(os.environ, environment), redirect_stderr(io.StringIO()):
+                    # A program that starts its own run in the same process tree does not get the ids.
+                    self.assertEqual(pending_replacement.runs_to_replace(wire.RunIdentity(4243, "99")), ())
+                    self.assertEqual(pending_replacement.runs_to_replace(run), replaced)
+                    if kind == "refusal":
+                        with self.assertRaises(client.ReplacementRefused):
+                            _ = client.request_placement(request)
+                    else:
+                        self.assertEqual(client.request_placement(request), answer)
+                    self.assertEqual(pending_replacement.runs_to_replace(run), () if kind == "grant" else replaced)
+                    self.assertEqual(pending_replacement.is_pending(os.environ), kind != "grant")
+
+    def test_a_wait_before_the_queue_knows_the_run_keeps_the_ids_for_the_next_request(self) -> None:
+        with PlacementFixture() as fixture:
+            old_run = fixture.run_owner()
+            wait_in_line(fixture, unit_request(fixture, old_run))
+            _ = fixture.run_pass()
+            reading = fixture.server.system_evidence
+            assert isinstance(reading, service.SystemEvidence)
+            answer_with(fixture, *(Exchange(answer=lambda item: fixture.server.handle_request(item)[0]) for _ in range(2)))
+            reader = fixture.server.system_reader
+            # The process reading of the queue is older than the new run.
+            fixture.server.system_reader = FixedSystemReader(reading)
+            new_run = fixture.run_owner()
+            environment = pending_replacement.save(fixture.root / "pending.json",
+                                                   pending_replacement.PendingReplacement(new_run, (old_run,)))
+
+            def next_request() -> wire.PlacementRequest:
+                request = mac_step(fixture, new_run)
+                return replace(request, identity=replace(request.identity, job=GATE_JOB_NOT_RECORDED,
+                                                         replaces=pending_replacement.runs_to_replace(new_run)))
+
+            with mock.patch.dict(os.environ, environment):
+                first = next_request()
+                self.assertEqual(client.request_placement(first), wire.PlacementWait(first.episode, first.since, 0, ()))
+                self.assertIsInstance(unit_place(fixture, old_run).replaced_by, NotReplaced)
+                fixture.server.system_reader = reader
+                second = next_request()
+                self.assertEqual(second.identity.replaces, (old_run,))
+                self.assertIsInstance(client.request_placement(second), wire.PlacementWait)
+            self.assertEqual(unit_place(fixture, old_run).replaced_by, new_run)
+
 
 class TeamRunsTests(unittest.TestCase):
     """List 590: the first wait names the other waiting runs of the unit, and a unit withdraws its own run."""
@@ -258,7 +342,7 @@ class PlaceTakePageTests(unittest.TestCase):
         return memory_feed.reading()
 
     def held_page(self, *places: records.HeldPlace) -> memory_feed.MemoryPage:
-        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading(), ())
+        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading())
         return self.page(replace(reading, held_places=places))
 
     def test_a_held_place_shows_one_row_in_arrival_order_with_no_machine_and_no_memory(self) -> None:
@@ -285,7 +369,7 @@ class PlaceTakePageTests(unittest.TestCase):
         self.assertEqual(row["kept_until"], "17:10 UTC")
 
     def test_a_run_that_took_a_place_shows_its_order_note(self) -> None:
-        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading(), ())
+        reading = test_memory_feed.queued_reading(test_memory_feed.reservation_reading())
         waiting = reading.view.waiting
         took = (replace(waiting[0], took_place="failed"), replace(waiting[1], took_place="waiting"), *waiting[2:])
         reading = replace(reading, view=replace(reading.view, waiting=took))

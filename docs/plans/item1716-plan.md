@@ -72,11 +72,38 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 
 **Pilot acceptance.** nate's scope (December 12): natedev only, a few switches, real accounts, short tests, and nothing that affects running roles.
 
-1. Run on natedev only, with the `i1716-` test roles on the normal launch path. Use accounts that no live group uses.
+1. Run on natedev only, with the `i1716-` test roles on the normal launch path. Use a Claude account that no live group uses. The Codex test account can be the account of the live workers (List 5951).
 2. Run 3 profile switches from Claude to Codex and 3 from Codex to Claude over the test roles. Run no matched account controls and no time statistics.
 3. For each switch, prove the role continues its work: the same staff ID and conversation history, the same task, the same worker threads, and the next step done. Record the proof per switch.
 4. Change only `i1716-` rows through `set-model --member`. Reset those rows at the end.
 5. Copy, link or read no credential or auth file. Ask nate for no login.
+
+**Pilot run 3 (List 2451).** nate limited this run on December 14 (11:26 HKT): "This only needs to be done on natedev and a few times to make sure the work can be picked up correctly." It makes six switches with four test members. It follows steps 1–5 above. The operator is morticia. File and line references are to `a47c29e2d1`.
+
+1. The test accounts are claude6 for Claude and codex2 for Codex. codex2 is also the account of the live workers. nate said "yes" to this on December 22 (12:07 +07). The run adds, changes and removes only the model rows of its own test members (step 9).
+2. Run `accounts.py test-accounts preview CLAUDE CODEX`. Then run the same command with `submit`. Stop if it refuses. It refuses a Claude account that a live group uses, and an account that a live member pin uses. It accepts the Codex account of the live workers (List 5951). Before the save, check that claude6 is signed in and has quota.
+3. The production document and its log are untracked, Git-ignored files in the main checkout. The document has an absolute `Merge checkout` path (`scripts/production/production_admission.py:153`).
+4. Start the members in this order. Run each command directly, never in a detached run.
+   1. The producer `i1716-pilot-producer`.
+   2. The showrunner `i1716-pilot-showrunner`. nate types the command in the tab of the test producer.
+   3. The merge unit: `add_unit.py --production i1716-pilot-showrunner --unit-type merge --code-mode i1716-pilot-merge`. A new production refuses other units before its merge unit serves (`scripts/production/add_unit.py:285`). Code Mode starts a Claude unit with Remote Control.
+   4. The unit `i1716-pilot-director`, with a Codex profile and the Codex test account.
+   5. The worker `i1716-pilot-worker`, with `worker.py add` from the pane of the unit `i1716-pilot-director`.
+5. After each start, record the staff ID. Staff IDs are UUIDs and contain no name (`scripts/production/staff.py:3877`). Before each later action, check the ID, the test kind and the ID of the parent. Use the ID as the target.
+6. Make the six switches with `agents set-model ROLE MODEL EFFORT --member STAFF_ID --account LABEL`, first with `--dry-run`. `ROLE` is the base role, not the test kind. Switch the producer and the showrunner to Codex and the worker to Claude. Then switch each one back. A switch does not use `restart-one`.
+7. The switch command checks the credentials of the target account on its normal path (`scripts/accounts/accounts.py:2519`). This check is permitted. The operator reads no credential or auth file.
+8. For each switch, record the same staff ID, parent, conversation and task before and after, and the first finished step after it.
+9. Change only these rows of `config/models.conf`. The UUIDs are the IDs from step 5.
+   - `producer.i1716-pilot-producer`
+   - `showrunner.i1716-pilot-showrunner`
+   - `worker.WORKER_UUID`
+   - `unit.%00/DIRECTOR_UUID`, `unit.i1716-pilot-director` and `unit.i1716-pilot-showrunner/i1716-pilot-director`. The start of the Codex unit uses one of them.
+10. At the end, remove each row that exists with `agents set-model ROLE --member STAFF_ID --remove-override`. Then run `agents retire STAFF_ID` for the director unit, the merge unit, the showrunner and the producer, in this order. The retire of a unit includes its workers (`scripts/agents/shutdown.py:3563`).
+11. The retire of the producer needs no handoff file and one run after List 5914 and List 5917 are on main. Before that, it needs `handoff.md` and a second run.
+12. Do not run `agents prune-test-state`. It has no member selector and can remove the test state of other work (`scripts/agents/shutdown.py:1454`).
+13. Check that no staff row, model row, pane or folder of the test members stays. Remove the merge checkout with `worktrees.py finish`.
+
+Stop at once and retire the test members if a live member changes, or if a test account has less than 20% of its 5-hour limit, or if codex2 has less than 50% of its week limit.
 
 ## Phases
 
@@ -192,12 +219,22 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 - Phase 10 builds the move form and adds the request record to the family-switch path.
 - The control table and before shots are in the phase 5 run folder (`control_table.md`, `mockup/`).
 
-### Phase 6 — Run the six-role acceptance pilot  · status: todo
+### Phase 6 — Run the six-role acceptance pilot  · status: done
 
 **Depends on:** Phase 5
 **Waits for:** wednesday phase 7, pugsley phase 5, and gomez phase 3 on `familyplan-worktree`.
 
 gomez phase 3 restores reservations. pugsley phase 5 supplies fresh jobs, recovered dispatches and usage receipts. wednesday phase 7 supplies quota recovery, local job counts and the compatible decoder. Phase 5 connects Accounts. Use the compatible reader that passed the first unit pilot.
+
+#### State on main (December 24)
+
+| Spec | State |
+| --- | --- |
+| 1, 2, 3, 5 | Done by pilot run 3 (Lists 2451 and 2452). Nine switches and 12 work steps are proved. The test roles retired on December 23: `1836bc7275`, `fe1718d167`, `f5859b1086`. The retirement replaced the row reset. |
+| 4 | Done: `0cf908b34b`, `ca778a30d7`, `18ea780d0f`. `scripts/review_links/serve.py:2411` supplies the job counts. |
+| 6 | Done: `0cf908b34b`. |
+| 7 | Done: `0cf908b34b`. |
+| Pilot evidence in `agent-registry.md` | Not done. Phase 7 holds this part. |
 
 #### Work Order
 
@@ -209,7 +246,7 @@ Start the pilot unit and worker from their test parent sessions.
 
 **Spec:**
 
-1. Launch the four test roles on the normal launch path, on accounts that no live group uses. Check each staff ID, parent and pane.
+1. Launch the four test roles on the normal launch path, on the test accounts of the pilot acceptance. Check each staff ID, parent and pane.
 2. Run Pilot acceptance steps 1–5. Before each command, check that the target is a recorded `i1716-` staff ID.
 3. Retire the test roles and reset their `i1716-` rows at the end.
 4. The installed Accounts form shows document job counts only when a caller supplies the `DocumentJobSessions` projection. Make the form read the wednesday verified local job counts. Keep the fixture regression.
@@ -241,6 +278,15 @@ Start the pilot unit and worker from their test parent sessions.
 
 Phase 6 supplies the six switch proofs, `switch-1.md` to `switch-6.md`, and the cleanup result. They replace the two observation windows (brain's call, December 13).
 
+#### State on main (December 24)
+
+| Spec | State |
+| --- | --- |
+| 1 | Done: the record of pilot run 3 covers each role in both directions. A switch between Claude and Codex starts a new conversation. The staff ID, the name and the task stay. |
+| 2 | Done: all test roles of the pilot are retired. |
+| 3 | Not done: `docs/as-built/agent-registry.md` has no switch record and no rollout result. |
+| Rollout report to nate | Not done: no report is on record. |
+
 #### Work Order
 
 **Goal:** Decide rollout eligibility from the six Phase 6 switch proofs.
@@ -271,6 +317,19 @@ Phase 6 supplies the six switch proofs, `switch-1.md` to `switch-6.md`, and the 
 **Waits for:** wednesday phase 5 on `familyplan-worktree`.
 
 wednesday phase 5 supplies both installed publication receipts. Phase 7 records the six pilot switch proofs. Keep one compatible reader revision until Phase 7 closes.
+
+#### State on main (December 24)
+
+| Spec | State |
+| --- | --- |
+| 1 | Done: migration `2aafce623a`. natedev and the Mac have the same `config/models.conf` as main. Spec 7 holds the refusal of stale writes. |
+| 2 | Partly done: `bacab69be0`, `e462b9f5b8`. `[service_tiers]` replaced `[role_service_tiers]`. Not done: the migration receipt code (`scripts/lib/models_registry.py:2443-2530`), its two commands (`:3013`) and the check of the removed section `production.codex` (`scripts/agents/models_config.sh:282`). |
+| 3 | Done: `bacab69be0`. Pass records use the internal task names in `docs/as-built/agent-registry.md`. These replaced the worker key. |
+| 4 | Done: `bacab69be0`. The internal name `direct.impl` replaced `worker.implement` in the verification fixtures. |
+| 5 | Done: `bfd286025f`. The refusal is at `scripts/lib/registry_rows.py:132`. |
+| 6 | Not done: no code removes a completed receipt from `staff.json-profiles`. |
+| 7 | Not done: no refusal and no test for a Mac write that is older than a rename. |
+| 8 | Replaced by the normal merges to main, which deploy to both machines. The two cutover receipts of pugsley phase 5 are not checked. |
 
 #### Work Order
 
@@ -414,7 +473,7 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 records 
 
 ### Phase 9 — Write the pilot launch code  · status: done
 
-The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). `docs/as-built/agent-registry.md` describes the result. The code was on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
 
 ### Phase 10 — Build the Accounts move form  · status: todo
 
@@ -422,6 +481,14 @@ The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner
 **Waits for:** nate's approval of the move form mockup (sent to brain).
 
 Phase 5 connects the endpoint and its recovery. This phase changes the live page form. The mockup is `mockup/mockup_5c.png` in the phase 5 run folder.
+
+#### State on main (December 24)
+
+| Spec | State |
+| --- | --- |
+| 1 | Partly done: parts 5 to 5i (cover `3b723eebfb`) and List 2400 step 2 (`b1b21c1a9d`). One dialog has one submit label, **Save**, which replaced Move. Not done: the words Eligible, Ineligible, Source key, Revision and Operation (`scripts/review_links/accounts_page.py:4621,4636,4691`), and a caller for `NextJobProfileRevision` (`:2577,2652`). |
+| 2 | Partly done: the new form replaced the Add override label, the Change and Remove group and the "Override for" text. "The peer is stale" is only in test data. The adapter comment is gone. Not done: the capitals of "Move to" (`:2983`), the Cancel outline at 1.36:1 (`:3003`), the word "Current" in a receipt (`:4626`), the control table, and two finding IDs (`scripts/review_links/test_accounts_page.py:8850,8868`). |
+| 3 | Done: `scripts/review_links/test_serve.py:1109,1112`. |
 
 #### Work Order
 

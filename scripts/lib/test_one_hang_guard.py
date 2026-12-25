@@ -8,6 +8,7 @@ import tempfile
 from typing import final
 import unittest
 
+from scripts.lib.ast_walk import append_children, walk_nodes
 from scripts.lib.source_scan_test_support import module_nodes
 
 
@@ -29,7 +30,8 @@ def violations(repository: Path) -> list[str]:
 def file_violations(relative: Path, tree: ast.Module) -> list[str]:
     """Find local copies and other sources of the guard in one parsed file."""
     found: list[str] = []
-    if relative != Path("scripts/lib/test_hang_guard.py"):
+    shared_guard = relative == Path("scripts/lib/test_hang_guard.py")
+    if not shared_guard:
         module_scope: list[ast.AST] = list(tree.body)
         while module_scope:
             statement = module_scope.pop()
@@ -44,14 +46,15 @@ def file_violations(relative: Path, tree: ast.Module) -> list[str]:
                     f"{relative}:{statement.lineno}: module alias for {statement.value.id}; "
                     + "import it from scripts/lib/test_hang_guard.py"
                 )
-            module_scope.extend(ast.iter_child_nodes(statement))
+            append_children(statement, module_scope)
     for node in module_nodes(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if relative != Path("scripts/lib/test_hang_guard.py") and any(
+            if not shared_guard and any(
                 isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store)
                 and target.id == "TEST_HANG_GUARD_SECS"
-                for assignment in targets for target in ast.walk(assignment)
+                for assignment in targets
+                for target in ((assignment,) if isinstance(assignment, ast.Name) else walk_nodes(assignment))
             ):
                 found.append(
                     f"{relative}:{node.lineno}: local TEST_HANG_GUARD_SECS; "

@@ -28,7 +28,7 @@ from types import SimpleNamespace
 from typing import cast, final, override
 from unittest.mock import patch
 
-from scripts.accounts import accounts, refusal_watch, refusals
+from scripts.accounts import accounts, moves, refusal_watch, refusals, role_map
 from scripts.agents import detached_run_process, detached_runs, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
 from scripts.direct import assign, progress_history
 from scripts.herdr import pane_reader, herdr, herdr_types, pass_notices, side_pane, turn_end, worker_panes
@@ -388,6 +388,7 @@ class TurnEndTests(unittest.TestCase):
 
         with (patch.object(send, "_send", side_effect=route_notice),
               patch.object(send, "machine", return_value="mac"),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.ATTACHED),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             self.assertIs(self.case.finish(name), turn_end.TurnOutcome.DONE)
             _ = self.case.finish(name)
@@ -729,6 +730,7 @@ class TurnEndTests(unittest.TestCase):
                         self.assertTrue(free)
                 queued, = send.read_queue(queue)
                 self.assertIn("The final type check passed.", queued["text"])
+                self.assertFalse(queued.get("resume_failure"))
                 self.assertNotIn(pane, world.locations)
                 self.assertEqual(len(world.launches), launches)
                 self.assertTrue(send.take_kept_request(row.id), attempt)
@@ -1167,6 +1169,47 @@ class TurnEndTests(unittest.TestCase):
                 blocked.assert_called_once_with([], account, window=refusals.UnknownWindow(),
                     refused_at=quota_alert.RefusedAt(datetime.fromisoformat(refused_at)),
                     stopped=quota_alert.StoppedWorker(str(self.case.fixture.parent.current_session), row.name))
+
+    def test_normal_worker_tells_the_director_once_when_the_phone_alert_fails(self) -> None:
+        root = self.case.fixture.root
+        _ = write_registry(root / "conf/models.conf", {"roles": {"worker": "codex:gpt-test:high, claude:opus:high",
+                                                                "worker.review": "codex:gpt-test:high, claude:opus:xhigh"}})
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
+                                     root / "conf/accounts.conf")
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        row = self.case.agent.row(self.case.agent.submitted[-1][0])
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.CodexBackend)
+        account = agent_accounts.KnownCodexAccount(backend.codex_home, "worker@example.invalid", "codex1")
+        workers = accounts.CodexWorkersAccount(account.label, account.home)
+        readings = quota_alert.CodexAlertPassReadings(workers, account, ())
+        refusal = refusal_watch.TranscriptRefusal("fixture-refusal", quota_alert.RefusedAt(datetime.now(timezone.utc)),
+                                                  refusals.KnownWindow("weekly"), "Weekly limit")
+        with (patch.dict(os.environ, {"QUOTA_TEST_ROLE": ""}),
+              patch.object(refusal_watch, "transcript_refusal", return_value=refusal),
+              patch.object(agent_accounts, "codex_account", return_value=account),
+              patch.object(note_file, "read_notes", return_value=[]),
+              patch.object(quota_alert, "resolve_codex_readings", return_value=readings),
+              patch.object(quota_alert, "_save_codex_readings"),
+              patch.object(quota_alert, "_finish_workers_transitions"),
+              patch.object(quota_alert, "workers_entry_pending", return_value=False),
+              patch.object(quota_alert, "STATE", root / "quota-alert.json"),
+              patch.object(refusals, "stored_reading", return_value=refusals.NoWindow()),
+              patch.object(refusals, "store_file", return_value=root / "refusals.json"),
+              patch.object(role_map, "read_role_map", return_value=role_map.RoleMap({}, account.label)),
+              patch.object(accounts, "pick", return_value=accounts.NoAccountWithRoom(accounts.NoResetKnown(), ())),
+              patch.object(moves, "read_moves", return_value=[]),
+              patch.object(moves, "append_move"),
+              patch.object(quota_alert, "tell_user", return_value=quota_alert.PushFailed("phone offline")) as phone,
+              patch.object(quota_alert, "relay", return_value=None) as relay):
+            lines = turn_end.report_quota_refusals()
+            self.assertIn("quota refusal codex1 -> user: not delivered: phone offline", lines)
+            self.assertEqual(worker_panes.worker_pass(row, self.case.run_dir)["quota_refusal"], refusal.entry_id)
+            self.assertEqual(turn_end.report_quota_refusals(), [])
+            phone.assert_called_once()
+            expected = quota_alert.stopped_worker_relay(row.name, quota_alert.REFUSAL_OUTCOME_UNKNOWN)
+            relay.assert_called_once_with(f"session:{self.case.fixture.parent.current_session}", expected, None)
 
     def test_manual_quota_refusal_retries_the_same_entry_until_relay_accepts(self) -> None:
         self.use_test_parent()
@@ -3377,6 +3420,21 @@ class TurnEndTests(unittest.TestCase):
         finished = progress_history.hook_completion(worker_panes.worker_pass(row, self.case.run_dir))
         assert isinstance(finished, progress_history.HookCompletion)
         self.assertTrue(finished.finished)
+
+        with self.subTest(end_worker=True):
+            name = "end-on-close"
+            result = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), "impl", self.case.prompt,
+                session_dir=self.case.run_dir, slot=name, phase="8", kind="impl", launcher_command=["assign.sh"],
+                reply=self.case.reply, completion_actions=pass_recorder.CompletionActions(end_worker=True))
+            self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
+            self.case.agent.notice_failures = 1
+            with self.assertRaisesRegex(ValueError, "director message failed"):
+                _ = self.case.finish(name)
+            with (patch.object(self.case.fixture.world, "close_terminal_pane", return_value=False),
+                  redirect_stderr(io.StringIO())):
+                self.assertIs(worker.restore(self.case.fixture.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(self.case.agent.notices[-1].count("pane close is incomplete"), 1)
+            self.assertIs(worker.restore(self.case.fixture.parent.id), worker.ExitCode.OK)
 
         for failure in ("pane close", "state write"):
             with self.subTest(retry="finish-pass after recorder cancellation", failure=failure):

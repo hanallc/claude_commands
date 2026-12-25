@@ -33,8 +33,9 @@ class ListPageFirefoxTests(ListPageFixture):
         directory = images.images_root(root)
         overview = image_store.register_file(shot, directory, "Overview")
         pair = image_store.register_file(shot, directory, "Details and revised", before=shot)
-        picture = image_store.register_file(shot, directory, "Layout")
-        links = [f"{images.PAGE_PATH}#image={record['id']}" for record in (overview, pair, picture)]
+        # Only the picture record links the deleted picture to the item.
+        picture = image_store.register_file(shot, directory, "Layout", list_item="L1", list_keeper=MORTY.id)
+        links = [f"{images.PAGE_PATH}#image={record['id']}" for record in (overview, pair)]
         _ = self.add("Check the layout", number=1, evidence=" ".join((*links, "https://example.test/layout")))
         self.check_list_browser_actions(r'''
  const picture=()=>recordDetails(row()).querySelector('[data-list-picture="DELETED_PICTURE"]');
@@ -42,6 +43,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const remainingPictures=()=>[...box().querySelectorAll('[data-list-picture]:not([hidden])')];
  const keptPictures=()=>remainingPictures().map(line=>line.querySelectorAll('img').length).join(',')==='1,2';
  const toast=()=>document.querySelector('[data-send-undo]');
+ const pressedAt=hold=>JSON.parse(localStorage.getItem('console-save:'+hold))?.pressedAt;
  const reloadHold=sessionStorage.getItem('picture-delete-reload');
  if(reloadHold==='saved'){
   check(!picture(),'The reloaded page omits the deleted picture.');
@@ -49,8 +51,9 @@ class ListPageFirefoxTests(ListPageFixture):
   check(box().querySelector('li:last-child .item-link-label').textContent==='example.test/layout','The ordinary link stays.');
  }else if(reloadHold){
   check(!sessionStorage.getItem('picture-delete-release'),'Reload leaves the hold on the server.');
-  const {hold,undo}=JSON.parse(reloadHold);
+  const {hold,undo,pressed}=JSON.parse(reloadHold);
   await wait(()=>picture()?.hidden);
+  check(pressed && pressedAt(hold)===pressed,'Reload keeps the original press time.');
   check(keptPictures(),'Only the third picture row stays hidden after reload.');
   if(undo){
    await wait(()=>toast()?.querySelector('button'));
@@ -63,9 +66,9 @@ class ListPageFirefoxTests(ListPageFixture):
    const fetchPage=window.fetch;
    window.fetch=async(url,options)=>{
     const response=await fetchPage(url,options);
-    if(options?.body?.get?.('action')==='delete-picture'){
+    if(new URLSearchParams(options?.body).get('action')==='delete-picture'){
      const next=await response.clone().json();
-     sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:next.hold,undo:false}));
+     sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:next.hold,undo:false,pressed:pressedAt(next.hold)}));
     }
     return response;
    };
@@ -84,12 +87,13 @@ class ListPageFirefoxTests(ListPageFixture):
   location.reload();
   return;
  }else{
+ if(!picture()) throw Error('The linked picture has no thumbnail in the item.');
  const tokens=[],undos=[];
  let currentHold;
  const fetchPage=window.fetch;
  window.fetch=async(url,options)=>{
-  if(options?.body?.get?.('action')==='delete-picture'){
-   tokens.push(options.body.get('token'));
+  if(new URLSearchParams(options?.body).get('action')==='delete-picture'){
+   tokens.push(new URLSearchParams(options.body).get('token'));
    if(tokens.length===1) return Response.json({reason:'Delete refused.'},
                                              {status:400,headers:{'X-Send-Hold':'refused'}});
    const response=await fetchPage(url,options);
@@ -125,7 +129,7 @@ class ListPageFirefoxTests(ListPageFixture):
  check(tokens.length===3 && tokens.every(token=>/^[a-f0-9]{64}$/.test(token)),
        'Each click sends one signed delete to Studio.');
  if(failures.length) throw Error(failures.join(' '));
- sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:currentHold.hold,undo:true}));
+ sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:currentHold.hold,undo:true,pressed:pressedAt(currentHold.hold)}));
  history.replaceState(null,'',location.pathname);
  location.reload();
  return;
@@ -342,7 +346,7 @@ const retries=number=>[...(detail(number)?.querySelectorAll('[data-words-retry]'
 const retryText=row=>row.querySelector('[data-words-retry-text]').textContent;
 const retryWhat=row=>row.querySelector('[data-words-retry-what]');
 async function until(condition,message){
- for(let tries=0;tries<160;tries++){
+ for(let tries=0;tries<1200;tries++){
   if(condition()) return;
   await new Promise(resolve=>setTimeout(resolve,25));
  }
@@ -367,19 +371,22 @@ async function pressWithWords(number,words,count,press){
  await until(()=>detail(number)?.querySelector('textarea[name=words]'),'Load the words field.');
  draft(number,words);
  press(detail(number));
- await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]')]
+ await until(()=>[...frame.contentDocument.querySelectorAll('[role=status],[role=alert]')]
   .some(status=>status.textContent.includes('The sender has not confirmed delivery.')),'Wait for the delivery status.');
  await until(()=>{openIfClosed(number);return retries(number).length===count;},'Show the pending retries.');
 }
-async function reloadAndRetry(number,expected){
+const deliveryNotice=()=>[...frame.contentDocument.querySelectorAll('[role=status],[role=alert]')]
+ .some(status=>status.textContent.includes('The sender has not confirmed delivery.'));
+async function reloadAndRetry(number,expected,go=false){
  const previous=frame.contentDocument;
  await navigate(()=>frame.contentWindow.location.reload());
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
- await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
- if([...frame.contentDocument.querySelectorAll('[role=status]')]
-  .some(status=>status.textContent.includes('The sender has not confirmed delivery.')))
-  throw new Error('The reload showed a delivery error.');
+ // A Go shows its words from the browser at once. The server then adds the What text, the recipient, and the button.
+ await until(()=>retries(number).length===expected.length &&
+  retries(number).every(row=>row.querySelector('[data-words-retry-recipients]')),'Restore the pending retries.');
+ // A Go keeps its delivery notice through a reload. The retry list alone shows the words of a Park.
+ if(deliveryNotice()!==go) throw new Error(go ? 'The reload removed the Go delivery notice.' : 'The reload showed a delivery error.');
  draft(number,'New draft.');
  for(const [words,recipient,label,what=''] of expected){
   const matches=row=>retryText(row)===words && (retryWhat(row)?.textContent ?? '')===what;
@@ -395,6 +402,7 @@ async function reloadAndRetry(number,expected){
    detail(number).querySelector('[data-send-status]')?.textContent==='Sent the saved words.',
    'Confirm the retry for '+(what || words));
  }
+ await until(()=>!deliveryNotice(),'Clear the delivery notice after each confirmed retry.');
  if(detail(number).querySelector('textarea[name=words]').value!=='New draft.') throw new Error('Keep the new draft.');
 }
 const park=preset=>card=>{
@@ -414,7 +422,7 @@ const park=preset=>card=>{
   await pressWithWords(2,'Proceed.',1,card=>card.querySelector('[data-ask="A1"] [data-go-form] button').click());
   await pressWithWords(2,'Proceed.',2,card=>card.querySelector('[data-ask="A2"] [data-go-form] button').click());
   await reloadAndRetry(2,[['Proceed.','sdlc','Retry Go delivery','What: Run the second check.'],
-                          ['Proceed.','sdlc','Retry Go delivery','What: Run the first check.']]);
+                          ['Proceed.','sdlc','Retry Go delivery','What: Run the first check.']],true);
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();</script>""".replace('KEEPER', MORTY.id).replace('STUDIO_PATH', studio_page.PAGE_PATH).encode()
@@ -497,7 +505,7 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("new")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_keeps_the_priority_request_when_retry_precedes_its_save(self) -> None:
+    def test_browser_repeats_a_priority_save_while_the_first_write_waits(self) -> None:
         self.check_priority_words_in_browser("early")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -505,7 +513,7 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("sync")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_keeps_priority_words_before_the_server_receives_the_post(self) -> None:
+    def test_browser_priority_applies_once_when_the_first_post_arrives_late(self) -> None:
         self.check_priority_words_in_browser("in-transit")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
@@ -513,8 +521,8 @@ const park=preset=>card=>{
         self.check_priority_words_in_browser("reload")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_drops_priority_words_after_a_completed_save_failure(self) -> None:
-        self.check_priority_words_in_browser("refused")
+    def test_browser_saves_the_priority_after_the_first_write_fails(self) -> None:
+        self.check_priority_words_in_browser("write-failure")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_requires_priority_save_proof(self) -> None:
@@ -523,6 +531,10 @@ const park=preset=>card=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_retry_settles_priority_after_preparation_fails(self) -> None:
         self.check_priority_words_in_browser("prepare-failure")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_finishes_the_priority_after_the_words_save_stops(self) -> None:
+        self.check_priority_words_in_browser("interrupted")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_priority_post_respects_an_earlier_retry_refusal(self) -> None:

@@ -24,7 +24,7 @@ Need = Literal["note", "decision", "blocked"]
 REVIEWED_FILE = Path(__file__).with_name("push_texts_reviewed.json")
 TEMPLATE_REQUIRED = "phone pushes require --text-id: decision.choices for choices, alert.blocked for emergencies, or nate.adhoc for notes"
 # An example stores this marker, not an agent name. The fingerprint covers the marker, so a new holder of the
-# sample duty or a rename ends no approval. push_samples puts in the name of the current holder (List 3021).
+# sample duty or a rename ends no approval. push_samples puts in the name of the current holder (List 3021) or a made-up one.
 SAMPLE_AGENT = "sample-agent"
 
 

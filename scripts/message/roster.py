@@ -12,11 +12,12 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
+from functools import cache
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
@@ -187,7 +188,13 @@ class CannotReceiveMessages:
     reason: str
 
 
-MessageReach = Messageable | CannotReceiveMessages
+@dataclass(frozen=True)
+class WaitingForCodexClient:
+    address: str
+
+
+Addressable = Messageable | WaitingForCodexClient
+MessageReach = Addressable | CannotReceiveMessages
 
 
 class WorkerClosure(Enum):
@@ -415,6 +422,10 @@ class UnreadableSessionRecordProblem(str):
     """The diagnostic for a session record that the registry could not read."""
 
 
+class CodexClientWarning(str):
+    """The client scan lacks proof for one or more Codex threads."""
+
+
 class PeerNotReachedProblem(str):
     """The diagnostic for a peer machine that did not answer the roster read."""
 
@@ -425,6 +436,12 @@ class Roster:
     problems: list[str]
     warnings: list[str] = field(default_factory=list)
     row_anomalies: tuple[_StaffRowAnomaly, ...] = ()
+
+    @property
+    def lookup_diagnostics(self) -> list[str]:
+        """Client presence affects delivery after the roster identifies a thread."""
+        return [*self.problems, *(f"warning: {warning}" for warning in self.warnings
+                                  if not isinstance(warning, CodexClientWarning))]
 
     @property
     def diagnostics(self) -> list[str]:
@@ -442,7 +459,7 @@ def unit_labels(entries: Iterable[RosterEntry]) -> dict[str, UnitLabels]:
     return labels
 
 
-TaggedSnapshotState = (MessageReach | ShowrunnerRelationship | DirectorRelationship | NotAWorker
+TaggedSnapshotState = (Messageable | CannotReceiveMessages | ShowrunnerRelationship | DirectorRelationship | NotAWorker
                        | CodexThread | NoCodexThread | ClaudeSession | NoClaudeSession | AccountAttribution
                        | RegistryName | NoRegistryName)
 SnapshotState = TaggedSnapshotState | WorkerAssignment
@@ -492,9 +509,10 @@ def _assignment_snapshot(assignment: Assignment) -> dict[str, object]:
 
 
 def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
+    reach = Messageable(entry.reach.address) if isinstance(entry.reach, WaitingForCodexClient) else entry.reach
     snapshot = SnapshotEntry(
         machine=entry.machine, kind=entry.kind, role=entry.role, name=entry.name,
-        status=entry.status, cwd=entry.cwd, reach=_tagged_state(entry.reach),
+        status=entry.status, cwd=entry.cwd, reach=_tagged_state(reach),
         showrunner=_tagged_state(entry.showrunner), director=_tagged_state(entry.director),
         assignment=_assignment_snapshot(entry.assignment), thread=_tagged_state(entry.thread),
         session=_tagged_state(entry.session), account=_tagged_state(entry.account),
@@ -587,7 +605,7 @@ def _decode_entry(value: object) -> RosterEntry:
                 raise ValueError("invalid snapshot daemon fields")
             daemon = codex_daemon.CodexDaemon(Path(_snapshot_string(owner, "home")),
                                              Path(_snapshot_string(owner, "socket")))
-    if not (isinstance(reach, Messageable | CannotReceiveMessages)
+    if not (isinstance(reach, MessageReach)
             and isinstance(showrunner, ShowrunnerRelationship)
             and isinstance(director, DirectorRelationship)
             and isinstance(assignment, Assignment)
@@ -625,13 +643,17 @@ class RosterSnapshot:
     def encode(self) -> str:
         # Older peers accept extra snapshot keys but reject extra entry keys.
         closed_workers = [index for index, entry in enumerate(self.result.entries) if is_closed_worker(entry)]
+        waiting = [index for index, entry in enumerate(self.result.entries) if isinstance(entry.reach, WaitingForCodexClient)]
+        client_warnings = [index for index, warning in enumerate(self.result.warnings) if isinstance(warning, CodexClientWarning)]
         unreadable_records = [index for index, problem in enumerate(self.result.problems)
                               if isinstance(problem, UnreadableSessionRecordProblem)]
         return json.dumps({"tag": "RosterSnapshot", "entries": [
             _snapshot_entry(entry) for entry in self.result.entries
         ], "problems": self.result.problems,
             **({"closed_workers": closed_workers} if closed_workers else {}),
+            **({"waiting_for_codex_client": waiting} if waiting else {}),
             **({"unreadable_session_record_problems": unreadable_records} if unreadable_records else {}),
+            **({"codex_client_warnings": client_warnings} if client_warnings else {}),
             **({"warnings": self.result.warnings} if self.result.warnings else {})})
 
     @classmethod
@@ -666,14 +688,21 @@ class RosterSnapshot:
             decoded_problems[index] = UnreadableSessionRecordProblem(decoded_problems[index])
         if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
             raise ValueError("snapshot warnings must be strings")
-        closed_workers = values.get("closed_workers", [])
-        if not isinstance(closed_workers, list):
-            raise ValueError("snapshot closed workers must be a list")
-        closed_indices: set[int] = set()
-        for index in cast(list[object], closed_workers):
-            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
-                raise ValueError("snapshot closed worker index is invalid")
-            closed_indices.add(index)
+        raw_warnings = cast(list[str], warnings)
+
+        def indices_for(key: str, label: str, count: int) -> set[int]:
+            indices = values.get(key, [])
+            if not isinstance(indices, list):
+                raise ValueError(f"snapshot {label}s must be a list")
+            checked: set[int] = set()
+            for index in cast(list[object], indices):
+                if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < count:
+                    raise ValueError(f"snapshot {label} index is invalid")
+                checked.add(index)
+            return checked
+
+        closed_indices = indices_for("closed_workers", "closed worker", len(raw_entries))
+        waiting = indices_for("waiting_for_codex_client", "waiting Codex thread", len(raw_entries))
         rows: list[RosterEntry] = []
         for index, entry in enumerate(raw_entries):
             try:
@@ -682,13 +711,23 @@ class RosterSnapshot:
                     if row.role not in ("worker", "test_worker") or not isinstance(row.reach, CannotReceiveMessages):
                         raise ValueError("snapshot closure requires an unreachable worker")
                     row = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+                if index in waiting:
+                    if row.kind != "codex" or not isinstance(row.reach, Messageable):
+                        raise ValueError("snapshot waiting state requires a messageable Codex entry")
+                    row = replace(row, reach=WaitingForCodexClient(row.reach.address))
             except ValueError as error:
                 if not keep_readable_entries:
                     raise
                 decoded_problems.append(f"roster snapshot entry {index + 1}: {error}")
                 continue
             rows.append(row)
-        return cls(Roster(rows, decoded_problems, cast(list[str], warnings)))
+        client_warnings = indices_for("codex_client_warnings", "Codex client warning", len(raw_warnings))
+        # Older peers send only the warning text.
+        decoded_warnings: list[str] = [
+            CodexClientWarning(text) if index in client_warnings or text.startswith("Warning. Arrival is not sure for codex:") else text
+            for index, text in enumerate(raw_warnings)
+        ]
+        return cls(Roster(rows, decoded_problems, decoded_warnings))
 
 
 def is_closed_worker(entry: RosterEntry) -> bool:
@@ -732,7 +771,7 @@ def is_top_level(entry: RosterEntry) -> bool:
 
 
 def _address(entry: RosterEntry) -> str:
-    return (entry.staff_address or entry.reach.address) if isinstance(entry.reach, Messageable) else ""
+    return (entry.staff_address or entry.reach.address) if isinstance(entry.reach, Addressable) else ""
 
 
 def native_session_address(entry: RosterEntry) -> str:
@@ -1001,25 +1040,33 @@ def _codex_home_account(home: Path) -> AccountLabel | AccountUnread:
     return AccountLabel(identity.label) if isinstance(identity, agent_accounts.KnownCodexAccount) else AccountUnread(identity.reason)
 
 
+CodexAccountReader = Callable[[Path], AccountLabel | AccountUnread]
+
+
+def codex_account_reader() -> CodexAccountReader:
+    """Read each Codex home once per pass."""
+    return cache(_codex_home_account)
+
+
 @dataclass(frozen=True)
-class _ReadHomeAccount:
-    """Account attribution must read the home state when requested."""
+class _AccountReaders:
+    claude: Callable[[Path], account.Account | None]
+    codex: CodexAccountReader
 
 
-_HOME_ACCOUNT_UNCHECKED = _ReadHomeAccount()
-
-
-def _process_account(pid: int, kind: str, *,
-                     home_state: account.LegacyHomeLogin | account.ConfigOnlyHome | account.HomeAccountUnchecked | _ReadHomeAccount = _HOME_ACCOUNT_UNCHECKED,
-                     ) -> AccountLabel | AccountUnread:
+def _process_account(pid: int, kind: str, *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+                     readers: _AccountReaders) -> AccountLabel | AccountUnread:
     if kind == "claude":
-        identity = account.account_of(pid, home_state=(account.HomeAccountUnchecked()
-                                      if isinstance(home_state, _ReadHomeAccount) else home_state))
+        identity = account.account_of(pid, home_state=home_state, read=readers.claude)
         return AccountLabel(identity.label) if identity is not None else AccountUnread("process account could not be read")
+    return _codex_process_account(pid, readers.codex)
+
+
+def _codex_process_account(pid: int, codex: CodexAccountReader) -> AccountLabel | AccountUnread:
     home = account.process_codex_home(pid)
     if isinstance(home, account.ProcessEnvironmentUnread):
         return AccountUnread(home.reason)
-    return _codex_home_account(home.home if isinstance(home, account.ProcessCodexHome) else Path.home() / ".codex")
+    return codex(home.home if isinstance(home, account.ProcessCodexHome) else Path.home() / ".codex")
 
 
 
@@ -1062,7 +1109,7 @@ def _claude_entries(
     runner_ids: Mapping[str, showrunners.Showrunner],
     production_places: Mapping[str, _ProductionPlace], runs: list[_LiveRun],
     workers: Mapping[str, _WorkerPlace], *, membership: staff.StaffSnapshot,
-    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome, readers: _AccountReaders,
     problems: list[str],
 ) -> dict[str, RosterEntry]:
     marker_directors = {
@@ -1131,7 +1178,7 @@ def _claude_entries(
             assignment=assignment,
             session=ClaudeSession(session_id),
             registry_name=RegistryName(record["name"]) if record["name"] else NoRegistryName(),
-            account=_process_account(record["pid"], "claude", home_state=home_state),
+            account=_process_account(record["pid"], "claude", home_state=home_state, readers=readers),
         )
     return entries
 
@@ -1186,7 +1233,7 @@ def _reviewer_cwd(process: _ReviewerProcess, fallback: str) -> str:
 def _review_workers(
     machine: str, run: _LiveRun, place: _RunPlace,
     table: Mapping[int, process_table.Process], problems: list[str], *,
-    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    home_state: account.LegacyHomeLogin | account.ConfigOnlyHome, readers: _AccountReaders,
     names_by_pid: Mapping[int, str],
 ) -> list[RosterEntry]:
     entries: list[RosterEntry] = []
@@ -1230,7 +1277,7 @@ def _review_workers(
             showrunner=place.showrunner,
             director=place.director,
             assignment=WorkerAssignment("review", str(run.path), "review", lens or "review"),
-            account=_process_account(process.pid, process.kind, home_state=home_state),
+            account=_process_account(process.pid, process.kind, home_state=home_state, readers=readers),
         ))
     return entries
 
@@ -1238,7 +1285,7 @@ def _review_workers(
 def _unit_workers(
     machine: str, runs: list[_LiveRun], claude_entries: Mapping[str, RosterEntry],
     production_places: Mapping[str, _ProductionPlace],
-    problems: list[str], *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome,
+    problems: list[str], *, home_state: account.LegacyHomeLogin | account.ConfigOnlyHome, readers: _AccountReaders,
     membership: staff.StaffSnapshot,
     records: list[SessionRecord],
     participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS,
@@ -1273,8 +1320,9 @@ def _unit_workers(
                     if row.parent == staff.ReportsTo(parent.id)
                 ] for parent in parents}
             scanned = worker_panes.parent_run_index(membership)
+            read = cache(worker_panes.run_state)
             for parent in parents:
-                run = worker_panes.worker_run(parent, record=membership, scanned=scanned)
+                run = worker_panes.worker_run(parent, record=membership, scanned=scanned, read=read)
                 parent_owner = staff.resolve_owner(membership, parent.id)
                 for state in observations[parent.id]:
                     row = state.row
@@ -1319,7 +1367,7 @@ def _unit_workers(
                         assignment=assignment,
                         thread=CodexThread(row.current_session) if isinstance(backend, staff.CodexBackend) else NoCodexThread(),
                         session=ClaudeSession(row.current_session) if isinstance(backend, staff.ClaudeBackend) else NoClaudeSession(),
-                        account=_codex_home_account(backend.codex_home) if isinstance(backend, staff.CodexBackend)
+                        account=readers.codex(backend.codex_home) if isinstance(backend, staff.CodexBackend)
                         else AccountUnread("worker account not read")))
     except (OSError, ValueError, herdr_types.HerdrFailure, ProductionDocumentRefused, ProductionPathsError) as error:
         _problem(problems, "pane workers", error)
@@ -1335,7 +1383,7 @@ def _unit_workers(
             _problem(problems, str(run.path), error)
             continue
         entries.extend(_review_workers(machine, run, place, table, problems,
-                                       home_state=home_state, names_by_pid=names_by_pid))
+                                       home_state=home_state, readers=readers, names_by_pid=names_by_pid))
     return entries, worker_threads
 
 
@@ -1349,11 +1397,11 @@ class CodexPane:
     thread: CodexThread | NoCodexThread
     home: Path | None
 
-    def account(self) -> AccountLabel | AccountUnread:
+    def account(self, codex: CodexAccountReader) -> AccountLabel | AccountUnread:
         if self.home is not None:
-            return _codex_home_account(self.home)
+            return codex(self.home)
         if self.pid:
-            return _process_account(self.pid, "codex")
+            return _codex_process_account(self.pid, codex)
         return AccountUnread("foreground Codex owner is unknown")
 
 
@@ -1415,16 +1463,19 @@ def codex_panes(problems: list[str], productions: Iterable[str] = ()) -> Iterato
 
 
 def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
+                       codex: CodexAccountReader | None = None,
                        worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
     """Use the proved foreground Codex process for pane roster entries."""
     membership = staff.initial_snapshot() if membership is None else membership
     entries: list[RosterEntry] = []
     problems: list[str] = []
+    if codex is None:
+        codex = codex_account_reader()
     worker_ids = frozenset(worker_threads)
     for observed in codex_panes(problems, productions):
         thread = observed.thread
-        attribution = observed.account()
+        attribution = observed.account(codex)
         if isinstance(thread, CodexThread):
             if thread.thread_id in worker_ids:
                 continue
@@ -1462,7 +1513,8 @@ def _local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnap
 def _read_local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnapshot,
                        registry: RegistryRead,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
-    home_state = account.home_account_state()
+    readers = _AccountReaders(cache(account.claude_account), codex_account_reader())
+    home_state = account.home_account_state(read=readers.claude)
     problems: list[str] = []
     warnings: list[str] = []
     machine = machine_name()
@@ -1503,22 +1555,39 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
     warnings.extend(diagnostics.warnings)
     claude = _claude_entries(
         machine, records, details, runner_ids, production_places, runs, workers,
-        home_state=home_state, problems=problems, membership=membership,
+        home_state=home_state, readers=readers, problems=problems, membership=membership,
     )
     unit_workers, worker_threads = _unit_workers(
         machine, runs, claude, production_places, problems,
-        home_state=home_state, membership=membership, records=records, participants=participants
+        home_state=home_state, readers=readers, membership=membership, records=records, participants=participants
     )
     interactive = _herdr_codex_panes(machine, (runner["name"] for runner in registered),
-                                    worker_threads=worker_threads, membership=membership, participants=participants)
+                                    codex=readers.codex, worker_threads=worker_threads, membership=membership, participants=participants)
     # Send uses the foreground pane when the daemon also lists its thread.
     pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
+
+    clients = cache(codex_daemon.scan_clients)
     codex_sessions: list[RosterEntry] = []
     for result in codex_daemon.read_daemons(environment):
         owner, daemon = result.owner, result.sessions
         if isinstance(daemon, codex_daemon.DaemonUnreadable):
             _problem(problems, f"Codex daemon {agent_accounts.codex_home_display(owner.home)}", daemon.reason)
             continue
+        visible = [session for session in daemon
+                   if session.thread_id not in worker_threads and session.thread_id not in pane_threads
+                   and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)]
+        if not visible:
+            continue
+        account_clients = clients().account(owner.home)
+
+        def reach(thread: str) -> Messageable | WaitingForCodexClient:
+            address = f"codex:{thread}"
+            arrival = account_clients.attachment(thread)
+            if isinstance(arrival, codex_daemon.UnknownClient):
+                reason = " ".join(arrival.reason.split())[:300]
+                warnings.append(CodexClientWarning(f"{address}. {reason}"))
+            return WaitingForCodexClient(address) if arrival is codex_daemon.ClientPresence.ABSENT else Messageable(address)
+
         codex_sessions.extend(
             RosterEntry(
                 machine=machine,
@@ -1526,18 +1595,16 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 role="freestanding",
                 name=member.name if (member := membership.by_current_session(session.thread_id)) is not None else "",
                 status=session.status,
-                reach=Messageable(f"codex:{session.thread_id}"),
+                reach=reach(session.thread_id),
                 cwd=session.cwd,
                 showrunner=NoShowrunner(),
                 director=NoDirector(),
                 assignment=NotAWorker(),
                 thread=CodexThread(session.thread_id),
-                account=_codex_home_account(owner.home),
+                account=readers.codex(owner.home),
                 daemon=owner,
             )
-            for session in daemon
-            if session.thread_id not in worker_threads and session.thread_id not in pane_threads
-            and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)
+            for session in visible
         )
     problems.extend(interactive.problems)
     excluded = diagnostics.excluded_sessions
@@ -1670,7 +1737,9 @@ def peer_snapshot(environment: Mapping[str, str],
     problems = [UnreadableSessionRecordProblem(f"{host}: {problem}")
                 if isinstance(problem, UnreadableSessionRecordProblem) else f"{host}: {problem}"
                 for problem in result.problems]
-    return Roster(result.entries, problems, [f"{host}: {warning}" for warning in result.warnings])
+    warnings = [CodexClientWarning(f"{host}: {warning}") if isinstance(warning, CodexClientWarning)
+                else f"{host}: {warning}" for warning in result.warnings]
+    return Roster(result.entries, problems, warnings)
 
 
 def peer_authority(membership: staff.StaffSnapshot) -> PeerAuthority | ReadPeerAuthority:

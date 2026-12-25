@@ -19,6 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from scripts.hooks import hook_dispatch
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.in_process_test_support import call_main
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -34,10 +35,11 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 
 HOOKS = Path(__file__).resolve().parent
 DISPATCH = HOOKS / "hook_dispatch.py"
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="hook-dispatch-bytecode-")
 ROOT = HOOKS.parents[1]
+WATCH_TIMEOUT = 60
 # The synchronous hooks: order, matcher, timeout.
 LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
     "pre_tool_use": (
@@ -157,20 +159,23 @@ class IsolatedHookTests(unittest.TestCase):
         temp.mkdir()
         staff_file = self.root / "staff.json"
         _ = staff_file.write_text('{"schema":2,"rows":[]}\n', encoding="utf-8")
+        state = self.home / ".local/state"
         # Start afresh: never inherit a director's active run, state, pane or log paths.
         self.environment = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
         # Hooks keep the run marker and private session roots of this test run.
         self.environment.update(run_environment())
         self.environment.update({
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home), "TMPDIR": str(temp), "USER_ZONE": "UTC",
-            "XDG_STATE_HOME": str(self.home / ".local/state"),
+            "XDG_STATE_HOME": str(state),
+            "FAST_TRACK_STATE_DIR": str(state / "fast-track"),
+            "NOTIFIER_STATE_DIR": str(state / "notifier"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
             "CLAUDE_CONTEXT_HOOK_DEBUG": "0", "CLAUDE_CONTEXT_HOOK_MODE": "dynamic",
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
             "FN_LENGTH_HOOK_STATE": str(self.root / "fn-length"),
             "STAFF_FILE": str(staff_file),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "PYTHONPYCACHEPREFIX": BYTECODE.name,
+            **child_bytecode_environment(Path(BYTECODE.name)),
         })
 
     def run_python(self, arguments: list[str], payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
@@ -184,11 +189,11 @@ class IsolatedHookTests(unittest.TestCase):
                       payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
         """Run the dispatcher main in this process with `hooks` as the event table.
 
-        The result is the result of a child start. Hook bytecode goes to the module bytecode folder,
+        The result is the result of a child start. Hook bytecode comes from the same folder
         as in a child start.
         """
         with (mock.patch.dict(hook_dispatch.EVENTS, {event: tuple(hooks)}),
-              mock.patch.object(sys, "pycache_prefix", BYTECODE.name)):
+              mock.patch.object(sys, "pycache_prefix", self.environment.get("PYTHONPYCACHEPREFIX"))):
             return call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root,
                              input=json.dumps(payload))
 
@@ -714,7 +719,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         # PostToolUse and Stop keep the budget of one retired hook.
         for event, settings_event, registered_timeout, retired_allowance in (
             ("pre_tool_use", "PreToolUse", 3060, 0),
-            ("post_tool_use", "PostToolUse", 2430, 600),
+            ("post_tool_use", "PostToolUse", 2430, 600 - WATCH_TIMEOUT),
             ("stop", "Stop", 1850, 600),
         ):
             with self.subTest(event=event):
@@ -750,6 +755,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         expected["pre_tool_use"][-1][0] = "../copies/copy_guard.py"
         expected["post_tool_use"].append(["post-tool-use-push-delivered.py", "PushNotification", 600])
         expected["post_tool_use"].append(["post-tool-use-sendmessage-miss.py", "SendMessage", 600])
+        expected["post_tool_use"].append(["post-tool-use-self-edit-watch.py", "Edit|MultiEdit|Write", WATCH_TIMEOUT])
         self.assertEqual(parsed_output(result.stdout), expected)
 
     def test_each_event_registers_dispatch_once_and_removes_old_python_commands(self) -> None:

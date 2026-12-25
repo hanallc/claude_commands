@@ -6,7 +6,6 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-import os
 from pathlib import Path
 import re
 import sys
@@ -15,15 +14,14 @@ from scripts.alerts import switch
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
 from scripts.build_queue import admission_alerts, loan_starts
 from scripts.buildlog import cgroup_capture, memory, store
-from scripts.lib import agent_scope
+from scripts.lib import agent_scope, conf, journal_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.display_text import display_field
+from scripts.lib.python_startup import runtime_test_proof
 
 
 KERNEL_VICTIM = re.compile(r",task=(.*?),pid=([0-9]+)(?:,|$)")
 PROC = Path("/proc")
-MACHINE_ID = Path("/etc/machine-id")
-JOURNAL_ROOTS = (Path("/var/log/journal"), Path("/run/log/journal"))
 
 
 @dataclass(frozen=True)
@@ -35,12 +33,21 @@ class MemoryStop:
     pane_scope: Path | None = None
 
 
+@dataclass(frozen=True)
+class DirectTestStop:
+    """The scope name keeps the agent that started the test. The scope itself is gone."""
+
+    entry: memory.JournalEntry
+    unit: str
+    program: str
+
+
 class HistoryUnreadable(Enum):
     QUEUE = "Queue history was not readable."
     SAMPLE = "Sample history was not readable."
 
 
-def journal_stop(entry: memory.JournalEntry) -> MemoryStop | None:
+def journal_stop(entry: memory.JournalEntry) -> MemoryStop | DirectTestStop | None:
     message = entry.message
     if message is None or not entry.boot_id:
         return None
@@ -49,12 +56,17 @@ def journal_stop(entry: memory.JournalEntry) -> MemoryStop | None:
         return MemoryStop(entry, "earlyoom", kill.command, kill.pid) if kill is not None else None
     if entry.transport != "kernel" or not message.startswith("oom-kill:"):
         return None
-    if (victim := KERNEL_VICTIM.search(message)) is None:
-        return None
+    victim = KERNEL_VICTIM.search(message)
     fields = message.removeprefix("oom-kill:").split(",")
+    limit = memory.OOM_MEMCG.search(message) if "constraint=CONSTRAINT_MEMCG" in fields else None
+    if limit is not None and (unit := runtime_test_proof.direct_test_unit(limit.group(1))):
+        program = f"{display_field(victim.group(1))} (pid {victim.group(2)})" if victim is not None else "not known"
+        return DirectTestStop(entry, unit, program)
+    if victim is None:
+        return None
     if "global_oom" in fields:
         source = "Kernel global OOM"
-    elif "constraint=CONSTRAINT_MEMCG" in fields and (limit := memory.OOM_MEMCG.search(message)) is not None:
+    elif limit is not None:
         if f"/sys/fs/cgroup{limit.group(1)}" == str(memory.builds_path()):
             source = "builds.slice MemoryMax"
         elif (scope := Path(f"/sys/fs/cgroup{limit.group(1)}")).parent.name == agent_scope.agents_slice():
@@ -211,12 +223,39 @@ def send_pane_stop(host: str, stop: MemoryStop, scope: Path) -> bool:
     return admission_alerts.send_admission_alert(recipient, text, once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:pane")
 
 
-def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
+def send_direct_test_stop(host: str, stop: DirectTestStop) -> bool:
+    """Tell the agent that its direct test used too much memory (List 6147).
+
+    A test with no running agent goes to the unrouted-alerts duty holder. The scope name is the key,
+    so a stop that kills more than one process sends one message.
+    """
+    from scripts.herdr import herdr
+    from scripts.production import duty_alert, staff
+
+    recipient = runtime_test_proof.direct_test_agent(stop.unit)
+    family, _, session = recipient.partition(":")
+    member = staff.snapshot().by_current_session(session) if session else None
+    agent = display_field(member.name) if member is not None else "an unknown agent"
+    limit = format_limit_bytes(conf.read("test_times").whole("direct_test.memory_limit_mib") * 2**20)
+    text = (f"Memory stop on {host} at {store.utc_iso(stop.entry.at.timestamp())}.\n"
+            f"The system stopped a direct test of {agent}. The test used more memory than its limit of {limit}.\n"
+            f"Stopped program: {stop.program}.\n"
+            "Run this test through the build queue. It gets more memory there.")
+    if not session or isinstance(herdr.read_conversation(session, "codex" if family == "codex" else "claude"),
+                                 herdr.StoppedConversation):
+        duty = duty_alert.recipient(staff.Duty.UNROUTED_ALERTS)
+        recipient, text = duty.address, duty.message(text)
+    return admission_alerts.send_admission_alert(recipient, text, once_key=f"memory-stop:{host}:{stop.unit}")
+
+
+def send_stop(host: str, stop: MemoryStop | DirectTestStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
     """Report one memory stop. A switched-off alert counts as sent."""
     from scripts.production import duty_alert, staff
 
     if not switch.allowed(MEMORY_STOP_ALERT):
         return True
+    if isinstance(stop, DirectTestStop):
+        return send_direct_test_stop(host, stop)
     if stop.pane_scope is not None:
         return send_pane_stop(host, stop, stop.pane_scope)
     entry = stop.entry
@@ -242,19 +281,6 @@ def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | 
                                 once_key=f"memory-stop:{host}:{entry.boot_id}:{entry.cursor}:{duty}")
 
 
-def active_journal_files() -> list[Path]:
-    """Name the open system journal when this user can read it; kernel and earlyoom stops are there.
-
-    journalctl fails on a named file it cannot read, but skips unreadable files it finds itself.
-    """
-    try:
-        machine = MACHINE_ID.read_text(encoding="utf-8").strip()
-    except OSError:
-        return []
-    return [path for root in JOURNAL_ROOTS
-            if machine and (path := root / machine / "system.journal").is_file() and os.access(path, os.R_OK)]
-
-
 def watch_once(host: str, now: float) -> None:
     """Advance the cursor after the duty holder accepts every stop in the batch."""
     root = store.root()
@@ -268,7 +294,9 @@ def watch_once(host: str, now: float) -> None:
     # Include the saved entry for its time. The first pass only reads the tail.
     args = [f"--cursor={cursor}" if cursor else "--lines=1", f"--until=@{now:.6f}",
             "--output-fields=MESSAGE,_SYSTEMD_UNIT,_TRANSPORT"]
-    active = [f"--file={path}" for path in active_journal_files()]
+    # Kernel and earlyoom stops are in the open system journal.
+    active = journal_files.file_arguments([file for file in journal_files.readable_files("system")
+                                           if file.open_for_entries])
     entries = memory.journal_entries([*args, *active])
     if active and cursor and isinstance(entries, list) and (not entries or entries[0].cursor != cursor):
         # A rotation moved the saved entry into an archived file. Read all system files once.
@@ -283,7 +311,8 @@ def watch_once(host: str, now: float) -> None:
         stops = [stop for entry in entries if entry.cursor != cursor
                  and (stop := journal_stop(entry)) is not None]
         if stops:
-            joined = join_killed_steps(root, host, entries[0].at.timestamp(), now, stops)
+            joined = join_killed_steps(root, host, entries[0].at.timestamp(), now,
+                                       [stop for stop in stops if isinstance(stop, MemoryStop)])
             accepted = [send_stop(host, stop, root / "admission",
                                   joined.get(stop.entry.cursor, []) if isinstance(joined, dict) else joined)
                         for stop in stops]

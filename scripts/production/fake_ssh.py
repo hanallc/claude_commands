@@ -49,9 +49,13 @@ def publication_reply(arguments: list[str], machine: str, root: Path) -> SshRepl
     from scripts.agents import remote
     from scripts.production import staff
 
-    if len(arguments) != 4 or arguments[:2] != ["publication-unmanaged", machine] or arguments[-1] != "--json":
+    if len(arguments) == 4 and arguments[0] == "publication-proof" and arguments[-1] == "--json":
+        request = staff.PeerStaffPublication.decode(arguments[1])
+        paths: object = [str(path) for path in (*request.locations, request.root, request.destination)]
+    elif len(arguments) == 4 and arguments[:2] == ["publication-unmanaged", machine] and arguments[-1] == "--json":
+        paths = cast(object, json.loads(arguments[2]))
+    else:
         return SshReply(2, stderr="StaffRefused: invalid fixture publication request\n")
-    paths = cast(object, json.loads(arguments[2]))
     if not isinstance(paths, list) or not all(
         isinstance(path, str) and Path(path).is_relative_to(root) and Path(path).resolve().is_relative_to(root.resolve())
         for path in cast(list[object], paths)
@@ -63,18 +67,27 @@ def publication_reply(arguments: list[str], machine: str, root: Path) -> SshRepl
     return SshReply(status, output.getvalue(), errors.getvalue())
 
 
+def printed_marker(work: str) -> tuple[str, str]:
+    """Split work that prints its exit code from the marker in front of that code. The marker is empty for other work."""
+    inner, found, tail = work.rpartition("\n)\nprintf '\\n")
+    return (inner.removeprefix("(\n"), tail.partition("%s")[0]) if found and work.startswith("(\n") else (work, "")
+
+
 def answer(arguments: list[str], environment: Mapping[str, str], directory: str,
            stdin: Callable[[], str], timeout: float | None = None) -> SshReply | ColdOwnerCall:
     """Record the call, then refuse it, forward it to the warm owner, or return it for a cold run."""
     log = Path(environment["STAFF_TEST_SSH_LOG"])
-    command = arguments[3:]
+    command, marker = arguments[3:], ""
     if len(command) == 1:
-        command = shlex.split(command[0])
+        work, marker = printed_marker(command[0])
+        command = shlex.split(work)
     # Peer checks have a separate route from the owner calls in the log.
     if (len(arguments) >= 4 and arguments[:2] == ["-o", "BatchMode=yes"]
-            and command[:2] == STAFF_COMMAND and command[2:3] == ["publication-unmanaged"]
+            and command[:2] == STAFF_COMMAND and command[2:3] in (["publication-unmanaged"], ["publication-proof"])
             and not environment.get("STAFF_TEST_SSH_FAIL")):
-        return publication_reply(command[2:], arguments[2], log.parent)
+        reply = publication_reply(command[2:], arguments[2], log.parent)
+        # SSH to the Mac ends with 0 for each command, so the caller asks the work to print its exit code.
+        return SshReply(0, f"{reply.stdout}\n{marker}{reply.status}\n", reply.stderr) if marker else reply
     previous = log.read_text() if log.exists() else ""
     write_text_atomic(log, previous + json.dumps(arguments) + "\n")
     if environment.get("STAFF_TEST_SSH_FAIL"):

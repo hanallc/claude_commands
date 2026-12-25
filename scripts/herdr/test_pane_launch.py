@@ -13,7 +13,7 @@ from typing import Literal, override, cast
 from unittest.mock import patch
 
 
-from scripts.herdr import pane_launch, herdr_types
+from scripts.herdr import launch_records, pane_launch, herdr_types
 from scripts.production import session_labels, staff
 from scripts.production.staff_test_support import isolated_staff_file
 from scripts.lib import atomic_file, legacy_identity, models_registry
@@ -26,6 +26,23 @@ from scripts.worktree import worktree_records
 
 
 class LaunchEnvironmentTests(unittest.TestCase):
+    def test_a_saved_launch_names_its_program_without_the_staff_record(self) -> None:
+        saved: pane_launch.StaffPaneLaunch = {
+            "staff_id": "fixture-member", "pane_id": "w1:p1", "model": "", "remote_control": False, "environment": {},
+            "flags_read": True, "written_at": "2026-11-11T00:00:00+00:00"}
+        native: pane_launch.NativePaneLaunch = {
+            "session_id": "fixture-session", "name": "fixture", "cwd": "/fixture", "kind": "codex", "pane_id": "w1:p1",
+            "model": "", "remote_control": False, "environment": {}, "flags_read": True,
+            "written_at": "2026-11-11T00:00:00+00:00"}
+        cases: tuple[tuple[str, pane_launch.PaneLaunch, str], ...] = (
+            ("staff Claude", saved, "claude"),
+            ("staff Codex", {**saved, "codex_policy": []}, "codex"),
+            ("named Codex without a policy", native, "codex"),
+        )
+        for case, entry, program in cases:
+            with self.subTest(case=case):
+                self.assertEqual(launch_records.launched_kind(entry), program)
+
     proc: Path = Path()
 
     @override
@@ -34,6 +51,19 @@ class LaunchEnvironmentTests(unittest.TestCase):
         self.proc = Path(directory) / "proc"
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.proc)})))
         _ = self.enterContext(isolated_staff_file(Path(directory) / "staff.json", {}))
+
+    def test_producer_profile_check_in_the_environment(self) -> None:
+        member = staff.StaffId("producer")
+        request = pane_launch.ProducerLaunchRequest(member, member, "codex", self.proc, self.proc)
+        fields = cast(dict[str, str], json.loads(request.environment({})[request.environment_key]))
+        self.assertNotIn("profile_check", fields)
+        for check in pane_launch.ProducerProfileCheck:
+            selected = replace(request, profile_check=check)
+            with self.subTest(check=check), pane_launch.producer_launch_request(selected):
+                self.assertEqual(pane_launch.process_producer_launch_request(member), selected)
+        fields["profile_check"] = "unknown"
+        with patch.dict(os.environ, {request.environment_key: json.dumps(fields)}), self.assertRaises(ValueError):
+            _ = pane_launch.process_producer_launch_request(member)
 
     def test_main_home_resume_skips_the_account_question_and_clears_the_numbered_home(self) -> None:
         home = self.proc.parent
@@ -248,7 +278,9 @@ class LaunchEnvironmentTests(unittest.TestCase):
                                                                root, root / "destination-account")
                     if bound:
                         request = replace(request, home=root / "account", revision="fixture-registry-revision",
-                            settings=models_registry.LaunchSettings(kind, model, "high", ""), live_transfer=live_transfer)
+                            settings=models_registry.LaunchSettings(kind, model, "high", ""), profile_check=(
+                                pane_launch.ProducerProfileCheck.LIVE_TRANSFER if live_transfer
+                                else pane_launch.ProducerProfileCheck.LAUNCH_ARGUMENTS))
                     if case in ("fork", "changed fork source"):
                         request = replace(request, fork=pane_launch.ProducerForkReceipt(other.id, other.current_session,
                             owner.id, owner.current_session, 456, "current", target))
