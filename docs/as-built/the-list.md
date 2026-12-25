@@ -411,7 +411,7 @@ A close command and an answer of nate that closes a question save **Works** on e
 A withdrawn question gives no verdict, so its changes still ask for a check.
 When the item holds its changes, the verdicts are in the same write as the close.
 The cleanup of the check and the scratch folders starts after the writer releases its locks.
-The log of that change names the closer: nate for a close or an answer in the Studio, or else the agent.
+The log of that change names nate for a close in the Studio and for his answer to a question, or else the agent that closed the item.
 If the List cannot save the verdict of one change, the close still occurs and prints a warning with the cause.
 **Does not work** keeps the change open and returns the List item to **Working**.
 The List shows a failed standalone Review verdict as an open change.
