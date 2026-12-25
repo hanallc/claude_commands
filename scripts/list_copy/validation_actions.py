@@ -63,7 +63,8 @@ class Type:
 class Press:
     """Do the page steps, then press the last control. `refusal` holds the exact page words of a refusal.
 
-    `page` is the fragment of the page that holds the control. The selectors then count from the document.
+    `page` is the page that holds the control: an address that starts with "/", or a fragment of Studio.
+    The selectors then count from the document.
     Without it, the page is that of the first item, and the selectors count from the item.
     """
     selector: str

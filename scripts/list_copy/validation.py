@@ -451,7 +451,7 @@ if (install) {
 ACTION_RESULT = """
 const item = document.querySelector(arguments[0]);
 const pending = '[data-send-held], [data-send-pending], [data-sending]';
-const notices = '[data-feedback-form] [data-send-status], [role="alert"], .action-failure';
+const notices = '[data-feedback-form] [data-send-status], [data-image-status], [role="alert"], .action-failure';
 let waiting = item && (item.matches(pending) || item.querySelector(pending));
 const messages = [...(item?.querySelectorAll(notices) ?? []), ...document.querySelectorAll('[data-send-undo] > span')];
 for (const node of messages) {
@@ -467,7 +467,7 @@ return waiting ? 'waits' : 'applied';
 # A fault reached the page when a notice names a problem or a waiting delivery.
 FAULT_SHOWN = """
 const item = document.querySelector(arguments[0]);
-const notices = '[data-feedback-form] [data-send-status], [role="alert"], .action-failure';
+const notices = '[data-feedback-form] [data-send-status], [data-image-status], [role="alert"], .action-failure';
 return [...(item?.querySelectorAll(notices) ?? []), ...document.querySelectorAll('[data-send-undo] > span')]
   .filter(node => node.checkVisibility()).map(node => node.innerText.trim())
   .some(words => words && !['Saved.', 'Sent.', 'Sending.'].includes(words) && !/^Sent to .+[.]$/.test(words));
@@ -554,7 +554,9 @@ class Pages:
             self.close()
             raise
 
-    def open_tab(self, fragment: str = "") -> None:
+    def open_tab(self, page: str = "") -> None:
+        """Open an address of the server that starts with "/", or a fragment of Studio."""
+        address = self.server.address + (page if page.startswith("/") else "/console/studio.html" + page)
         install = isinstance(self.tab_page, BrowserStopped) or self.tab_page.browser.closed
         browser = self.page.browser
         _ = browser.command("Marionette:SetContext", {"value": "chrome"})
@@ -562,10 +564,9 @@ class Pages:
         _ = browser.script(BROWSER_CLOCK, [offset, self.server.address, install])
         _ = browser.command("Marionette:SetContext", {"value": "content"})
         # Studio serves a kept render to a navigation. A normal GET asks for a current render.
-        url = self.server.address + "/console/studio.html"
-        with cast(HTTPResponse, urllib.request.urlopen(url, timeout=manifest.read_proof().wait_seconds)) as response:
+        with cast(HTTPResponse, urllib.request.urlopen(address, timeout=manifest.read_proof().wait_seconds)) as response:
             _ = response.read()
-        self.tab.enter_context(self.page.open(fragment))
+        self.tab.enter_context(self.page.tab(address, 1440))
 
     def navigate(self, item: Item) -> None:
         if self.current == item.key:

@@ -664,7 +664,7 @@ class RunTests(unittest.TestCase):
         unconfirmed = "Saved. The sender has not confirmed delivery."
         document = root / "item.html"
         _ = document.write_text('<!doctype html><section id="item"><form data-feedback-form>'
-                                + '<span data-send-status></span></form></section>', encoding="utf-8")
+                                + '<span data-send-status></span></form><p data-image-status></p></section>', encoding="utf-8")
         address = document.as_uri()
         with browser.page(address, 1024, 768), temporary_run(root) as run:
             # Firefox opens the page after the call returns. The elements exist when its load ends.
@@ -680,6 +680,13 @@ class RunTests(unittest.TestCase):
                 with self.subTest(words=words):
                     notice(words)
                     self.assertEqual(page.script(validation.ACTION_RESULT, "#item"), expected)
+
+            notice("Saved.")
+            for words, expected in (("", "applied"), ("The owner is unavailable.", "error: The owner is unavailable.")):
+                with self.subTest(picture_words=words):
+                    _ = page.script("document.querySelector('[data-image-status]').textContent = arguments[0];", words)
+                    self.assertEqual(page.script(validation.ACTION_RESULT, "#item"), expected)
+            _ = page.script("document.querySelector('[data-image-status]').textContent = '';")
 
             pages = validation.Pages(server)
             run.pages = pages
