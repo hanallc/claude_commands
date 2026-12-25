@@ -58,7 +58,8 @@ If that build fails, its error text goes to `mac-copy.log` beside the record on 
 `StaffRow.mailbox_owner` reads the optional top-level field `mailbox` (List 6211). No program writes it yet.
 An absent field means `send.py`. The value `cargo-courier` means that cargo-courier owns the mail for `staff:<id>` of that row.
 Another value gives `UnknownMailboxOwner`, and `session_send.send_argv` then refuses each send that cargo-courier could take, and names the row.
-The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value. If the notice fails, the send stays refused and stderr gives the cause.
+If the program of cargo-courier is absent, `send_argv` refuses the send in the same way. It searches the same folders as the staff writer.
+The holder of `MESSAGE_OWNER_NOTICES` gets one notice for each wrong value, and one notice each day (UTC) for each machine and name of an absent program. If the notice fails, the send stays refused and stderr gives the cause.
 The lock check in `send.py` comes before the first row gets the field. It covers the sends with an option that only `send.py` accepts.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
@@ -502,7 +503,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/roster.py` | read | initial_snapshot, runtime_id, supplied_snapshot |
 | `scripts/message/send.py` | write | Resolves recipients and checks receipts. Reserves, starts, and settles test deliveries through the staff authority. |
 | `scripts/message/send_test_support.py` | write | The fixture supplies staff snapshots, publishes a test owner, and checks delivery receipts in a private staff file. |
-| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. snapshot finds the reader of the notice about an unknown mailbox owner. |
+| `scripts/message/session_send.py` | read | local_recipient, MailboxOwner, UnknownMailboxOwner and UnresolvedStaffName select the sender program for a staff recipient. snapshot finds the reader of the notice about an unknown mailbox owner or an absent cargo-courier. `courier_index.find_courier` gives the path of cargo-courier. |
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
