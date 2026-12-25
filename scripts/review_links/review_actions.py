@@ -1520,13 +1520,13 @@ def save_submission_assignee_copy(saved: review_submissions.SavedSubmission,
     author = new_item_dialog.filing_author(new_item_dialog.command_filing(saved.details.notice))
     source = submission_delivery_path(saved, status, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX)
     reply = review_submissions.list_reply(saved.key)
-    command = reply.command if reply is not None and assignment.id in reply.route else ""
+    reply_text = reply.text if reply is not None and assignment.id in reply.route else ""
     return save_assignee_copy(source, saved.details.request_id, assignment.id, message, saved.words, status,
-                              author=author, command=command)
+                              author=author, reply_text=reply_text)
 
 
 def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, message: str, words: str,
-                       status: change_page.DeliveryStatus, *, author: str, command: str = ""
+                       status: change_page.DeliveryStatus, *, author: str, reply_text: str = ""
                        ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Save the copy under the delivery lock before the first-message claim."""
     row = request + change_page.ASSIGNEE_ROW_SUFFIX
@@ -1543,7 +1543,7 @@ def save_assignee_copy(source: Path, request: str, assignee: staff.StaffId, mess
         record: change_page.StoredReviewMessage = {
             'source': str(path), 'row': row, 'saved': True, 'owner': assignee,
             'message': (new_item_dialog.append_feedback(message, words, author=author)
-                        + (f"\n\n{command}" if command else "")), 'submission_request': row,
+                        + (f"\n\n{reply_text}" if reply_text else "")), 'submission_request': row,
         }
         page = change_page.ReviewMessagePage(path, path.parent, (row,), '', record)
         intent = change_page.DeliveryIntent(secrets.token_hex(), 'verdict', recipients=(assignee,))

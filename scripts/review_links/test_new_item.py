@@ -1753,26 +1753,27 @@ class NewItemServerTests(unittest.TestCase):
             server.finish_new_item_posts()
 
         def capture(recipient: str, _sender: str, message: str, **_options: str) -> None:
+            # A report has its answer guide on the line before the command.
             command = message.splitlines()[-1]
             with delivered:
                 if "You are the assignee." in message.splitlines()[0]:
                     copies.append((recipient, message))
                 else:
                     self.assertTrue(" answer-question --item " in command or "/the_list.py answer " in command, message)
-                    received.append((recipient, command))
+                    received.append((recipient, message.rpartition("\n\n")[2]))
                 delivered.notify_all()
 
         def next_delivery(words: str) -> tuple[str, str]:
-            """Return the message of the producer. The assignee gets the same command."""
+            """Return the producer and its command. The assignee gets the same guide and command."""
             with delivered:
                 self.assertTrue(delivered.wait_for(lambda: bool(received and copies), TEST_HANG_GUARD_SECS))
                 copy, = copies
                 self.assertEqual(copy[0], f"staff:{assignee.id}")
                 self.assertIn(words, copy[1])
                 copies.clear()
-                primary = received.pop()
-                self.assertTrue(copy[1].endswith("\n\n" + primary[1]), copy[1])
-                return primary
+                receiver, text = received.pop()
+                self.assertTrue(copy[1].endswith("\n\n" + text), copy[1])
+                return receiver, text.splitlines()[-1]
 
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
