@@ -748,7 +748,8 @@ No command changes these settings in this release.
 - On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
 - On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
   The List stores a new proposal under `proposal/<owner>/L<n>`. A moved file keeps its original key.
-  With the new model, an agent requests an Enhancement. A form from nate requests a Proposal.
+  With the new model, a draft from an agent and a form from nate make a Proposal.
+  A style decision and an improvement make an Enhancement. The agent is the requester of its own record.
   An approved style decision starts in Working at Writing.
   Both paths reach the item. The report holds the text. The keyed `record_details` entry holds ranking, approval, style and submission fields.
   The List supplies the state and closing words. Review messages go to `filed_exchanges`.
@@ -782,7 +783,7 @@ Each row holds the row ID, words, item number or “not moved”, and the made a
 A moved row stays open until its item has a Queue done entry for that row ID.
 
 When `/unit:queue` creates an item, the unit requests the work.
-The title determines the type. A Proposal title gives an Enhancement because only nate can request a Proposal.
+The title determines the type. A Proposal title gives a Queued Proposal.
 For `--after`, the queue ignores work on main and items in Delivered or Closed.
 If all referenced items have finished, the queue adds no link, mark or next step.
 If the queue finds no item for unfinished work, it records the reference as words.
@@ -852,7 +853,8 @@ Neither action changes the design.
 
 ## Studies and Tasks in the new model
 
-Investigations and Proposals start in New. Only nate can request a Proposal.
+Investigations and Proposals start in New. An entry of a unit queue starts in Queued.
+nate or an agent can request a Proposal.
 Each study delivery needs a report URL or file path in its own proof.
 The page links a web address and shows a file path as plain text.
 Use `deliver` for studies, Tasks and Scheduled items. An update cannot set Delivered.
@@ -967,7 +969,10 @@ The List accepts an answer to an existing question even after a switch to the ol
 
 ### Found work
 
-The owner, producer or a worker of the owner can report work with this command.
+While the plan is written, found work is a question to nate. After development starts, the agent files a New item and asks no question.
+The item is a Proposal for work that is not minor, an Enhancement for an improvement of a thing that exists, or a Bug for a broken thing.
+“Found work” in `docs/direct_plan_format.md` has the full rule. The command does not check the time.
+The owner, producer or a worker of the owner can ask the question with this command.
 
 ```
 the_list.py found-work L42 --title "Repair the link" --words "The link opens Help." --done-when "The link opens Studio." --item-type Bug --recommend "add: The page needs the link." --request r2

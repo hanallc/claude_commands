@@ -29,7 +29,7 @@ After the move, use “Found work” for next-item candidates and architect prop
 The auto mode rules below still apply to other findings.
 
 **Auto mode.** The `/unit:direct` loop supplies the `auto` token in `$ARGUMENTS`.
-In this mode, ask no questions outside “Found work”.
+In this mode, ask only the questions that “Found work” permits.
 Put significant findings that survive filtering into the affected Work Order as `**Pending decision:**` blocks.
 Use the format in `~/.claude/docs/direct_plan_format.md`. Without `auto`, follow the steps below.
 
@@ -235,7 +235,7 @@ The architect does **not** edit the plan. It returns findings only.
 <NextItemAmendments>
 After the move, separate `Destination: next-items` proposals from ordinary findings.
 Combine duplicates and exclude unsupported proposals, optional changes and current-phase defects.
-The director asks about the remaining architect proposals under “Found work”.
+The director handles the remaining architect proposals under “Found work”.
 Skip the rest of this block after the move. Keep the current-phase defect procedure in <StateAndConsequenceAudit/>.
 
 Before normal finding routing, remove every `Destination: next-items` finding
@@ -527,7 +527,7 @@ Style rules for the final update:
 - Do not relitigate the just-completed phase's implementation. The temporary retrospective records what was learned; the review is about what comes next.
 - Raw significant findings must be filtered before user review. Only unresolved user decisions go through the user; mechanical changes and already-implied work go straight into the plan.
 - User decisions never use `AskUserQuestion`. Single decision → inline decision template; two or more → `/adhoc_review`. See `<SignificantFindings/>`, `<FilterFindingsForUserReview/>`, and `<DecisionPresentationTemplate/>` in Step 5.
-- In auto mode, ask no questions outside “Found work”.
+- In auto mode, ask only the questions that “Found work” permits.
   Record unresolved plan decisions in `**Pending decision:**` blocks for the `/unit:direct` check before dispatch.
 - Before the move, keep next-item amendments separate from plan findings.
   In that case, `/unit:direct` collects them for its next interactive point. Edit the next-items file only with approval.

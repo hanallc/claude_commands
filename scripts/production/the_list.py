@@ -1058,6 +1058,12 @@ def likely_type(title: str, commit_subjects: Iterable[str] = ()) -> ItemType:
     return leads[0] if leads else ItemType.ENHANCEMENT
 
 
+def approved_type(title: str) -> ItemType:
+    """Give the type of approved or started work. It is no longer a Question or a Proposal, whatever its title."""
+    kind = likely_type(title)
+    return ItemType.ENHANCEMENT if kind in (ItemType.QUESTION, ItemType.PROPOSAL) else kind
+
+
 def _check_tag_count(tags: tuple[Tag, ...]) -> None:
     """Item 941 caps the tags at max_tags. Only a save checks it, so an older record stays readable."""
     if not tags:
@@ -3374,11 +3380,6 @@ def record_plan_move(keeper: staff.StaffId, identity: str, revision: str | NotRe
         return changed
 
 
-def _require_proposal_request(item: ListItem) -> None:
-    if item_type(item) is ItemType.PROPOSAL and item.requested_by is not RequestedBy.NATE:
-        raise ListError("Only nate can request a Proposal.")
-
-
 class TaskWaiting(ListError):
     """An item before the Task is open."""
 
@@ -3491,8 +3492,6 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             changes = _task_start(keeper, kind, actual_owner, changes, from_unit_queue=from_unit_queue)
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
-        if model is list_settings.Model.NEW:
-            _require_proposal_request(item)
         item = _initial_design(store, item, mockup, has_plan_document=has_plan_document)
         marked = mark_edit.apply(item, item.state, changes)
         if state_rules is StateRules.MODEL:
@@ -5905,8 +5904,6 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 item = replace(item, record_details=reservation.details)
             if isinstance(reservation, TypedRecord) and state is ItemState.WORKING:
                 item = _first_step(item, f"create:{report.evidence_key}", list_records.WorkStep.WRITING, source)
-            if _new_model(keeper):
-                _require_proposal_request(item)
             if report.kind in (ReportKind.BUG, ReportKind.ENHANCEMENT, ReportKind.FEATURE):
                 item = _initial_design(store, item, _mockup_choice(report.words))
             _require_active_producers((item.producer,), members)
@@ -9821,8 +9818,6 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             proof = list_records.ListProof(proof_id, proof_time, source, proof_words, "")
             changed = list_records.with_proof(changed, proof)
         if new_rules:
-            if changes.get("item_type") is ItemType.PROPOSAL and kind is not ItemType.PROPOSAL:
-                _require_proposal_request(changed)
             target = item_type(changed)
             if target in (ItemType.TASK, ItemType.SCHEDULED):
                 if isinstance(changed.owner, UnassignedOwner):
@@ -15275,10 +15270,12 @@ def _model_parser(prog: str, model: list_settings.Model) -> argparse.ArgumentPar
     _ = start.add_argument("id")
     _ = start.add_argument("--eta", help="the ETA, if the item has none")
     _ = start.add_argument("--work-group", help="the tip branch; items in one tip share it")
-    for action, flags in (("question", ("words", "work", "request")),
-                          ("found-work", ("title", "words", "done-when", "item-type", "recommend", "request")),
-                          ("question-withdraw", ("question", "reason"))):
-        ask_command = commands.add_parser(action)
+    for action, ask_help, flags in (
+            ("question", "ask nate a question on an item", ("words", "work", "request")),
+            ("found-work", "ask nate about found work while the plan is written; after development starts, file a New item",
+             ("title", "words", "done-when", "item-type", "recommend", "request")),
+            ("question-withdraw", "end your question on an item", ("question", "reason"))):
+        ask_command = commands.add_parser(action, help=ask_help)
         _ = ask_command.add_argument("id")
         _ = ask_command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP)
         for flag in flags:

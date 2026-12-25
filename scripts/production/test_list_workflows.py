@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from typing import override
 from unittest.mock import patch
@@ -342,13 +343,14 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(the_list.turn_into(*key, target, "convert"), converted)
 
     def test_requester(self) -> None:
-        with self.assertRaisesRegex(r.ListError, "Only nate"):
-            _ = the_list.add(KEEPER, "Review the chart", source="morty", owner=RUNNER.id, requested_by=KEEPER,
-                             changes={"item_type": ItemType.PROPOSAL})
+        proposal = the_list.add(KEEPER, "Review the chart", source="morty", owner=RUNNER.id, requested_by=KEEPER,
+                                changes={"item_type": ItemType.PROPOSAL})
+        self.assertEqual((proposal.item_type, proposal.state, proposal.requested_by),
+                         (ItemType.PROPOSAL, ItemState.NEW, KEEPER))
         item = the_list.add(KEEPER, "Study the chart", source="morty", owner=RUNNER.id, requested_by=KEEPER,
                             changes={"item_type": ItemType.INVESTIGATION})
-        with self.assertRaisesRegex(r.ListError, "Only nate"):
-            _ = the_list.update(KEEPER, item.id, {"item_type": ItemType.PROPOSAL}, source="morty")
+        changed = the_list.update(KEEPER, item.id, {"item_type": ItemType.PROPOSAL}, source="morty")
+        self.assertEqual((changed.item_type, changed.requested_by), (ItemType.PROPOSAL, KEEPER))
         proposal = self.fixture.add(changes={"item_type": ItemType.PROPOSAL})
         self.assertEqual((proposal.state, proposal.requested_by), (ItemState.NEW, r.RequestedBy.NATE))
 
@@ -360,8 +362,10 @@ class WorkflowTests(unittest.TestCase):
             (review_items.ReviewLog(START, "nate", "moved to List item 3"),), (),
             review_items.ProposalLedgerSource(r.folder(KEEPER) / "proposals"))
         decision = decision_items.DECISIONS["proposal"]
-        with self.assertRaisesRegex(r.ListError, "Only nate"):
-            _ = decision_items.file_item(decision, submission, members, filing=filing)
+        destination = decision_items.file_item(decision, submission, members, filing=filing)
+        filed = r.load(KEEPER, f"L{destination.number}")
+        self.assertEqual((r.item_type(filed), filed.requested_by), (ItemType.PROPOSAL, RUNNER.id))
         del filing["author"]
+        submission = replace(submission, key="runner/P2", id="P2")
         destination = decision_items.file_item(decision, submission, members, filing=filing)
         self.assertEqual(r.load(KEEPER, f"L{destination.number}").requested_by, r.RequestedBy.NATE)

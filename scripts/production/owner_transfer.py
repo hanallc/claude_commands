@@ -329,7 +329,8 @@ class Transfer:
         if isinstance(result, NewItem) and result.approval:
             changes.update(marks=frozenset({ItemMark.NEEDS_ME}), needs_me_sentence=result.approval)
         item = unit_queue_list.make_item(self.owner, self.route, entry.words, self.numbers[key], self._wait(key),
-                                         state, source=SOURCE, changes=changes)
+                                         state, approved=entry.source is not Source.QUEUE,
+                                         source=SOURCE, changes=changes)
         self.reports[key] = EntryReport(entry, result, (item.number,), made=True)
 
     def _existing(self, key: str) -> None:
@@ -368,7 +369,7 @@ class Transfer:
         entry = self.entries[key]
         title = _title(entry.words)
         item = the_list.add(self.keeper, title, owner=self.owner.id, source=SOURCE,
-            number=the_list.ReservedNumber(self.numbers[key]),
+            number=the_list.ReservedNumber(self.numbers[key]), requested_by=self.owner.id,
             changes={"state": ItemState.NEW, "item_type": ItemType.PROPOSAL, "producer": self.route.producer,
                      "unit": self.route.unit, "description": entry.words if title != entry.words else ""})
         self.reports[key] = EntryReport(entry, self.results[key], (item.number,), made=True)

@@ -140,8 +140,8 @@ def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequenc
         else:
             problems.append(ProducerLine(line.title, f'Owner "{line.owner}" is {member.value}.'))
     if not exists:
-        kind = the_list.likely_type(line.title)
-        if kind not in list_workflows.QUEUE_BUTTON_TYPES or kind is ItemType.PROPOSAL:
+        kind = the_list.approved_type(line.title)
+        if kind not in list_workflows.QUEUE_BUTTON_TYPES:
             kind = ItemType.ENHANCEMENT
         changes: the_list.ItemChanges = {"state": ItemState.QUEUED, "part_of": plan.number,
                                          "producer": plan.producer, "item_type": kind}
