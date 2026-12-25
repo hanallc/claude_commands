@@ -5443,6 +5443,67 @@ class SendTests(SendFixture):
         # The first attempt and the worker after the last attempt report.
         self.assertEqual(report.call_args_list, [mock.call(key), mock.call(key)])
 
+    def test_each_caller_reports_late_messages_after_the_repeats_use_their_time(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Late report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        callers: dict[str, Callable[[], object]] = {
+            "worker scan": send.release_waiting_batches,
+            "inbox request": lambda: send.release_inbox_batch(key, ["release-producer-batch", key.value], ""),
+            "recovery": lambda: send.release_director_conversations(("recipient",), schedule=False),
+        }
+        for name, release in callers.items():
+            elapsed = 0.0
+            reported: list[tuple[review_hold.BatchRecipientKey, int]] = []
+
+            def contend(*_args: object, **_options: object) -> None:
+                nonlocal elapsed
+                elapsed += min(7.0, operation_deadline.remaining())
+                raise review_hold.MessageStateBusy("the lock .lock is busy")
+
+            with (self.subTest(caller=name),
+                  mock.patch.object(send, "now", return_value=at + timedelta(hours=1)),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(file_lock, "LOCK_RETRY_SECONDS", 0),
+                  mock.patch.object(review_hold, "batches_without_timers", return_value=[key]),
+                  mock.patch.object(review_hold, "record_resumed_producer_batches", side_effect=contend) as attempts):
+                def report(target: review_hold.BatchRecipientKey) -> None:
+                    operation_deadline.check()
+                    reported.append((target, attempts.call_count))
+
+                with mock.patch.object(send, "report_overdue_messages", side_effect=report), send.recipient_release_budget():
+                    _ = release()
+                self.assertGreater(attempts.call_count, 2)
+                self.assertEqual(reported, [(key, 1), (key, attempts.call_count)])
+
+    def test_urgent_send_does_not_wait_for_shared_state_during_a_marked_group_release(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Due report.").outcome, "kept")
+        identity = self.staff_rows["recipient"].id
+        conversation = review_hold.kept_marker(identity).with_suffix("")
+        shared = send.STATE / ".lock"
+        acquire = file_lock.exclusive_within
+        waits: list[float] = []
+
+        def watch(path: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+            if (path == shared and seconds > 0
+                    and file_lock.probe_existing_exclusive(conversation) is file_lock.LockAvailability.HELD):
+                waits.append(seconds)
+            return acquire(path, seconds)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+              mock.patch.object(review_hold, "_start_release")):
+            with review_hold.try_pause_lock(identity) as held:
+                self.assertTrue(held)
+                self.assertIsInstance(send.release_director_batch("recipient"), send.DirectorBatchLockBusy)
+            with mock.patch.object(file_lock, "exclusive_within", side_effect=watch):
+                self.assertEqual(self.send_director("Urgent word.", "--urgent").outcome, "sent")
+        self.assertEqual(waits, [])
+        group, urgent = self.relayed
+        self.assertIn("Due report.", group.text)
+        self.assertIn("Urgent word.", urgent.text)
+
     def test_producer_release_keeps_the_batch_when_queue_order_cannot_take_shared_state(self) -> None:
         at = self.producer_batch()
         _ = write_config_fixture(self.root / "config/send.conf", "release_state_wait_seconds=0.001")
