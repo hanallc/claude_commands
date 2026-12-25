@@ -400,6 +400,62 @@ function waitForMoveHandle(evaluate, rowId) {
   })`);
 }
 
+// List 5826: each memory bar starts directly after the unit names, so no waiting note sets the width of the name column.
+// Each note uses the free space on its row, also on a cloud row. A note that does not fit ends in an ellipsis,
+// and the row hover gives its full text.
+async function checkWaitingNotes(evaluate, width) {
+  const orderNote = 'Took the place of its waiting run.';
+  const longNote = Array(12).fill(orderNote).join(' ');
+  const shown = await evaluate(`(() => {
+    const served = latest;
+    const sample = served.waiters.find(row => row.key === 'gate-proof-caller');
+    const noted = [
+      {...sample, key:'note-order', order_note:${JSON.stringify(orderNote)}},
+      {...sample, key:'note-cloud', kind:'cloud', chart_status:'AWS slot', order_note:${JSON.stringify(orderNote)}},
+      {...sample, key:'note-long', order_note:${JSON.stringify(longNote)}},
+    ];
+    latest = {...served, waiters:[...served.waiters, ...noted]};
+    showWalk(latest);
+    const walk = document.querySelector('#walk');
+    const barStart = () => walk.querySelector('.wrow .track').getBoundingClientRect().left;
+    const textBoxes = element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return [...range.getClientRects()];
+    };
+    const tableLeft = walk.querySelector('.walk-table').getBoundingClientRect().left;
+    const notes = noted.map(({key, order_note}) => {
+      const row = walk.querySelector('.wrow[data-tip="wait:' + key + '"]');
+      const note = [...row.querySelectorAll('.wait-note')].find(line => line.textContent === order_note);
+      const box = note.getBoundingClientRect();
+      const marks = [...row.querySelectorAll('.track > *, .bar-amount')].map(mark => mark.getBoundingClientRect())
+        .concat([...row.querySelectorAll('.cloud-status .amounts')].flatMap(textBoxes));
+      return {key, cut:note.scrollWidth > note.clientWidth, ellipsis:getComputedStyle(note).textOverflow === 'ellipsis',
+        pastNames:box.right > row.querySelector('.row-label').getBoundingClientRect().right, beforeTable:box.right <= tableLeft,
+        // Two lines of text can share one pixel at their edges.
+        coversMark:marks.some(mark => mark.width > 0 && mark.left < box.right && mark.right > box.left
+          && mark.top < box.bottom - 1 && mark.bottom > box.top + 1),
+        hoverHasText:tipText('wait:' + key, latest).join('\\n').includes(order_note)};
+    });
+    const withNotes = barStart();
+    for (const note of walk.querySelectorAll('.row-label .wait-note')) note.remove();
+    fitLabels();
+    const withoutNotes = barStart();
+    latest = served;
+    showWalk(served);
+    return {withNotes, withoutNotes, notes};
+  })()`);
+  const details = JSON.stringify(shown);
+  assert.equal(shown.withNotes, shown.withoutNotes, `A waiting note moves the memory bars at ${width} px: ${details}`);
+  assert.deepEqual(shown.notes.map(note => [note.key, note.cut]),
+    [['note-order', false], ['note-cloud', false], ['note-long', true]], `A waiting note has the wrong room at ${width} px: ${details}`);
+  for (const note of shown.notes) {
+    assert.ok(note.pastNames, `${note.key} does not use the free space on its row at ${width} px: ${details}`);
+    assert.ok(note.beforeTable && !note.coversMark, `${note.key} covers other text or a bar at ${width} px: ${details}`);
+    assert.ok(note.ellipsis && note.hoverHasText, `${note.key} does not give its full text at ${width} px: ${details}`);
+  }
+}
+
 // nate's standing orders for the Builds page (docs/plans/builds-page-standing-orders.md), checked at 1440 px and 900 px
 // on the served reading, which has rows in the shape of the live feed. The path names the page to check.
 // With a shot folder, save the Running and Queued card and a crop of the four-icon row.
@@ -433,7 +489,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         const name = chart.querySelector('.name');
         const unit = name.querySelector('[data-color-text="role.unit-director"]');
         const title = center(firstLine(name));
-        const grip = chart.querySelector('.queue-grip');
+        const grip = table.querySelector('.queue-grip');
         return {key, kind, unit:data?.title?.unit || '', machine:data?.machine || '', targets:data?.targets || [],
           runner:data?.runner || '', why:data?.why || '', nameLeft:name.getBoundingClientRect().left,
           nameRole:name.querySelector('[data-color-text]')?.dataset.colorText || '',
@@ -441,7 +497,13 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           smallLines:[...chart.querySelectorAll('.row-label :is(.owner, .wait-note)')].filter(line => line.textContent.trim())
             .map(line => line.className),
           movable:kind === 'wait' && data?.move?.movable !== false, title:name.textContent,
-          grip:!!grip, gripOverlap:grip ? grip.getBoundingClientRect().right > name.getBoundingClientRect().left : false,
+          grip:!!grip, gripBox:grip ? (() => {
+            const press = grip.getBoundingClientRect(), own = table.getBoundingClientRect();
+            const icon = grip.querySelector('svg').getBoundingClientRect();
+            return {above:own.top - press.top, below:press.bottom - own.bottom, height:press.height,
+              iconOffset:center(icon) - center(firstLine(grip.parentElement))};
+          })() : null,
+          gripOverlap:grip ? grip.getBoundingClientRect().right > firstLine(grip.parentElement).left : false,
           owner:chart.querySelector('.owner')?.textContent || '',
           unitName:unit?.textContent || '', unitColor:unit ? getComputedStyle(unit).color : '', rowColor:getComputedStyle(chart).color,
           // A Machine icon has no text, so its box stands for its first line.
@@ -564,8 +626,9 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
     const word = name => new RegExp('(^|[^a-z-])' + name.toLowerCase() + '([^a-z-]|$)');
     assert.ok(shown.rows.some(row => row.smallLines.includes('wait-note')),
       `The real-shape rows show no waiting note at ${width} px.`);
-    const waitLefts = new Set(shown.rows.filter(row => row.kind === 'wait').map(row => Math.round(row.nameLeft)));
-    assert.equal(waitLefts.size, 1, `Order 9: the waiting row titles do not line up at ${width} px: ${[...waitLefts]}`);
+    // List 5826: the handle is in the table, so the Running and Waiting titles share one left edge.
+    const titleLefts = new Set(shown.rows.filter(row => ['row', 'wait'].includes(row.kind)).map(row => Math.round(row.nameLeft)));
+    assert.equal(titleLefts.size, 1, `Order 9: the row titles do not line up at ${width} px: ${[...titleLefts]}`);
     for (const row of shown.rows) {
       const where = `${row.key} at ${width} px`;
       if (row.unit) {
@@ -581,7 +644,14 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       // Form with a reason: a Mac-only waiting step has no memory box, because the chart shows natedev memory.
       if (row.why === 'target') assert.equal(row.memoryBox, false, `Form: ${where}, a Mac-only step, has a memory box.`);
       assert.equal(row.grip, row.movable, `Order 9: ${where} has the wrong reorder handle state.`);
-      assert.equal(row.gripOverlap, false, `Order 9: the reorder handle of ${where} covers its title.`);
+      assert.equal(row.gripOverlap, false, `Order 9: the reorder handle of ${where} covers its place number.`);
+      if (row.gripBox) {
+        // A press in one row must not lift the row under it.
+        const {above, below, height, iconOffset} = row.gripBox, box = JSON.stringify(row.gripBox);
+        assert.ok(above < 0.1 && below < 0.1, `Order 9: the press area of the handle of ${where} leaves its row: ${box}`);
+        assert.ok(height >= 28, `Order 9: the press area of the handle of ${where} is less than 28 px high: ${box}`);
+        assert.ok(Math.abs(iconOffset) <= 2, `Order 9: the handle of ${where} is not in line with its place number: ${box}`);
+      }
       assert.deepEqual(row.offsets.filter(([, offset]) => Math.abs(offset) > 2), [],
         `Order 8: a table cell of ${where} is not in line with the first line of the row title.`);
       if (row.kind === 'tools') continue;
@@ -591,6 +661,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       for (const machine of machines)
         assert.match(row.hover, word(machine), `Orders 3 and 5: the hover of ${where} does not name ${machine}.`);
     }
+    if (path === 'memory_live.html') await checkWaitingNotes(evaluate, width);
   }
 }
 
@@ -752,7 +823,8 @@ function capProofTools() {
   fitLabels();
   const b = {...a, cap:a.cap + 8, read_at:a.read_at + 1, room:a.room + 8,
     ram:{...a.ram, cap_bytes:a.ram.cap_bytes + 8*gib, room_bytes:a.ram.room_bytes + 8*gib},
-    waiters:[{...a.waiters[0], order_note:'Waiting for the next step'}, ...a.waiters.slice(1)]};
+    // The longer unit name widens the name column, so the tracks move with the cap. A note does not widen it (List 5826).
+    waiters:[{...a.waiters[0], unit:'release-validation', order_note:'Waiting for the next step'}, ...a.waiters.slice(1)]};
   const pauseMove = async (first = a, second = b) => {
     render(first);
     await finish();
@@ -3452,8 +3524,9 @@ try {
               const keys = [...latest.walk.map(row => 'row:' + row.key), 'wait:' + latest.waiters[0].key];
               const box = walk.closest('.card').getBoundingClientRect();
               const keptDeadline = table('held:proof-kept')?.querySelector('.duration');
-              const waitingName = chart(keys[4]).querySelector('.name');
-              const handle = chart(keys[4]).querySelector('.queue-grip');
+              const handle = table(keys[4]).querySelector('.queue-grip');
+              const placeNumber = document.createRange();
+              if (handle) placeNumber.selectNodeContents(handle.nextSibling);
               const iconDetails = icon => [icon?.getAttribute('aria-label'), icon?.dataset.machine,
                 icon?.querySelector('svg use')?.getAttribute('href'),
                 icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
@@ -3484,7 +3557,7 @@ try {
                 colors:[chart(keys[0]),chart(keys[2]),chart(keys[4])].map(row => [
                   row.querySelector('.name [data-color-text]')?.dataset.colorText,
                   row.querySelector('.owner [data-color-text]')?.dataset.colorText]),
-                handleFits:handle?.getBoundingClientRect().right <= waitingName.getBoundingClientRect().left,
+                handleFits:handle?.getBoundingClientRect().right <= placeNumber.getBoundingClientRect().left,
                 machineColors:[...walk.querySelectorAll('tbody td.machine .machine')].map(icon => [icon.dataset.machine,
                   getComputedStyle(icon).color, getComputedStyle(icon.closest('tr')).color]),
                 clip:{x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1}};
@@ -3515,7 +3588,7 @@ try {
               // The failed job is the Step cell, so the note does not repeat it (List 2696).
               assert.match(rows.keptNote, /its last run failed$/);
               assert.doesNotMatch(rows.keptNote, /\bgate\b/);
-              if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
+              if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the place number at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
               assert.deepEqual(rows.machineColors.filter(([, color, row]) => color === row).map(([name]) => name), [],
                 'A Machine icon has no machine color.');
@@ -4162,7 +4235,7 @@ try {
         await waitForMoveHandle(evaluate, 'typesafe');
         const snapshot = () => evaluate(`({
           handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
-          lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
+          lifted:document.querySelector('tr.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
           action:document.querySelector('#queue-feedback button')?.textContent ?? '',

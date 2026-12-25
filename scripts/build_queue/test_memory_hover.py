@@ -61,7 +61,7 @@ def header_name(cell: ElementTree.Element) -> str | None:
 
 
 def step_text(element: ElementTree.Element, path: str) -> str:
-    """Return the whole text of the Step cell at path; a waiting step keeps each word in its own span."""
+    """Return the whole text of the element at path, with the text of each element in it."""
     cell = element.find(path)
     assert cell is not None
     return "".join(cell.itertext())
@@ -2714,7 +2714,7 @@ document.querySelector('#result').textContent = JSON.stringify(
         wait_rows = [row for row in grid.findall(".//div") if "wait" in row.get("class", "").split()]
         self.assertEqual([row.get("data-tip") for row in wait_rows], ["wait:fixture-wait-0", "wait:fixture-wait-1"])
         self.assertTrue(all(row.find(".//div[@class='track']") is not None for row in wait_rows))
-        self.assertEqual(grid.findtext(".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "3")
+        self.assertEqual(step_text(grid, ".//tr[@data-tip='wait:fixture-wait-1']/td[@class='place']"), "3")
         reading["held_places"] = [{**held, "failed_step": ""}]
         html = self.page_expression(render, reading, walk=True)
         self.assertNotIn("its last run failed", str(html))
@@ -2774,7 +2774,7 @@ document.querySelector('#result').textContent = JSON.stringify(
                 grips = grid.findall(".//button[@class='queue-grip']")
                 self.assertEqual([grip.get("data-move-id") for grip in grips], expected)
                 if "kept-1" in expected:
-                    kept = grid.find(".//div[@data-tip='held:4242-99']/button")
+                    kept = grid.find(".//tr[@data-tip='held:4242-99']/td[@class='place']/button")
                     assert kept is not None
                     self.assertEqual(kept.get("aria-label"), "Move queue kept place")
 

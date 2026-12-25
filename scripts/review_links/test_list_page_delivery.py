@@ -3175,6 +3175,26 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 unread = bool(list_records.unread_answer_ids(list_records.load(MORTY.id, item.id)))
                 self.assertEqual(unread, reply == "newer", "A Go reads only the reply that the page showed.")
 
+    def test_an_action_on_an_item_with_no_linked_change_does_not_wait_for_a_delivery(self) -> None:
+        root = self.root / "reviews"
+        for later in (False, True):
+            with self.subTest(later=later), patch.object(change_page, "send_to_staff", return_value=None):
+                item = self.answered_item(f"Check the menu, later answer {later}")
+                self.assertFalse(item.reviews)
+                signed = list_page.signed_tag_request(root, MORTY.id, item.id)
+                self.assertTrue(signed["change_read"])
+                if later:
+                    _ = self.answer_question_on(item)
+                before = list_records.unread_answer_ids(list_records.load(MORTY.id, item.id))
+                self.assertTrue(before)
+                # The limit makes a wait for the delivery lock fail. The answer would then stay unread.
+                with file_lock.exclusive(root.resolve() / ".review-link-delivery.lock"), file_lock.wait_limit(1):
+                    _ = list_page.save_action(root, urlencode({**signed, "keeper": MORTY.id, "id": item.id, "action": "add-tag",
+                                                               "words": "menu", "until": ""}))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual([tag.text for tag in saved.tags], ["menu"])
+                self.assertEqual(list_records.unread_answer_ids(saved), before if later else frozenset())
+
     def test_an_action_reads_an_answer_that_only_a_linked_change_has(self) -> None:
         item, page, status = self.linked_change_records()
         root = status.root
