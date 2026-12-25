@@ -958,6 +958,7 @@ class Tool(Enum):
     CARGO = "scratch:cargo"
     RETIRED_GATE = "gate_folders_delete"
     PASS_END = "pass_end"
+    OUTSIDE = "outside"
 
 
 LIST_DIRECTORY = Path(".local/state/removal-lists")
@@ -1233,6 +1234,10 @@ class RemovalList:
                    evidence: ManualReviewEvidence = UnknownMaker.NO_EVIDENCE) -> bool:
         """Record an entry for which the guard grants no removal authority."""
         return self._add(tool, path, anchor, size, evidence, reason, "")
+
+    def add_reviewed(self, path: Path, size: int, reason: str, stamp: str) -> bool:
+        """Record an entry of a review with its fingerprint. The guard grants no removal authority for it."""
+        return self._add(self.tool, path, path, size, UnknownMaker.NO_EVIDENCE, reason, stamp)
 
     def _add(self, tool: Tool, path: Path, anchor: Path, size: int, source: ManualReviewEvidence,
              reason: str, stamp: str) -> bool:

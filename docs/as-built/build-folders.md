@@ -1055,6 +1055,7 @@ The sweep checks each worktree again before the removal and can keep it. It then
 The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
 Then it prints the approve command with the kind and the list path, and two lines to show nate in the text that asks for the yes:
 `A yes also covers later rows of this kind.` and `<kind words>: <total> (<kind> <first 12 characters of the digest>)`.
+For `outside`, the first line is `A yes covers only the paths of this list.` A new list has a new code and needs a new yes.
 The text in brackets is the list mark. The `total:` line has the same `<total>`, in one of these forms:
 
 - Each row is measured: `<n> rows, <x.xx> GiB`.
@@ -1062,7 +1063,23 @@ The text in brackets is the list mark. The `total:` line has the same `<total>`,
 - No row is measured: `<n> rows, size not measured`.
 - `finished-worktree` and `finished-worktree-equal`: `<n> rows, <g> go now and <s> stay, <x.xx> GiB of build folders`. It counts only the build folders of the rows that go. `, <m> rows not measured` can follow. Without a measured size, the end is `size not measured`. If no row that goes has a build folder, it is `no build folders to remove`.
 
-`outside` has no report yet.
+`outside` has its own list, `outside-<hex>.jsonl`. `scripts/lint/outside_sweep.py list --review <file>` writes it on natedev and removes nothing.
+It is for one cleanup of the reviewed folders outside the folder model. A review names each path, in groups. The program adds no path.
+The program checks each path again. A path stays when one of these checks fails:
+
+1. The path is absolute and plain, exists, has no link in it, and is a folder or a regular file.
+2. It is not a folder that must stay, and not a folder above one: the home folder, a root of temporary data, a unit worktree, the folder of a running session, or a mount point.
+3. It is not in another path of the review.
+4. It holds no Git repository and no Git objects (a folder with `info` and `pack`), and it is not in one. The one exception is `~/.claude/.git/worktrees/*/cloud-gates/*`, the saved results of cloud tests.
+5. Each entry in it belongs to this user, and none changed after the review. The check reads the change time (ctime), which a copy or a move with an old time also sets. No program accepts connections on a socket in it. The sweep connects to each socket file, and only a refused connection proves this.
+6. No process of this user that the scan can read uses it.
+
+Checks 2, 3 and 6 compare files, not names, because one folder can have two names (`/session`).
+If the process scan is not complete, the program writes no list.
+
+The program prints a summary of each group: the count, the size, what it is, what is not in it, and three examples. Then it prints each path that stays, with the reason.
+The rows have the reason `outside the folder model, no work of a person`. `sweep.py prove outside` uses `outside-removal-proof.json`.
+No code removes a path of this kind yet, also after a yes.
 The sweep judges `old-unit` and `idle-worktree-output` last, so a list can miss rows of these two kinds while that sweep runs or after it stops.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
