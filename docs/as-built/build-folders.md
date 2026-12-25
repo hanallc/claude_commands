@@ -9,6 +9,9 @@ Verify keeps an existing target under the configured build root, including workt
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
 Verify uses the repository name `verify` when it cannot use the Git origin name.
 The allocation records the Verify process and updates the use stamp.
+For the build folder of a worktree or a main checkout, Verify makes a missing `.lint-sweep-used` stamp and refreshes an existing one. It holds the shared build folder lock and makes a missing lock file. If another process holds the lock, Verify prints one line on stderr and waits with no time limit, as Cargo does for its own lock. If the lock file changes during the wait, Verify tries one more time.
+Verify makes no lock and no stamp when `.git` is in the output folder or in its parent, because they would change that checkout (`build_folders.in_source_checkout`). It does not refresh an existing stamp there.
+A stamp that Verify makes is empty. Only the folder check of the Cargo front writes the checkout path in a stamp, as proof of the assignment. Verify keeps an existing text.
 The output follows the existing sweep rule for expired output.
 Verify sets both the target directory and Cargo's intermediate build directory to paths under the configured build root.
 If it cannot prepare the output, it prints the checkout and reason on stderr and exits 2.
@@ -327,6 +330,8 @@ The Cargo front reads `folders.check` in `config/build_folders.conf`. The settin
 
 A real worktree `target` stays in place. `report` warns and lets Cargo run when the folder check finds a legacy or unassigned checkout, a real worktree `target`, or mismatched Cargo paths. `enforce` refuses the same calls. `report` records each such call as a `folder_check` row in the build log, with the reason and the folder, so the count of calls that `enforce` would refuse is known. Both modes refuse a repair that fails. The ordinary check skips `cargo install`, calls in an existing build scope, and nested calls that inherit the check marker.
 
+A Cargo call in an existing build scope starts no Python and uses no queue. When its `target` link names the assigned folder, the shell makes a missing stamp under the shared build folder lock. That stamp is empty. The shell also refreshes an empty stamp or a stamp that names the checkout. If the Git configuration is newer than a stamp that names the checkout, the shell empties the stamp. The time is then the time of this use, and the old proof is gone. The shell makes and refreshes no stamp when the lock file is missing, when the call selects another folder, or when `.git` is in the output folder or in its parent. Outside a build scope, an empty stamp starts the folder check, which writes a new proof.
+
 A full `cargo clean` for an assigned worktree or linked main checkout empties its output folder and frees the disk space. It keeps the folder and the `target` link. The front takes the folder and Cargo output locks before deletion. A narrower clean or a clean in a numbered copy uses Cargo's own clean command.
 
 The Cargo seed is absent. The first test build of a new Hana worktree takes about 3.5 minutes more without it. The shared `sccache` stays warm.
@@ -441,7 +446,13 @@ A lease marked `removing` stays a pending removal record, because its Git direct
 
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
-`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
+`lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps folders that have no stamp, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
+A sweep of all managed repositories on Linux with `removal.mode=remove` first gives a stamp to each worktree or main output that has none (`scripts/lint/first_marks.py`). A dry run, a report run and a sweep of one repository give none.
+The sweep makes no lock and no stamp when `.git` is in the output folder or in its parent.
+The time of this first stamp is the end of the last build step that the build log index records for the folder or a path in it. A step can also record the `target` link of a checkout. That step counts only for the folder that the link names now. The time of the folder, its `.rustc_info.json`, `debug` or `release` replaces it when it is newer.
+A folder that no build step names gets no stamp and stays. The sweep never replaces a stamp. It skips a folder whose build folder lock or Cargo lock is held.
+A Cargo call in a build scope that starts while the sweep makes the first stamp does not refresh it. The next Verify or Cargo call refreshes it.
+The sweep updates and reads the index only when a folder has no stamp. Code that cannot update the index gives no stamp.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
 After a successful push to `main` through `land_main.push_to_origin`, the helper checks the effective push URLs of `origin`.
 It uses the repository name in each push URL to find the configured main checkout.
