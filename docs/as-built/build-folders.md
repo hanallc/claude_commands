@@ -1013,11 +1013,14 @@ Process use, recent changes and unsaved Git work also keep the folder.
 The sweep checks every folder level for unsaved Git work.
 Remove mode requires `retired-unit-run-removal-proof.json` and nate's approval of `retired-unit-run`.
 The sweep checks the run again before removal.
-The `scratch` kind covers only the whole scratch folder of an ended session.
-Its name must match a full session id under a project folder or the session temp root.
+The `scratch` kind covers only the scratch folder of an ended session that holds no file at any depth (List 748).
+A folder that holds a file, a link, a socket or a FIFO gets no row of the kind `scratch`.
+A tree of more than 1,000 folders also gets no such row (`holds_no_file`). The reason is `the folder holds a file or too many folders`.
+The folder name must match a full session id under a project folder or the session temp root.
 The folder must stay idle for `tmp_sweep.task_idle_seconds` (seven days by default).
-A running session or a staff row with that `current_session` keeps it, even if the staff member paused or exited.
-Unreadable records, worker use, process use, a top-level `KEEP`, unsaved Git work and separate bare repositories also keep it.
+A running session keeps it. A staff row with that `id` or `current_session` keeps it, even if the staff member paused or exited.
+A member keeps its staff id when it moves to a new conversation, so the folder with that id stays.
+Unreadable records, worker use and process use also keep it.
 A path into the folder in an issue, a note or a List record keeps it. The reason names the file: `a note names a path in this folder: <file>`.
 A path has the session id as one component, also when the path is cut to `<id>/scratchpad/...`. The id alone keeps nothing.
 Quotes, `*`, a backslash or a brace list can be between the id and the slash. The id can have upper case letters.
@@ -1034,7 +1037,9 @@ The List folder of one owner that is missing from the start of the sweep is no f
 The Mac has no List records, so a sweep there keeps every session folder.
 Use three clean tmp sweep lists for `sweep.py prove scratch`.
 Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
-The sweep checks the folder and permission again under the locks. It records the size and cause `ended session scratch` in the build log.
+The sweep checks the folder and permission again under the locks. After the rename, it checks the staff rows and the files one more time.
+The removal deletes only folders (`RemovableEntries.FOLDERS_ONLY`). A file that comes during the removal stays, and the folder gets its first name back if that name is free.
+The sweep records the cause `ended session scratch` in the build log. The recorded size is 0, because the folder holds no file.
 The sweep only lists other temporary entries and `dataclass-code` rows. The latter have no proof record.
 A kind gets no new class of row after nate approves it. `sweep.row_kind` maps a fixed set of reasons to each kind.
 A row of another reason has no kind and stays: `kept <path>: the reason '<reason>' is in no approved kind`.

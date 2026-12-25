@@ -5381,8 +5381,16 @@ def _check_preparation_mounts(path: Path, parent: AuthorizedRemovalParent, *, re
     inspect(path, parent.directory)
 
 
+class RemovableEntries(Enum):
+    """The entries that a tree removal can delete."""
+
+    ALL = "folders, files and links"
+    FOLDERS_ONLY = "folders; another entry stops the removal"
+
+
 def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result, *,
-                           repair_access: bool, mounts: RemovalMountSnapshot, metadata_last: Collection[str] = ()) -> None:
+                           repair_access: bool, mounts: RemovalMountSnapshot, metadata_last: Collection[str] = (),
+                           removable: RemovableEntries = RemovableEntries.ALL) -> None:
     """Delete contents through the checked directory descriptor."""
     with ExitStack() as opened:
         descriptor = _open_removal_directory(path, directory, expected, opened, repair_access=repair_access, mounts=mounts)
@@ -5401,7 +5409,10 @@ def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result,
             except FileNotFoundError:
                 continue
             if stat.S_ISDIR(child.st_mode):
-                _delete_renamed_folder(path / name, descriptor, child, repair_access=repair_access, mounts=mounts)
+                _delete_renamed_folder(path / name, descriptor, child, repair_access=repair_access, mounts=mounts,
+                                       removable=removable)
+            elif removable is RemovableEntries.FOLDERS_ONLY:
+                raise RemovalTreeChanged(f"{path / name}: the entry is not a folder")
             else:
                 with suppress(FileNotFoundError):
                     os.unlink(name, dir_fd=descriptor)
@@ -5511,10 +5522,12 @@ class CheckedRemovalTree:
 
         write_checked_removal_text(self.authority, name, json.dumps(record) + "\n")
 
-    def remove(self, *, repair_access: bool = False, metadata_last: Collection[str] = ()) -> None:
+    def remove(self, *, repair_access: bool = False, metadata_last: Collection[str] = (),
+               removable: RemovableEntries = RemovableEntries.ALL) -> None:
         check_fixed_removal(self.path, self.authority, source=self.source, repair_access=repair_access)
         _delete_renamed_folder(self.path, self.parent, self.info,
-                               repair_access=repair_access, mounts=self.authority.mounts, metadata_last=metadata_last)
+                               repair_access=repair_access, mounts=self.authority.mounts, metadata_last=metadata_last,
+                               removable=removable)
 
 
 def write_checked_removal_text(parent: AuthorizedRemovalParent, name: str, text: str, *,
