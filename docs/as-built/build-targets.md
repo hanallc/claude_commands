@@ -112,7 +112,7 @@ A machine reservation of the pinned run that fails after the `--until` time ends
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
 The record must be in the detached runs folder of that row's open run or, except for a producer, of its staff folder. A worker's record can also be in the open run folder of the unit it reports to (List 2762). The staff folder of the unit does not count for a worker.
-`verify.sh` asks the queue for the caller's waiting permission at each verify call, and sends its run (`BUILDLOG_RUN`). A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
+`verify.sh` asks the queue for the caller's permission at each verify call, and sends its run (`BUILDLOG_RUN`). The queue answers with the permission that the run holds, also after its end time, or else with an unused one. So after a step takes the permission, each later step of the `verify.sh` list has the same pin. A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
@@ -835,6 +835,8 @@ Removal-log append, retention and readers take a separate stable lock before ope
 
 On natedev, Verify copies the clean `scripts/` tree at one commit before it enters the queue.
 Local steps use that copy through cleanup and detached result delivery.
+A detached run keeps the copy in its own `TMPDIR`, so the end of the run removes the copy with that folder. Other runs keep it in `tmp/` of the unit run folder, else in `TMPDIR`.
+Orphan reaping removes the copy of a detached run whose waiter stopped. Each new copy removes the copies in the same folder whose owner process ended; the sweep lock keeps a copy that a sweep still uses.
 This prevents an install from changing local helper arguments during a wait.
 Configuration stays live.
 Remote routes use their current scripts. The pin does not cover them yet.

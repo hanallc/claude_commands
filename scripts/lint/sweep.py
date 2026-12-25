@@ -6064,12 +6064,14 @@ def _rebuild_causes(steps: Sequence[RebuildStep], events: Sequence[SweepRemoval]
 
 
 def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalProof]:
-    from scripts.lint import session_sweep, tmp_sweep
+    from scripts.lint import outside_sweep, session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+    return {kinds.OUTSIDE: outside_sweep.RULE,
+            kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
             kinds.IDLE_WORKTREE_OUTPUT: IDLE_WORKTREE_OUTPUT_RULE,
             kinds.CARGO_BERTH_OUTPUT: CARGO_BERTH_OUTPUT_RULE,
+            kinds.IDLE_COPY: IDLE_COPY_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
@@ -6110,6 +6112,9 @@ UNMEASURED_ZERO_REASONS = frozenset({
     *COPY_REASONS, finished_output.RETIRED_BUILD_REASON, FINISHED_WORKTREE_REASON, FINISHED_WORKTREE_EQUAL_REASON,
     BERTH_STAGE_REASON,
 })
+IDLE_COPY_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.IDLE_COPY.value,
+    f"{removal_approval.RemovalKind.IDLE_COPY.value}-removal-proof.json", COPY_REASONS)
 CARGO_BERTH_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value,
     f"{removal_approval.RemovalKind.CARGO_BERTH_OUTPUT.value}-removal-proof.json",
@@ -6131,6 +6136,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.CARGO_BERTH_OUTPUT
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
+    if row.tool is removal_guard.Tool.OUTSIDE:
+        return kinds.OUTSIDE
     if row.tool is removal_guard.Tool.TEMPORARY:
         if row.reason == tmp_sweep.RETIRED_RUN_REASON:
             return kinds.RETIRED_UNIT_RUN
@@ -6172,12 +6179,11 @@ def open_sweep_report(path: Path) -> Generator[BinaryIO]:
         yield stream
 
 
-def newest_temporary_report() -> Path | None:
-    """Find the newest list that the tmp sweep published."""
+def newest_tool_report(tool: removal_guard.Tool) -> Path | None:
+    """Find the newest list that a sweep with its own lists published."""
     folder = Path.home() / removal_guard.LIST_DIRECTORY
-    tool = removal_guard.Tool.TEMPORARY.value
-    name = re.compile(rf"{re.escape(tool)}-[0-9a-f]+\.jsonl")
-    lists = [path for path in folder.glob(f"{tool}-*.jsonl") if name.fullmatch(path.name)]
+    name = re.compile(rf"{re.escape(tool.value)}-[0-9a-f]+\.jsonl")
+    lists = [path for path in folder.glob(f"{tool.value}-*.jsonl") if name.fullmatch(path.name)]
     return max(lists, key=lambda path: path.stat().st_mtime_ns, default=None)
 
 
@@ -6277,12 +6283,19 @@ class FirstRun:
         return removal_approval.list_digest(self.lines)
 
     @cached_property
+    def sizes(self) -> tuple[DiskSize, ...]:
+        """The size of each row. The sweep does not measure an idle copy, so the first read measures each copy that exists."""
+        copies = self.kind is removal_approval.RemovalKind.IDLE_COPY
+        return tuple(build_folder_size(row.path) if copies and row.path.is_dir() else row_size(row) for row in self.rows)
+
+    @cached_property
     def finished_worktrees(self) -> tuple[GoingWorktree | StayingWorktree, ...]:
         """The parts or the keep reason of each row at the time of the first read. That read measures the build folders."""
         if self.kind not in FINISHED_WORKTREE_RULES:
             return ()
         with redirect_stdout(io.StringIO()) as printed:
-            judged = tuple(judge_finished_worktree(row.path, self.kind) for row in self.rows)
+            hung: set[Path] = set()
+            judged = tuple(judge_finished_worktree(row.path, self.kind, hung) for row in self.rows)
         # The check of each row reads the work records again and prints the same line for a record that it cannot read.
         for line in dict.fromkeys(printed.getvalue().splitlines()):
             print(line)
@@ -6292,7 +6305,7 @@ class FirstRun:
     def total(self) -> str:
         rows = f"{len(self.rows)} rows"
         if self.kind not in FINISHED_WORKTREE_RULES:
-            return f"{rows}, {total_size_text([row_size(row) for row in self.rows])}"
+            return f"{rows}, {total_size_text(self.sizes)}"
         going = [worktree for worktree in self.finished_worktrees if isinstance(worktree, GoingWorktree)]
         sizes = [worktree.build_folder.size for worktree in going if isinstance(worktree.build_folder, BuildFolder)]
         folders = total_size_text(sizes, " of build folders") if sizes else "no build folders to remove"
@@ -6301,8 +6314,8 @@ class FirstRun:
     def show(self) -> None:
         print(f"{self.kind.value} ({self.kind.words}), first-run list from {self.report}")
         judged = self.finished_worktrees
-        for index, row in enumerate(self.rows):
-            print(f"{row.path}\t{size_text(row_size(row))}\t{row.reason}")
+        for index, (row, size) in enumerate(zip(self.rows, self.sizes, strict=True)):
+            print(f"{removal_guard.single_line(str(row.path))}\t{size_text(size)}\t{row.reason}")
             if judged:
                 print(judged[index].line)
         print(f"total: {self.total}")
@@ -6317,18 +6330,28 @@ class FirstRun:
         print(f"after nate's yes: {SWEEP_COMMAND} approve --words \"<nate's exact words>\" "
               + shlex.quote(f"{kind.value}={self.report}"))
         print("Ask nate for a yes in one text, your last. It holds the next two lines, and those of each other kind:")
-        print("A yes also covers later rows of this kind.")
+        # A yes for the outside kind names one list. Its paths come from a review, so it has no later rows.
+        print("A yes covers only the paths of this list." if kind is removal_approval.RemovalKind.OUTSIDE
+              else "A yes also covers later rows of this kind.")
         print(f"{kind.words}: {self.total} {removal_approval.list_mark(kind, self.digest)}")
 
 
 MAC_NEEDS_SUDO = f"nate approves mac at a terminal of the Mac: sudo {SWEEP_COMMAND} approve mac"
 
 
-def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> GoingWorktree | StayingWorktree:
+def hung_origin(source: Path) -> str:
+    """Why a worktree stays after a read of its origin got no answer. Each more read could wait for the full limit."""
+    return f"a read of the origin of {source} reached the time limit in this sweep"
+
+
+def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind,
+                            hung: set[Path]) -> GoingWorktree | StayingWorktree:
     """Find the parts that go with the checkout, or the reason that the worktree stays.
 
-    A checkout that exists gets the check that the sweep runs before the removal. Without the checkout, the sweep
-    continues only an end that it started, with the kind in the marker.
+    A repository whose origin reaches the time limit goes into hung.
+
+    A checkout that exists gets the checks that the sweep and finish run before the removal, also of the branch on
+    origin. Without the checkout, the sweep continues only an end that it started, with the kind in the marker.
     """
     try:
         record = worktree_records.checkout_record(path)
@@ -6338,6 +6361,15 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> G
             row = FinishedWorktree(Path(record.repo), listed_unit_folder(path), path, kind)
             if reason := worktrees.head_branch_change(path, record.branch) or WorktreeEndCheck(row).keep_reason():
                 return StayingWorktree(removal_guard.single_line(reason))
+            if row.source in hung:
+                return StayingWorktree(hung_origin(row.source))
+            checked = finished_worktrees.check_finish(
+                path, record, timeout=build_folders.repository_git_timeout(),
+                accept_equal_changes=kind is removal_approval.RemovalKind.FINISHED_WORKTREE_EQUAL)
+            if not isinstance(checked, finished_worktrees.CheckedFinish):
+                if isinstance(checked, worktrees.OriginTimedOut):
+                    hung.add(row.source)
+                return StayingWorktree(removal_guard.single_line(checked.reason))
         else:
             try:
                 started = WorktreeEnd.read(worktree_end_marker(path)).kind
@@ -6349,6 +6381,8 @@ def judge_finished_worktree(path: Path, kind: removal_approval.RemovalKind) -> G
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, worktree_records.Refused,
             staff.StaffRefused) as error:
         return StayingWorktree(removal_guard.single_line(error))
+    if output is not None and (reason := finished_output.unknown_names_keep(output)):
+        return StayingWorktree(finished_worktrees.output_next_step(reason, path))
     folder = BuildFolder(output, build_folder_size(output)) if output is not None else NoBuildFolder.ABSENT
     return GoingWorktree(folder, record.branch)
 
@@ -6382,16 +6416,17 @@ def first_run(kind: removal_approval.RemovalKind) -> FirstRun | str:
     """Read one kind from the newest full sweep list."""
     if fault := unlisted_kind(kind):
         return fault
-    report = newest_temporary_report() if kind in TEMPORARY_KINDS else newest_report()
-    if report is None:
-        return "no tmp sweep removal list exists" if kind in TEMPORARY_KINDS else "no full sweep removal list is available"
-    return read_first_run(kind, report)
+    if kind is removal_approval.RemovalKind.OUTSIDE:
+        report, missing = newest_tool_report(removal_guard.Tool.OUTSIDE), "no outside sweep removal list exists"
+    elif kind in TEMPORARY_KINDS:
+        report, missing = newest_tool_report(removal_guard.Tool.TEMPORARY), "no tmp sweep removal list exists"
+    else:
+        report, missing = newest_report(), "no full sweep removal list is available"
+    return missing if report is None else read_first_run(kind, report)
 
 
 def unlisted_kind(kind: removal_approval.RemovalKind) -> str:
     """Why this machine has no removal list of the kind."""
-    if kind is removal_approval.RemovalKind.OUTSIDE:
-        return "the outside sweep has no report yet"
     if (kind is removal_approval.RemovalKind.MAC) != (sys.platform == "darwin"):
         return f"run {kind.value} on {'the Mac' if kind is removal_approval.RemovalKind.MAC else 'natedev'}"
     return ""
@@ -6541,7 +6576,7 @@ def stop_main(argv: list[str]) -> int:
         print(f"usage: sweep.py stop {{{','.join(kinds)}}} ...", file=sys.stderr)
         return 2
     for name in argv:
-        # The outside kind has no list yet, but each machine can stop it.
+        # Only natedev lists the outside kind, but each machine can stop it.
         if name != removal_approval.RemovalKind.OUTSIDE.value and (fault := unlisted_kind(kinds[name])):
             print(f"stop: {fault}\nstop: no kind is stopped", file=sys.stderr)
             return 1
@@ -7220,8 +7255,7 @@ def end_finished_worktrees(plan: removal_guard.RemovalList | removal_guard.ListM
                 stopped.add(row.kind)
                 continue
             if row.source in hung:
-                # Each more read could wait for the full limit while this sweep holds its lock.
-                print(f"kept {str(row.path)!r}: a read of the origin of {row.source} reached the time limit in this sweep")
+                print(f"kept {str(row.path)!r}: {hung_origin(row.source)}")
                 continue
             status |= remove_finished_worktree(row, hung)
     return status
@@ -7922,7 +7956,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     cutoff = unused_cutoff(now)
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
     removing = not dry_run and settings.text("removal.mode") == "remove"
-    remove_copies = removing and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY)
+    remove_copies = (removing and IDLE_COPY_RULE.proved()
+                     and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
     # The finished worktrees go before the judgment of the build folders, so a merge to main ends them at once.
     # Their build folders go with them, so the judgment below does not list these folders.
     status = end_finished_worktrees(plan, scope, steps, removing=removing)

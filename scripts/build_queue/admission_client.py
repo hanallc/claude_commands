@@ -59,7 +59,7 @@ except FileNotFoundError:
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, pending_replacement, placement, snapshot_codec
-from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
+from scripts.build_queue.machine_pin_client import NoAnswer, machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
@@ -78,6 +78,7 @@ from scripts.build_queue.system_clock import SystemClock
 
 from scripts.lib import conf, process_stat
 from scripts.lib.atomic_file import atomic_sample, write_text_atomic
+from scripts.lib.run_number import RunNumber, process_run_number, typed_run_number
 
 ITEM_ENV = "BUILDLOG_ITEM"
 ITEM_SOURCE_ENV = "BUILDLOG_ITEM_SOURCE"
@@ -936,7 +937,7 @@ class NamedMachinesRefused(PlacementRefused):
 
 
 class ReplacementRefused(PlacementRefused):
-    """The service refused the --replace run ids, so the run never entered the line (List 590)."""
+    """The service refused the --replace run numbers, so the run never entered the line (List 590)."""
 
 
 def replaced_line(reason: str, unit: str) -> str | None:
@@ -949,7 +950,7 @@ def replaced_line(reason: str, unit: str) -> str | None:
 
 
 def replacement_refused(reason: str) -> bool:
-    """True for the service's refusal of the --replace run ids."""
+    """True for the service's refusal of the --replace run numbers."""
     return reason.startswith("--replace ")
 
 
@@ -1870,7 +1871,7 @@ def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refus
                                               lambda waiting: None))
 
 
-def withdraw_run(run: wire.RunIdentity, unit: str) -> wire.Ok | wire.Refused:
+def withdraw_run(run: RunNumber, unit: str) -> wire.Ok | wire.Refused:
     """Remove one waiting run of the unit from the line (List 590)."""
     return cast(wire.Ok | wire.Refused, _call(wire.RunWithdrawRequest(uuid.uuid4().hex, run, unit),
                                               lambda waiting: None, report_refusal=False))
@@ -2037,29 +2038,40 @@ def first_hana_image_notice() -> bool:
     return True
 
 
-def team_runs_lines(waiting: tuple[records.WaitingStep, ...], run: wire.RunIdentity) -> list[str]:
+def team_runs_lines(view: records.QueueView, run: wire.RunIdentity, proc_root: Path) -> list[str]:
     """Name the other waiting runs of this run's unit and repository, and how to combine or withdraw them (List 590)."""
     from scripts.build_queue import admission_records as records
     from scripts.build_queue.scope_activity import LiveBuildRun
 
     places: dict[tuple[int, str], tuple[int, records.WaitingStep]] = {}
-    for place, step in enumerate(waiting, start=1):
+    for place, step in enumerate(view.waiting, start=1):
         if isinstance(step.run, LiveBuildRun):
             _ = places.setdefault((step.run.pid, step.run.start_time), (place, step))
     own = places.get((run.pid, run.start_time))
     if own is None or not own[1].unit:
         return []
     own_place, mine = own
-    others = [(place, step, f"{pid}:{start}") for (pid, start), (place, step) in places.items()
-              if (pid, start) != (run.pid, run.start_time) and step.unit == mine.unit and step.project == mine.project]
+    team = [(place, step, process_run_number(pid, proc_root)) for (pid, _), (place, step) in places.items()
+            if step.unit == mine.unit and step.project == mine.project]
+    numbers = [number for _, _, number in team]
+    # The view also has a running step for the process of each waiting run.
+    granted = {process_run_number(owner.pid, proc_root) for step in view.running for owner in (step.run, step.owner_run)
+               if isinstance(owner, LiveBuildRun) and (owner.pid, owner.start_time) not in places}
+    others = [member for member in team if member[0] != own_place]
     if not others:
         return []
     runs = "run" if len(others) == 1 else "runs"
-    lines = [f"{mine.unit} has {len(others)} other waiting {runs}; the line holds {len(waiting)} waiting steps."]
-    for place, step, name in others:
+    lines = [f"{mine.unit} has {len(others)} other waiting {runs}; the line holds {len(view.waiting)} waiting steps."]
+    for place, step, number in others:
         job = records.run_job_name(step.job, step.verify) or step.step
-        lines.append(f"  Run {name}: {job}, place {place}. Submit with --replace {name} to keep place {min(place, own_place)}.")
-    lines.append("Remove a waiting run with: queue_place.py withdraw <run id>.")
+        name = number.text if isinstance(number, RunNumber) else "with no number"
+        line = f"  Run {name}: {job}, place {place}."
+        # The service refuses a number that two waiting runs have, or that a run with a grant has.
+        if isinstance(number, RunNumber) and numbers.count(number) == 1 and number not in granted:
+            line += f" Submit with --replace {name} to keep place {min(place, own_place)}."
+        lines.append(line)
+    if any(isinstance(number, RunNumber) for _, _, number in others):
+        lines.append("Remove a waiting run with: queue_place.py withdraw <run number>.")
     return lines
 
 
@@ -2078,6 +2090,7 @@ NO_TEAM_RUNS_HINT = NoTeamRunsHint()
 class TeamRunsHint:
     """At the first wait of a submitted run, name the other waiting runs of its unit (List 590)."""
     run: wire.RunIdentity
+    proc_root: Path = process_stat.PROC_ROOT
 
     def __call__(self) -> list[str]:
         from scripts.lint.memory_admit import gpu_floor_waits
@@ -2088,7 +2101,7 @@ class TeamRunsHint:
             return []
         outside_line = gpu_floor_waits(reading)
         waiting = tuple(step for step in reading.view.waiting if (step.pid, step.since) not in outside_line)
-        return team_runs_lines(waiting, self.run)
+        return team_runs_lines(replace(reading.view, waiting=waiting), self.run, self.proc_root)
 
 
 @dataclass(frozen=True)
@@ -2709,7 +2722,7 @@ class ClientArguments(argparse.Namespace):
     gpu_targets: bool = False
     region: str = ""
     run: str = ""
-    replaces: list[wire.RunIdentity] = []
+    replaces: list[RunNumber] = []
     item: str | None = None
     parent_episode: str = ""
     call_started: float = 0.0
@@ -2728,11 +2741,11 @@ class ClientArguments(argparse.Namespace):
     request_file: Path | None = None
 
 
-def replacement_run(value: str) -> wire.RunIdentity:
-    run = parse_run_identity(value)
-    if not isinstance(run, wire.RunIdentity):
-        raise argparse.ArgumentTypeError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
-    return run
+def replacement_run(value: str) -> RunNumber:
+    try:
+        return typed_run_number(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"--replace {error}") from error
 
 
 def step_facts(args: ClientArguments) -> tuple[wire.StepFactWord, ...]:
@@ -2978,7 +2991,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             output.on_event("done")
             output.held = False
         destination = answer.assignment.destination
-        print("\t".join((destination.provider, destination.target, destination.host, str(destination.slot),
+        print("\t".join((destination.provider, destination.target, destination.host,
                          answer.assignment.episode, answer.assignment.attempt)))
         return 0
     except OutageHandOff as outage:
@@ -3080,7 +3093,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
     _ = allow_parser.add_argument("words", help="the reason in words")
     _ = subcommands.add_parser(
-        "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
+        "machine-pin", help="print the machine a producer pinned this caller's run to, then the producer and reason")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
@@ -3137,6 +3150,8 @@ def main(argv: list[str] | None = None) -> int:
             return _print_reload(args.words)
         if args.command == "machine-pin":
             pin = machine_pin()
+            if isinstance(pin, NoAnswer):
+                raise wire.AdmissionUnavailable(pin.reason)
             if pin.machine:
                 print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
             return 0

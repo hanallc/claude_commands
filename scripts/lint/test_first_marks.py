@@ -283,7 +283,7 @@ class OpenWorktreeProofTests(unittest.TestCase):
         target = Path("/build/proof/unit/open")
         folder = sandbox.host_path(target)
         (folder / "debug").mkdir(parents=True)
-        _ = (folder / "debug/proof").write_text("a real build file\n")
+        _ = (folder / "debug/proof.d").write_text("a real build file\n")
         used = float(int(time.time())) - 8 * DAY
         for path in (*folder.rglob("*"), folder):
             os.utime(path, (used - DAY, used - DAY))
@@ -318,7 +318,7 @@ class OpenWorktreeProofTests(unittest.TestCase):
             folder = folders[name] = sandbox.host_path(target)
             unit = folder / "debug/build/proof/0123456789abcdef/out"
             unit.mkdir(parents=True)
-            for file in (unit / "output", folder / "debug/proof", folder / "debug/.cargo-lock"):
+            for file in (unit / "output", folder / "debug/proof.d", folder / "debug/.cargo-lock"):
                 _ = file.write_text("a real build file\n")
             for path in (*folder.rglob("*"), folder):
                 os.utime(path, (now - 60 * DAY, now - 60 * DAY))

@@ -15,7 +15,7 @@ from scripts.build_queue import admission_protocol as wire, admission_service as
 from scripts.build_queue.admission_jobs import VerifyCall
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_queue.queue_view_test_support import publish_queue_view
-from scripts.build_queue.test_place_take import UNIT, REPLACED, run_since, unit_request
+from scripts.build_queue.test_place_take import UNIT, REPLACED, run_number, run_since, unit_request
 from scripts.copies import copies
 from scripts.direct.verify_doc_test_support import VERIFY, PrivateVerifyDocFixture
 from scripts.lib import build_folders, build_folders_test_support, copy_record
@@ -97,11 +97,21 @@ class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
 
     def test_replace_refusal_starts_no_build(self) -> None:
         self.environment["BUILDLOG_UNIT"] = UNIT
-        result = self.verify_cargo(self.repo, "build", "--replace", "111:222")
-        self.assertEqual(result.stderr.count("--replace 111:222 names no waiting run"), 1, result.stderr)
+        number = "20261225T082204-11-96dd"
+        result = self.verify_cargo(self.repo, "build", "--replace", number)
+        self.assertEqual(result.stderr.count(f"--replace {number} names no waiting run"), 1, result.stderr)
         self.assertNotIn("admission service unavailable", result.stderr)
         self.assertEqual(result.returncode, 2)
         self.assertFalse(self.events.exists() and any(event[0] == "build" for event in self.cargo_events()))
+
+    def test_a_replace_that_is_not_a_run_number_starts_no_build(self) -> None:
+        for value in ("111:222", ""):
+            with self.subTest(value=value):
+                result = self.verify_cargo(self.repo, "build", "--replace", value)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "",
+                    f"verify.sh: --replace {value or '(nothing)'} is not a run number. Use the number in the start message "
+                    + "of the run, for example 20261225T082204-1464073-96dd. A run with no start message has no number\n"))
+        self.assertFalse(self.events.exists())
 
     def test_replace_takes_the_first_of_two_places_without_changing_the_call(self) -> None:
         self.environment["BUILDLOG_UNIT"] = UNIT
@@ -125,13 +135,13 @@ class VerifyBuildPlacementTests(PrivateVerifyDocFixture):
                     seen.append((request.identity, run_since(fixture, request.run)))
             return replies
 
-        options = [word for run in runs for word in ("--replace", f"{run.pid}:{run.start_time}")]
+        options = [word for run in runs for word in ("--replace", run_number(run).text)]
         with mock.patch.object(fixture.server, "handle_request", side_effect=observe):
             result = self.verify_cargo(self.repo, "build", *options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         identity, since = seen[0]
         self.assertEqual(since, requests[1].since)
-        self.assertEqual(identity.replaces, runs)
+        self.assertEqual(identity.replaces, tuple(run_number(run) for run in runs))
         assert isinstance(identity.verify, VerifyCall)
         self.assertNotIn("--replace", identity.verify.call)
         with fixture.loop_turn():

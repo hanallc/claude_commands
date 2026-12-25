@@ -391,6 +391,24 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(entry["key"], "worker-completion:exhausted:done")
             self.assertEqual(entry["text"], notice.text)
 
+    def test_a_notice_for_a_transferred_director_settles_in_its_outbox(self) -> None:
+        run = self.case.run_dir
+        director = staff.set_mailbox_owner(self.case.fixture.parent, staff.MailboxOwner.CARGO_COURIER)
+        route = pass_notices.Route("transferred", director.id, "writer")
+        notice = pass_notices.Notice("The work is complete.", "codex:worker", pass_notices.NoticeKind.RESULT)
+        pass_notices.stage_result(run, route, "done", notice, legacy=pass_notices.LegacyNoticeStamp("", ""))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "send.conf")
+        with (patch.object(send, "STATE", self.case.fixture.root / "message-state"),
+              patch.object(review_hold, "start_kept_delivery") as start, patch.object(send, "send") as transport):
+            pass_notices.deliver(run, route.instance_id, ("done",))
+            self.assertTrue(pass_notices.is_settled(run, route.instance_id, "done"))
+            pass_notices.retry_result(run, route.instance_id, "done")
+            entry, = send.read_queue(send.queue_path(send.staff_queue_key(send.outbox_identity(director.id))))
+        transport.assert_not_called()
+        start.assert_called_once()
+        self.assertEqual((entry["key"], entry["from"], entry["text"]),
+                         (send.PENDING_NOTICE + "worker-completion:transferred:done", "writer", notice.text))
+
     def test_a_late_worker_result_follows_its_director_once_after_a_move(self) -> None:
         self.use_test_parent()
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/machines.conf",

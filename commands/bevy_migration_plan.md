@@ -244,8 +244,7 @@ mkdir -p "${CODEBASE}/.claude/bevy_migration"
 **Run dependency compatibility check and save output:**
 
 ```bash
-mkdir -p /tmp/claude
-~/.claude/scripts/bevy_migration_plan/bevy_migration_dependency_check.py --bevy-version "${VERSION}" --codebase "${CODEBASE}" --output "/tmp/claude/bevy_migration_deps_$(basename "${CODEBASE}").md"
+~/.claude/scripts/bevy_migration_plan/bevy_migration_dependency_check.py --bevy-version "${VERSION}" --codebase "${CODEBASE}" --output "${TMPDIR}/bevy_migration_deps_$(basename "${CODEBASE}").md"
 ```
 
 **Run it in the background and wait for it to finish.** The script sends crates.io at most one request a second, one for each direct dependency, then up to 21 more for each one that depends on Bevy. A workspace with 45 dependencies to look up took a little over two minutes.
@@ -262,7 +261,7 @@ mkdir -p /tmp/claude
 - Includes clear explanations of each classification category
 - Lists specific actions needed for each dependency
 
-The output file will be `/tmp/claude/bevy_migration_deps_$(basename "${CODEBASE}").md` and will be read during MergeMigrationPlan step and inserted after the Summary section.
+The output file will be `${TMPDIR}/bevy_migration_deps_$(basename "${CODEBASE}").md` and will be read during MergeMigrationPlan step and inserted after the Summary section.
 
 </DependencyCompatibilityCheck>
 
@@ -504,12 +503,12 @@ For each section, verify it contains a parseable "**Requirement Level:**" field 
 
 2. **Read dependency compatibility output:**
 
-   Use Read tool to read `/tmp/claude/bevy_migration_deps_$(basename "${CODEBASE}").md`.
+   Use Read tool to read `${TMPDIR}/bevy_migration_deps_$(basename "${CODEBASE}").md`.
    Store this content as DEPENDENCY_OUTPUT to insert after the Summary section. If the `/showrunner:bevy_upgrade` watch is open for PRODUCTION_DOC (see ParseArguments), read its current dependency table from that `status` command and state in the plan that the watch's table is the current source for dependency state; the generated dependency review is a snapshot.
 
    **Important:** After reading, delete the temp file to prevent stale data in future runs:
    ```bash
-   rm -f "/tmp/claude/bevy_migration_deps_$(basename "${CODEBASE}").md"
+   rm -f "${TMPDIR}/bevy_migration_deps_$(basename "${CODEBASE}").md"
    ```
 
 2a. **Read the playbook:**

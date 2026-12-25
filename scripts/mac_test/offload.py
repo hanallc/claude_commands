@@ -3613,7 +3613,6 @@ def remote_test_command(
         f"{repo_identity}"
         f"BUILDLOG_CALL_ID={shlex.quote(request.call_id)} "
         f"{sent_tree}"
-        "BUILDLOG_SYNC=1 "
         "LINT_SKIP_SWEEP=1 "
         f"{forced_config}"
         f"LINT_SWEEP_BUDGET_GIB={shlex.quote(budget)} "
@@ -5526,7 +5525,7 @@ def persist_attempt(request: OffloadRequest, result: MacOffloadResult,
         "call_id": request.call_id, "target": request.target,
         "repo_identity": repository_key,
         "queued_at": float(queued) if queued else time.time() - elapsed_seconds(started),
-        "departed_at": time.time() - elapsed_seconds(started), "slot": 1,
+        "departed_at": time.time() - elapsed_seconds(started),
         "outcome": outcome, "completion": evidence.completion, "cleanup": evidence.cleanup,
         "unresolved_count": evidence.unresolved_count if isinstance(evidence.unresolved_count, int) else None,
         "evidence_at": evidence.evidence_at or time.time(),
@@ -5802,7 +5801,7 @@ def main() -> int:
     except Exception as error:
         from scripts.build_queue import admission_client
 
-        # The client printed the service's refusal of the --replace run ids, but not the line of a replaced run.
+        # The client printed the service's refusal of the --replace run numbers, but not the line of a replaced run.
         left_line = isinstance(error, (admission_client.RunReplaced, admission_client.ReplacementRefused))
         if sys.stderr is not None:
             # A broken stderr does not change the status or the records.

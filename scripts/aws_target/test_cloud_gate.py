@@ -5191,7 +5191,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         _ = path.write_text(json.dumps(dict(claim_id=claim, episode='episode', attempt=claim,
                             submitting_session='', pid=os.getpid(), proc_start='other', what='Cargo test',
                             worktree=str(self.root), since='2026-12-21T00:00:00+00:00', repo_name='cargo-liner',
-                            repo_key='cargo-liner', slot=1, remote_host='cargo-aws', instance_generation='source',
+                            repo_key='cargo-liner', remote_host='cargo-aws', instance_generation='source',
                             gpu_region='', gpu_region_pin='', cleanup_pending=True)))
                         with claim_state.locked(paths.lock):
                             self.assertEqual(gpu_trial_records.live_gpu_claims(paths), ())

@@ -91,7 +91,7 @@ class ChildPublicationTests(unittest.TestCase):
             "worktree/worktrees.py": {"git"},
         }
         scripts = Path(__file__).resolve().parents[1]
-        explicit_writes = {"_create_build_folder", "create_verify_pin", "_remove_worktree_registration"}
+        explicit_writes = {"_create_build_folder", "create_verify_pin"}
         for file in movers:
             tree = ast.parse((scripts / file).read_text())
             parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
@@ -2987,6 +2987,8 @@ exec 73<&-
 BUILD_HELPER_ROOT="$pin/scripts"
 SWEEP_EVERY_S=1
 invoke_sweep() { :; }
+lint_run_folder() { :; }
+lint_remove_run_folder() { :; }
 sweep_after_step fixture
 ''')
         verify.chmod(0o700)

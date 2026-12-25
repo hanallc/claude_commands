@@ -892,6 +892,9 @@ An interrupted run stops and reaps both log readers after recording its result. 
 
 - A producer's natedev pin runs the call on natedev and records `declined` / `local_flag` with `BUILDLOG_LOCAL_REASON`.
   The queue checks the reason when the producer gives the permission (`admission_client.py allow-machine`).
+  At its start, each verify call asks the queue for its permission. It waits for the answer up to `size.fast.seconds` of `waits.conf`.
+  It asks again when the connection closes. With no answer, the call prints "no answer from the build queue" and continues without saved results.
+  The queue applies a permission when it places a step. A call with `--env`, `--fetch` or `--outside-daily-limit` needs the answer, so it stops with exit 2.
   A natedev permission whose words name a reservation is refused there.
   The words are reserve, reserved, reservation, hold, holds, held, blocked, claim, claims, busy, showrunner, and ruling.
   The refusal points to `/build:mac block <why> hours N` for a reservation.
@@ -921,6 +924,8 @@ When a later queue run finds an ended run, it calls the installed natedev lifecy
 The saved script name identifies the callback.
 Custom callbacks use their saved path.
 The queue removes its run record and receipt after the callback confirms cleanup.
+It compares the folder identity before the removal, so a folder that replaced the run stays.
+A removal error prints `mac queue: kept <folder>` and does not stop the queue.
 
 ### The showrunner's Mac build — `scripts/production/mac_run.sh`
 

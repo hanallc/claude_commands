@@ -705,7 +705,6 @@ class OffloadCommandTests(MacCommandFixture):
                       + "$HOME/.cargo/bin:$PATH", remote_words)
         self.assertIn("BUILDLOG_CALLER=verify-mac", remote_words)
         self.assertIn("BUILDLOG_CALL_ID=call-17", remote_words)
-        self.assertIn("BUILDLOG_SYNC=1", remote_words)
         self.assertIn("LINT_SWEEP_BUDGET_GIB=64", remote_words)
         self.assertIn(shlex.quote(FILTER), remote)
 

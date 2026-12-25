@@ -10,13 +10,14 @@ import shutil
 import sqlite3
 import subprocess
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import date
 from pathlib import Path
 from typing import final
 from unittest import mock
 
 
+from scripts.berth import alerts
 from scripts.direct import phase_reservation
 from scripts.style import style_plan
 from scripts.style import style_proposals
@@ -88,6 +89,7 @@ class StylePlanTests(StylePlanFixture):
         phase = phase_reservation.phase_directory(run, "7")
         _ = self.plan.write_text("## Phases\n\n### Phase 7 — 7 · status: todo\nEdit the assigned source.\n")
         authorized = tuple(self.sources[:2])
+        alert = f"{alerts.LINE_START}cargo-berth cannot read the worktree /worktrees/hana/unit-b."
 
         def command(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if args[0] == "bash":
@@ -95,14 +97,17 @@ class StylePlanTests(StylePlanFixture):
                                  phase_reservation.AWAITING_FIRST_TOUCH)
                 self.assertEqual((phase / phase_reservation.FILES_FILE).read_text().splitlines(), list(authorized))
                 self.assertEqual(Path(args[args.index("--paths") + 1]).read_text().splitlines(), list(authorized))
-            return subprocess.CompletedProcess(args, 0, f"{phase}\n" if "work-folder" in args else "", "")
+            return subprocess.CompletedProcess(args, 0, f"{phase}\n" if "work-folder" in args else "",
+                                               f"other line\n{alert}\n" if args[0] == "bash" else "")
 
-        with (mock.patch.object(subprocess, "run", side_effect=command) as run_command,
+        with (redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(subprocess, "run", side_effect=command) as run_command,
               mock.patch.object(shutil, "which", return_value="/fixture/bin/cargo-berth"),
               mock.patch.object(berth_board, "read_board", return_value=self.board()),
               mock.patch("scripts.whoami.quota_state.no_worker_mode", return_value=False)):
             style_plan.restore_ticket_worker(run, self.unit, self.plan, "7", authorized)
         self.assertEqual(run_command.call_args.args[0][:2], ["bash", str(style_plan.SCRIPTS / "direct/assign.sh")])
+        self.assertEqual(errors.getvalue(), f"{alert}\n")
 
     def test_ticket_phase_requires_berth_if_the_main_worktree_configures_it(self) -> None:
         with mock.patch.object(shutil, "which", return_value=None):

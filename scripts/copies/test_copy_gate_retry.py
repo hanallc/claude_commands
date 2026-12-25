@@ -108,7 +108,7 @@ class CopyGateRetryTests(unittest.TestCase):
                    "report" if report_failure else "no-report")
 
         remote = placement.PlacementDestination("ssh", "mac-linux", "fixture-guest",
-                                                claim_state.RepositoryScope("claude"), 1)
+                                                claim_state.RepositoryScope("claude"))
         local = placement.PlacementDestination("local", "natedev", "fixture-local", claim_state.WHOLE_MAC)
         owner = placement.SubmittingOwner("fixture-local", os.getpid(), "123")
         source_key = execution_identity.SourceKeyKnown("fixture-source")

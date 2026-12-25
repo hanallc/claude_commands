@@ -39,6 +39,7 @@ from typing import IO, Literal, TextIO, TypedDict, cast, override
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
+from scripts.berth import alerts
 from scripts.lib import berth_board
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.process_failure import failure_detail
@@ -3050,6 +3051,9 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
         result = subprocess.run(command, cwd=worktree, capture_output=True, text=True, check=False)
         if result.returncode:
             raise style_ledger.LedgerError(failure_detail(result) or "worker dispatch failed")
+        for line in result.stderr.splitlines():
+            if line.startswith(alerts.LINE_START):
+                print(line, file=sys.stderr)
         return result.stdout.strip()
 
     match = next(match for match in PHASE.finditer(plan.read_text()) if match.group("id") == ticket_id)

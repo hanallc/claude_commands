@@ -8,7 +8,6 @@ import fcntl
 from functools import cache
 import os
 from pathlib import Path
-import re
 import shlex
 import stat
 import subprocess
@@ -20,6 +19,7 @@ from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
 from scripts.production import production_doc, staff
+from scripts.production.development_roles import base_kind
 from scripts.worktree import settings_template, worktree_records, worktrees
 
 
@@ -100,14 +100,15 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
 
 @dataclass(frozen=True)
 class OpenPhase:
-    """An open phase whose folder names no checkout. It is also the reason that a worktree stays."""
+    """An open phase whose folder names no checkout. It is also the reason that a worktree of these units stays."""
 
-    unit: str
+    owner: str
     phase: str
+    units: frozenset[str]
 
     @property
     def value(self) -> str:
-        return removal_guard.single_line(f"open phase {self.phase}")
+        return removal_guard.single_line(f"open phase {self.phase} of {self.owner} names no worktree")
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,7 @@ SKIP_OPEN_WORK = SkipOpenWorkCheck()
 
 
 def run_work(run: Path) -> tuple[set[Path], set[str]]:
-    """Return the folders that the open work of the run names, and each open phase that names no checkout."""
+    """Return the folders that the open work of the run names, and each open phase that has no record of its checkout."""
     from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
     from scripts.lib import session_folder
 
@@ -170,7 +171,9 @@ def run_work(run: Path) -> tuple[set[Path], set[str]]:
         try:
             mode = (directory / phase_paths.WORKTREE_FILE).lstat().st_mode
         except FileNotFoundError:
-            unnamed.add(phase)
+            # A claim in the home worktree saves the baseline and no worktree file. The sweep never removes a home.
+            if not phase_reservation.read_baseline_file(directory / phase_reservation.BASELINE_FILE):
+                unnamed.add(phase)
             continue
         if not stat.S_ISREG(mode):
             raise ValueError(f"Invalid phase checkout file in {directory}")
@@ -181,10 +184,23 @@ def run_work(run: Path) -> tuple[set[Path], set[str]]:
     return folders, unnamed
 
 
-def run_unit(row: staff.StaffRow, snapshot: staff.StaffSnapshot) -> str:
-    """Name the unit that owns the run of the row. The run of a showrunner or a producer has no unit."""
-    owner = snapshot.owner_of(row.id)
-    return owner.name if owner is not None and owner.kind == "unit" else ""
+def units_below(owner: staff.StaffRow | None, snapshot: staff.StaffSnapshot) -> frozenset[str]:
+    """Name the owner if it is a unit, and each unit that reports to it at any depth.
+
+    An unknown owner gives every unit. A producer does too, because no staff row names the producer of a showrunner.
+    """
+    if owner is not None and base_kind(owner.kind) == "producer":
+        owner = None
+    names: set[str] = set()
+    for unit in snapshot.all_rows:
+        if unit.kind != "unit":
+            continue
+        row: staff.StaffRow | None = unit
+        while row is not None and owner is not None and row.id != owner.id:
+            row = snapshot.parent_of(row)
+        if row is not None:
+            names.add(unit.name)
+    return frozenset(names)
 
 
 def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable:
@@ -193,71 +209,39 @@ def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable
         print("cannot check open work because the staff record is incomplete")
         return WorkRecordsUnreadable()
     folders: set[Path] = set()
-    phases: set[tuple[str, str]] = set()
-    runs: dict[Path, set[str]] = {}
+    phases: set[OpenPhase] = set()
+    runs: dict[Path, set[tuple[str, frozenset[str]]]] = {}
     for row in snapshot.all_rows:
         if isinstance(row.run, staff.OpenRun):
-            runs.setdefault(row.run.path, set()).add(run_unit(row, snapshot))
-    for run, units in runs.items():
+            owner = snapshot.owner_of(row.id)
+            runs.setdefault(row.run.path, set()).add(
+                (row.name if owner is None else owner.name, units_below(owner, snapshot)))
+    for run, owners in runs.items():
         try:
             named, unnamed = run_work(run.resolve())
-            phases.update((unit, phase) for unit in units if unit for phase in unnamed)
+            phases.update(OpenPhase(owner, phase, units) for owner, units in owners for phase in unnamed)
             for folder in named:
                 for saved in {folder, folder.resolve()}:
                     folders.add(worktree_records.resolve_saved_path(saved).resolve())
         except (OSError, RuntimeError, ValueError) as error:
             print(removal_guard.single_line(f"cannot read the phase and worker task records of {run}: {error}"))
             return WorkRecordsUnreadable()
-    return OpenWork(frozenset(folders), tuple(OpenPhase(unit, phase) for unit, phase in sorted(phases)))
-
-
-def near_names(first: str, second: str) -> bool:
-    """Tell if one name contains the other, or if both have the same number of 3 or more digits."""
-    if not first or not second:
-        return False
-    numbers = re.compile("[0-9]{3,}")
-    return first in second or second in first or not set(numbers.findall(first)).isdisjoint(numbers.findall(second))
-
-
-def phase_of_names(names: set[str], phases: tuple[OpenPhase, ...]) -> OpenPhase | None:
-    """Return the first phase with an equal name, else the phase with the longest near name."""
-    from scripts.direct import phase_paths
-
-    names = {name.casefold() for name in names if name}
-    near: dict[str, OpenPhase] = {}
-    for phase in phases:
-        name = phase_paths.phase_directory_name(phase.phase).casefold()
-        if name in names:
-            return phase
-        if any(near_names(name, other) for other in names):
-            _ = near.setdefault(name, phase)
-    return near[max(near, key=len)] if near else None
-
-
-def phase_of_worktree(path: Path, unit: str, phases: tuple[OpenPhase, ...]) -> OpenPhase | None:
-    """Return the open phase of the unit that the short name, the recorded branch or the HEAD branch gives."""
-    phases = tuple(phase for phase in phases if phase.unit == unit)
-    if not phases:
-        return None
-    short_name, branches = path.name, set[str]()
-    record = worktree_records.checkout_record(path)
-    if record is not None:
-        branches.add(record.branch)
-        if isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
-            short_name = record.layout.short_name
-    if isinstance(head := git_files.head(git_files.at(path)), git_files.OnBranch):
-        branches.add(head.name)
-    prefix = worktrees.extra_unit_branch(unit, "").casefold()
-    return phase_of_names({short_name, *(branch.casefold().removeprefix(prefix) for branch in branches)}, phases)
+    return OpenWork(frozenset(folders), tuple(sorted(phases, key=lambda phase: (phase.owner, phase.phase))))
 
 
 def open_work_keep_reason(path: Path, unit: str, work: UnfinishedWorkCheck) -> WorktreeKeepReason | OpenPhase | None:
-    """Return the open work that keeps a worktree of the unit."""
+    """Return the open work that keeps a worktree of the unit.
+
+    An open phase that names no worktree can use each worktree of its unit, or of each unit below its showrunner. A
+    phase of a producer can use each worktree. Nothing proves which one, so all of them stay.
+    """
     if isinstance(work, WorkRecordsUnreadable):
         return WorktreeKeepReason.WORK_UNREADABLE
-    if isinstance(work, OpenWork) and any(folder.is_relative_to(path) for folder in work.folders):
+    if isinstance(work, SkipOpenWorkCheck):
+        return None
+    if any(folder.is_relative_to(path) for folder in work.folders):
         return WorktreeKeepReason.OPEN_WORK
-    return phase_of_worktree(path, unit, work.phases) if isinstance(work, OpenWork) else None
+    return next((phase for phase in work.phases if unit in phase.units), None)
 
 
 def worktree_lint_copy_keep(path: Path) -> str:
@@ -542,6 +526,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, accept_
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
     if copy := worktree_lint_copy_keep(path):
         return worktrees.Kept(path, copy)
+    if output is not None and (reason := finished_output.unknown_names_keep(output)):
+        return worktrees.Kept(path, output_next_step(f"the build output {output} stays: {reason}", path, discard=discard))
     if discard:
         return CheckedFinish(snapshot, worktrees.save_discard(record, found[1]))
     return CheckedFinish(snapshot)
@@ -652,6 +638,14 @@ def remove_output(output: Path, approval: finished_output.UnitNameApproval = fin
     return result.reason if isinstance(result, removal_guard.Kept) else ""
 
 
+def output_next_step(reason: str, path: Path, *, discard: bool = False) -> str:
+    """Tell a person what to do about files that keep a build output. The path is the one that finish got."""
+    if finished_output.UNKNOWN_NAMES_REASON not in reason:
+        return reason
+    command = f"worktrees.py finish {'--discard ' if discard else ''}{path}"
+    return f"{reason}. Move them out of the build output, then run {command} again."
+
+
 @dataclass(frozen=True)
 class RemovedOutput:
     path: Path
@@ -683,7 +677,8 @@ def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
                 if reason := remove_output(path):
                     if isinstance(reason, CheckoutOutputWaitingForMove):
                         return reason
-                    return worktrees.Kept(path, f"the checkout is removed; its build output stays: {reason}")
+                    return worktrees.Kept(
+                        path, output_next_step(f"the checkout is removed; its build output stays: {reason}", path))
                 return RemovedOutput(path)
         return worktrees.Kept(path, "the worktree has no record from worktrees.py make")
     if Path(record.path).resolve() != path:
@@ -733,7 +728,8 @@ def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
         if reason:
-            return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
+            return worktrees.Kept(output, output_next_step(
+                f"the checkout is removed; its build output stays: {reason}", path, discard=discard))
     pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes)
     return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)

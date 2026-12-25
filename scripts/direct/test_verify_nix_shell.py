@@ -592,6 +592,33 @@ exit 0
         self.assertEqual(Path(folder).parent, self.temporary)
         self.assertFalse(Path(folder).exists())
 
+    def test_a_detached_run_keeps_its_script_copy_in_its_own_temporary_folder(self) -> None:
+        session = self.root / "session"
+        session.mkdir()
+        self.env.update(UNIT_RUN_DIR=str(session), UNIT_DETACHED_RUN="1")
+        result = subprocess.run(self.verify_call(), cwd=self.work, env=self.env, capture_output=True,
+                                text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, folder, _ = result.stdout.splitlines()[0].split("\t")
+        self.assertEqual(Path(folder).parent, self.temporary)
+        self.assertEqual(list(session.iterdir()), [])
+
+    def test_the_next_run_removes_the_script_copy_of_a_killed_run(self) -> None:
+        with subprocess.Popen(
+            self.verify_call(), cwd=self.work, env={**self.env, "VERIFY_FIXTURE_WAIT": "1"},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as run:
+            assert run.stdout is not None
+            readable, _, _ = select.select([run.stdout], [], [], TEST_HANG_GUARD_SECS)
+            self.assertTrue(readable, "Verify did not reach the wait")
+            old = Path(cast(str, run.stdout.readline()).split("\t")[1])
+            run.kill()
+        self.assertTrue(old.is_dir())
+        result = subprocess.run(self.verify_call(), cwd=self.work, env=self.env, capture_output=True,
+                                text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(list(self.temporary.iterdir()), [])
+
     def test_script_copy_remains_until_background_sweep_ends(self) -> None:
         scripts = self.source / "scripts"
         ready_path, release_path, cleanup_path = (self.root / name for name in ("ready", "release", "cleanup"))
@@ -625,6 +652,8 @@ Path(os.environ["SWEEP_RESULT"]).write_bytes((pin / ".verify-source").read_bytes
             'if [[ ${1:-} == --prepare-temp ]]; then return 0; fi\n'
             + shell_functions(SCRIPTS / "lint/invoke.sh", "sweep_after_step", "invoke_sweep")
             + '''run_once() { "$@"; }
+lint_run_folder() { :; }
+lint_remove_run_folder() { :; }
 lint_config_enabled() { return 0; }
 SWEEP_EVERY_S=0
 sweep_after_step cargo check
@@ -674,6 +703,8 @@ signal.pause()
 ''')
         sweep = shell_functions(SCRIPTS / "lint/invoke.sh", "sweep_after_step") + '''
 BUILD_HELPER_ROOT="$VERIFY_SCRIPT_PIN/scripts"
+lint_run_folder() { :; }
+lint_remove_run_folder() { :; }
 invoke_sweep() { blocked-sweep; }
 SWEEP_EVERY_S=0
 sweep_after_step cargo check

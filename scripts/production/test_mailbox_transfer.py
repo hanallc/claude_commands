@@ -64,12 +64,21 @@ class MailboxTransferTests(StaffTestCase):
         row = fixture_member("showrunner", name="courier", runtime_id=SESSION)
         self.member = self.change(row.id, self.make_transferable)
 
+    @contextmanager
+    def peer_state(self) -> Generator[None]:
+        """Use the message folders of the other machine."""
+        with (patch.object(review_hold, "message_state_directory", return_value=self.peer), patch.object(send, "STATE", self.peer),
+              patch.object(review_hold, "_review_root", return_value=self.peer / "reviews")):
+            yield
+
     def run_on_peer(self, _host: str, command: Sequence[str], _call: object) -> peer_reach.Reply:
-        """Run the program of the SSH call here, on the message folder of the other machine."""
+        """Run the program of the SSH call here, on the message folders of the other machine."""
         program, *names = shlex.split(command[0])[2:]
-        with (redirect_stdout(io.StringIO()) as output, patch.object(sys, "argv", ["-c", *names]),
-              patch.object(review_hold, "message_state_directory", return_value=self.peer)):
-            exec(program, {})
+        with redirect_stdout(io.StringIO()) as output, patch.object(sys, "argv", ["-c", *names]), self.peer_state():
+            try:
+                exec(program, {})
+            except (AttributeError, LookupError, OSError) as error:
+                return 1, "", str(error)
         return 0, output.getvalue(), ""
 
     def give_to_session(self) -> None:
@@ -124,7 +133,11 @@ class MailboxTransferTests(StaffTestCase):
         _ = path.write_text(json.dumps({"to": "", "text": BODY, **fields}) + "\n")
 
     def test_start_and_rollback_change_only_the_mailbox_field(self) -> None:
-        self.write_row("queue/staff_other.jsonl", to="staff:other")
+        reader = staff.require_duty_holder(staff.snapshot(), staff.Duty.MESSAGE_OWNER_NOTICES)
+        self.write_row("queue/reader.jsonl", to=f"staff:{reader.id}")
+        self.write_row("queue/user.jsonl", to="user")
+        # The outbox of a transferred member waits for cargo-courier.
+        self.write_row("queue/outbox.jsonl", to=f"staff:{send.COURIER_OUTBOX}{reader.id}")
         old = self.fields()
         code, output = self.transfer("start")
         self.assertEqual((code, output), (0, f"courier ({self.member.id}): cargo-courier owns the mailbox\n"))
@@ -133,11 +146,33 @@ class MailboxTransferTests(StaffTestCase):
         self.set_route("claude", "off")
         self.assertEqual(self.transfer("start", self.member.id)[0], 0)
         self.assertEqual(self.staff_state(), after)
-        self.assertEqual(self.transfer("rollback")[0], 0)
-        self.assertEqual(self.fields(), old)
+        code, output = self.transfer("rollback")
+        self.assertEqual((code, self.fields()), (0, old))
+        _, stays = output.splitlines()
+        self.assertIn("delivers it when the member is active and the route is on", stays)
+        self.assertIn("starts only the work that is due", stays)
+        for name in staff.courier_mailboxes(self.member):
+            self.assertIn(f"cargo-courier/mailboxes/{name}/pending", stays)
+            self.assertIn(f"cargo-courier wake --mailbox {name}", stays)
         after = self.staff_state()
         self.assertEqual(self.transfer("rollback")[0], 0)
         self.assertEqual(self.staff_state(), after)
+        self.set_route("claude", "on")
+        # No staff member has these addresses.
+        rows = {send.STATE / "queue/staff_other.jsonl": "staff:other", send.STATE / "queue/session.jsonl": f"session:{LATER_SESSION}",
+                self.peer / "queue/codex.jsonl": f"codex:{UNIT_SESSION}"}
+        for path, address in rows.items():
+            self.write_row(str(path), to=address, stable_recipient=address)
+        for owns in ("owns", "already owns"):
+            with self.subTest(owner=owns):
+                code, output = self.transfer("start")
+                self.assertEqual(code, 0, output)
+                result, line = output.splitlines()
+                self.assertEqual(result, f"courier ({self.member.id}): cargo-courier {owns} the mailbox")
+                self.assertIn("Messages with an address that no staff member has now: 3, in ", line)
+                for path in rows:
+                    self.assertIn(str(path), line)
+                self.assertIn(f"codex.jsonl on {remote.other_machine()}", line)
 
     def test_start_refuses_a_member_that_cannot_move(self) -> None:
         row = self.member
@@ -148,6 +183,8 @@ class MailboxTransferTests(StaffTestCase):
             "unknown family": ("Claude or Codex", lambda row: replace(row, home=staff.HomeUnknown())),
             "route off": ("courier.route.codex in send.conf is not on",
                           lambda row: replace(row, home=staff.SessionHome(self.root / ".codex"))),
+            "paused": ("the member is paused. Run `agents resume courier` first",
+                       lambda row: replace(row, paused=staff.Paused("2026-12-25T00:00:00+00:00", "fixture", "fixture"))),
         }
         for name, (cause, edit) in cases.items():
             with self.subTest(refusal=name):
@@ -159,6 +196,13 @@ class MailboxTransferTests(StaffTestCase):
         with (self.subTest(refusal="no answer of the other machine"),
               patch.object(peer_reach, "run", return_value=(255, "", "ssh: no route"))):
             self.assert_refused(f"courier ({row.id})", f"{remote.other_machine()} did not answer", "ssh: no route")
+
+        def run_an_older_copy(host: str, command: Sequence[str], call: object) -> peer_reach.Reply:
+            with patch.object(review_hold, "scan_director_batches", side_effect=AttributeError("no scan_director_batches")):
+                return self.run_on_peer(host, command, call)
+
+        with self.subTest(refusal="older copy on the other machine"), patch.object(peer_reach, "run", side_effect=run_an_older_copy):
+            self.assert_refused(f"{remote.other_machine()} did not answer", "no scan_director_batches")
         with self.subTest(refusal="not the authority"), patch.object(staff, "is_owner", return_value=False):
             self.assert_refused("not the staff authority")
         with self.subTest(refusal="no row"):
@@ -193,6 +237,10 @@ class MailboxTransferTests(StaffTestCase):
 
         def group(key: review_hold.BatchRecipientKey) -> None:
             _ = write_legacy_hold(key.state_path, send.now().timestamp())
+
+        def save_on_peer(save: Callable[[], None]) -> None:
+            with self.peer_state():
+                save()
 
         def attempt(recipient: str, age: float, **fields: object) -> None:
             started = (send.now() - timedelta(seconds=age)).isoformat()
@@ -229,6 +277,8 @@ class MailboxTransferTests(StaffTestCase):
         damaged_reply = "is damaged. A person must read it and remove it"
         cases: dict[str, tuple[str, Callable[[], None]]] = {
             "unread request": ("unread request: 1", lambda: save_unread_request(row.id, staff.StaffId(LATER_SESSION))),
+            "unread request that waits for the exit": ("unread request: 1", lambda: file(
+                send.STATE / request, json.dumps(["deliver-kept", row.id, "--unread", LATER_SESSION, "--after-exit"]))),
             "relay reply": ("unresolved reply: 1", lambda: relay_reply("courier")),
             "relay reply of an unknown member": (f"{ENTRY}.jsonl is not known", lambda: relay_reply("nobody")),
             "unconfirmed": ("(delivered without confirmation: 1). Read the message in", lambda: self.write_row(
@@ -283,6 +333,20 @@ class MailboxTransferTests(StaffTestCase):
                                                                           to=f"session:{session}")),
             "reply": ("unresolved reply: 1", lambda: self.write_row(
                 reply, to="uds:/fixture/gone.sock", stable_recipient=f"session:{session}")),
+            "row to the name in other letters": ("queued: 1", lambda: self.write_row("queue/other.jsonl", to="COURIER")),
+            "row to the name in other letters on the other machine": (
+                f"{on_other} (peer copy: 1)", lambda: on_peer(peer_row, {"to": "COURIER", "peer_host": "natedev"})),
+            "row to an unknown name": (f"The recipient of a message in {send.STATE / 'queue/other.jsonl'} is not known", lambda:
+                                       self.write_row("queue/other.jsonl", to="former-name")),
+            "group on the other machine": (f"{on_other} (group file: 1)", lambda: save_on_peer(
+                lambda: group(review_hold.BatchRecipientKey(row.id)))),
+            "pause on the other machine": (f"{on_other} (pause file: 1)", lambda: save_on_peer(
+                lambda: file(review_hold.PauseFiles(row.id, resume).path))),
+            "claim on the other machine": (f"{on_other} (open claim: 1)", lambda: save_on_peer(
+                lambda: attempt(f"staff:{row.id}", 0))),
+            "claim of the name in other letters": ("open claim: 1", lambda: attempt("COURIER", 0)),
+            "unreadable folder of old reviews": ("the old mailbox is not readable", lambda: file(
+                review_hold.LegacyReviewHoldKey(session).state_path.parent / ".staff" / review_hold.BatchRecipientKey(row.id).value)),
             "group": ("group file: 1", lambda: group(review_hold.BatchRecipientKey(row.id))),
             "director group": ("group file: 1", lambda: group(review_hold.BatchRecipientKey.director(session))),
             "old review": ("group file: 1", lambda: group(review_hold.LegacyReviewHoldKey(session))),
@@ -313,13 +377,33 @@ class MailboxTransferTests(StaffTestCase):
                 on_peer(reply, {"to": relay_socket, "relay_sender": "courier/mover", "text": BODY})
                 self.assert_refused(f"{host} has saved mail for the member (unresolved reply: 1). send.py delivers this mail first: "
                                     + f"{self.peer / reply} on {host}", member="mover")
-            # The same reply is no mail for the showrunner of the unit.
+            shutil.rmtree(self.peer)
+            for name in ("courier/mover", "Mover", "mover-unit"):
+                with self.subTest(form="row of a unit", name=name):
+                    self.write_row("queue/other.jsonl", to=name)
+                    self.assert_refused("the old mailbox is not empty (queued: 1)", member="mover")
+            on_peer(reply, {"to": relay_socket, "relay_sender": "courier/mover", "text": BODY})
+            # The same reply and the same row are no mail for the showrunner of the unit.
             attempt(f"staff:{row.id}", 600)
             _ = fixture_member("showrunner", name="other", runtime_id=LATER_SESSION)
             relay_reply("other")
             on_peer(peer_row, {"to": "staff:other"})
             code, output = self.transfer("start")
             self.assertEqual(code, 0, f"an old attempt and the mail of another member are no mail: {output}")
+
+    def test_start_refuses_an_unreadable_folder_of_saved_mail(self) -> None:
+        on_other = f"{remote.other_machine()} did not answer the check for saved mail"
+        for state, cause in ((send.STATE, "the old mailbox is not readable"), (self.peer, on_other)):
+            for name in ("queue", "unresolved-replies", "releases"):
+                folder = state / name
+                folder.mkdir(parents=True, exist_ok=True)
+                mode = folder.stat().st_mode
+                self.addCleanup(folder.chmod, mode)
+                with self.subTest(folder=str(folder)):
+                    folder.chmod(0)
+                    self.assert_refused(f"courier ({self.member.id})", cause, "Permission denied", str(folder))
+                folder.chmod(mode)
+        self.assertEqual(self.transfer("start")[0], 0, "the folders are readable and empty")
 
     def test_the_refusal_names_the_command_that_removes_an_unconfirmed_message(self) -> None:
         self.keep()
@@ -356,6 +440,57 @@ class MailboxTransferTests(StaffTestCase):
         with (self.subTest(message="Codex"), patch.object(
                 switch_queue, "read_source_queue", return_value=(switch_queue.QueuedInput(ENTRY, BODY),))):
             self.assert_refused("the session did not read all its mail (messages: 1)")
+        with (self.subTest(message="Codex after the first search"), patch.object(
+                switch_queue, "read_source_queue", side_effect=[(), (switch_queue.QueuedInput(ENTRY, BODY),)])):
+            self.assert_refused("the session did not read all its mail (messages: 1)")
+
+    def test_unread_mail_of_an_exited_session_needs_a_resume(self) -> None:
+        self.give_to_session()
+        _ = self.change(self.member.id, lambda row: replace(
+            row, exited=staff.Exited("2026-12-25T00:00:00+00:00", "fixture", "fixture")))
+        self.assert_refused("(messages: 1). The session ended. Run `agents resume courier` first. Start again")
+
+    def test_a_field_written_by_hand_does_not_hide_the_old_mail(self) -> None:
+        self.keep()
+        _ = self.change(self.member.id, lambda row: replace(row, unknown_fields={"mailbox": "cargo-courier"}))
+        self.assert_refused("the old mailbox is not empty (queued: 1)")
+
+    def test_a_start_between_a_new_session_and_its_unread_request_loses_no_message(self) -> None:
+        self.give_to_session()
+        later = self.root / f"{LATER_SESSION}.jsonl"
+        _ = later.write_text("{}\n")
+        requests: list[list[str]] = []
+
+        def start_before_the_request(identity: staff.StaffId, previous: staff.StaffId, host: str = "", restarted: str = "") -> None:
+            code, output = self.transfer("start")
+            self.assertEqual(code, 0, output)
+            requests.append(review_hold.unread_command(identity, previous, host, restarted)[2:])
+
+        def sources(session: str) -> list[Path]:
+            return [self.transcript if session == SESSION else later]
+
+        with (patch.object(review_hold, "request_unread_delivery", side_effect=start_before_the_request),
+              patch.object(send, "unread_sources", side_effect=sources), redirect_stderr(io.StringIO())):
+            _ = staff.update_current_session(staff.StaffId(SESSION), staff.StaffId(LATER_SESSION))
+            request, = requests
+            for _ in range(2):
+                self.assertTrue(send.recover_unread(self.member.id, request, [], self.root / "checkpoint"))
+        self.assertEqual((self.fields()["current_session"], self.fields()["mailbox"]), (LATER_SESSION, "cargo-courier"))
+        reader = staff.require_duty_holder(staff.snapshot(), staff.Duty.MESSAGE_OWNER_NOTICES)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn(BODY, notice["text"])
+        self.assertFalse(send.queue_path(send.staff_queue_key(self.member.id)).exists())
+
+    def test_start_refuses_a_session_change_during_the_check_of_the_other_machine(self) -> None:
+        def run_after_a_session_change(host: str, command: Sequence[str], call: object) -> peer_reach.Reply:
+            _ = self.change(self.member.id, lambda row: replace(row, current_session=staff.StaffId(LATER_SESSION)))
+            return self.run_on_peer(host, command, call)
+
+        with patch.object(peer_reach, "run", side_effect=run_after_a_session_change):
+            code, output = self.transfer("start")
+        self.assertEqual(code, 2, output)
+        self.assertIn("the session or the mailbox owner changed during the check", output)
+        self.assertNotIn("mailbox", self.fields())
 
     def test_start_refuses_a_session_change_before_the_write(self) -> None:
         save = staff.set_mailbox_owner

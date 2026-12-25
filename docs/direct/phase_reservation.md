@@ -209,6 +209,14 @@ Do not dispatch until this contract reaches one of its four persisted states.
    The hook allows that edit without recording the sibling's reservation.
    A blocked check refuses the edit and keeps the state.
    The worker reports a refusal to the director for <BerthDecisions/>.
+   `cargo-berth` can refuse a change with `holder_unread`, because it could not read a worktree that has a reservation.
+   The refusal gives the message of `cargo-berth` and the open reservations of that worktree.
+   When the unread worktree did not reserve the file, the change is permitted and the answer has an alert.
+   The alert names the folder and the error. `cargo-berth` gives it one time in 24 hours for each folder and error.
+   The edit hooks and each command of `phase_reservation.py` show this alert, also when a later step refuses the change or stops at a time limit.
+   One limit stays: when the time limit ends `cargo-berth` itself after it recorded the alert, the text is lost.
+   An alert changes no result. The unit sends it to its showrunner.
+   An alert of an unknown kind is shown in one plain line. The alerts of the board show only on the board (`scripts/berth/alerts.py`).
 4. The Codex shell hook gives each Bash command to `cargo-berth hook post-tool-use`.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
@@ -241,7 +249,8 @@ Do not dispatch until this contract reaches one of its four persisted states.
    A holder that the board does not show for the file is not in this number. A file with no other holder has no number.
    A file also has no number when only a message of cargo-berth names its holders.
    The short form keeps the fixed sentences and the start of a refusal for the free paths. A report of cargo-berth itself has no limit.
-   One exception: a very long worktree path, or an edit in many worktrees, can make the short form longer, because its command is never cut.
+   Two exceptions can make the short form longer. A very long worktree path, or an edit in many worktrees: its command is never cut.
+   A `holder_unread` refusal: it is never cut, because it tells what to do.
    This command of the short form shows all holders of the files that the worktree reserves or changed:
    `~/.claude/scripts/lib/py ~/.claude/scripts/berth/holders.py --repo <worktree root>`.
    Add file names to see only their holders. The command only reads.

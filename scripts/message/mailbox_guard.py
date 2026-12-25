@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from scripts.message import sessions
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, USER
-from scripts.message.review_hold import DIRECTOR_BATCH_PREFIX
+from scripts.message.batch_key import DIRECTOR_BATCH_PREFIX
 from scripts.production import staff
 
 # A record without this text has no transferred row, so no check must parse the record.
@@ -28,6 +28,16 @@ def owner_fault(owner: staff.MailboxOwner | staff.UnknownMailboxOwner) -> str:
 
 def owns_old_mailbox(member: staff.StaffRow) -> bool:
     return member.mailbox_owner == staff.MailboxOwner.SEND_PY
+
+
+def owned_by_courier(member: staff.StaffRow) -> bool:
+    return member.mailbox_owner == staff.MailboxOwner.CARGO_COURIER
+
+
+def require_known_owner(member: staff.StaffRow) -> None:
+    """Refuse a member whose mail neither send.py nor cargo-courier can deliver."""
+    if isinstance(member.mailbox_owner, staff.UnknownMailboxOwner):
+        raise MailboxNotOwned(member)
 
 
 def require_old_mailbox(*targets: staff.StaffRow | str) -> None:

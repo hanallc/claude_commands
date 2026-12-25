@@ -268,7 +268,7 @@ The output must pass the process use and removal guard checks.
 The guard recognizes `claude` as a build repository and checks its output against the configured path templates.
 The guard reserves the unit name `scratch` and refuses legacy `claude/scratch` paths.
 The command records finished output removal in the build log.
-In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
+In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim. It needs the approval and the proof record of the kind `idle-copy`.
 The numbered copy check and removal use the same held parent and checkout identity.
 The command releases the remaining lock and lease through the mount-checked walk.
 The second prune uses the unit identity from the first prune.

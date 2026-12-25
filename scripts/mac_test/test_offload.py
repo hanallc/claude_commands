@@ -136,7 +136,7 @@ for = ["fixture"]
             root = Path(directory)
             invoke = root / ".claude/scripts/lint/invoke.sh"
             invoke.parent.mkdir(parents=True)
-            _ = invoke.write_text('run() { "$@"; }\nwith_gate_report() { "$@"; }\n')
+            _ = invoke.write_text('run() { "$@"; }\nwith_gate_report() { "$@"; }\nlint_remove_run_folder() { :; }\n')
             cargo = root / "cargo"
             output = str(root / "cargo output")
             _ = cargo.write_text(f'#!{sys.executable}\nimport json, sys\n'
@@ -167,7 +167,7 @@ for = ["fixture"]
             root = Path(directory)
             invoke = root / ".claude/scripts/lint/invoke.sh"
             invoke.parent.mkdir(parents=True)
-            _ = invoke.write_text('run() { "$@"; }\nwith_gate_report() { "$@"; }\n')
+            _ = invoke.write_text('run() { "$@"; }\nwith_gate_report() { "$@"; }\nlint_remove_run_folder() { :; }\n')
             workspace = root / "other workspace"
             workspace.mkdir()
             manifest = workspace / "Cargo.toml"
@@ -208,7 +208,7 @@ for = ["fixture"]
             invoke = root / ".claude/scripts/lint/invoke.sh"
             invoke.parent.mkdir(parents=True)
             _ = invoke.write_text(
-                'run() { printf "%s\\n" "$@"; }\n'
+                'run() { printf "%s\\n" "$@"; }\nlint_remove_run_folder() { :; }\n'
                 + 'invoke_mend() { printf "%s\\n" mend "$@"; }\n')
             environment = {**os.environ, "HOME": str(root), "BUILDLOG_DIR": str(root / "buildlog")}
             for verb, expected in (("check", ["cargo", "check", "--workspace", "--all-features"]),
@@ -231,7 +231,7 @@ for = ["fixture"]
             library.mkdir()
             _ = shutil.copy2(scripts / "lib/py", library / "py")
             _ = (lint_dir / "invoke.sh").write_text(
-                'with_gate_report() { "$@"; }\n'
+                'with_gate_report() { "$@"; }\nlint_remove_run_folder() { :; }\n'
                 + 'run() { printf "%s\\n" "$@"; }\n'
                 + 'invoke_clippy() { printf "%s\\n" cargo clippy "$@"; }\n'
                 + 'invoke_mend() { printf "%s\\n" cargo mend "$@"; }\n')
@@ -919,7 +919,7 @@ class OffloadSettingsTests(unittest.TestCase):
         broken = io.StringIO()
         broken.write = mock.Mock(side_effect=BrokenPipeError("The reader of stderr left"))
         for error, stderr, expected, traced in (
-                (admission_client.ReplacementRefused("--replace 11:22 names no waiting run of unit queue"),
+                (admission_client.ReplacementRefused("--replace 20261225T082204-11-96dd names no waiting run of unit queue"),
                  io.StringIO(), 2, False),
                 (replaced, io.StringIO(), 2, False),
                 (replaced, broken, 2, False),

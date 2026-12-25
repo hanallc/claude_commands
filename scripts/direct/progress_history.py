@@ -1611,15 +1611,33 @@ def _work_folder_command(args: argparse.Namespace) -> None:
     phase_id = pass_recorder.arg_string(args, "phase_id")
     if not phase_paths.phase_directory_name(phase_id):
         raise SystemExit(f"{phase_id!r} gives no folder name")
-    if pass_recorder.open_phase_named(state, phase_id) is None:
+    open_phase = pass_recorder.open_phase_named(state, phase_id)
+    if open_phase is None:
         plan_doc = pass_recorder.optional_arg(args, "plan_doc")
         kind, item = _work_identity(args, state, phase_id, plan_doc, "")
         folder = _name_work(session_dir, state, _named_work(args, state, phase_id, plan_doc, kind, item))
+        if kind in (work_record.WorkKind.PHASE, work_record.WorkKind.STYLE):
+            # With one of these kinds, a phase start with another title would leave this folder and its files.
+            kind = work_record.WorkKind.TASK
+        started_at = pass_recorder.now_epoch()
     else:
         folder = phase_paths.phase_directory(session_dir, phase_id)
+        # A phase with no kind has no item, so its record keeps the folder until the phase ends.
+        kind = work_record.WorkKind(pass_recorder.string(open_phase.get("kind")) or work_record.WorkKind.TASK)
+        item = pass_recorder.string(open_phase.get("item"))
+        started_at = pass_recorder.number(open_phase.get("started_at"))
     if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
         folder.mkdir(parents=True, exist_ok=True)
+        _create_work_record(folder, work_record.WorkRecord(kind, phase_id, item, pass_recorder.iso_time(started_at)))
     print(folder)
+
+
+def _create_work_record(folder: Path, record: work_record.WorkRecord) -> None:
+    """Give the folder a record of open work, or keep its present record. A failed write keeps the folder."""
+    try:
+        _ = work_record.create(folder, record)
+    except OSError as error:
+        print(f"work record: cannot write {folder / work_record.FILE}: {error}", file=sys.stderr)
 
 
 def _work_folder(session_dir: Path, phase_id: str) -> Path | None:

@@ -27,7 +27,7 @@ from scripts.worktree.worktree_links import project_folder
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
 LINUX_CHECKOUT = Path("/home/removal-source")
 MAC_BACKEND = Path("/usr/bin/sandbox-exec")
-CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "folder_state_dir", "holds_file"))
+CONFIG_ROOT_KEYS = frozenset(("sweep_floor_roots", "sweep_ci_targets", "holds_file"))
 PRODUCER = "11111111-1111-4111-8111-111111111111"
 SHOWRUNNER = "33333333-3333-4333-8333-333333333333"
 UNIT = "22222222-2222-4222-8222-222222222222"
@@ -58,11 +58,12 @@ class ProvedRule(removal_proof.RemovalProof):
 
 
 def proved_build_output() -> AbstractContextManager[object]:
-    """Let a test in this process remove build output, as if the live proof record exists."""
+    """Let a test in this process remove build output and idle copies, as if the live proof records exist."""
     from scripts.lint import sweep
 
-    rule = sweep.BUILD_OUTPUT_RULE
-    return mock.patch.object(sweep, "BUILD_OUTPUT_RULE", ProvedRule(rule.rule, rule.record, rule.reasons))
+    build, copy = (ProvedRule(rule.rule, rule.record, rule.reasons)
+                   for rule in (sweep.BUILD_OUTPUT_RULE, sweep.IDLE_COPY_RULE))
+    return mock.patch.multiple(sweep, BUILD_OUTPUT_RULE=build, IDLE_COPY_RULE=copy)
 
 
 def inventory(root: Path) -> dict[Path, tuple[int, bytes | str]]:
