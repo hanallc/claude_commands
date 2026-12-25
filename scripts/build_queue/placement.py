@@ -251,6 +251,8 @@ class UnknownAssignedSettingsGeneration:
 
 SETTINGS_REFUSAL_REASONS = frozenset({"off", "repo"})
 LANE_CLOSED = "repository lane is closed"
+# The reason of the Mac for a run whose Mac permission cannot apply, in the run log, on the page and to the producer (List 6427).
+MAC_PERMISSION_WITHOUT_PLACE = "This repository has no place on the Mac, so the permission has no effect."
 # The live settings give the machine no place for new work.
 CLOSED_MACHINE_REASONS = frozenset({"off", "mac_linux_off", LANE_CLOSED})
 # The claim failure reason when the assigned Mac Linux guest took no run.

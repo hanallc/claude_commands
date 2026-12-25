@@ -362,6 +362,34 @@ class FamilyHandoffTests(StaffTestCase):
                         cleanup=lambda _identity: worker_admission.NoDestinationToStop())
                 self.assertEqual(published.row.current_session, identity)
 
+    def test_new_work_starts_an_empty_session_without_an_extract(self) -> None:
+        families: tuple[staff.NativeFamily, ...] = ("claude", "codex")
+        for family in families:
+            with self.subTest(family=family):
+                allowed, transcript, _ = self.source(family, worker_name="new-work")
+                assert isinstance(allowed.slot, worker_admission.ExistingWorkerSlot)
+                row = allowed.slot.row
+                worker_admission.record_dispatch(allowed, "earlier-change", worker_admission.SwitchState.CREATION_INTENT_RECORDED)
+                identity = fixture_runtime_id(f"new-work-{family}-next")
+                fixture_session(identity, staff.ClaudeBackend() if family == "claude" else staff.CodexBackend(self.root / "codex"))
+
+                def start(handoff: worker_admission.FamilyHandoff) -> str:
+                    self.assertIsInstance(handoff, worker_admission.NoFamilyHandoff)
+                    return identity
+
+                with (mock.patch.object(worker_admission, "extract_transcript",
+                                        side_effect=AssertionError("new work read the old conversation")),
+                      mock.patch.object(stop_resume, "release_source", return_value=SourceReleased()) as release):
+                    published = worker_admission.switch_worker(allowed, family, start=start,
+                        dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION,
+                        cleanup=lambda _identity: worker_admission.NoDestinationToStop(),
+                        conversation=worker_admission.SourceConversation.LEAVE)
+                release.assert_called_once()
+                self.assertEqual((published.row.id, published.row.current_session), (row.id, identity))
+                self.assertIs(worker_admission.dispatch_record(allowed.run, allowed.name).state,
+                              worker_admission.SwitchState.NO_RECORD)
+                self.assertTrue(transcript.is_file())
+
     def test_claude_transcript_entries_ignore_api_request_blobs(self) -> None:
         for kind, expected in (("api-request-blob", ""), ("user", "user:\nThe request"),
                                ("assistant", "assistant:\nThe request")):

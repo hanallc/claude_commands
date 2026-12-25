@@ -11,7 +11,7 @@ setUpModule = codex_fixture.setUpModule
 
 
 class AssignIdentityTests(launcher_fixture.FirstDispatchFixture):
-    def test_review_assignments_resume_the_same_read_only_reviewer_across_phases(self) -> None:
+    def test_a_review_in_the_next_phase_gives_the_same_read_only_reviewer_an_empty_conversation(self) -> None:
         self.first_assignment("review", "--lens", "contract", "--pass", "1")
         review_prompt = (self.session_dir / "phases/7/review_prompt_contract_1.txt").read_text()
         self.assertIn("Return the complete review result in your final reply", review_prompt)
@@ -21,7 +21,9 @@ class AssignIdentityTests(launcher_fixture.FirstDispatchFixture):
         self.record("start-phase", "--phase-id", "8", "--phase-title", "Next phase")
         self.write_phase_prompt("8", "Next phase", "Review the next change.")
         _ = self.successful("review", "--to", name, "--phase", "8", "--lens", "contract", "--pass", "2")
-        self.assertEqual(self.assignment_records(), {name: first})
+        records = self.assignment_records()
+        self.assertEqual({worker: record["staff_id"] for worker, record in records.items()}, {name: first["staff_id"]})
+        self.assertNotEqual(records[name]["thread_id"], first["thread_id"])
         self.assertEqual(self.turn_starts, 2)
         self.assertEqual(len(self.native.fixture.world.launches), 2)
         self.assertEqual([command[command.index("--sandbox") + 1]

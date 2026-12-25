@@ -271,6 +271,7 @@ class KeptWorktree:
 @dataclass(frozen=True)
 class FinishedWorktree:
     path: Path
+    in_other_commits: bool = False
 
 
 def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
@@ -315,10 +316,14 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         # Only the sweep ends a worktree here. A settings file still makes a worktree not idle for make.
         generated = () if isinstance(keep_unfinished_work, SkipOpenWorkCheck) else settings_template.template_copies(path)
         reason = checkout_safety.checkout_keep_reason(path, read_directories=read_once, generated=generated)
+        in_other_commits = isinstance(keep_unfinished_work, OpenWork) and reason is WorktreeKeepReason.AWAITING_MAIN
+        if in_other_commits:
+            reason = checkout_safety.checkout_keep_reason(path, read_directories=read_once, generated=generated,
+                                                          accept_equal_changes=True)
         if reason is not None:
             rows.append(KeptWorktree(path, reason))
         else:
-            rows.append(FinishedWorktree(path))
+            rows.append(FinishedWorktree(path, in_other_commits))
     return tuple(rows)
 
 
@@ -471,8 +476,9 @@ def ignored_work(path: Path) -> UncommittedWork | None:
     return UncommittedWork(path, ignored.reason) if isinstance(ignored, worktrees.Kept) else None
 
 
-def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
-                 timeout: float | None = None) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
+def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, accept_equal_changes: bool,
+                 discard: bool = False, timeout: float | None = None,
+                 ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal removes nothing.
 
     Discard skips the checks of the work: uncommitted files and commits that are not on main.
@@ -492,7 +498,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if (in_use := gate_or_lock_keep(path)) is not None:
         return worktrees.Kept(path, in_use.value)
     heads = merged_branch.AdvertisedHeads(timeout)
-    found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(record, heads)
+    found = worktrees.discard_cleanup_tips(record, heads) if discard else worktrees.main_cleanup_tips(
+        record, heads, accept_equal_changes=accept_equal_changes)
     if isinstance(found, (worktrees.Kept, worktrees.NotOnMain)):
         return found
     if reason := (worktrees.origin_retention(f"refs/heads/{record.branch}")
@@ -609,14 +616,15 @@ class RemovedOutput:
     path: Path
 
 
-def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None = None,
-           ) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
+def finish(path: Path, *, accept_equal_changes: bool, discard: bool = False,
+           recheck: RemovalRecheck | None = None) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     """Remove a finished worktree, its build output, its local branch and its origin branch.
 
     Discard also drops uncommitted work and branch commits that are not on main.
     A rerun after a stop continues from the first part that is still present.
     A caller that no person started gives a recheck, which finish runs inside its locks. Then finish ends only
     the branch that the record names, and each read of origin has a time limit.
+    Main must contain each branch tip itself. With accept_equal_changes, a tip can also have equal changes on main.
     """
     timeout = build_folders.repository_git_timeout() if recheck is not None else None
     discard_line = ""
@@ -641,14 +649,16 @@ def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None 
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
         if recheck is None:
-            adopted = worktrees.adopt_head_branch(path, record, discard=discard)
+            adopted = worktrees.adopt_head_branch(path, record, discard=discard,
+                                                  accept_equal_changes=accept_equal_changes)
             if isinstance(adopted, worktrees.Kept):
                 return adopted
         elif reason := worktrees.head_branch_change(path, record.branch):
             return worktrees.Kept(path, reason)
         else:
             adopted = record
-        checked = check_finish(path, adopted, discard=discard, timeout=timeout)
+        checked = check_finish(path, adopted, discard=discard, timeout=timeout,
+                               accept_equal_changes=accept_equal_changes)
         if not isinstance(checked, CheckedFinish):
             return checked
         discard_line = checked.discard_line
@@ -678,8 +688,8 @@ def finish(path: Path, *, discard: bool = False, recheck: RemovalRecheck | None 
         if isinstance(reason, CheckoutOutputWaitingForMove):
             return reason
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
-    return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
-                                          merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
+    pending = worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line, accept_equal_changes)
+    return worktrees.finish_absent_record(pending, merged_branch.AdvertisedHeads(timeout), keep_without_own_work=False,
                                           discard=discard)
 
 
@@ -703,7 +713,7 @@ class CheckoutWaitingForMove(worktrees.Kept):
 
 def try_finish(path: Path, discard: bool) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     try:
-        return finish(path.expanduser(), discard=discard)
+        return finish(path.expanduser(), discard=discard, accept_equal_changes=True)
     except worktrees.WorktreeMoveLockHeld as error:
         return CheckoutWaitingForMove(path, str(error))
 
