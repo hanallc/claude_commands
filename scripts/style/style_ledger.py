@@ -59,7 +59,7 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
 from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
-from scripts.style.live_proposals import ProposalFiles, ProposalReader, named_proposals
+from scripts.style.live_proposals import ProposalFiles, ProposalReader, SavedApprovals, named_proposals
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, ApprovedRename, BindingProof, BindingRename, FileRename, Folder, MissingFile,
@@ -13152,8 +13152,11 @@ class Ledger:
 
         at is the synced tip of the caller's reading; when the synced tip is no longer at, the step refuses. A filed
         finding whose item is gone from its file stays filed. approved tells whether the user approved the decision
-        at a path, and it is read again under the write lock. The plan comes before the write lock; if a row it read
+        at a path, and it is called again under the write lock. The plan comes before the write lock; if a row it read
         changes before the lock, the step starts again. A git failure stops before any write.
+
+        The Mac gives saved answers, so before a step builds a rename, it asks natedev again directly before the write
+        lock. When the caller already holds the write lock, the step does not ask, because other writers wait.
 
         Reuse reading for the first attempt. Under the lock, read only the findings this step writes.
         validate checks the plan against a selection reply before each write attempt.
@@ -13217,6 +13220,9 @@ class Ledger:
                                 if isinstance(item, DeclarationMoved | DeclarationRenamed | DeclarationRemoved)
                                 or isinstance(item, FindingSite) and isinstance(item.evidence, UnchangedSite))
                 renamed = ()
+            if (isinstance(approved, SavedApprovals) and not self._connection.in_transaction
+                    and any(isinstance(item, DeclarationRenamed) for item in changed)):
+                approved.ask_again()
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()

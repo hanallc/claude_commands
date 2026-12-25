@@ -38,8 +38,8 @@ from scripts.style.style_reader import json_integer, json_list, json_object, jso
 from scripts.style import style_footprint
 from scripts.style import style_ledger
 from scripts.style import style_rules
-from scripts.style.live_proposals import (DecisionQuery, ProposalFiles, ProposalReader, decision_files, live_proposals,
-                                          proposal_store_issues, read_proposal, require_generated_body)
+from scripts.style.live_proposals import (DecisionQuery, ProposalFiles, ProposalReader, SavedApprovals, decision_files,
+                                          live_proposals, proposal_store_issues, read_proposal, require_generated_body)
 from scripts.style.approved_renames import (ApprovedRename, BindingRename, BindingScope, NoAppliedCheck, RenameNotApplied,
                               approved_rename, binding_rename, BindingScopeReader)
 from scripts.style.declarations import Declaration, declaration_line
@@ -2406,8 +2406,14 @@ def _is_approved(issue: Path, proposals: ProposalReader) -> bool:
 
 
 def approval_check(issues: Iterable[Path]) -> Callable[[Path], bool]:
-    """Tell which of these decisions the user approved. The Mac asks one time, before the ledger lock."""
-    return approved_decision if staff.is_owner() else partial(_is_approved, proposals=ProposalReader(issues))
+    """Tell which of these decisions the user approved. natedev reads the decision at each call.
+
+    The Mac asks natedev now and saves the answers. follow_declarations tells when it asks again.
+    """
+    if staff.is_owner():
+        return approved_decision
+    paths = tuple(issues)
+    return SavedApprovals(lambda: partial(_is_approved, proposals=ProposalReader(paths)))
 
 
 def filed_decisions(findings: Iterable[style_ledger.HeldFinding]) -> Iterator[Path]:
@@ -2493,8 +2499,9 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
     ids = tuple(finding.finding_id for finding in findings)
     filed = frozenset(filed_decisions(findings))
     del findings
+    approved = approval_check(filed)
     with ledger.follow_outcomes():
-        planned = ledger.declaration_reading(ids, approval_check(filed))
+        planned = ledger.declaration_reading(ids, approved)
     skipped: list[Path] = []
     actions = _follow_plan(planned)
     proposals = ProposalReader(actions.inspect)
@@ -2518,15 +2525,15 @@ def run_follow(writer: DecisionWriter, findings: Iterable[style_ledger.HeldFindi
             print_finding_waits(issue, waiting)
     refused = {outcome.finding.finding_id for outcome in planned.outcomes
                if isinstance(outcome.finding.state, style_ledger.Filed) and outcome.finding.state.proposal in skipped}
-    # Built means approved and in the code, so the ledger builds a rename only when its decision is approved, reading
-    # the answer again under its write lock. The first step after the approval builds it.
+    # Built means approved and in the code, so follow_declarations gets a new answer before it builds a rename.
+    # The first step after the approval builds it.
     reading = (style_ledger.DeclarationReading(planned.tip, tuple(outcome for outcome in planned.outcomes
                                                                  if outcome.finding.finding_id not in refused))
                if refused else planned)
     if not dry_run and actions.writes - refused:
         with ledger.follow_outcomes():
             reading = ledger.follow_declarations((finding_id for finding_id in ids if finding_id not in refused),
-                                                 reading.tip, approval_check(filed), reading=reading)
+                                                 reading.tip, approved, reading=reading)
     for outcome in reading.outcomes:
         if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                     style_ledger.RenameAwaitingApproval)):

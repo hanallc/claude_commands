@@ -4952,6 +4952,39 @@ cat "$ANSWER"
             self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Built(issue))
             self.assertEqual(ledger.proposal_findings(issue)[0].finding_id, finding.finding_id)
 
+    def test_follow_on_the_mac_builds_no_rename_whose_approval_ends_after_its_plan(self) -> None:
+        with self.ledger() as ledger:
+            _, issue = self.renamed_parent(ledger)
+            unanswered = proposal_issue.read_proposal(issue).fields
+            self.approve(issue)
+            answer = proposal_issue.read_proposal(issue).fields
+            _ = self.commit_tip(ledger, {"alpha/src/a.rs": PARENT.replace("Parent", "Renamed")})
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            follow = ledger.follow_declarations
+            asked: list[str] = []
+
+            def natedev(_script: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+                asked.append(arguments[0])
+                # Another writer can take the ledger lock while the Mac waits for natedev.
+                with closing(sqlite3.connect(ledger.database, timeout=0)) as other:
+                    _ = other.execute("BEGIN IMMEDIATE")
+                return subprocess.CompletedProcess(arguments, 0, json.dumps({staff.owner_path(issue): answer}), "")
+
+            def follow_after_the_approval_ends(ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                                               reading: style_ledger.DeclarationReading | None = None) -> style_ledger.DeclarationReading:
+                nonlocal answer
+                answer = unanswered
+                return follow(ids, at, approved, reading=reading)
+
+            with (redirect_stdout(io.StringIO()), mock.patch.object(staff, "is_owner", return_value=False),
+                  mock.patch.object(staff, "owner_read", new=natedev),
+                  mock.patch.object(ledger, "follow_declarations", side_effect=follow_after_the_approval_ends) as writes):
+                _ = style_proposals.run_follow(writer, style_proposals.unfiled_and_filed(ledger), dry_run=False)
+            writes.assert_called_once()
+            self.assertEqual(ledger.proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+            # The second attempt plans no rename, so it does not ask again.
+            self.assertEqual(asked, ["records"] * 2)
+
     def test_follow_refuses_and_builds_nothing_when_a_sync_renames_the_item_after_its_reading(self) -> None:
         with self.ledger() as ledger:
             finding, issue = self.renamed_parent(ledger)

@@ -96,6 +96,20 @@ class ProposalReader:
         return Issue(path, _local_fields(fields))
 
 
+class SavedApprovals:
+    """The approvals that natedev gave to the Mac. They stay the same until the Mac asks again."""
+
+    def __init__(self, ask: Callable[[], Callable[[Path], bool]]) -> None:
+        self._ask: Callable[[], Callable[[Path], bool]] = ask
+        self._approved: Callable[[Path], bool] = ask()
+
+    def __call__(self, issue: Path) -> bool:
+        return self._approved(issue)
+
+    def ask_again(self) -> None:
+        self._approved = self._ask()
+
+
 def read_proposal(path: Path) -> Issue:
     return ProposalReader((path,)).read(path)
 
