@@ -768,15 +768,17 @@ The worker and the director have separate delivery states.
 The sender saves the need for a director copy before a read or a release can remove an expired result.
 An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
 The sender keeps the full result until the director accepts it.
-There are three exceptions:
+There are four exceptions:
 
 - After the worker and the director both left the staff, a delivered notice can end the result.
 - A proved delivery to a unit director that runs the command itself ends the result.
 - The result of a stopped or replaced run needs no director.
+- If the arrival of a written director copy stays unknown, the message-owner duty takes over the result.
 
 The director accepts a result on delivery or when the pause file or batch saves it.
 The pause file or batch then owns delivery.
-A queue entry, a worker read or a duty notice cannot confirm director delivery.
+A queue entry or a worker read cannot confirm director delivery.
+A duty notice also proves no delivery, but at the end of the unknown state it ends the director tries.
 After worker delivery, the worker queue keeps the consumed source until the director accepts it.
 A consumed result cannot open a pane or extend an interrupted reply.
 Before a retry, the sender checks the director transcript for the previous delivery ID and message body.
@@ -790,7 +792,17 @@ These conditions leave the arrival unknown:
 - The copy waits in the input of the director session.
 
 A copy that the director session takes during a turn is an arrival. A copy that leaves the input in another way is not.
-The result stays pending, and the next try continues the check.
+The result stays pending, and the next try starts the check again from the end of the file.
+The unknown state ends when it is `session_batch_minutes` old. The start of the copy in its claim or its initial receipt gives the age.
+Send then does these steps:
+
+1. Give the full result to the message-owner duty, if the duty does not have it. For a stopped pass, the duty gets only the short notice.
+2. Write a log row that names the unknown arrival.
+3. End the director tries. The source row parks or leaves the queue by the usual rules, and a row in the director queue leaves.
+   The key record of the queue copy then gets a mark for the unknown arrival, not a proof.
+
+If the notice fails, the tries continue. Send makes no second director copy.
+A peer reports the end to the sender, and the sender does the same steps.
 Send makes a new copy only if a complete check finds no copy, or if the director queue lost the copy without a proof.
 The first proof of arrival or transport acceptance goes to the key record of the handoff as `director_proof`.
 For each transport, Send saves this proof in the same write as the acceptance. A later try reads the proof and sends no copy.
@@ -831,15 +843,14 @@ A result after a stop of the pass goes only to the director, if the run itself w
 The queue row of a run that was itself stopped or replaced has `run_stopped`.
 A signal to the waiter, for example from a reboot, is no stop of the run. The run record then has `waiter_signaled`.
 The director gets nothing for a row with `run_stopped`, also no resume failure.
-The reader still gets the result with the usual tries.
-If such a result leaves the queue without delivery, the message-owner duty gets it. This rule is the same for a unit and a worker.
-A worker result can stay parked after the last try. It leaves the queue when its pass ends or changes, or when the worker leaves the staff.
-Send tells the duty before it removes the row. If the notice fails, the row stays. Send tries again at one of these events:
+The reader still gets the result with the usual tries, unless the row also has `after_stop`. That row goes to no reader.
+If the last try fails, the message-owner duty gets the result. This rule is the same for a unit and a worker.
+Send tells the duty before the row parks or leaves the queue. If the notice fails, the row stays active and the next release tries again.
+A parked worker result leaves the queue when its pass ends or changes, or when the worker leaves the staff. The duty then gets no second notice.
+There are two known limits:
 
-- The worker starts its next pass.
-- The worker resumes.
-- Another linked result of the worker becomes parked.
-- The result timer runs after the worker leaves the staff.
+- If the holder of the duty changes between two tries, each holder can get the notice.
+- A row that an old program saved has no `run_stopped`. It follows the rules of a run that was not stopped.
 
 You can install the new code while hooks, finishers, timers and release workers run.
 An old program preserves each `run_result_v1` row byte for byte.
@@ -852,9 +863,11 @@ The scan preserves converted rows, claims and unknown records.
 Completion, cancellation or replacement of a pass removes a parked result only in these cases:
 
 - The director accepted a copy.
-- The run was stopped or replaced, and the message-owner duty got the notice of an unread result.
+- The run was stopped or replaced. The message-owner duty got the notice before the row parked.
+- The arrival of the director copy stayed unknown, and the message-owner duty got the notice.
 
 After a worker leaves the staff, the result timer also removes each parked result that the director accepted or does not need.
+It also removes a parked result whose arrival at the director stayed unknown.
 If the worker and the director both left the staff, the timer also removes a result that no director accepted.
 First, the next try requests a notice for the holder of the message notices.
 The notice has the full text. If that text omits the exit status or the log path, the notice also has them.
@@ -1005,7 +1018,7 @@ If the director cannot accept the result, the sender retries on the usual schedu
 If the director has not accepted the result by `kept_notice_at`, the message-owner duty receives one short notice.
 The notice identifies the run, worker, director, reason and log path. It omits the result body.
 The worker and director queues use the same notice key. A failed save leaves the notice due.
-The sender continues director retries after the notice.
+The sender continues director retries after the notice, until the director accepts the result or the unknown state of a written copy ends.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
 After cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.

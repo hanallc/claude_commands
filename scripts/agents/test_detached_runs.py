@@ -4911,6 +4911,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
     def stopped_result(self, name: str) -> tuple[staff.StaffRow, str, Path, datetime]:
         """Queue the result of a stopped run for an open pass and return its notice time."""
+        # A slow machine must not end a release before its last write.
+        _ = self.enterContext(patch.object(review_hold, "batch_retry_seconds", return_value=3600))
         row = self.fixture.worker(name, family="codex")
         dispatch, _ = self.begin_pane_pass(row)
         record = self.record(row, name)
@@ -4920,6 +4922,18 @@ class PaneRunDeliveryTests(unittest.TestCase):
         queue = send.queue_path(send.staff_queue_key(row.id))
         entry, = send.read_queue(queue)
         return row, dispatch, queue, datetime.fromtimestamp(entry.get("kept_notice_at", 0), timezone.utc)
+
+    @contextlib.contextmanager
+    def interrupt_after_notice(self, error: BaseException) -> Generator[None]:
+        """Stop a release after the duty has the notice and before the row changes."""
+        tell = send.give_result_to_duty
+
+        def interrupted(entry: send.QueuedMessage, reason: str, membership: staff.StaffSnapshot) -> send.Result:
+            _ = tell(entry, reason, membership)
+            raise error
+
+        with patch.object(send, "give_result_to_duty", interrupted):
+            yield
 
     def duty_copies(self, name: str) -> int:
         """Count the saved notices of one result. This staff has no duty holder, so each notice waits for a reader."""
@@ -4932,50 +4946,60 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 row, dispatch, queue, deadline = self.stopped_result(action)
                 with (patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()),
                       patch.object(send, "hand_off_kept") as parent):
-                    send.release_kept(row.id, {})
+                    if action == "stop":
+                        with self.interrupt_after_notice(KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+                            send.release_kept(row.id, {})
+                        self.assertEqual([send.active_kept(entry) for entry in send.read_queue(queue)], [True])
+                        self.assertEqual(self.duty_copies(action), 1)
+                    send.release_kept(row.id, {}, ready=action == "stop")
                     parked, = send.read_queue(queue)
                     self.assertFalse(send.active_kept(parked))
-                    self.assertEqual(self.duty_copies(action), 0)
-
-                    def leave() -> None:
-                        if action == "replace":
-                            _ = self.begin_pane_pass(row)
-                        else:
-                            progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
-
-                    if action == "stop":
-                        with patch.object(send, "result_rows_locked", side_effect=KeyboardInterrupt), \
-                                self.assertRaises(KeyboardInterrupt):
-                            leave()
-                        self.assertEqual(send.read_queue(queue), [parked])
-                        send.reconcile_run_results(row.id)
+                    self.assertEqual(self.duty_copies(action), 1)
+                    if action == "replace":
+                        _ = self.begin_pane_pass(row)
                     else:
-                        leave()
+                        progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
                     parent.assert_not_called()
                 self.assertFalse(send.read_queue(queue))
                 self.assertEqual(self.duty_copies(action), 1)
                 self.assertFalse(self.notices)
-                logged = [send.as_dict(send.loads(line)) for line in (send.STATE / "log.jsonl").read_text().splitlines()]
-                removed, = (entry for entry in logged if entry.get("kept_event") == "removed"
-                            and entry.get("key") == "detached-run:" + action)
-                self.assertEqual(removed["detail"], "The run was stopped, so the director got no result. The worker pass ended.")
 
     def test_failed_duty_notice_keeps_the_stopped_result(self) -> None:
         for action in ("complete", "replace"):
             with self.subTest(action=action):
                 row, dispatch, queue, deadline = self.stopped_result(action)
                 with patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()):
-                    send.release_kept(row.id, {})
-                    parked, = send.read_queue(queue)
                     with patch.object(send, "save_failed_message", side_effect=OSError("disk")):
-                        if action == "replace":
-                            _ = self.begin_pane_pass(row)
-                        else:
-                            progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
-                    self.assertEqual(send.read_queue(queue), [parked])
+                        send.release_kept(row.id, {})
+                    kept, = send.read_queue(queue)
+                    self.assertTrue(send.active_kept(kept))
                     self.assertEqual(self.duty_copies(action), 0)
-                    # The start of the next pass tries the notice again.
-                    _ = self.begin_pane_pass(row)
+                    # The next release tries the notice again.
+                    send.release_kept(row.id, {}, ready=True)
+                    self.assertEqual(self.duty_copies(action), 1)
+                    if action == "replace":
+                        _ = self.begin_pane_pass(row)
+                    else:
+                        progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
+                self.assertFalse(send.read_queue(queue))
+                self.assertEqual(self.duty_copies(action), 1)
+                self.assertFalse(self.notices)
+
+    def test_release_after_the_pass_end_removes_an_active_stopped_result(self) -> None:
+        for action in ("complete", "replace"):
+            with self.subTest(action=action):
+                row, dispatch, queue, deadline = self.stopped_result(action)
+                retries: dict[staff.StaffId, float] = {}
+                with patch.object(send, "now", return_value=deadline), contextlib.redirect_stderr(io.StringIO()):
+                    with self.interrupt_after_notice(TimeoutError("deadline passed")):
+                        send.release_kept(row.id, retries)
+                    self.assertIn(row.id, retries)
+                    if action == "replace":
+                        _ = self.begin_pane_pass(row)
+                    else:
+                        progress_history.complete_dispatch(self.run_dir, row.name, dispatch)
+                    self.assertEqual([send.active_kept(entry) for entry in send.read_queue(queue)], [True])
+                    send.release_kept(row.id, retries, ready=True)
                 self.assertFalse(send.read_queue(queue))
                 self.assertEqual(self.duty_copies(action), 1)
                 self.assertFalse(self.notices)

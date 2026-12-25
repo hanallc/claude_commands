@@ -4605,6 +4605,10 @@ class SendTests(SendFixture):
                 with self.subTest(error=type(error).__name__), mock.patch.object(send, "recover_result_handoff", side_effect=error):
                     self.assertIs(send.director_transport_received(copy), send.HandoffCopy.UNPROVED)
 
+    def duty_copies(self, name: str) -> int:
+        """Count the notices of one result in the queue of the duty holder."""
+        return sum("Detached run: " + name in entry["text"] for entry in send.read_queue(send.queue_path("staff:owner")))
+
     def test_stopped_result_of_a_removed_reader_reaches_the_duty(self) -> None:
         _ = self.result_mailboxes()
         for name, kind in (("removed-unit", "unit"), ("removed-worker", "worker")):
@@ -4612,29 +4616,165 @@ class SendTests(SendFixture):
                 identity, source, at = self.due_result(name, kind=kind, run_stopped=True)
                 if kind == "worker":
                     row, = send.read_queue(source)
-                    _ = row.pop("kept_after_busy", None)
                     row["result_pass"] = name
                     save_queue_row(source, row)
                 del self.staff_rows[identity]
                 (self.root / "sessions" / f"{name}.json").unlink(missing_ok=True)
                 with mock.patch.object(send, "now", return_value=at):
-                    if kind == "worker":
-                        parked = send.read_queue(source)
-                        with (mock.patch.object(send, "queue_reader_notice", side_effect=OSError("disk")) as notice,
-                              redirect_stderr(io.StringIO())):
-                            send.remove_results_without_readers({source})
-                        notice.assert_called_once()
-                        self.assertEqual(send.read_queue(source), parked)
-                        send.remove_results_without_readers({source})
-                    else:
+                    with (mock.patch.object(send, "queue_reader_notice", side_effect=OSError("disk")) as notice,
+                          self.assertRaises(OSError)):
                         _ = send.deliver_kept(identity)
+                    notice.assert_called_once()
+                    # The removal keeps a result that the duty does not have.
+                    send.remove_results_without_readers({source})
+                    kept, = send.read_queue(source)
+                    self.assertTrue(send.active_kept(kept))
+                    _ = send.deliver_kept(identity)
+                    send.remove_results_without_readers({source})
                 self.assertFalse(send.read_queue(source))
                 self.assertEqual(self.director_copies(name), 0)
                 self.assertFalse(send.read_queue(send.queue_path("staff:director")))
-                self.assertEqual(sum("Detached run: " + name in entry["text"]
-                                     for entry in send.read_queue(send.queue_path("staff:owner"))), 1)
+                self.assertEqual(self.duty_copies(name), 1)
                 self.assertIn("Detached run: " + name, send.pending("staff:owner"))
                 self.assertFalse([row for row in self.log() if "director accepted" in str(row["detail"])])
+
+    def test_parked_result_of_a_stopped_run_reaches_the_duty_during_the_open_pass(self) -> None:
+        _ = self.result_mailboxes()
+        for name, minutes in (("copy-limit", -5), ("deadline", 0)):
+            with self.subTest(name=name):
+                worker, source, due = self.due_result(name, run_stopped=True)
+                row, = send.read_queue(source)
+                row["result_pass"] = name
+                save_queue_row(source, row)
+                lost = send.WorkerMessageUnconfirmed("retry", "lost reply")
+                with (mock.patch.object(send, "now", return_value=due + timedelta(minutes=minutes)),
+                      mock.patch.object(send, "_result_dispatch", return_value=(name, "")),
+                      mock.patch.object(send, "delivery_copy_limit", return_value=1),
+                      mock.patch.object(send, "send_worker_result", return_value=lost)):
+                    with mock.patch.object(send, "queue_reader_notice", side_effect=OSError("disk")), self.assertRaises(OSError):
+                        _ = send.deliver_kept(worker)
+                    kept, = send.read_queue(source)
+                    self.assertTrue(send.active_kept(kept))
+                    self.assertEqual(self.duty_copies(name), 0)
+                    _ = send.deliver_kept(worker)
+                    parked, = send.read_queue(source)
+                    self.assertFalse(send.active_kept(parked))
+                    self.assertEqual(self.duty_copies(name), 1)
+                    send.reconcile_run_results(worker, ended=name)
+                self.assertFalse(send.read_queue(source))
+                self.assertEqual(self.duty_copies(name), 1)
+                self.assertEqual(self.director_copies(name), 0)
+
+    def test_unknown_director_copy_ends_after_the_retry_period(self) -> None:
+        director = self.result_mailboxes()
+        # A slow machine must not end a transcript check early.
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_timeout=600")
+        _ = self.enterContext(mock.patch.object(review_hold, "request_kept_delivery", return_value=True))
+        transcript = self.root / "director.jsonl"
+        for name in ("unread", "consumed", "after-stop", "queued", "queued-receipt"):
+            with self.subTest(name=name), mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
+                worker, source, at = self.due_result(name, after_stop=name == "after-stop")
+                queue = send.queue_path("staff:director")
+                reader = director if name.startswith("queued") else worker
+                with mock.patch.object(send, "now", return_value=at) as clock:
+                    if reader == director:
+                        self.queue_director_copy(source)
+                    self.interrupt_handoff(reader, transcript, at, records=input_transcript("waiting"))
+                    if name == "consumed":
+                        row, = send.read_queue(source)
+                        row["worker_delivery"] = "consumed"
+                        _ = row.pop("kept_after_busy", None)
+                        save_queue_row(source, row)
+                    if name == "queued-receipt":
+                        row, = send.read_queue(queue)
+                        relayed = send.Message(row["to"], row["from"], row["summary"], row["text"], row["key"],
+                                               sent_header=send.sent_line(at), result_context=send.handoff_context(row),
+                                               stamp=send.UnavailableSender())
+                        _ = row.pop("handoff_attempt", None)
+                        row["time"] = at.isoformat()
+                        row["recipient_session"] = "director"
+                        row["initial_receipt"] = send.relay_body_receipt(relayed, "director", at.isoformat())
+                        _ = transcript.write_text(input_transcript("waiting")(
+                            send.agent_text(relayed, via_relay=True), at + timedelta(seconds=2)))
+                        save_queue_row(queue, row)
+                    clock.return_value = at + timedelta(minutes=14)
+                    _ = send.deliver_kept(reader)
+                    waiting, = send.read_queue(queue if reader == director else source)
+                    self.assertTrue(send.needs_release(waiting))
+                    clock.return_value = at + timedelta(minutes=15)
+                    with (mock.patch.object(send, "queue_reader_notice", side_effect=OSError("disk")),
+                          mock.patch.object(send, "queue_stopped_notice", side_effect=OSError("disk")),
+                          redirect_stderr(io.StringIO())):
+                        if name == "consumed":
+                            _ = send.deliver_kept(reader)
+                            waiting, = send.read_queue(source)
+                            self.assertTrue(send.needs_release(waiting))
+                    _ = send.deliver_kept(reader)
+                    _ = send.deliver_kept(reader)
+                    with mock.patch.object(send, "relay_body_received") as scan:
+                        _ = send.deliver_kept(reader)
+                    scan.assert_not_called()
+                self.assertEqual(self.duty_copies(name), 1)
+                self.assertEqual(self.director_copies(name), 0)
+                self.assertFalse(send.read_queue(queue))
+                rows = send.read_queue(source)
+                self.assertEqual(len(rows), 0 if name in ("consumed", "after-stop") else 1)
+                self.assertFalse(any(send.director_pending(row) for row in rows))
+                details = [str(row["detail"]) for row in self.log() if "Detached run: " + name in str(row["text"])]
+                self.assertTrue(any(send.DIRECTOR_COPY_UNKNOWN in detail for detail in details))
+                self.assertFalse(any("director took" in detail or "director accepted" in detail for detail in details))
+                if name == "unread":
+                    row, = rows
+                    with mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((self.staff_rows["director"],))):
+                        send.remove_results_without_readers({source})
+                    self.assertFalse(send.read_queue(source))
+                    self.assertEqual(self.log()[-1]["detail"], "No director copy is due. The worker left the staff.")
+
+    def test_peer_reports_the_end_of_an_unknown_copy(self) -> None:
+        _ = self.result_mailboxes()
+        _ = self.enterContext(mock.patch.object(review_hold, "request_kept_delivery", return_value=True))
+        options = send.parse(["--to", "staff:director", "--from", "send.py", "--text", "Result",
+                              "--key", "kept-handoff:kept-attempt:peer"])._replace(
+                                  peer_receipt="run-result-v1:peer",
+                                  result_context=send.ResultContext(role="handoff", after_stop=False))
+        with mock.patch.object(send, "recover_result_handoff", return_value=send.HandoffCopy.EXPIRED):
+            report = send.submit_peer_result(options, "peer-copy:peer")
+        self.assertEqual(report, send.Result("retry", send.DIRECTOR_COPY_UNKNOWN))
+        # The queue of the peer also ends the copy. The next question of the sender gets the same answer.
+        proof = send.peer_result_proof("staff:director", options.peer_receipt, "Result")
+        copy = send.Message("staff:director", "send.py", "Run result", "Result", "kept-handoff:kept-attempt:peer:peer:" + proof,
+                            once_per_key=True, result_context=options.result_context)
+        queue = send.queue_path("staff:director")
+        send.enqueue(copy, "busy", send.now(), recipient=send.StableRecipient(copy.to), kept_after_busy=True)
+        with mock.patch.object(send, "director_transport_received", return_value=send.HandoffCopy.EXPIRED):
+            _ = send.deliver_kept(staff.StaffId("director"))
+        self.assertFalse(send.read_queue(queue))
+        with mock.patch.object(send, "send", side_effect=AssertionError("second copy")):
+            self.assertEqual(send.submit_peer_result(options, "peer-copy:peer"), report)
+        worker, source, at = self.due_result("peer-unknown")
+        reply = report._replace(detail="on mac: " + report.detail)
+        with (mock.patch.object(send, "now", return_value=at), mock.patch.object(send, "send", return_value=reply)):
+            _ = send.deliver_kept(worker)
+        row, = send.read_queue(source)
+        self.assertFalse(send.needs_release(row))
+        self.assertEqual(self.duty_copies("peer-unknown"), 1)
+
+    def test_ordinary_send_reads_no_file_after_the_delivery(self) -> None:
+        self.session("recipient", "recipient")
+        body = self.root / "body.txt"
+        _ = body.write_text("Read the report.")
+        deliver = send.relay
+
+        def relay(message: send.Message, timeout: float) -> send.Result:
+            result = deliver(message, timeout)
+            body.unlink()
+            return result
+
+        with (mock.patch.object(send, "relay", relay), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            code = send.main(["--here", "--to", "session:recipient", "--from", "images", "--file", str(body),
+                              "--key", "report", "--once-per-key"])
+        self.assertEqual(code, 0, errors.getvalue())
+        self.assertFalse(body.exists())
 
     def test_failed_resume_of_a_stopped_run_sends_no_director_notice(self) -> None:
         director = self.result_mailboxes()
