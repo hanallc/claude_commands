@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.lib import build_folders
+from scripts.lib import build_folders, conf
 from scripts.lib.socket_test_support import (
-    PARENT, ShortSocketDirectory, ShortUnixSocket, browser_socket_environment, shared_socket_directory, short_socket_directory,
-    socket_address, socket_parent,
+    PARENT, ShortSocketDirectory, ShortUnixSocket, browser_socket_environment, checkout_socket_directory,
+    shared_socket_directory, short_socket_directory, socket_address, socket_parent,
 )
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
@@ -84,6 +84,24 @@ class ShortSocketDirectoryTests(unittest.TestCase):
                         with socket.socket(socket.AF_UNIX) as listener:
                             listener.bind(str(path / "s"))
                     self.assertFalse(path.exists())
+
+    def test_checkout_folder_ignores_a_fixture_without_folder_settings(self) -> None:
+        checkout = conf.repository_root() / "config" / "build_folders.conf"
+        system = Path(conf.read(checkout).text("roots.system")).expanduser()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "config"
+            fixture.mkdir()
+            _ = (fixture / "build_folders.conf").write_text("", encoding="utf-8")
+            # A read of the home configuration gives this other root.
+            home = root / "home"
+            _ = write_config_fixture(home / ".claude/config/build_folders.conf", f"roots.system={root}\n")
+            with patch.dict(os.environ, {"CONF_DIR": str(fixture), "HOME": str(home)}):
+                with checkout_socket_directory() as socket_directory:
+                    self.assertEqual(Path(socket_directory).parent, system / PARENT)
+                    self.assertEqual(os.environ["CONF_DIR"], str(fixture))
+                self.assertFalse(Path(socket_directory).exists())
+            self.assertFalse((root / PARENT).exists())
 
     def test_socket_binds_with_long_tmpdir_and_private_folder_is_removed(self) -> None:
         with tempfile.TemporaryDirectory() as root:

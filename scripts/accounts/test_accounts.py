@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import checkout_socket_directory
 from scripts.herdr import herdr_types
 from scripts.whoami.account_test_support import store_usage
 from scripts.whoami.note_file import note_name
@@ -10947,10 +10947,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
                              overrides="# whole: 1..300\nmove.stop_margin_seconds=10\n",
                              settings=conf.settings, decimal=conf.decimal, explicit=True)
         _ = account_file.write_text("\n".join(lines) + "\n")
-        # The configuration of the caller can lack the folder settings. The repository configuration has them.
-        with patch.dict(os.environ):
-            _ = os.environ.pop("CONF_DIR", None)
-            system_root = Path(self.enterContext(short_socket_directory()))
+        system_root = Path(self.enterContext(checkout_socket_directory()))
         _ = write_pane_move_staff_settings(config, system_root=system_root)
         _ = (config / "detached_runs.conf").write_text(
             "# whole: 1..\nprocess_check_seconds=5\n"
