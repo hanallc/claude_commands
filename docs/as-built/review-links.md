@@ -5030,12 +5030,25 @@ A plain click on a single image or either pair image opens the shared image zoom
 The zoom is a panel over the page. A dim backdrop covers the rest of the page.
 The panel spans the area of the image: the item with its log (`.list-panel`), a dialog such as New item, an element with `data-image-zoom-area`, or `main`. It is at least 480px wide.
 The panel starts at the top of the image, and moves up when the image needs more room. It stays in the view with a 16px margin.
-A tool row is at the top of the panel: the badge and arrow buttons of a group, then − (Make smaller), the level, + (Magnify), Open in a new tab and × (Close).
+A tool row is at the top of the panel: the badge and arrow buttons of a group, then − (Make smaller), the level, + (Magnify), Crop, Open in a new tab and × (Close).
 The image starts at Fit: the whole image shows in the panel, and never larger than its natural size.
 The steps are Fit, 1.5×, 2×, 3× and 4× of Fit. + and = step up and − steps down. A click on the image steps up and keeps the point under the pointer in place.
 A tool that turns off at the end of the steps is dim, and focus goes back to the panel.
 A magnified image scrolls in the panel.
 Escape, × or a click on the backdrop closes it.
+**Crop** shows only for an image with an editable feedback box on its card or item. A pasted picture has no Crop tool.
+Crop shows a box over the image and dims the rest. The box starts at the part of the image that is in view.
+A drag on a corner moves its two sides. A drag anywhere along a side moves that side. A drag inside the box moves the box.
+The arrow keys move the box one pixel of the image, and ten pixels with Shift. The box stays in the image and has a minimum size.
+X (Cancel crop) and Escape leave crop mode and add no picture. The next Escape closes the zoom.
+The check (Use crop) makes a PNG of the box at the natural size of the image and leaves crop mode.
+The PNG goes into the feedback box as a pasted picture, through `document.pastedPictures` of `pasted_image.py`.
+A PNG above `new_item.max_image_bytes`, or above the side or area limit of the server, becomes smaller in proportion until it fits. No message shows.
+If the browser cannot make the picture, the box stays and a line says "Your browser cannot make this picture."
+In crop mode, a pane beside the panel shows the feedback box, its pictures and the send buttons of the form.
+The pane stays after Use crop. It has a second box with the draft key of the page box, so both have the same words and pictures, also after a page refresh.
+A button in the pane closes the zoom and presses the same button of the page.
+A window without room for the pane, or a box without a draft key, has no pane. The crop then goes to the box of the page.
 In a pair zoom, a badge in the tool row says Before or After.
 The left arrow key shows the before image and the right arrow key shows the after image.
 A left and a right arrow button in the tool row do the same. A button is dim and off at the end of the pair. A move shows the next image at Fit.
@@ -5976,6 +5989,7 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - If the server cannot save a picture of a New item, the log of its List item names the picture and the reason.
 - The server checks the origin, type, size and image data.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
+  The page gets both limits from `PICTURE_SIDE_PIXELS` and `PICTURE_AREA_PIXELS` of `review_submissions.py` for the crop tool.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The producer receives the picture number, file name and path or the reason for a failure.

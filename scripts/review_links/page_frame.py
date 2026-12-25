@@ -1410,6 +1410,8 @@ document.addEventListener('click',async event=>{
 # A button's hover tip names its key (the ◀ and ▶ keys on a Mac) and the image it shows.
 # A touch screen has no hover, so a tap only moves and never shows a tip that names a key.
 # The zoom keeps hrefs, not link nodes, so a page refresh while it is open changes nothing.
+# Crop attaches a part of the image to the feedback box of the image, on the path of a pasted picture (pasted_image.py).
+# The pane beside the panel has a second box of the same draft, and its buttons press the buttons of the page.
 ZOOM_STYLE = '''
 :root[data-image-zoom-open]{overflow:hidden;scrollbar-gutter:stable}
 [data-image-zoom]{cursor:zoom-in}
@@ -1429,7 +1431,7 @@ font:600 13px/20px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-
 width:28px;height:28px;margin:0;padding:0;border:0;border-radius:6px;background:none;color:inherit;cursor:pointer}
 :is([data-image-zoom-tool],[data-image-zoom-step]):not([disabled]):is(:hover,:focus-visible){background:var(--hover,#242422)}
 :is([data-image-zoom-tool],[data-image-zoom-step])[disabled]{opacity:.3;cursor:default}
-[data-image-zoom-step][hidden]{display:none}
+:is([data-image-zoom-step],[data-image-zoom-tool])[hidden]{display:none}
 :is([data-image-zoom-tool],[data-image-zoom-step]) svg{width:18px;height:18px}
 [data-image-zoom-level]{min-width:40px;text-align:center;font:600 13px/20px system-ui,sans-serif;
 font-variant-numeric:tabular-nums}
@@ -1437,21 +1439,70 @@ font-variant-numeric:tabular-nums}
 background:#e8e8e8;color:#111;font:500 13px/18px system-ui,sans-serif;white-space:nowrap;box-shadow:0 3px 12px #0006;
 pointer-events:none;visibility:hidden}
 [data-image-zoom-step]:not([disabled]):focus-visible [data-image-zoom-tip]{visibility:visible}
+[data-image-zoom-tool]:focus-visible [data-image-zoom-tip]{visibility:visible}
 @media (hover:hover){[data-image-zoom-step]:not([disabled]):hover [data-image-zoom-tip]{visibility:visible}}
+@media (hover:hover){[data-image-zoom-tool]:hover [data-image-zoom-tip]{visibility:visible}}
+[data-image-zoom-tool] [data-image-zoom-tip]{left:50%;transform:translateX(-50%)}
 [data-image-zoom-tip] kbd{display:inline-block;min-width:18px;margin:0 2px;padding:0 4px;border:1px solid #999;
 border-bottom-width:2px;border-radius:4px;background:#fff;font:700 16px/18px system-ui,sans-serif;text-align:center}
 [data-image-zoom-frame]{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;background:var(--bg,#121211)}
-[data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
+[data-image-zoom-stage]{position:relative;width:max-content;margin:0 auto;overflow:hidden}
+[data-image-zoom-frame] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
 border:0;border-radius:0;cursor:zoom-in;user-select:none}
-[data-image-zoom-dialog][data-image-zoom-most] img{cursor:zoom-out}
-[data-image-zoom-dialog][data-image-zoom-moves] img{cursor:grab}
-[data-image-zoom-dialog][data-image-zoom-moving] img{cursor:grabbing}
+[data-image-zoom-dialog][data-image-zoom-most] [data-image-zoom-frame] img{cursor:zoom-out}
+[data-image-zoom-dialog][data-image-zoom-moves] [data-image-zoom-frame] img{cursor:grab}
+[data-image-zoom-dialog][data-image-zoom-moving] [data-image-zoom-frame] img{cursor:grabbing}
+[data-image-zoom-tool=crop][aria-pressed=true]{color:#398de6}
+[data-image-zoom-panel]:has([data-crop-box]:not([hidden])) [data-image-zoom-frame]{min-height:72px}
+[data-crop-box]{position:absolute;box-sizing:border-box;border:1px solid #fff;box-shadow:0 0 0 200vmax #0009;
+cursor:move;touch-action:none;user-select:none}
+[data-crop-box]:focus-visible{outline:2px solid #398de6;outline-offset:-3px}
+:is([data-crop-box],[data-crop-actions])[hidden]{display:none}
+[data-crop-edge]{position:absolute;display:grid;place-items:center}
+[data-crop-edge]::before{content:'';box-sizing:border-box;background:#fff;border:1px solid #202020;border-radius:1px}
+:is([data-crop-edge=n],[data-crop-edge=s]){height:20px;left:0;right:0;cursor:ns-resize}
+:is([data-crop-edge=e],[data-crop-edge=w]){width:20px;top:0;bottom:0;cursor:ew-resize}
+:is([data-crop-edge=n],[data-crop-edge=s])::before{width:28px;max-width:75%;height:8px}
+:is([data-crop-edge=e],[data-crop-edge=w])::before{width:8px;height:28px;max-height:75%}
+[data-crop-edge=n]{top:-10px}
+[data-crop-edge=s]{bottom:-10px}
+[data-crop-edge=e]{right:-10px}
+[data-crop-edge=w]{left:-10px}
+:is([data-crop-edge=nw],[data-crop-edge=ne],[data-crop-edge=sw],[data-crop-edge=se]){width:24px;height:24px}
+:is([data-crop-edge=nw],[data-crop-edge=ne],[data-crop-edge=sw],[data-crop-edge=se])::before{width:11px;height:11px}
+:is([data-crop-edge=nw],[data-crop-edge=ne]){top:-12px}
+:is([data-crop-edge=sw],[data-crop-edge=se]){bottom:-12px}
+:is([data-crop-edge=nw],[data-crop-edge=sw]){left:-12px}
+:is([data-crop-edge=ne],[data-crop-edge=se]){right:-12px}
+:is([data-crop-edge=nw],[data-crop-edge=se]){cursor:nwse-resize}
+:is([data-crop-edge=ne],[data-crop-edge=sw]){cursor:nesw-resize}
+[data-crop-actions]{position:absolute;display:flex;gap:4px;padding:4px;
+background:var(--card,#1a1a19);border:1px solid var(--line,#34332f);border-radius:8px;box-shadow:0 3px 12px #0006}
+[data-crop-actions] [data-image-zoom-tool]{min-height:28px}
+[data-image-zoom-tool=use-crop]:not([disabled]){background:#398de6;color:#0c1a2b}
+[data-image-zoom-tool=use-crop]:not([disabled]):is(:hover,:focus-visible){background:#6baaf0}
+[data-crop-status]{position:absolute;bottom:8px;left:8px;box-sizing:border-box;max-width:calc(100% - 16px);margin:0;
+padding:6px 12px;border-radius:6px;background:var(--card,#1a1a19);font:13px/20px system-ui,sans-serif}
+[data-crop-status]:empty{display:none}
+[data-feedback-pane]{position:absolute;box-sizing:border-box;width:350px;overflow:auto;padding:16px;
+border:1px solid var(--line,#34332f);border-radius:8px;background:var(--card,#1a1a19);color:var(--ink,#f0efec);
+box-shadow:0 8px 32px #0008}
+[data-feedback-pane][hidden]{display:none}
+[data-image-zoom-dialog]:has([data-feedback-pane]:not([hidden])){background:#0009}
+[data-feedback-pane] label{display:block;margin:0 0 16px}
+[data-feedback-pane] textarea{box-sizing:border-box;width:100%;height:114px;margin:0;padding:4px;font:inherit;
+color:CanvasText;background:Canvas;resize:vertical}
+[data-feedback-pane] .paste-image-previews{margin:30px 0 15px}
+[data-feedback-pane] .review-actions{display:grid;gap:10px;margin-top:12px}
+[data-feedback-pane] .review-actions button{margin:0}
 '''
 
 ZOOM_SCRIPT = DIALOG_ROOT_SCRIPT + r'''(() => {
 const make=(tag,name)=>{const part=document.createElement(tag);if(name) part.setAttribute(name,'');return part;};
 const dialog=make('dialog','data-image-zoom-dialog'), panel=make('div','data-image-zoom-panel');
 const tools=make('div','data-image-zoom-tools'), frame=make('div','data-image-zoom-frame'), image=make('img');
+const stage=make('div','data-image-zoom-stage'), cropBox=make('div','data-crop-box'), cropStatus=make('p','data-crop-status');
+const cropActions=make('div','data-crop-actions'), feedbackPane=make('div','data-feedback-pane');
 image.draggable=false;
 const badge=make('div','data-image-zoom-badge'), level=make('span','data-image-zoom-level'), gap=make('span','data-image-zoom-gap');
 dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');dialog.tabIndex=-1;
@@ -1476,16 +1527,96 @@ const tool=(name,text,paths,tag='button')=>{
  return control;
 };
 const smaller=tool('smaller','Make smaller',['M5 12h14']), larger=tool('larger','Magnify',['M5 12h14','M12 5v14']);
+const cropper=tool('crop','Crop',['M6 2v14a2 2 0 0 0 2 2h14','M18 22V8a2 2 0 0 0-2-2H2']);
+const cancelCrop=tool('cancel-crop','Cancel crop',['M18 6 6 18','m6 6 12 12']);
+const useCrop=tool('use-crop','Use crop',['M20 6 9 17l-5-5']);
 const newTab=tool('open','Open in a new tab',['M14 4h6v6','M20 4l-9 9','M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],'a');
 const closer=tool('close','Close',['M6 6l12 12','M18 6 6 18']);
 newTab.target='_blank';newTab.rel='noopener';
-tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,newTab,closer);
-frame.append(image);panel.append(tools,frame);dialog.append(panel);document.body.append(dialog);
+const cropTip=make('span','data-image-zoom-tip');
+cropTip.textContent=cropper.title;cropTip.setAttribute('aria-hidden','true');cropper.append(cropTip);
+cropper.removeAttribute('title');cropper.setAttribute('aria-pressed','false');
+cropBox.tabIndex=0;cropBox.setAttribute('role','group');cropBox.setAttribute('aria-label','Crop selection');
+cropBox.setAttribute('aria-keyshortcuts','ArrowLeft ArrowRight ArrowUp ArrowDown');
+cropStatus.setAttribute('role','status');
+// The corners come last, so they are above the sides.
+for(const edge of ['n','e','s','w','nw','ne','sw','se']){
+ const handle=make('span');handle.dataset.cropEdge=edge;cropBox.append(handle);
+}
+cropper.hidden=cropBox.hidden=cropActions.hidden=feedbackPane.hidden=true;
+tools.append(steps[0].button,badge,steps[1].button,gap,smaller,level,larger,cropper,newTab,closer);
+stage.append(image,cropBox);frame.append(stage);cropActions.append(cancelCrop,useCrop);
+panel.append(tools,frame,cropActions,cropStatus);dialog.append(panel,feedbackPane);document.body.append(dialog);
 const syncZoomOpen=trackDialogRoot(dialog,'data-image-zoom-open');
 // Fit, then each magnify step as a multiple of Fit.
 const LEVELS=[1,1.5,2,3,4];
 let opener='', shown='', position=[0,0], bounds={left:16,width:480,top:16}, at=0;
-const live=href=>[...document.querySelectorAll('a[data-image-zoom]')].find(link=>link.getAttribute('href')===href);
+const live=href=>[...document.querySelectorAll('a[data-image-zoom]')]
+ .find(link=>!dialog.contains(link) && link.getAttribute('href')===href);
+// The feedback box of the shown image on the page, and its second box in the pane.
+let feedback=null, field=null, paneWanted=false;
+// The crop in natural pixels of the image, and the pointer that changes it.
+let selection=null, grip=null;
+const clamp=(value,low,high)=>Math.min(high,Math.max(low,value));
+function feedbackFor(link){
+ if(!document.pastedPictures || link.closest('.paste-image-previews,.saved-pictures')) return null;
+ const area=link.closest('article,.studio-change-card,.list-panel,[data-review-card]');
+ return [...area?.querySelectorAll('textarea[data-paste-image]') || []]
+  .find(box=>!box.matches(':disabled,[readonly]') && box.getClientRects().length) ?? null;
+}
+// A page refresh replaces the box. The new box has the same draft key.
+function liveBox(box){
+ const key=box.dataset.pasteImage;
+ if(box.isConnected || !key) return box;
+ return [...document.querySelectorAll('textarea[data-paste-image="'+CSS.escape(key)+'"]')]
+  .find(other=>!dialog.contains(other)) ?? box;
+}
+function sendActions(){
+ return feedback.isConnected ? feedback.form?.querySelector('.review-actions,.list-tell') : null;
+}
+let shownActions=null;
+const paneSync=new MutationObserver(syncPane);
+function syncPane(){
+ feedback=liveBox(feedback);
+ if(field.value!==feedback.value) field.value=feedback.value;
+ const actions=sendActions();
+ if(shownActions && actions?.isEqualNode(shownActions)) return;
+ feedbackPane.querySelector('.review-actions')?.remove();
+ shownActions=actions?.cloneNode(true);
+ if(!actions) return;
+ const copy=actions.cloneNode(true);
+ copy.className='review-actions';
+ copy.querySelectorAll('button').forEach((button,index)=>button.addEventListener('click',()=>{
+  const press=sendActions()?.querySelectorAll('button')[index];
+  close();press?.click();
+ }));
+ copy.querySelectorAll('.later-menu,.action-select,[role=status]').forEach(part=>part.remove());
+ copy.querySelectorAll('.review-action-group:not(:has(button))').forEach(group=>group.remove());
+ copy.querySelectorAll('[id]').forEach(part=>part.removeAttribute('id'));
+ feedbackPane.append(copy);
+}
+function openPane(){
+ let box=feedback;
+ const label=make('label');
+ field=box.cloneNode(false);
+ field.id=label.htmlFor='image-zoom-feedback';field.removeAttribute('name');
+ label.textContent=box.labels[0]?.textContent || box.getAttribute('aria-label');
+ feedbackPane.replaceChildren(label,field);feedbackPane.hidden=false;
+ field.value=box.value;
+ const own=field;
+ own.addEventListener('input',()=>{
+  box=liveBox(box);
+  box.value=own.value;box.dispatchEvent(new Event('input',{bubbles:true}));
+ });
+ document.pastedPictures.add(field,[]);
+ syncPane();
+ paneSync.observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['disabled','hidden']});
+}
+// Pictures that are not saved return to the box of the page, because it has the same draft key.
+function closePane(){
+ paneSync.disconnect();
+ field=shownActions=null;feedbackPane.hidden=true;feedbackPane.replaceChildren();
+}
 // The panel spans the area of the image: the item with its log, a dialog, or the page column.
 function measure(link){
  const own=link.getBoundingClientRect(), area=link.closest('[data-image-zoom-area], .list-panel, dialog, main') || document.body;
@@ -1497,18 +1628,29 @@ function measure(link){
 function layout(){
  const top=Math.max(16,parseFloat(getComputedStyle(dialog).getPropertyValue('--page-window-top')) || 0);
  const most=innerHeight-top-16;
- panel.style.left=bounds.left+'px';panel.style.width=bounds.width+'px';panel.style.maxHeight=most+'px';
+ const beside=370, room=dialog.clientWidth-32-beside;
+ // A box without a draft key cannot have a second box.
+ const side=paneWanted && Boolean(feedback.dataset.pasteImage) && room>=480;
+ if(side!==Boolean(field)){if(side) openPane();else closePane();}
+ const width=side ? Math.min(bounds.width,790,room) : bounds.width;
+ const left=side ? (dialog.clientWidth-width-beside)/2 : bounds.left;
+ panel.style.left=left+'px';panel.style.width=width+'px';panel.style.maxHeight=most+'px';
  const [wide,high]=[image.naturalWidth,image.naturalHeight];
  if(wide && high){
   // Fit shows the whole image in the panel and never makes it larger than its own size.
-  const fit=Math.min(wide,bounds.width-2,wide*(most-tools.offsetHeight-2)/high);
+  const fit=Math.min(wide,width-2,wide*(most-tools.offsetHeight-2)/high);
   image.style.width=fit*LEVELS[at]+'px';image.style.maxWidth='none';
  }
- panel.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-panel.offsetHeight))+'px';
+ feedbackPane.style.maxHeight=most+'px';
+ const tallest=Math.max(panel.offsetHeight,feedbackPane.offsetHeight);
+ panel.style.top=feedbackPane.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-tallest))+'px';
+ feedbackPane.style.left=left+width+20+'px';
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
  dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
  dialog.toggleAttribute('data-image-zoom-moves',frame.scrollWidth>frame.clientWidth || frame.scrollHeight>frame.clientHeight);
+ cropper.disabled=!image.complete || !wide;
+ placeCropActions();
 }
 // The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
 function zoomTo(next,x,y){
@@ -1523,6 +1665,110 @@ function zoomTo(next,x,y){
  frame.scrollLeft+=grown.left+across*grown.width-(moved.left+inside);
  frame.scrollTop+=grown.top+down*grown.height-(moved.top+below);
 }
+// The two buttons stay below the crop and in the view, and leave its corner free.
+function placeCropActions(){
+ if(!selection) return;
+ const box=cropBox.getBoundingClientRect(), view=frame.getBoundingClientRect(), {left,top}=panel.getBoundingClientRect();
+ const x=clamp(box.right-cropActions.offsetWidth,view.left+16,view.left+frame.clientWidth-cropActions.offsetWidth-16);
+ const y=clamp(box.bottom+10,view.top+16,view.top+frame.clientHeight-cropActions.offsetHeight-16);
+ cropActions.style.left=x-left-panel.clientLeft+'px';cropActions.style.top=y-top-panel.clientTop+'px';
+}
+function select(next){
+ selection=next;
+ const across=value=>100*value/image.naturalWidth+'%', down=value=>100*value/image.naturalHeight+'%';
+ Object.assign(cropBox.style,{left:across(next.left),top:down(next.top),
+  width:across(next.right-next.left),height:down(next.bottom-next.top)});
+ // A handle on the edge of the image moves inside, so all of it shows.
+ for(const {dataset:{cropEdge:edge},style} of cropBox.children){
+  const right=edge.includes('w') && next.left<=0 ? 6 : edge.includes('e') && next.right>=image.naturalWidth ? -6 : 0;
+  const low=edge.includes('n') && next.top<=0 ? 6 : edge.includes('s') && next.bottom>=image.naturalHeight ? -6 : 0;
+  style.translate=right+'px '+low+'px';
+ }
+ placeCropActions();
+}
+// Natural pixels of the image in one pixel of the page.
+const pixelScale=()=>image.naturalWidth/image.getBoundingClientRect().width;
+let paneBefore=false;
+function enterCrop(){
+ paneBefore=paneWanted;paneWanted=true;
+ layout();
+ const scale=pixelScale(), box=image.getBoundingClientRect(), view=frame.getBoundingClientRect();
+ const {naturalWidth:width,naturalHeight:height}=image;
+ const right=view.left+frame.clientWidth, bottom=view.top+frame.clientHeight;
+ cropBox.hidden=cropActions.hidden=false;cropper.setAttribute('aria-pressed','true');
+ select({left:clamp((view.left-box.left)*scale,0,width),top:clamp((view.top-box.top)*scale,0,height),
+  // The size of the view has no fraction, so less than one pixel out of view is in view.
+  right:box.right-right<1 ? width : (right-box.left)*scale,
+  bottom:box.bottom-bottom<1 ? height : (bottom-box.top)*scale});
+ cropBox.focus({preventScroll:true});
+}
+function leaveCrop(){
+ selection=grip=null;useCrop.disabled=false;
+ cropBox.hidden=cropActions.hidden=true;cropper.setAttribute('aria-pressed','false');cropStatus.textContent='';
+}
+function dropCrop(){
+ leaveCrop();paneWanted=paneBefore;
+ layout();cropper.focus({preventScroll:true});
+}
+function changeCrop(start,edge,across,down){
+ const {naturalWidth:width,naturalHeight:height}=image;
+ const wide=start.right-start.left, high=start.bottom-start.top;
+ if(!edge){
+  const left=clamp(start.left+across,0,width-wide), top=clamp(start.top+down,0,height-high);
+  select({left,top,right:left+wide,bottom:top+high});
+  return;
+ }
+ const least=24*pixelScale(), leastWide=Math.min(least,wide), leastHigh=Math.min(least,high);
+ select({
+  left:edge.includes('w') ? clamp(start.left+across,0,start.right-leastWide) : start.left,
+  top:edge.includes('n') ? clamp(start.top+down,0,start.bottom-leastHigh) : start.top,
+  right:edge.includes('e') ? clamp(start.right+across,start.left+leastWide,width) : start.right,
+  bottom:edge.includes('s') ? clamp(start.bottom+down,start.top+leastHigh,height) : start.bottom,
+ });
+}
+// Keep the full size when the server accepts it. Else make the picture smaller in proportion until it fits.
+async function cropPng(crop,{bytes,side,pixels}){
+ const left=Math.round(crop.left), top=Math.round(crop.top), canvas=make('canvas'), pen=canvas.getContext('2d');
+ const wide=Math.max(1,Math.round(crop.right)-left), high=Math.max(1,Math.round(crop.bottom)-top);
+ let scale=Math.min(1,side/wide,side/high,Math.sqrt(pixels/(wide*high)));
+ for(;;){
+  canvas.width=Math.max(1,Math.floor(wide*scale));canvas.height=Math.max(1,Math.floor(high*scale));
+  pen.imageSmoothingQuality='high';
+  pen.drawImage(image,left,top,wide,high,0,0,canvas.width,canvas.height);
+  const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+  if(!png || png.size<=bytes) return png;
+  if(canvas.width*canvas.height===1) return null;
+  scale*=.9*Math.sqrt(bytes/png.size);
+ }
+}
+async function attachCrop(){
+ const crop=selection;
+ let png=null;
+ useCrop.disabled=true;keepKeys(useCrop);cropStatus.textContent='';
+ try{png=await cropPng(crop,document.pastedPictures);}catch{}
+ if(selection!==crop) return;
+ if(!png){
+  useCrop.disabled=false;useCrop.focus({preventScroll:true});
+  cropStatus.textContent='Your browser cannot make this picture.';
+  return;
+ }
+ leaveCrop();feedback=liveBox(feedback);
+ document.pastedPictures.add(field ?? feedback,[new File([png],'Crop.png',{type:png.type})]);
+ layout();(field ?? cropper).focus({preventScroll:true});
+}
+cropBox.addEventListener('pointerdown',event=>{
+ if(!event.isPrimary || event.button!==0 || useCrop.disabled) return;
+ event.preventDefault();cropBox.focus({preventScroll:true});
+ event.target.setPointerCapture(event.pointerId);
+ grip={edge:event.target.dataset.cropEdge,x:event.clientX,y:event.clientY,start:selection};
+});
+cropBox.addEventListener('pointermove',event=>{
+ if(!grip || !event.isPrimary) return;
+ const scale=pixelScale();
+ changeCrop(grip.start,grip.edge,(event.clientX-grip.x)*scale,(event.clientY-grip.y)*scale);
+});
+cropBox.addEventListener('lostpointercapture',()=>{grip=null;});
+frame.addEventListener('scroll',placeCropActions);
 function neighbor(step){
  const current=live(shown), group=current?.closest('[data-image-zoom-group]');
  const links=group ? [...group.querySelectorAll('a[data-image-zoom]')].filter(item=>item.querySelector('img')) : [];
@@ -1537,6 +1783,7 @@ function syncSteps(){
 }
 function show(link){
  const thumbnail=link.querySelector('img');
+ leaveCrop();paneWanted=false;feedback=feedbackFor(link);cropper.hidden=!feedback;
  shown=link.getAttribute('href');at=0;image.style.width=image.style.maxWidth='';
  image.alt=thumbnail.alt;image.src=link.href;newTab.href=link.href;
  badge.textContent=link.dataset.imageZoomLabel || '';badge.hidden=!badge.textContent;
@@ -1550,6 +1797,7 @@ function move(step){
 }
 function close(){
  if(!dialog.open) return;
+ leaveCrop();closePane();
  dialog.close();image.removeAttribute('src');
  syncZoomOpen();
  live(opener)?.focus({preventScroll:true});
@@ -1558,15 +1806,25 @@ function close(){
 image.addEventListener('load',()=>{if(dialog.open) layout();});
 addEventListener('resize',()=>{
  const link=live(opener);
- if(!dialog.open || !link) return;
- measure(link);layout();
+ if(!dialog.open) return;
+ if(link) measure(link);
+ layout();
 });
-dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
+const escape=()=>{if(selection) dropCrop();else close();};
+dialog.addEventListener('cancel',event=>{event.preventDefault();escape();});
 dialog.addEventListener('keydown',event=>{
- if(event.key==='Escape'){event.preventDefault();close();return;}
+ if(event.key==='Escape'){event.preventDefault();escape();return;}
+ if(event.target===field) return;
  if(event.altKey || event.ctrlKey || event.metaKey) return;
  const change={'+':1,'=':1,'-':-1,'_':-1}[event.key];
  if(change){event.preventDefault();zoomTo(at+change);return;}
+ if(selection){
+  const offset={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+  if(event.target!==cropBox || !offset) return;
+  event.preventDefault();
+  if(!useCrop.disabled) changeCrop(selection,'',...offset.map(pixel=>event.shiftKey ? 10*pixel : pixel));
+  return;
+ }
  const step={ArrowLeft:-1,ArrowRight:1}[event.key];
  if(!step || event.shiftKey) return;
  if(move(step)) event.preventDefault();
@@ -1576,6 +1834,9 @@ const keepKeys=control=>{if(control.disabled) dialog.focus({preventScroll:true})
 for(const {step,button} of steps) button.addEventListener('click',()=>{move(step);keepKeys(button);});
 smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
 larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
+cropper.addEventListener('click',()=>{if(selection) dropCrop();else enterCrop();});
+cancelCrop.addEventListener('click',dropCrop);
+useCrop.addEventListener('click',attachCrop);
 closer.addEventListener('click',close);
 // A mouse press that moves 4px or more is a drag, never a click. It moves an image larger than the panel.
 let drag=null, dragged=false;
@@ -1602,6 +1863,7 @@ const stopDrag=event=>{
 for(const name of ['pointerup','pointercancel','lostpointercapture']) image.addEventListener(name,stopDrag);
 image.addEventListener('click',event=>{
  if(dragged){dragged=false;return;}
+ if(selection) return;
  zoomTo(at===LEVELS.length-1 ? 0 : at+1,event.clientX,event.clientY);
 });
 document.addEventListener('click',event=>{
@@ -1610,9 +1872,14 @@ document.addEventListener('click',event=>{
  const link=event.target instanceof Element ? event.target.closest('a[data-image-zoom]') : null;
  const thumbnail=link?.querySelector('img');
  if(!thumbnail) return;
- event.preventDefault();position=[window.scrollX,window.scrollY];
- opener=link.getAttribute('href');measure(link);
- dialog.showModal();syncZoomOpen();show(link);
+ event.preventDefault();
+ // A picture in the pane opens in the panel that is already open.
+ if(!dialog.open){
+  position=[window.scrollX,window.scrollY];
+  opener=link.getAttribute('href');measure(link);
+  dialog.showModal();syncZoomOpen();
+ }
+ show(link);
  dialog.focus({preventScroll:true});
 });
 })();'''
