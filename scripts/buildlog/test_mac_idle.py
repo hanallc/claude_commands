@@ -29,7 +29,7 @@ from scripts.buildlog import index
 from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.buildlog import mac_idle, mac_idle_alert, machine_watch
 from scripts.mac_test import eligibility, offload, mac_test
-from scripts.build_queue import admission_protocol as wire, admission_client
+from scripts.build_queue import admission_protocol as wire, admission_client, mac_install_hold
 from scripts.build_queue.admission_test_support import BUILD_QUEUE_ADDRESS, BUILD_QUEUE_HOLDER, AdmissionFixture, caller_admission
 from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_alert
 from scripts.buildlog.mac_idle_test_support import NotificationGuardedTestCase, NotificationTransportBlocked, PrivateSenderAcceptance, private_sender_acceptance
@@ -482,7 +482,7 @@ done
         _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
         self.assertIsNone(mac_idle.view_alert_line(1240, ZoneInfo("UTC")))
         _ = self.claim(working=True)
-        self.assertIsInstance(mac_idle.mac_work(self.paths, 1241), mac_idle.NatedevJobOnMac)
+        self.assertIsInstance(mac_idle.mac_work(self.paths, 1241), mac_idle.LocalWorkOnMac)
 
     def test_ended_backoff_without_a_failed_probe_leaves_the_mac_free(self) -> None:
         _ = (self.paths.mac_state / "unreachable_until").write_text("1180\n")
@@ -548,17 +548,21 @@ done
             self.assertEqual(mac_idle.mac_work(self.paths, 1240), mac_idle.MacUnreachable(1300))
             ci.assert_not_called()
             self.assertIsInstance(mac_idle.mac_work(self.paths, 1240, waiting_for_mac=True),
-                                  mac_idle.NatedevJobOnMac)
+                                  mac_idle.GitHubJobOnMac)
             ci.assert_called_once()
 
     def block(self, holder: str = "research", detail: str = "P15 F11 L0 run", *, terminal: bool = False,
-              words: hold_words.HoldWords | hold_words.WordsNotRecorded = UNRECORDED_WORDS) -> None:
-        since = datetime.fromtimestamp(1000, timezone.utc)
+              words: hold_words.HoldWords | hold_words.WordsNotRecorded = UNRECORDED_WORDS, start: float = 1000,
+              behind_github_job: bool = False) -> None:
+        since = datetime.fromtimestamp(start, timezone.utc)
         delivery = (mac_test.HolderQueue(holder) if terminal else
                     mac_test.RecordedSession(holder, holder))
         block = mac_test.ActiveMacBlock(holder, detail, since,
             since + timedelta(hours=4), delivery, mac_test.NO_SHOWRUNNER,
             "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED, words=words)
+        if behind_github_job:
+            block = mac_test.PendingMacBlock(holder, detail, since, block.expires, delivery, block.showrunner,
+                                             block.ci, mac_test.WAITING_ON_CI_MAC_JOB)
         mac_idle.write_record(self.paths.mac_state / "block.json", mac_test.block_record(block))
 
     def test_terminal_block_from_real_encoder_alerts_instead_of_becoming_unreadable(self) -> None:
@@ -872,6 +876,300 @@ done
             self.assertEqual(command[command.index("--key") + 1], f"mac-idle-{int(next_idle)}")
         saved = mac_idle.read_record(self.paths.state / "alert.json")
         self.assertEqual((saved["messaged"], self.pushed()), (True, True))
+
+    def install_hold(self, failure: str, *, alert_sent: bool = True) -> None:
+        """Save the Mac install hold as the build queue does. An empty failure is an install that still runs."""
+        reason = (f"{mac_install_hold.MAC_BERTH_INSTALL_FAILED}: {failure}" if failure
+                  else mac_install_hold.MAC_BERTH_INSTALL_PENDING)
+        _ = (self.paths.admission / mac_install_hold.MAC_BERTH_PENDING_FILE).write_text(
+            mac_install_hold.MacInstallHold(reason, 900, alert_sent).file_text())
+
+    def end_install_hold(self) -> None:
+        (self.paths.admission / mac_install_hold.MAC_BERTH_PENDING_FILE).unlink()
+
+    def machine_notices(self) -> mock.MagicMock:
+        """Accept each machine watch message and record it."""
+        _ = self.enterContext(mock.patch.object(duty_alert, "recipient",
+                                                return_value=duty_alert.Recipient(BUILD_QUEUE_HOLDER.id)))
+        return self.enterContext(mock.patch.object(machine_watch, "send_session", return_value=True))
+
+    def test_a_failed_install_that_holds_the_mac_stops_the_idle_watch_message(self) -> None:
+        self.install_hold("cargo-berth install failed during installed hook check")
+        with mock.patch.object(mac_idle, "notify_outage", return_value=True) as notify:
+            for now in (1180, 1600, 1660):
+                mac_idle.watch_once(self.paths, now)
+            notify.assert_not_called()
+            self.assertIn("MAC IDLE", mac_idle_alert.alert_line(self.paths.state / "alert.json", 1660, ZoneInfo("UTC")) or "")
+            # The Mac stays idle for another cause, so the usual wait starts when the hold ends.
+            self.end_install_hold()
+            mac_idle.watch_once(self.paths, 1839)
+            notify.assert_not_called()
+            mac_idle.watch_once(self.paths, 1840)
+            mac_idle.watch_once(self.paths, 1900)
+            notify.assert_called_once()
+
+    def test_an_install_hold_after_a_sent_idle_message_permits_one_new_message(self) -> None:
+        with self.outage_sender() as (fixture, _push, run):
+            mac_idle.watch_once(self.paths, 1600)
+            self.install_hold("no space left")
+            mac_idle.watch_once(self.paths, 1660)
+            self.unreachable()
+            self.install_hold("")
+            mac_idle.watch_once(self.paths, 1720)
+            (self.paths.mac_state / "unreachable_until").unlink()
+            # The Mac answers again, and the next install attempt runs for more than the usual wait.
+            for now in range(1780, 2141, 60):
+                mac_idle.watch_once(self.paths, now)
+            self.assertEqual(fixture.count(), 1)
+            self.end_install_hold()
+            mac_idle.watch_once(self.paths, 2319)
+            self.assertEqual(fixture.count(), 1)
+            mac_idle.watch_once(self.paths, 2320)
+            self.assertEqual(fixture.count(), 2)
+        self.assertEqual(self.sent_keys(run), ["mac-idle-showrunner-1000-1000", "mac-idle-showrunner-1000-2140"])
+
+    def test_an_install_hold_with_no_sent_alert_does_not_stop_the_messages(self) -> None:
+        machine = self.machine_notices()
+        hold = self.paths.admission / mac_install_hold.MAC_BERTH_PENDING_FILE
+        failure = f"{mac_install_hold.MAC_BERTH_INSTALL_FAILED}: no space left"
+        for text in (mac_install_hold.MacInstallHold(failure, 900).file_text(), failure + "\n", "pending\n", '{"reason": 1}\n'):
+            with self.subTest(text=text), mock.patch.object(mac_idle, "notify_outage", return_value=True) as idle:
+                machine.reset_mock()
+                self.forget_outage()
+                _ = hold.write_text(text)
+                self.watch(1180)
+                self.watch(self.push_at(1180))
+                self.assertEqual((machine.call_count, idle.call_count), (1, 1))
+
+    def test_an_older_one_line_install_hold_has_no_sent_alert(self) -> None:
+        hold = self.paths.admission / mac_install_hold.MAC_BERTH_PENDING_FILE
+        failure = f"{mac_install_hold.MAC_BERTH_INSTALL_FAILED}: no space left"
+        _ = hold.write_text(failure + "\n")
+        os.utime(hold, (900, 900))
+        self.assertEqual(mac_install_hold.read_mac_install_hold(hold), mac_install_hold.MacInstallHold(failure, 900))
+
+    def test_a_failed_install_that_holds_the_mac_stops_the_message_of_each_waiting_call(self) -> None:
+        self.hooked_waiter()
+        self.install_hold("no space left")
+        with mock.patch.object(mac_idle, "notify_build_queue", return_value=True) as send:
+            self.two_passes()
+            send.assert_not_called()
+            self.assertEqual(self.rows(), [])
+            self.end_install_hold()
+            mac_idle.watch_once(self.paths, 1419)
+            send.assert_not_called()
+            mac_idle.watch_once(self.paths, 1420)
+            send.assert_called_once()
+        self.assertEqual([row["cause"] for row in self.rows()], ["idle_with_waiter"])
+
+    def test_a_failed_install_that_holds_the_mac_stops_the_machine_watch_message(self) -> None:
+        send = self.machine_notices()
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                send.reset_mock()
+                self.forget_outage()
+                if blocked:
+                    self.block()
+                self.install_hold("no space left")
+                held_until = 3200
+                for now in range(2000, held_until + 1, 60):
+                    self.watch(now)
+                send.assert_not_called()
+                self.end_install_hold()
+                self.watch(held_until + 1)
+                due = int(self.push_at(held_until + 1))
+                self.watch(due - 2)
+                send.assert_not_called()
+                self.watch(due)
+                self.watch(due + 60)
+                send.assert_called_once()
+
+    def sent_outage(self) -> tuple[mock.MagicMock, mock.MagicMock, int]:
+        """Start an idle outage and send its message from each watch. Return both senders and the time."""
+        machine = self.machine_notices()
+        idle = self.enterContext(mock.patch.object(mac_idle, "notify_outage", return_value=True))
+        self.watch(1180)
+        sent_at = int(self.push_at(1180))
+        self.watch(sent_at)
+        machine.assert_called_once()
+        idle.assert_called_once()
+        return machine, idle, sent_at
+
+    def check_new_outage(self, machine: mock.MagicMock, idle: mock.MagicMock, start: int) -> None:
+        """An ended outage permits one new message from each watch."""
+        self.watch(start)
+        self.watch(start + 180)
+        self.assertEqual(idle.call_count, 2)
+        machine.assert_called_once()
+        self.watch(int(self.push_at(start)))
+        self.assertEqual((machine.call_count, idle.call_count), (2, 2))
+
+    def test_a_github_job_does_not_end_the_idle_outage(self) -> None:
+        machine, idle, sent_at = self.sent_outage()
+        for start in (sent_at + 60, sent_at + 1500):
+            with mock.patch.object(mac_test, "ci_activity", return_value=mac_test.CI_MAC_JOB_RUNNING):
+                for now in (start, start + 60):
+                    self.watch(now)
+                    self.assertEqual(mac_idle.read_record(self.paths.state / "alert.json")["state"], "busy")
+            for now in range(start + 120, start + 1000, 60):
+                self.watch(now)
+        self.assertEqual((machine.call_count, idle.call_count), (1, 1))
+
+    def test_a_younger_step_continues_the_idle_outage(self) -> None:
+        machine, idle, sent_at = self.sent_outage()
+        left_at = sent_at + 60
+        step_record.record_path(self.call.call_id).unlink()
+        self.call = replace(self.call, call_id="younger-call")
+        self.step(updated=datetime.fromtimestamp(left_at, timezone.utc).isoformat())
+        self.watch(left_at)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual((saved["waiting"], saved["all_waiting"]), (0, 1))
+        with mock.patch.object(mac_test, "ci_activity", return_value=mac_test.CI_MAC_JOB_RUNNING):
+            self.watch(left_at + 60)
+        for now in range(left_at + 120, left_at + 1200, 60):
+            self.watch(now)
+        self.assertEqual((machine.call_count, idle.call_count), (1, 1))
+
+    def test_a_younger_disk_excluded_step_continues_the_disk_outage(self) -> None:
+        waiting = mac_idle.waiting_calls
+
+        def disk_excluded(paths: mac_idle.MacIdlePaths, live: dict[int, mac_idle.LiveProcess]) -> tuple[mac_idle.VerifyCall, ...]:
+            return tuple(replace(call, local_reason="disk") for call in waiting(paths, live))
+
+        _ = self.enterContext(mock.patch.object(mac_idle, "waiting_calls", side_effect=disk_excluded))
+        _, idle, sent_at = self.sent_outage()
+        step_record.record_path(self.call.call_id).unlink()
+        self.call = replace(self.call, call_id="younger-call")
+        self.step(updated=datetime.fromtimestamp(sent_at + 60, timezone.utc).isoformat())
+        for now in range(sent_at + 60, sent_at + 600, 60):
+            self.watch(now)
+        idle.assert_called_once()
+
+    def test_a_lost_connection_beside_a_github_job_does_not_end_the_idle_outage(self) -> None:
+        _, idle, sent_at = self.sent_outage()
+        backoff = self.paths.mac_state / "unreachable_until"
+        now = sent_at
+        for lost in ("10000000", "invalid"):
+            _ = backoff.write_text(lost)
+            now += 60
+            self.watch(now)
+            self.assertIn(mac_idle.read_record(self.paths.state / "alert.json")["state"], ("unreachable", "unreadable"))
+            backoff.unlink()
+            with mock.patch.object(mac_test, "ci_activity", return_value=mac_test.CI_MAC_JOB_RUNNING):
+                now += 60
+                self.watch(now)
+        for now in range(now + 60, now + 600, 60):
+            self.watch(now)
+        idle.assert_called_once()
+
+    def test_a_github_job_keeps_the_sent_idle_block_message(self) -> None:
+        machine = self.machine_notices()
+        self.block()
+        self.watch(1180)
+        sent_at = int(self.push_at(1000))
+        self.watch(sent_at)
+        machine.assert_called_once()
+        # A failed probe hides the block, so the watch reads the GitHub job.
+        probe = self.paths.mac_state / "failed_probe"
+        _ = probe.write_text("10000000\n")
+        self.watch(sent_at + 60)
+        with mock.patch.object(mac_test, "ci_activity", return_value=mac_test.CI_MAC_JOB_RUNNING):
+            for now in range(sent_at + 120, sent_at + 900, 60):
+                self.watch(now)
+        probe.unlink()
+        for now in range(sent_at + 900, sent_at + 2400, 60):
+            self.watch(now)
+        machine.assert_called_once()
+        # A later block has its own message.
+        renewed = sent_at + 2400
+        self.block(start=renewed)
+        self.watch(int(self.push_at(renewed)))
+        self.assertEqual(machine.call_count, 2)
+
+    def test_the_time_of_a_github_job_does_not_count_for_the_idle_block_message(self) -> None:
+        machine, _, sent_at = self.sent_outage()
+        machine.reset_mock()
+        self.block(start=sent_at + 60, behind_github_job=True)
+        job_end = sent_at + 1500
+        for now in range(sent_at + 60, job_end + 1, 60):
+            self.watch(now)
+        self.block(start=sent_at + 60)
+        self.watch(job_end + 60)
+        self.watch(int(self.push_at(job_end)) - 1)
+        machine.assert_not_called()
+        self.watch(int(self.push_at(job_end)))
+        self.watch(int(self.push_at(job_end)) + 60)
+        machine.assert_called_once()
+        self.assertIn("for 10 min", cast(str, machine.call_args.args[1]))
+
+    def test_a_bad_outage_field_makes_the_saved_reading_unreadable(self) -> None:
+        self.watch(1180)
+        path = self.paths.state / "alert.json"
+        good = mac_idle.read_record(path)
+        mac_idle.write_record(path, {**good, "silent_at": 1100, "continuing_outage": good})
+        self.assertIsInstance(mac_idle_alert.read_alert(path), dict)
+        for field, value, reason in (
+                ("all_waiting", -1, "invalid all_waiting"), ("silent_at", "soon", "invalid silent_at"),
+                ("continuing_outage", 1, "invalid continuing_outage: saved reading is not an object"),
+                ("continuing_outage", {**good, "since": -1}, "invalid continuing_outage: invalid since")):
+            with self.subTest(field=field, value=value):
+                mac_idle.write_record(path, {**good, field: value})
+                self.assertEqual(mac_idle_alert.read_alert(path), mac_idle_alert.UnreadableAlert(reason))
+
+    def test_a_github_job_does_not_restart_the_wait_for_the_first_message(self) -> None:
+        machine = self.machine_notices()
+        self.watch(1180)
+        with mock.patch.object(mac_test, "ci_activity", return_value=mac_test.CI_MAC_JOB_RUNNING):
+            self.watch(1240)
+        due = int(self.push_at(1180))
+        self.watch(due - 1)
+        machine.assert_not_called()
+        self.watch(due)
+        machine.assert_called_once()
+
+    def test_a_queue_step_on_the_mac_ends_the_idle_outage(self) -> None:
+        machine, idle, sent_at = self.sent_outage()
+        claim = self.claim(working=True)
+        self.watch(sent_at + 60)
+        claim.unlink()
+        self.check_new_outage(machine, idle, sent_at + 120)
+
+    def test_the_idle_outage_ends_when_no_step_waits(self) -> None:
+        machine, idle, sent_at = self.sent_outage()
+        step_record.record_path(self.call.call_id).unlink()
+        self.watch(sent_at + 60)
+        self.step()
+        self.check_new_outage(machine, idle, sent_at + 120)
+
+    def check_outage_ends_beside_a_lost_connection(self) -> None:
+        """The last step leaves while the Mac does not answer. The next idle outage sends one new message."""
+        with self.outage_sender() as (fixture, _push, _run):
+            mac_idle.watch_once(self.paths, 1600)
+            self.assertEqual(fixture.count(), 1)
+            step_record.record_path(self.call.call_id).unlink()
+            self.unreachable()
+            mac_idle.watch_once(self.paths, 1660)
+            (self.paths.mac_state / "unreachable_until").unlink()
+            self.step()
+            for now in range(1720, 2400, 60):
+                mac_idle.watch_once(self.paths, now)
+            self.assertEqual(fixture.count(), 2)
+
+    def test_the_outage_of_a_free_mac_ends_beside_a_lost_connection(self) -> None:
+        self.check_outage_ends_beside_a_lost_connection()
+
+    def test_the_outage_of_an_idle_claim_ends_beside_a_lost_connection(self) -> None:
+        _ = self.claim()
+        self.check_outage_ends_beside_a_lost_connection()
+
+    def test_the_idle_outage_ends_when_the_mac_is_off(self) -> None:
+        machine, idle, sent_at = self.sent_outage()
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
+        self.watch(sent_at + 120)
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\n")
+        self.watch(sent_at + 180)
+        self.assertEqual((machine.call_count, idle.call_count), (1, 1))
+        self.check_new_outage(machine, idle, sent_at + 180)
 
     def test_mac_switched_off_sends_no_message_and_a_switched_on_mac_pushes(self) -> None:
         push_at = self.push_at()
@@ -1373,10 +1671,10 @@ done
             self.assertEqual((saved["state"], saved["since"]), ("busy", 0))
 
             sample(mac_test.ActivityCheckFailed("no reply"), 1720)
-            self.assertIsInstance(mac_idle.mac_work(self.paths, 1720), mac_idle.NatedevJobOnMac)
+            self.assertIsInstance(mac_idle.mac_work(self.paths, 1720), mac_idle.LocalWorkOnMac)
             self.assertEqual(mac_idle.mac_work(self.paths, 1961), mac_idle.FreeMac(1))
             sample(mac_test.MacActive(1, 1), 2020)
-            self.assertIsInstance(mac_idle.mac_work(self.paths, 2020), mac_idle.NatedevJobOnMac)
+            self.assertIsInstance(mac_idle.mac_work(self.paths, 2020), mac_idle.LocalWorkOnMac)
             sample(mac_test.MacActive(1, 0), 2080)
             self.assertEqual(mac_idle.mac_work(self.paths, 2080), mac_idle.FreeMac(1))
 
@@ -1397,7 +1695,7 @@ done
                 with self.subTest(marker=marker.name, owner=holder["proc_start"]):
                     _ = marker.write_text("1800")
                     os.utime(marker, (observed - 1, observed - 1))
-                    self.assertIsInstance(mac_idle.mac_work(self.paths, 1720), mac_idle.NatedevJobOnMac)
+                    self.assertIsInstance(mac_idle.mac_work(self.paths, 1720), mac_idle.LocalWorkOnMac)
                     os.utime(marker, (observed + 1, observed + 1))
                     self.assertEqual(mac_idle.mac_work(self.paths, 1720), mac_idle.MacUnreachable(1800))
                 marker.unlink()
@@ -1451,7 +1749,7 @@ done
         _ = self.claim(working=True, remote=False)
         self.assertIsInstance(mac_idle.mac_work(self.paths, 1180), mac_idle.FreeMac)
         _ = self.claim(working=True)
-        self.assertIsInstance(mac_idle.mac_work(self.paths, 1180), mac_idle.NatedevJobOnMac)
+        self.assertIsInstance(mac_idle.mac_work(self.paths, 1180), mac_idle.LocalWorkOnMac)
 
     def test_cleared_reads_only_fresh_saved_result(self) -> None:
         self.unreachable()
