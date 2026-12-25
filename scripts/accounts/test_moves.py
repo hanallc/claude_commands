@@ -1068,7 +1068,7 @@ class MoveRegistryTests(unittest.TestCase):
     def test_a_good_move_settles_only_the_older_failed_rows_of_its_worker(self) -> None:
         at = datetime.now(timezone.utc)
         second, failed = timedelta(seconds=1), moves.MemberMoveFailed(at, timedelta(seconds=2), "busy", "claude3", stopped=True)
-        settled = moves.MemberMoved(at, timedelta(seconds=2), target="claude2", later=True)
+        settled = moves.MemberMoved(at, timedelta(seconds=2), target="claude2", later=True, session=moves.MovedSession.KEPT_STOPPED)
         cases: tuple[tuple[moves.MoveMemberState, moves.MoveMemberState], ...] = (
             (failed, settled),
             (moves.MemberRetainedOnAccount(at, timedelta(seconds=2), "busy", "claude4", account="claude1"), settled),
@@ -1100,7 +1100,8 @@ class MoveRegistryTests(unittest.TestCase):
         with patch.object(moves, "group_batch_live", return_value=False):
             moves.settle_failed_rows("worker", "claude2")
         row, other = opened.progress.members
-        moved = moves.MemberMoved(opened.updated, timedelta(seconds=3), target="claude2", later=True)
+        moved = moves.MemberMoved(opened.updated, timedelta(seconds=3), target="claude2", later=True,
+                                  session=moves.MovedSession.KEPT_STOPPED)
         self.assertEqual(moves.read_tracked_move(opened.progress.batch_id),
                          replace(opened, progress=replace(opened.progress, members=(replace(row, state=moved), other))))
 
@@ -1564,8 +1565,8 @@ class MoveRegistryTests(unittest.TestCase):
                 self.assertEqual([row.state for row in visible.members], expected if recovers else [failure] * len(members))
                 if machine:
                     self.assertEqual(visible, tracked.progress)
-                    checks = moves.recorded_move_retry_checks((visible,))
-                    self.assertEqual({key for key, check in checks.items() if isinstance(check, moves.MoveRetryAllowed)},
+                    checks = moves.recorded_move_retry_observations((visible,))
+                    self.assertEqual({key for key, found in checks.items() if isinstance(found.check, moves.MoveRetryAllowed)},
                                      {(move.batch_id, row.member.reference) for row in members})
 
     def test_move_progress_reads_machine_settings_once_only_when_a_row_can_recover(self) -> None:

@@ -1678,6 +1678,15 @@ class MemberMoving:
     stopped: bool = False
 
 
+class MovedSession(Enum):
+    """What the Accounts page shows for the session of a member after its move."""
+
+    # A record without this fact also reads as running.
+    RUNNING = "running"
+    # The worker is paused or exited. The move saved its account and started nothing.
+    KEPT_STOPPED = "kept stopped"
+
+
 @dataclass(frozen=True)
 class MemberMoved:
     ended: datetime
@@ -1686,6 +1695,7 @@ class MemberMoved:
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
     # The staff record shows a later start on the target.
     later: bool = False
+    session: MovedSession = MovedSession.RUNNING
 
 
 @dataclass(frozen=True)
@@ -1693,6 +1703,7 @@ class MemberAlreadyOnTarget:
     ended: datetime
     elapsed: timedelta
     target: str
+    session: MovedSession = MovedSession.RUNNING
 
 
 class MoveFailureKind(Enum):
@@ -2838,12 +2849,13 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
         if not isinstance(identity, str) or not isinstance(move_id, str) or not isinstance(text, str):
             raise ValueError("invalid late resume")
         late = LateResume(identity, move_id, text)
+    session = MovedSession(fields.get("session", MovedSession.RUNNING.value))
     result: MemberMoved | MemberAlreadyOnTarget | MemberMoveFailed
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
         result = MemberMoved(ended, duration, "task" if holder == "operation" else holder,
-                             destination, later=fields.get("later") is True)
+                             destination, later=fields.get("later") is True, session=session)
     elif state == "already on target" and isinstance(destination, str):
-        result = MemberAlreadyOnTarget(ended, duration, destination)
+        result = MemberAlreadyOnTarget(ended, duration, destination, session)
     elif state == "failed" and isinstance(reason := fields.get("reason"), str):
         failure = move_failure_reason(reason)
         if isinstance(account := fields.get("retained_account"), str) and account:
@@ -2881,6 +2893,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         return fields | {"state": "moving", "started": state.started.isoformat()} | (
             {"stopped": True} if state.stopped else {})
     fields |= {"ended": state.ended.isoformat(), "elapsed": state.elapsed.total_seconds()}
+    if isinstance(state, (MemberMoved, MemberAlreadyOnTarget)) and state.session is not MovedSession.RUNNING:
+        fields["session"] = state.session.value
     if isinstance(state, MemberMoved):
         return fields | {"state": "moved", "recovered_holder": state.recovered_holder} | (
             {"later": True} if state.later else {})
@@ -3546,7 +3560,7 @@ def _save_recovered_members(original: TrackedMove, recovered: MoveProgress) -> N
 
 
 def settle_failed_rows(reference: str, target: str) -> None:
-    """Show the older failed rows of a worker as moved, after a good move that keeps no row of its own.
+    """Show the older failed rows of a stopped worker as moved, after a good move that keeps no row of its own.
 
     An error here must not change the result of that move.
     """
@@ -3580,7 +3594,8 @@ def _settle_failed_row(record: TrackedMove, reference: str, target: str, moved_a
         state = row.state
         if row.member.reference == reference and isinstance(state, MemberMoveFailed) and state.ended <= moved_at:
             # The worker stays stopped, so no message of the failed move must reach it later.
-            members[index] = replace(row, state=MemberMoved(state.ended, state.elapsed, target=move_destination(target), later=True),
+            members[index] = replace(row, state=MemberMoved(state.ended, state.elapsed, target=move_destination(target), later=True,
+                                                            session=MovedSession.KEPT_STOPPED),
                                      resume_message=None, resume_command="", late_resume=None)
     if tuple(members) != record.progress.members:
         _write_move_progress(replace(record, progress=replace(record.progress, members=tuple(members))),
@@ -4104,8 +4119,10 @@ def _failed_move_retries(history: Sequence[MoveProgress], batch_ids: Collection[
             if isinstance(state := row.state, MemberMoveFailed) and isinstance(state.target, str)]
 
 
-def _move_retry_successes(history: Sequence[MoveProgress], record: staff.StaffSnapshot) -> dict[tuple[str, str], datetime]:
-    successes: dict[tuple[str, str], datetime] = {}
+def _move_retry_successes(history: Sequence[MoveProgress], record: staff.StaffSnapshot
+                          ) -> dict[tuple[str, str], MemberMoved | MemberAlreadyOnTarget]:
+    """Give the last success of each member on each account."""
+    successes: dict[tuple[str, str], MemberMoved | MemberAlreadyOnTarget] = {}
     for move in history:
         for row in move.members:
             state = row.state
@@ -4116,20 +4133,25 @@ def _move_retry_successes(history: Sequence[MoveProgress], record: staff.StaffSn
             reference = row.member.reference
             owner = record.by_member_reference(reference)
             key = (owner.id if owner is not None else reference, state.target)
-            successes[key] = max(successes.get(key, state.ended), state.ended)
+            previous = successes.get(key)
+            if previous is None or state.ended > previous.ended:
+                successes[key] = state
     return successes
 
 
-def recorded_move_retry_checks(history: Sequence[MoveProgress]
-                               ) -> dict[tuple[str, str], MoveRetryAllowed | MoveRetryRefusal]:
+def recorded_move_retry_observations(history: Sequence[MoveProgress]) -> dict[tuple[str, str], MoveRetryObservation]:
     """Check for a later success in the saved history for one remote machine."""
     failed = _failed_move_retries(history, {move.batch_id for move in history})
     if not failed:
         return {}
     successes = _move_retry_successes(history, staff.StaffSnapshot(()))
-    return {(batch_id, row.member.reference): (
-            MoveRetryRefusal.LATER_SUCCESS if successes.get((row.member.reference, target), ended) > ended else MoveRetryAllowed())
-            for batch_id, row, ended, target in failed}
+    checks: dict[tuple[str, str], MoveRetryObservation] = {}
+    for batch_id, row, ended, target in failed:
+        success = successes.get((row.member.reference, target))
+        checks[batch_id, row.member.reference] = (
+            MoveRetryObservation(MoveRetryRefusal.LATER_SUCCESS, session=success.session)
+            if success is not None and success.ended > ended else MoveRetryObservation(MoveRetryAllowed()))
+    return checks
 
 
 class MoveRetryAllowed:
@@ -4141,6 +4163,8 @@ class MoveRetryObservation:
     check: MoveRetryAllowed | MoveRetryRefusal
     running_account: str | None = None
     succeeded_at: datetime | None = None
+    # The session after the last success.
+    session: MovedSession = MovedSession.RUNNING
 
 
 def local_move_retry_observations(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
@@ -4178,10 +4202,11 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
             owner = owner or record.by_current_session(identity)
             key = (owner.id if owner is not None else reference, target)
             running = live_by_identity.get(identity)
+            success = successes.get(key)
             if (identity, target) in live:
                 check = MoveRetryRefusal.ALREADY_ON_TARGET
                 running = target
-            elif successes.get(key, ended) > ended:
+            elif success is not None and success.ended > ended:
                 check = MoveRetryRefusal.LATER_SUCCESS
             elif (not isinstance(staff.row_activity(native_row_key(identity)), staff.RowAvailable)
                   or (owner is not None and (owner.id in restarting
@@ -4190,7 +4215,8 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
                 check = MoveRetryRefusal.ROW_HELD
             else:
                 check = MoveRetryAllowed()
-            checks[candidate] = MoveRetryObservation(check, running, successes.get(key))
+            checks[candidate] = (MoveRetryObservation(check, running) if success is None
+                                 else MoveRetryObservation(check, running, success.ended, success.session))
         except (OSError, ValueError, staff.StaffRefused):
             checks[candidate] = MoveRetryObservation(MoveRetryRefusal.STATE_UNAVAILABLE)
     return checks

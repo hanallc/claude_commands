@@ -520,18 +520,51 @@ class MovesBoardTests(unittest.TestCase):
         failed = replace(move.members[1], member=moves.MoveMember(identity, "praxis"))
         old = replace(move, members=(move.members[0], failed))
         at = AT + timedelta(seconds=80)
-        retry = replace(old, batch_id="e" * 32, started=at, members=(
-            replace(old.members[1], state=moves.MemberMoved(at, timedelta(seconds=10), target="claude1")),))
+        success = moves.MemberMoved(at, timedelta(seconds=10), target="claude1")
+        stopped = moves.MemberAlreadyOnTarget(at, timedelta(), "claude1", moves.MovedSession.KEPT_STOPPED)
         reading = replace(sort_reading(), checked_at=at - timedelta(seconds=1),
                           live_claude_accounts=frozenset({(identity, "claude2")}))
-        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(shutdown_record, "active", return_value=False),
-              patch.object(moves, "recorded_move_routes", return_value={"": moves.LocalMoveRoute()})):
-            history, actions = accounts_page.checked_move_history((retry, old), reading)
-        board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
-        self.assertIn('aria-label="2 running"', board)
-        self.assertNotIn("mv-attention", board)
-        self.assertFalse(actions)
+        for route in (moves.LocalMoveRoute(), machines.MachineAlias("mac")):
+            for state, running, lines in ((success, 2, 0), (stopped, 1, 1)):
+                retry = replace(old, batch_id="e" * 32, started=at, members=(replace(failed, state=state),))
+                with (self.subTest(route=route, state=state),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                      patch.object(shutdown_record, "active", return_value=False),
+                      patch.object(moves, "recorded_move_routes", return_value={"": route})):
+                    history, actions = accounts_page.checked_move_history((retry, old), reading)
+                    board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
+                    self.assertIn(f'aria-label="{running} running"', board)
+                    self.assertEqual(board.count("praxis moved."), lines)
+                    self.assertNotIn("mv-attention", board)
+                    self.assertFalse(actions)
+
+    def test_a_worker_that_stays_stopped_has_its_line_and_no_running_count(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        kept = moves.MovedSession.KEPT_STOPPED
+        for running, stopped, head in ((3, 2, "5 workers"), (0, 1, "1 worker"), (1, 0, "1 worker")):
+            with self.subTest(running=running, stopped=stopped):
+                move = replace(move_progress_fixture(), group="workers", members=tuple(
+                    moves.MoveMemberProgress(moves.MoveMember(str(index), f"writer-{index}"), moves.MemberMoved(
+                        AT, timedelta(seconds=5), target="claude1", session=session), moves.MoveMemberKind.STAFF)
+                    for index, session in enumerate([moves.MovedSession.RUNNING] * running + [kept] * stopped)))
+                if running and stopped:
+                    record = moves.TrackedMove(move, moves.own_claim_owner(), AT)
+                    moves.finish_move_progress(record)
+                    # A record from before this fact has no field for it, and reads as running.
+                    self.assertEqual(moves.encode_move_progress(record).count('"session": "kept stopped"'), stopped)
+                    self.assertNotIn('"session": "running"', moves.encode_move_progress(record))
+                    move, = moves.read_move_progress()
+                    self.assertEqual([row.state.session for row in move.members if isinstance(row.state, moves.MemberMoved)],
+                                     [moves.MovedSession.RUNNING] * running + [kept] * stopped)
+                card = accounts_page.moves_board((move,), AT, timezone.utc)
+                self.assertIn(f"{head} · ", card)
+                self.assertEqual([f'aria-label="{running} running"' in card, 'style="width:100.000%"' in card, "mv-bar" in card],
+                                 [running > 0] * 3)
+                for page in (card, accounts_page.moves_dialog((move,), timezone.utc)):
+                    self.assertEqual(re.findall(r">(writer-\d) moved\.<", page), [f"writer-{running + index}" for index in range(stopped)])
+                    self.assertEqual(f'data-move-stage="running">{running}</b> running' in page, running > 0)
+                    self.assertNotIn("kept stopped", page)
 
     def test_a_held_member_waits_for_a_named_job_then_moves(self) -> None:
         move = move_progress_fixture()

@@ -1327,6 +1327,30 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 assert isinstance(state, moves.MemberMoved), state
                 self.assertEqual(state.target, account)
 
+    def test_a_held_worker_with_an_unconfirmed_last_step_is_not_shown_as_running(self) -> None:
+        with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+            case.stop_and_hold(source, HOLDS[0])
+            with patch.object(pane_moves, "finish_worker_authority_claim", return_value=False):
+                self.assertEqual(case.fixture.move(account).returncode, 1)
+            shown, = moves.read_move_progress()
+            case.check_shown_as_moved(shown)
+
+    def test_a_retry_that_cannot_give_a_held_worker_the_account_keeps_its_failure(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            self.stop_switch(source, "codex", "finish_member_move")
+            self.fixture.world.end_agent(self.pane(source))
+            _ = staff.set_hold(source.id, HOLDS[0])
+            failed = accounts.SessionMoveRefused(source.id, "Fixture refusal.")
+            with patch.object(pane_moves, "move_worker", return_value=failed):
+                self.assertIsInstance(accounts.move(source.id, "claude2"), accounts.MoveStartFailed)
+            shown = self.press_retry(source)
+            self.assertIsInstance(shown.members[0].state, moves.MemberMoveFailed)
+            page = self.moves_window()
+        self.assertIn("<strong>Not moved.</strong></td>", page)
+        self.assertNotIn("</b> running", page)
+        self.assertNotIn("writer moved.<", page)
+
     def test_a_detached_move_of_a_worker_that_resumed_without_work_gives_the_plain_reason(self) -> None:
         cases: tuple[tuple[Callable[[str], accounts.SessionMoveOutcome], str], ...] = (
             (lambda member: accounts.SessionMoveRefused(member, "nothing to move", 0), "nothing to move"),
@@ -1358,6 +1382,17 @@ class WorkerSwitchCommandTests(unittest.TestCase):
               patch.object(pane_moves, "move_worker", side_effect=during) as move):
             yield
         move.assert_called_once()
+
+    @staticmethod
+    def moves_dialog(move: moves.MoveProgress) -> str:
+        return cast(Callable[..., str], vars(accounts_page)["_move_history"])((move,), timezone.utc, ())
+
+    def check_shown_as_moved(self, shown: moves.MoveProgress) -> None:
+        """Prove that the card and the Moves window tell the move of the one stopped worker, and count no running worker."""
+        for page in (self.moves_window(), self.moves_dialog(shown)):
+            self.assertIn(">showrunner/director/writer moved.<", page)
+            self.assertNotIn("</b> running", page)
+            self.assertNotIn("attention", page)
 
     def shown_moves(self) -> tuple[int, list[str]]:
         """Count the cards of the Accounts page and give the text of each row in the Moves window."""
@@ -1416,8 +1451,8 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 self.assertEqual(state.account if isinstance(state, moves.MemberRetainedOnAccount) else "", refused.runs_on)
                 self.assertEqual(rows[0].count("1 worker needs attention"), 1, rows)
                 shown = case.press_retry(source)
+                case.check_shown_as_moved(shown)
                 self.assertIsInstance(shown.members[0].state, moves.MemberAlreadyOnTarget)
-                self.assertNotIn("attention", case.moves_window())
 
     def test_a_session_move_shows_the_reason_when_the_move_of_a_worker_that_paused_raises(self) -> None:
         for error in (staff.StaffNotFound(staff.StaffId("missing")), OldRecorderState(Path("/fixture"))):
@@ -1450,7 +1485,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
             shown, = accounts_page.join_move_retries(moves.read_move_progress())
             self.assertEqual((shown.batch_id, [type(row.state) for row in shown.members]),
                              (failed.batch_id, [moves.MemberAlreadyOnTarget]))
-            self.assertNotIn("attention", case.moves_window())
+            case.check_shown_as_moved(shown)
 
     def test_a_session_move_of_two_workers_drops_only_the_row_of_the_one_that_paused(self) -> None:
         with self.held_worker("claude", HOLDS[0]) as (case, source, account):
@@ -1500,8 +1535,11 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         row, *others = failed.progress.members
         state = row.state
         assert isinstance(state, moves.MemberMoveFailed), state
-        moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True))
         self.assertNotIn("attention", self.moves_window())
+        window = self.moves_dialog(moves.read_tracked_move(failed.progress.batch_id).progress)
+        self.assertEqual((window.count(f">{row.member.name} moved.<"), window.count("</b> running")), (1, int(bool(others))))
+        moved = replace(row, state=moves.MemberMoved(state.ended, state.elapsed, target=account, later=True,
+                                                     session=moves.MovedSession.KEPT_STOPPED))
         self.assertEqual(moves.read_tracked_move(failed.progress.batch_id),
                          replace(failed, progress=replace(failed.progress, members=(moved, *others))))
 

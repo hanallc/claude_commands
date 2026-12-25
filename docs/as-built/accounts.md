@@ -1088,12 +1088,13 @@ A session move, also a detached one, stops nothing for such a worker. It release
 The worker move then writes no progress record. The row of the worker in the record of the session move shows its progress and its failure.
 If the worker resumed before the worker move and has no work, the move starts nothing and exits 0. The line then gives only the reason, for example `not started: nothing to move`.
 After a move that started nothing, the progress record does not show the worker. A record without members is removed.
-A retry with its own record keeps the row and shows the worker as already on the target. A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
-Such a move can follow a failed move of the same worker. `moves.settle_failed_rows` then saves the older failed row as moved, with the account of the later move. It does this only when the move saved that account.
+A retry with its own record keeps the row and saves the worker as already on the target and kept stopped (`moves.MovedSession`). A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
+Such a move can follow a failed move of the same worker. `moves.settle_failed_rows` then saves the older failed row as moved and kept stopped, with the account of the later move. It does this only when the move saved that account.
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
 A batch that still runs keeps the changed row when it writes its record again (`moves.write_move_progress`).
-If only the last step of the worker move is unconfirmed, the progress record shows the worker as moved. The line gives the reason, and the exit code is 1.
+If the move did not save its target because of an open switch, a retry with its own record shows the worker as not moved (`stop_results.NoAccountSaved`).
+If only the last step of the worker move is unconfirmed, the progress record shows the worker as moved and kept stopped. The line gives the reason, and the exit code is 1.
 The dry run says that the worker would stay stopped. For an open switch, it says that the worker would not start and that its switch stays open. A `set-model` save reports the worker as `scheduled`.
 `agents resume <staff ID>` ends the pause or the exit and starts the saved session on the saved account with the same task.
 For Claude, this account is the pin of the worker. For Codex, it is the workers role. All accounts of a program share the conversations.
@@ -1841,6 +1842,9 @@ The page counts each member once. It uses the latest member timestamp across all
 A later observation on the same account preserves the resume message receipt.
 The card and dialog read the delivery result from the saved move record.
 They count each running session once, whether the receipt arrives on time or late.
+A worker that the move kept stopped is not in the running count or the bar. The card and the dialog show `<worker> moved.` for each one.
+The number of members in the heading includes this worker.
+A saved result without the kept stopped fact counts as running.
 Only an unknown delivery result adds a message to the attention table.
 
 **Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.

@@ -608,7 +608,8 @@ def _finish_worker_authority(move: WorkerMove, result: SessionMoveOutcome) -> Se
         return result
     account = result.account if isinstance(result, stop_results.ClaudeUp) else move.target
     if not finish_worker_authority_claim(move.row.id, account, operation=move.operation):
-        return accounts.SessionMoveRefused(move.row.id, accounts.UnconfirmedMove.COMPLETION)
+        return accounts.SessionMoveRefused(move.row.id, accounts.UnconfirmedMove.COMPLETION,
+                                           stopped=isinstance(result, stop_results.WorkerKeptStopped))
     return result
 
 

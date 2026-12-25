@@ -2004,7 +2004,7 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
         for account in reading.rows for observed in account.sessions if observed["state"] in ("busy", "idle"))
     checks = moves.local_move_retry_observations(local, live, {move.batch_id for move in local})
     for records in remote.values():
-        checks.update((key, moves.MoveRetryObservation(check)) for key, check in moves.recorded_move_retry_checks(records).items())
+        checks.update(moves.recorded_move_retry_observations(records))
     retryable = {key for key, observation in checks.items() if isinstance(observation.check, moves.MoveRetryAllowed)}
 
     def checked_member(batch: str, row: moves.MoveMemberProgress) -> moves.MoveMemberProgress:
@@ -2021,7 +2021,8 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
         if running is not None or observation.check is moves.MoveRetryRefusal.LATER_SUCCESS:
             return replace(row, state=moves.MemberMoved(
                 confirmed, state.elapsed, target=state.target,
-                later=observation.check is moves.MoveRetryRefusal.LATER_SUCCESS))
+                later=observation.check is moves.MoveRetryRefusal.LATER_SUCCESS,
+                session=observation.session if running is None else moves.MovedSession.RUNNING))
         return row
 
     return tuple(replace(move, members=tuple(checked_member(move.batch_id, row) for row in move.members))
@@ -2101,9 +2102,19 @@ def _stopped_move_card(move: moves.MoveProgress, stop: moves.StoppedGroupMove) -
 
 _MOVING_STAGES = ("waiting", "stopping", "starting")
 _MOVE_COUNT_ORDER = (*_MOVING_STAGES, "running", "elsewhere", "failed", "not moved")
+# The total includes a stopped worker. The count line and the bar do not show it.
+_KEPT_STOPPED_STAGE = "kept stopped"
+
+
+def _kept_stopped(state: moves.MoveMemberState) -> bool:
+    """The worker moved while it was paused or exited, so no session of it runs."""
+    return (isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget))
+            and state.session is moves.MovedSession.KEPT_STOPPED)
 
 
 def _member_stage(state: moves.MoveMemberState, destination: moves.MoveDestination, active: bool) -> str:
+    if _kept_stopped(state):
+        return _KEPT_STOPPED_STAGE
     match state:
         case moves.MemberMoved(target=target) | moves.MemberAlreadyOnTarget(target=target):
             return "elsewhere" if isinstance(target, str) and isinstance(destination, str) and target != destination else "running"
@@ -2148,7 +2159,7 @@ def _move_count_text(counts: Counter[str]) -> str:
 
 
 def _move_bar(counts: Counter[str]) -> str:
-    total = counts.total()
+    total = sum(counts[stage] for stage in _MOVE_COUNT_ORDER)
     if not total:
         return ""
     label = ", ".join(f"{counts[stage]} {stage}" for stage in _MOVE_COUNT_ORDER if counts[stage])
@@ -2245,7 +2256,8 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
     durations = [row.state.elapsed.total_seconds() for past in history
                  if past.group == move.group and past.machine == move.machine
                  for row in past.members if isinstance(row.state, moves.MemberMoved)
-                 and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
+                 and not row.state.later and not _kept_stopped(row.state)
+                 and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
     if durations:
         return max(durations)
     return _move_default_seconds()
@@ -2315,6 +2327,7 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
         if row.kind is moves.MoveMemberKind.REQUEST:
             continue
         state = row.state
+        marker = ""
         if isinstance(state, moves.MemberWaiting):
             text = f"waits for {html.escape(state.holder)} to end."
             if usual:
@@ -2322,11 +2335,13 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
         elif isinstance(state, moves.MemberMoving) and now is not None and (now - state.started).total_seconds() > usual:
             extra = (now - state.started).total_seconds() - usual
             text = f"takes {_move_duration(extra)} longer than usual."
+        elif _kept_stopped(state):
+            marker, text = " data-kept-stopped", "moved."
         elif (row.waited_for or row.retry_batch) and isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)):
             text = "moved."
         else:
             continue
-        lines.append(f'<p class="mv-line">{html.escape(row.member.name)} {text}</p>')
+        lines.append(f'<p class="mv-line"{marker}>{html.escape(row.member.name)} {text}</p>')
     return "".join(lines)
 
 
@@ -2366,7 +2381,8 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
     for move in history:
         batch = html.escape(move.batch_id, quote=True)
         counts, _ = _move_counts(move)
-        result = _move_count_text(counts)
+        stopped = replace(move, members=tuple(row for row in move.members if _kept_stopped(row.state)))
+        result = _move_count_text(counts) + _move_member_lines(stopped, 0, None)
         active = move.active
         if active:
             if not result:
@@ -2831,6 +2847,7 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 #accounts-faults-dialog a{color:var(--accent)}
 .fault-note{margin:12px 0 0;font-size:.93rem}
 [data-moves-history] td:nth-child(3),[data-moves-history] .mv-line{white-space:normal;overflow-wrap:anywhere;min-width:16ch}
+[data-moves-history] td [data-kept-stopped]{margin:0;font-size:inherit}
 [data-moves-history] td:nth-child(4){width:100%}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}

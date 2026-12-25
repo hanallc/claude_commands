@@ -81,7 +81,7 @@ from scripts.agents.stop_results import (
     StopUnproved as StopUnproved, IdleRestartBusy,
     ClaudeUp as ClaudeUp, ClaudeStartState, ResumePending as ResumePending, MoveHandedOff as MoveHandedOff, ResumeFailed as ResumeFailed,
     SessionNotFound as SessionNotFound, MoveResult as MoveResult, claude_up_line as claude_up_line,
-    NoAccountSaved, ProgramChangeStart, WorkerKeptStopped, WorkerNeedsPaneMove, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
+    NoWorkToStart, ProgramChangeStart, WorkerKeptStopped, WorkerNeedsPaneMove, ResumeResult as ResumeResult, StopResult, SourceRelease, SourceReleased, SourceUnresolved, SourceReleaseUnknown,
 )
 from scripts.message import sessions
 
@@ -6425,7 +6425,7 @@ def _update_move_progress(batch: MoveBatch, session: str,
             else:
                 state = moves.MemberMoved(ended, elapsed, holder, moves.move_destination(result.account))
         elif isinstance(result, WorkerKeptStopped):
-            state = moves.MemberAlreadyOnTarget(ended, elapsed, batch.destinations.get(session, batch.target))
+            state = accounts.kept_stopped_move_state(result, batch.destinations.get(session, batch.target), began)
         elif isinstance(result, accounts.SessionMoveRefused):
             state = accounts.refused_move_state(result, batch.destinations.get(session, batch.target), began)
         elif isinstance(result, MoveTargetNotReached):
@@ -6736,11 +6736,11 @@ def _run_pane_move(batch: MoveBatch, session: str, member: StaffId, why: str) ->
         _write_move_progress(batch, session, accounts.raised_worker_move(member, error))
         raise
     if isinstance(outcome, accounts.SessionIdlePaneClosed):
-        return WorkerKeptStopped(member, accounts.move_result_line(outcome).partition(": ")[2], NoAccountSaved())
+        return WorkerKeptStopped(member, accounts.move_result_line(outcome).partition(": ")[2], NoWorkToStart())
     if isinstance(outcome, accounts.SessionMoveRefused):
         if not outcome.returncode:
             # The worker resumed and has no work, so this move starts nothing.
-            return WorkerKeptStopped(member, outcome.reason, NoAccountSaved())
+            return WorkerKeptStopped(member, outcome.reason, NoWorkToStart())
         # The refusal has facts that StopFailed does not keep.
         _write_move_progress(batch, session, outcome)
         return StopFailed(member, outcome.reason)
