@@ -1081,24 +1081,6 @@ An existing worker and an Astra worker keep their names.
 A new name becomes the idle worker, or the lowest free number when no worker of the role is idle. One line names the worker.
 The style launcher asks for `style-ticket-<id>` and gets a worker the same way. `ticket_dispatch` finds the ticket's worker by the phase title.
 A retry of a ticket goes back to its worker.
-
-### Tasks for a paused or exited worker
-
-A task does not start a paused or exited worker. Only `agents resume <worker>` starts it, and then it gets tasks again.
-`staff.is_held_worker` is the condition, and `worker.task_refusal` gives the reason with the resume command.
-The reason does not say if the session runs, because the refusal does not read the pane.
-`select_worker` reads such a worker as absent, also when its session runs. The worker does not count as free or as busy.
-Its name stays in use. If no other worker of the role exists, the selector gives the lowest free name and a new worker starts.
-If the other workers of the role are busy, `worker.py assign` refuses with exit 6 and `assign.sh` with exit 2.
-An assignment or `worker.py add` by name refuses with exit 2 and prints the resume command.
-`assign.sh` refuses before it writes the assignment files or records a pass.
-`worker.dispatch` and `worker.add` check the row again under the worker lock, because the worker can pause after the selection.
-An Astra review also makes this check under the lock, before it starts its reviewer.
-A repeat of an open pass gets the same refusal, also with `--retry-pass` or `--resume-pass`. The pass stays open and unchanged.
-`agents resume <worker>` ends the pause or the exit before it continues the pass, so the saved command then starts the same pass.
-A repeat of a completed pass with `--retry-pass` or `worker.py assign` starts nothing. It sends only the notice of the pass, also for a paused or exited worker.
-A second `assign.sh` command without `--retry-pass` opens a new pass, so the rules for a new task apply to it.
-
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
 `remove_workers.py` resolves the selected staff member before it calls the worker command.
 Shutdown keeps saved Claude child launcher commands in `ClaudeChildResume`.
@@ -1111,6 +1093,23 @@ The sweep uses staff ownership and pane states to retain live run folders.
 Stopped or closed workers can supply end evidence.
 Unknown or incomplete evidence retains the folder and names the cause.
 Detached command records retain their own process and working directory checks.
+
+### Tasks for a paused or exited worker
+
+A task does not start a paused or exited worker. Only `agents resume <worker>` starts it, and then it gets tasks again.
+`staff.must_stay_stopped` is the condition, and `worker.task_refusal` gives the reason with the resume command.
+The reason does not say if the session runs, because the refusal does not read the pane.
+`select_worker` reads such a worker as absent, also when its session runs. The worker does not count as free or as busy.
+Its name stays in use. If no other worker of the role exists, the selector gives the lowest free name and a new worker starts.
+If the other workers of the role are busy, `worker.py assign` refuses with exit 6 and `assign.sh` with exit 2.
+An assignment or `worker.py add` by name refuses with exit 2 and prints the resume command.
+`assign.sh` refuses before it writes the assignment files or records a pass.
+`worker.dispatch` and `worker.add` check the row again under the worker lock, because the worker can pause after the selection.
+An Astra review also makes this check under the lock, before it starts its reviewer.
+A repeat of an open pass gets the same refusal, also with `--retry-pass` or `--resume-pass`. The pass stays open and unchanged.
+`agents resume <worker>` ends the pause or the exit before it continues the pass, so the saved command then starts the same pass.
+A repeat of a completed pass with `--retry-pass` or `worker.py assign` starts nothing. It sends only the notice of the pass, also for a paused or exited worker.
+A second `assign.sh` command without `--retry-pass` opens a new pass, so the rules for a new task apply to it.
 
 ## Shared helpers
 

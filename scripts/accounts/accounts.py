@@ -6718,7 +6718,7 @@ def pane_move_worker(session: str, target: str) -> staff.StaffRow | None:
     member = record.by_member_reference(session)
     rows = [member] if member is not None else [row for row in record.rows if row.name == session]
     workers = [row for row in rows if base_kind(row.kind) == "worker"
-               and (_label_is(target, "codex") or moves.has_open_family_switch(row.id) or staff.is_held_worker(row))]
+               and (_label_is(target, "codex") or moves.has_open_family_switch(row.id) or staff.must_stay_stopped(row))]
     if workers and len(rows) > 1:
         raise AccountsError(f"{session} names multiple members: " + ", ".join(row.id for row in rows))
     return workers[0] if workers else None

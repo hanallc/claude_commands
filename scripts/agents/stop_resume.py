@@ -7236,7 +7236,7 @@ def _prepare_locked_row(row: LockedMoveRow, batch: MoveBatch, target: str, recor
                         check_presence: bool, why: str) -> MoveStopTarget | MoveResult:
     batch.destinations[row.session] = target
     member = row.member.staff_row(record)
-    if member is not None and staff.is_held_worker(member):
+    if member is not None and staff.must_stay_stopped(member):
         # The pane move takes the row lock itself, so it runs after this pass.
         _remove_latest_move(row.identity, batch.request_id)
         return WorkerNeedsPaneMove(member.id)

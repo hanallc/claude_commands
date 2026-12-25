@@ -133,7 +133,9 @@ Use `worker.py end <name>` only for permanent removal.
 The worker command selects idle workers and resumes a stopped worker in its same pane.
 Assign without `--to`. The selector gives the next task to a free worker and skips a held worker.
 It also skips a paused or exited worker. An assign with `--to` to that worker exits 2 and prints the `agents resume` command.
-It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
+It makes a new worker only when every worker of the role that it counts is in work.
+It does not count a paused or exited worker, so it can make a new worker when only such workers remain.
+`worker.py add` without a name selects the same way.
 Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 Keep every busy or unknown worker unchanged.
 Successful prompt delivery returns the launcher.

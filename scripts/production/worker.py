@@ -1648,7 +1648,7 @@ def repeats_completed_pass(session_dir: Path, selection: pass_recorder.DispatchS
 
 def task_refusal(row: staff.StaffRow | None) -> str:
     """Give the reason why a task does not start this worker, or nothing. Its session can still run."""
-    return staff.held_worker_reason(row) if row is not None and staff.is_held_worker(row) else ""
+    return staff.stay_stopped_reason(row) if row is not None and staff.must_stay_stopped(row) else ""
 
 
 def admit_dispatch(parent: StaffId, name: WorkerName | progress_history.DispatchTargetAtUse, role: WorkerRole, prompt: Path, *,
@@ -2628,7 +2628,7 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
         WorkerName | worker_panes.StartRefused | worker_panes.ProcessUnknownWorker | worker_panes.UncertainWorker):
     """Select a proved idle worker, a resumable worker, or the lowest free name. Skip a paused or exited worker."""
     names = [WorkerName.parse(row.name) for row in record.children(parent, "worker")
-             if _assignment_role_number(row, role) and not staff.is_held_worker(row)]
+             if _assignment_role_number(row, role) and not staff.must_stay_stopped(row)]
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
@@ -3865,7 +3865,7 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         request = current_parked_restore_request()
     restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
     if staff.is_paused_or_exited(row) and (restore_request is None or restore_request.worker_hold is WorkerHold.KEEP):
-        return ParkedStartRefused(staff.kept_worker_reason(row))
+        return ParkedStartRefused(staff.stay_stopped_reason(row, live=False))
     start = _program_switch().prepare_worker_change(row, hold, close_finished=True)
     if isinstance(start, stop_results.ResumeFailed):
         return start.reason
@@ -4081,7 +4081,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         row = state.row
         if worker_hold is WorkerHold.END or not staff.is_paused_or_exited(row):
             return False
-        reason = staff.kept_worker_reason(row, live=isinstance(state, worker_panes.OpenWorker))
+        reason = staff.stay_stopped_reason(row, live=isinstance(state, worker_panes.OpenWorker))
         if isinstance(state, worker_panes.OpenWorker) or moves.has_open_family_switch(row.id):
             keep_stopped(row, reason)
             return True

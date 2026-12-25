@@ -6631,7 +6631,7 @@ def is_paused_or_exited(row: StaffRow) -> bool:
     return isinstance(row.paused, Paused) or isinstance(row.exited, Exited)
 
 
-def is_held_worker(row: StaffRow) -> bool:
+def must_stay_stopped(row: StaffRow) -> bool:
     """Tell if an account move or a task must not start this worker. A document worker uses its own move."""
     return base_kind(row.kind) == "worker" and is_paused_or_exited(row) and not row.is_document_worker
 
@@ -6641,15 +6641,13 @@ def command_reference(row: StaffRow) -> str:
     return row.id if base_kind(row.kind) == "worker" else row.name
 
 
-def held_worker_reason(row: StaffRow, session: str = "") -> str:
-    """Name the pause or the exit of a worker, what its session does if the caller knows it, and the command that ends it."""
+def stay_stopped_reason(row: StaffRow, *, live: bool | None = None) -> str:
+    """Name the pause or the exit of a worker and the command that ends it.
+
+    `live` tells if the session runs. With None, the text does not name the session."""
     state = "is paused" if isinstance(row.paused, Paused) else "exited"
+    session = "" if live is None else ", but its session runs" if live else " and stays stopped"
     return f"The worker {state}{session}. Run `agents resume {command_reference(row)}`"
-
-
-def kept_worker_reason(row: StaffRow, *, live: bool = False) -> str:
-    """Name the pause or the exit that a normal restore and an account move keep, and the command that ends it."""
-    return held_worker_reason(row, ", but its session runs" if live else " and stays stopped")
 
 
 def _hold_row(rows: Sequence[StaffRow], reference: str) -> StaffRow:

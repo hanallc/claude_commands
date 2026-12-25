@@ -266,7 +266,7 @@ def _close_claim_without_prompt(move: WorkerMove, claim: moves.MemberMoveClaim) 
 def _keep_held_worker(move: WorkerMove, claim: moves.MemberMoveClaim) -> stop_results.WorkerKeptStopped:
     """Finish the move of a stopped worker that is paused or exited. The admission saved the target account."""
     _close_claim_without_prompt(move, claim)
-    return stop_results.WorkerKeptStopped(move.row.id, staff.kept_worker_reason(move.row))
+    return stop_results.WorkerKeptStopped(move.row.id, staff.stay_stopped_reason(move.row, live=False))
 
 
 def _recover_claim_source(needed: WorkerMoveNeedsRollback) -> accounts.SessionMoveRefused:
@@ -669,7 +669,7 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
 
 
 def _kept_with_open_switch(move: WorkerMove, row: staff.StaffRow, detail: str) -> stop_results.WorkerKeptStopped:
-    reason = staff.kept_worker_reason(row, live=isinstance(_observe(move), worker_panes.OpenWorker))
+    reason = staff.stay_stopped_reason(row, live=isinstance(_observe(move), worker_panes.OpenWorker))
     return stop_results.WorkerKeptStopped(row.id, f"{reason}. {detail}" if detail else reason)
 
 
@@ -702,7 +702,7 @@ def _settle_switch(move: WorkerMove, hold: worker_panes.WorkerLockHold) -> Worke
         if isinstance(settled, stop_results.ClaudeUp):
             return replace(settled, session_id=row.id)
         if staff.is_paused_or_exited(row):
-            return stop_results.WorkerKeptStopped(row.id, staff.kept_worker_reason(row))
+            return stop_results.WorkerKeptStopped(row.id, staff.stay_stopped_reason(row, live=False))
         reason = settled.reason if isinstance(settled, stop_results.ResumeFailed) else settled.value
         return accounts.SessionMoveRefused(row.id, f"{row.name} runs {family}: {reason}",
                                            failure_kind=moves.MoveFailureKind.PROGRAM_CHANGE_OPEN)
