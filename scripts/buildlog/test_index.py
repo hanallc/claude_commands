@@ -42,6 +42,8 @@ CLI = Path(__file__).with_name("cli.py")
 TESTDATA = Path(__file__).with_name("testdata")
 STAMP = "2026-10-02T12:00:00.000Z"
 FIXTURE_INDEX_SQL = "CREATE INDEX IF NOT EXISTS fixture_index ON steps (status)"
+UNHASHED_INDEX_NAMES = ["calls_first_event", "gate_modules_passing_history", "gate_runs_cloud_files",
+                        "gate_runs_passing_history", "steps_cost_window", "steps_first_event", "tests_failed"]
 SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 Record = dict[str, object]
 _TEST_LOG = tempfile.TemporaryDirectory(prefix="buildlog-tests-")
@@ -361,7 +363,7 @@ class IndexTests(unittest.TestCase):
         old_columns = [column for column in columns if column[0] != "vcpus"]
         with mock.patch.dict(index.TABLES, {"gate_runs": (old_columns, key, description)}), \
                 mock.patch.object(index, "SCHEMA_VERSION", index.SCHEMA_VERSION - 1), \
-                mock.patch.object(index, "GATE_HISTORY_INDEXES", ()), \
+                mock.patch.object(index, "UNHASHED_INDEXES", ()), \
                 mock.patch.object(index, "GATE_RUN_COLUMNS", old_columns):
             self.assertEqual(index.update(), 2)
             old_path = index.index_path()
@@ -641,14 +643,14 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
                          [index.index_path_in(self.root).name, "2", "2"])
 
-    def test_update_adds_gate_history_indexes_to_the_existing_file(self) -> None:
+    def test_update_adds_unhashed_indexes_to_the_existing_file(self) -> None:
         self.write(self.host_file, step("retained"))
-        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+        with mock.patch.object(index, "UNHASHED_INDEXES", ()):
             self.assertEqual(index.update(), 1)
         path = index.index_path_in(self.root)
         inode = path.stat().st_ino
         marks = self.rows("SELECT path, offset, marks FROM files")
-        self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"), [])
+        self.assertEqual(self.unhashed_indexes(), [])
 
         self.assertEqual(index.update(), 0)
 
@@ -656,12 +658,11 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(path.stat().st_ino, inode)
         self.assertEqual(self.rows("SELECT path, offset, marks FROM files"), marks)
         self.assertEqual(self.ids(), ["retained"])
-        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
-                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
+        self.assertEqual(self.unhashed_indexes(), UNHASHED_INDEX_NAMES)
 
-    def test_a_shared_refresh_from_an_old_updater_installs_gate_history_indexes(self) -> None:
+    def test_a_shared_refresh_from_an_old_updater_installs_unhashed_indexes(self) -> None:
         self.write(self.host_file, step("first"))
-        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+        with mock.patch.object(index, "UNHASHED_INDEXES", ()):
             self.assertEqual(index.update(), 1)
         path = index.index_path_in(self.root)
         inode = path.stat().st_ino
@@ -671,7 +672,7 @@ class IndexTests(unittest.TestCase):
         def lock_after_old_update(root: Path) -> Generator[None]:
             self.write(self.host_file, step("first"), step("second"))
             with (mock.patch.object(index, "update_lock_in", real_lock),
-                  mock.patch.object(index, "GATE_HISTORY_INDEXES", ())):
+                  mock.patch.object(index, "UNHASHED_INDEXES", ())):
                 self.assertEqual(index.update(), 1)
             with (real_lock(root),
                   mock.patch.object(index, "open_for_update", side_effect=AssertionError("Shared refresh reads no logs"))):
@@ -683,8 +684,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(path.stat().st_ino, inode)
         self.assertEqual(self.ids(), ["first", "second"])
         self.assertEqual(index.read_counts_in(self.root), index.ReadCounts(path.name, 2, 2))
-        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
-                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
+        self.assertEqual(self.unhashed_indexes(), UNHASHED_INDEX_NAMES)
 
     def test_a_waiting_update_reads_lines_written_after_an_earlier_update_started(self) -> None:
         self.write(self.host_file, step("first"))
@@ -1288,6 +1288,10 @@ class IndexTests(unittest.TestCase):
 
     def rows(self, sql: str, *parameters: object) -> list[tuple[object, ...]]:
         return rows(sql, *parameters)
+
+    def unhashed_indexes(self) -> list[object]:
+        return [row[0] for row in self.rows("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+                if row[0] in UNHASHED_INDEX_NAMES]
 
     def ids(self) -> list[object]:
         return [row[0] for row in self.rows("SELECT id FROM steps ORDER BY id")]

@@ -1,14 +1,18 @@
 """Test which program send_argv selects for a recipient, on a private staff record."""
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import cast
 from unittest import mock
 
+from scripts.lib import machines
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_queue import head_stall
 from scripts.buildlog import mac_idle, machine_watch
@@ -18,6 +22,14 @@ from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.production import duty_alert, land_queue, staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 from scripts.whoami import quota_alert
+
+# Run a script with its arguments. The first argument moves the clock by a number of seconds.
+MOVED_CLOCK = """import runpy, sys, time
+real, offset = time.time, float(sys.argv[1])
+time.time = lambda: real() + offset
+del sys.argv[:2]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 def setUpModule() -> None:
@@ -35,6 +47,16 @@ class CourierSelectionTests(StaffTestCase):
         next(fields for fields in record["rows"] if fields["id"] == row.id)["mailbox"] = value
         _ = path.write_text(json.dumps(record))
 
+    def use_private_programs(self) -> Path:
+        """Give a PATH without the program folders of the home. A cargo-courier of this machine must not be found."""
+        self.assertTrue(Path.home().is_relative_to(self.root), Path.home())
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"PATH": str(self.root / "bin")})))
+        return Path.home() / ".local/bin/cargo-courier"
+
+    def queued_notices(self, words: str) -> list[str]:
+        return [text for path in (self.root / "state/message/queue").glob("*")
+                for text in path.read_text().splitlines() if words in text]
+
     def assert_send_py(self, *arguments: str, urgent: bool = False) -> None:
         expected = [sys.executable, str(session_send.SEND_SCRIPT), *arguments, *(["--urgent"] if urgent else [])]
         self.assertEqual(session_send.send_argv(*arguments, urgent=urgent), expected)
@@ -50,13 +72,47 @@ class CourierSelectionTests(StaffTestCase):
     def test_a_moved_row_uses_cargo_courier_by_its_staff_address(self) -> None:
         row = self.unit("moved")
         self.set_mailbox(row, "cargo-courier")
+        program = self.use_private_programs()
+        program.parent.mkdir(parents=True)
+        program.touch(0o700)
         for target in (f"staff:{row.id}", row.id, row.name, "runner/moved"):
             with self.subTest(target=target):
                 self.assertEqual(
                     session_send.send_argv("--from", "fixture", "--to", target, "--text", "--key", urgent=True),
-                    ["cargo-courier", "send", "--to", f"staff:{row.id}", "--from", "fixture", "--text", "--key", "--urgent"])
+                    [str(program), "send", "--to", f"staff:{row.id}", "--from", "fixture", "--text", "--key", "--urgent"])
         self.assertEqual(session_send.send_argv(f"--to=staff:{row.id}", "--timeout=5", "--here", urgent=False),
-                         ["cargo-courier", "send", "--to", f"staff:{row.id}", "--timeout", "5", "--here"])
+                         [str(program), "send", "--to", f"staff:{row.id}", "--timeout", "5", "--here"])
+
+    def test_a_missing_program_stops_the_send_and_gives_one_notice_each_day_for_all_members(self) -> None:
+        first, second, reader = self.unit("first"), self.unit("second"), self.unit("reader")
+        _ = staff.move_duty(staff.Duty.MESSAGE_OWNER_NOTICES, reader.id)
+        self.assertFalse(self.use_private_programs().exists())
+        for row in (first, second):
+            self.set_mailbox(row, "cargo-courier")
+        machine = machines.this_machine()
+        noon = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+        next_noon = noon + timedelta(days=1)
+        for row, clock in ((first, noon), (second, noon), (first, next_noon)):
+            with self.subTest(member=row.name, clock=clock):
+                command = session_send.send_argv("--to", row.name, "--text", "x", urgent=False)
+                self.assertNotIn(str(session_send.SEND_SCRIPT), command)
+                moved = [command[0], "-c", MOVED_CLOCK, str(clock.timestamp() - time.time()), *command[1:]]
+                result = subprocess.run(moved, cwd=Path(__file__).resolve().parents[2], env=os.environ,
+                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (
+                    2, f"REFUSED: {row.name} ({row.id}): cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin\n",
+                    ""))
+        lines = self.queued_notices("cargo-courier is not found")
+        self.assertTrue(all(f"staff:{reader.id}" in line for line in lines), lines)
+        notices = [cast(dict[str, object], json.loads(line)) for line in lines]
+        program = sha256(b"cargo-courier").hexdigest()
+        self.assertEqual([notice["key"] for notice in notices], [
+            f"missing-recipient:owner:courier-program:{machine}:{program}:{clock:%Y-%m-%d}" for clock in (noon, next_noon)])
+        self.assertEqual({notice["text"] for notice in notices}, {
+            f"Delivery to staff:{first.id} from session_send.py. REFUSED: first ({first.id}): "
+            + "cargo-courier is not found in PATH, ~/.local/bin or ~/.cargo/bin.\n"
+            + f"Sends from {machine} to members whose mailbox belongs to cargo-courier are refused. "
+            + f"Install cargo-courier on {machine}, or correct courier.program in send.conf."})
 
     def test_send_py_keeps_each_command_that_cargo_courier_refuses(self) -> None:
         row = self.unit("moved")
@@ -116,8 +172,7 @@ class CourierSelectionTests(StaffTestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (
                     2, f"REFUSED: odd ({row.id}): the staff row names an unknown mailbox owner: {value!r}\n", ""))
         # Each wrong value gives the holder of the message notices one notice.
-        notices = [text for path in (self.root / "state/message/queue").glob("*")
-                   for text in path.read_text().splitlines() if "unknown mailbox owner" in text]
+        notices = self.queued_notices("unknown mailbox owner")
         self.assertEqual(len(notices), 4)
         self.assertTrue(all(f"staff:{reader.id}" in text for text in notices), notices)
 
