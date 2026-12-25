@@ -826,7 +826,7 @@ Each target gets at most one recovery probe per waiting pass interval.
 A Mac-only call never runs on natedev, takes a local build token, enters memory admission, or starts a copy watcher.
 TERM, INT and HUP end the wait and record the caller's signal.
 
-`--env NAME` and `--fetch <folder>` require `--mac`. These flags can appear anywhere after the verb.
+`--env NAME` and `--fetch <folder>` need a run that a producer pinned to the Mac. These flags can appear anywhere after the verb.
 Verify removes these flags before constructing Cargo arguments and call records.
 Test verdict keys include each `--env` value. Build keys exclude these values.
 Variable names must be valid and exported by the caller. Empty values are allowed.
@@ -834,6 +834,9 @@ Verify saves the caller's values before assigning its own variables. A pipe tran
 The runner refuses `PATH`, `HOME`, `MACOSX_DEPLOYMENT_TARGET`, `RUSTFLAGS` and `RUSTDOCFLAGS` at the verify interface.
 It also refuses prefixes `BUILDLOG_`, `LINT_`, `CARGO_`, `RUSTC`, `NEXTEST_`, `DYLD_`, `MAC_TEST_` and `VERIFY_` there.
 The fetch folder must be git-ignored and relative to the mirror root. Empty, `.` and `..` path parts are refused.
+A worktree can have `target` as a symbolic link to its build output. For a folder below a link, Git must ignore the outermost link.
+An ignore line with an end slash, such as `target/`, matches no link. Hana and cargo-liner use `/target`.
+The fetch does not read or change the link: the source copy never sends it, and the files return to the runner's state folder.
 One trailing slash is removed. Tests must write to that root-relative folder, even when nextest runs them inside a package folder.
 Each test uses the terminal values from `verify_test_fixed_env` in `config/direct.conf`.
 The defaults are `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=verify`, `COLUMNS=80`, and `LINES=24`.
