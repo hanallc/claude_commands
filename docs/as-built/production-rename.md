@@ -106,7 +106,7 @@ The command finds the old checkout from the production document path in staff.
 2. Disable the timers that match the showrunner by name or target.
 3. Rename the Claude transcript and session temp folders to the project name for the new checkout.
 4. Prepare to rebind the admission receipt if it exists.
-5. Move the linked checkout with Git.
+5. Move the linked checkout with the checked rename of `worktrees.py`, then repair Git.
 6. Publish the new document path through `staff.set_doc`.
 7. Complete the admission receipt rebind if one was prepared.
 8. Resume the same native session on the same account.

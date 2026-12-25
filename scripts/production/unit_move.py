@@ -46,8 +46,7 @@ from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.agents import remote  # noqa: E402
 from scripts.whoami import agent_accounts
 from scripts.worktree import worktree_links
-
-BERTH_KEY = "cargoBerthTarget"
+from scripts.worktree.worktree_records import FolderIdentity
 
 
 class RenameRefused(ValueError):
@@ -80,13 +79,10 @@ def production_lock() -> Generator[None]:
 
 
 def git(checkout: Path, *arguments: str) -> str:
-    changes_lock = arguments[:2] in (("worktree", "lock"), ("worktree", "unlock"))
-    writes_checkout = (changes_lock or arguments[:2] in (("worktree", "move"), ("worktree", "repair"))
-                       or arguments[:1] == ("switch",))
     command = ["git", "-C", str(checkout), *arguments]
     timeout = _move_timeout("rename_command_timeout_seconds")
-    if writes_checkout:
-        result = _write_git(checkout, command, timeout, changes_lock=changes_lock)
+    if arguments[:2] in (("worktree", "lock"), ("worktree", "unlock")):
+        result = _write_git(checkout, command, timeout)
     else:
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     _check_move_deadline()
@@ -95,16 +91,12 @@ def git(checkout: Path, *arguments: str) -> str:
     return result.stdout.rstrip("\n")
 
 
-def _write_git(checkout: Path, command: list[str], timeout: float, *,
-               changes_lock: bool) -> subprocess.CompletedProcess[str]:
+def _write_git(checkout: Path, command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     from scripts.lib import process_supervisor
 
-    stores = (git_files.locate(checkout).git_dir,) if changes_lock else ()
+    stores = (git_files.locate(checkout).git_dir,)
     with build_folders.child_publication_descriptors((), repository=checkout, git_changes=stores) as descriptors:
-        if changes_lock:
-            return process_supervisor.run(command, timeout=timeout, pass_fds=descriptors)
-        return subprocess.run(command, capture_output=True, text=True, check=False,
-                              timeout=timeout, pass_fds=descriptors)
+        return process_supervisor.run(command, timeout=timeout, pass_fds=descriptors)
 
 
 def checkout_folders(folder: Path) -> git_files.Checkout:
@@ -140,58 +132,6 @@ def branch_tip(checkout: Path, branch: str) -> str:
 def remote_tip(checkout: Path, branch: str) -> str:
     listed = git(checkout, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
     return listed.split("\t", 1)[0] if listed else ""
-
-
-def check_tip(checkout: Path, branch: str, tip: str) -> None:
-    current = branch_tip(checkout, branch)
-    if current and current != tip:
-        raise RenameRefused(f"branch {branch} moved during the rename")
-
-
-def push_branch(checkout: Path, old_branch: str, new_branch: str, tip: str,
-                retarget: tuple[str, str] = ("", "")) -> None:
-    """Create the new branch at the old tip, carry its cargo-berth target, and push it.
-
-    A production rename passes (old merge branch, new merge branch) as `retarget`, so a target
-    on the production's merge branch follows it; a target set to any other branch is kept.
-    """
-    check_tip(checkout, old_branch, tip)
-    local, remote = branch_tip(checkout, new_branch), remote_tip(checkout, new_branch)
-    if (local and local != tip) or (remote and remote != tip):
-        raise RenameRefused(f"branch {new_branch} moved during the rename")
-    if not local:
-        _ = git(checkout, "branch", new_branch, tip)
-    berth = subprocess.run(["git", "-C", str(checkout), "config", "--get", f"branch.{old_branch}.{BERTH_KEY}"],
-                           capture_output=True, text=True, check=False).stdout.strip()
-    if berth:
-        target = retarget[1] if retarget[0] and berth == retarget[0] else berth
-        _ = git(checkout, "config", f"branch.{new_branch}.{BERTH_KEY}", target)
-    _ = git(checkout, "push", "--set-upstream", "origin", f"{new_branch}:refs/heads/{new_branch}")
-
-
-def move_worktree(checkout: Path, old_branch: str, new_branch: str, old: Path, new: Path, tip: str) -> None:
-    check_tip(checkout, old_branch, tip)
-    destination = worktree_destination(old, new)
-    if isinstance(destination, ManagedWorktreeDestination):
-        if old != new:
-            folder = old if old.exists() else new
-            if build_folders.repo_word(folder) != destination.repo:
-                raise RenameRefused(f"{new}: the repository folder differs from the origin")
-            _ = move_managed_checkout(managed_move_api(), old, folder, destination)
-    elif old.exists():
-        with build_folders.hold_checkout_publication(old, new):
-            if exists(new):
-                raise RenameRefused(f"destination already exists: {new}")
-            _ = git(checkout, "worktree", "move", str(old), str(new))
-    with build_folders.hold_checkout_publication(new):
-        if not (new / ".git").is_file():
-            raise RenameRefused(f"unit worktree missing: {new}")
-        _ = git(checkout, "worktree", "repair", str(new))
-        current = checked_out_branch(new)
-        if current not in (old_branch, new_branch):
-            raise RenameRefused(f"{new} switched to {current}")
-        check_tip(checkout, old_branch, tip)
-        _ = git(new, "switch", new_branch)
 
 
 def _events(path: Path) -> list[dict[str, object]]:
@@ -818,13 +758,19 @@ def prepare_checkout_move(source: Path, checkout: Path, destination: Path,
         move_worktree = managed_move_api()
         return lambda: move_managed_checkout(move_worktree, source, checkout, layout)
 
-    return lambda: relocate_linked_checkout(checkout, destination)
+    identity = FolderIdentity.read(checkout)
+    return lambda: relocate_linked_checkout(checkout, destination, identity)
 
 
-def relocate_linked_checkout(checkout: Path, destination: Path) -> Path:
+def relocate_linked_checkout(checkout: Path, destination: Path, identity: FolderIdentity) -> Path:
+    """Move the checked folder only, or finish the Git repair of a folder that is already at the destination."""
+    from scripts.worktree import worktrees
+
     with build_folders.hold_checkout_publication(checkout, destination):
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        _ = git(checkout, "worktree", "move", "--force", "--force", str(checkout), str(destination))
+        try:
+            worktrees.relocate_linked_checkout(checkout, destination, identity)
+        except worktrees.Refused as error:
+            raise RenameRefused(str(error)) from error
     return destination
 
 
@@ -1284,7 +1230,7 @@ def move_idle_folder(
             return changed
         current_branch = checked_out_branch(folder)
         move_source = not rename_unit and (
-            source != destination if isinstance(managed, ManagedWorktreeDestination) else folder != destination)
+            source != destination if isinstance(managed, ManagedWorktreeDestination) else old != destination)
         complete = not move_source and old == destination and (isinstance(branch, KeepBranch) or current_branch == branch)
         if complete and not move_locked(unit, folder):
             if pending is not None:
@@ -1475,6 +1421,7 @@ class ShowrunnerMoveChanges:
     plan: ShowrunnerFolderMove
     row: staff.StaffRow
     git_dir: Path
+    identity: FolderIdentity
     transcripts: worktree_links.TranscriptMoves
     timer_states: list[ShowrunnerTimerStop] = field(default_factory=list)
     receipt: ShowrunnerAdmissionReceipt | NoShowrunnerAdmissionReceipt = NoShowrunnerAdmissionReceipt.ABSENT
@@ -1505,7 +1452,7 @@ class ShowrunnerMoveChanges:
         if not paths.old.exists():
             if checkout_folders(paths.new).git_dir != self.git_dir:
                 raise RenameRefused(f"{paths.new}: the Git worktree entry changed during rollback")
-            _ = relocate_linked_checkout(paths.new, paths.old)
+            _ = relocate_linked_checkout(paths.new, paths.old, self.identity)
             print(f"restored checkout {paths.old}")
         if checkout_folders(paths.old).git_dir != self.git_dir:
             raise RenameRefused(f"{paths.old}: the restored Git worktree entry differs")
@@ -1662,7 +1609,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             print(f"anomaly: folder is absent: {missing}", file=sys.stderr)
             return False
         current_branch = checked_out_branch(folder)
-        move_source = source != destination if isinstance(managed, ManagedWorktreeDestination) else folder != destination
+        move_source = (source if isinstance(managed, ManagedWorktreeDestination) else old) != destination
         move_complete = not move_source and old == destination and (isinstance(branch, KeepBranch) or current_branch == branch)
         if isinstance(managed, ManagedWorktreeDestination) and not current_branch and not move_complete:
             raise RenameRefused(f"{folder}: the checkout has no branch (detached HEAD)")
@@ -1670,7 +1617,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if not move_source:
             apply_move = NoCheckoutMove.STAYS
         elif showrunner is not None:
-            apply_move = partial(relocate_linked_checkout, folder, destination)
+            apply_move = partial(relocate_linked_checkout, folder, destination, FolderIdentity.read(folder))
         else:
             apply_move = prepare_checkout_move(source, folder, destination, managed)
         if move_complete:
@@ -1770,7 +1717,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         if member.id in expected - observed_live:
                             restart_notice(member, "restart is incomplete")
 
-        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir,
+        showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir, FolderIdentity.read(folder),
                                                    worktree_links.transcript_moves(
                                                        old, destination, session=str(row.current_session)))
                               if showrunner is not None else None)

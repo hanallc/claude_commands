@@ -1289,8 +1289,7 @@ The removals through `CheckedRemovalTree`, the copy to a move stage and the move
 Before it moves a linked worktree, `worktrees.py` makes the checks of `git worktree move`. After the move, `git worktree repair` records the new path.
 The operations in this table use the name of a folder or file after its check.
 A program that replaces the entry between the two gets the write or the move.
-All operations except the last keep the name because they can lose no work of a person.
-The last operation can move a checkout that replaced the checked one. It deletes nothing.
+All these operations keep the name because they can lose no work of a person.
 
 | Operation | Place | What a replacement can change |
 | --- | --- | --- |
@@ -1305,7 +1304,6 @@ The last operation can move a checkout that replaced the checked one. It deletes
 | Publication of a Mac queue run folder | `mac_test/mac_queue_run.py`, `run_directory` | Run state. |
 | Move of a conversation entry | `worktree/worktree_links.py`, `MovedEntry` | One conversation file. Only its own session writes it, and that session is stopped. |
 | Removal of a dispatch fence | `mac_test/offload_folder_record.py` and `mac_test/offload.py` | One empty lock file. |
-| `git worktree move` to a path outside the worktree layout | `production/unit_move.py`, `move_worktree` and `relocate_linked_checkout` | The location of a checkout. |
 
 ## Publication root record
 

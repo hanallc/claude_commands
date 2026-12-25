@@ -1303,6 +1303,23 @@ for path in paths:
                 rename.finish()
         self.check_replacement_stays(old, new, *saved)
 
+    def test_an_unfinished_repair_puts_a_relocated_checkout_back(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        old = self.add_linked_tree(main, self.trees / "legacy", "legacy")
+        new = self.trees / "former/legacy"
+        with patch.dict(os.environ, self.environment, clear=True):
+            identity = worktrees.FolderIdentity.read(old)
+            with (patch.object(worktrees, "_repair_linked_checkout", side_effect=worktrees.Refused(1, "fixture repair failure")),
+                  self.assertRaisesRegex(worktrees.Refused, "fixture repair failure")):
+                worktrees.relocate_linked_checkout(old, new, identity)
+            self.assertFalse(os.path.lexists(new))
+            self.assertTrue(identity.matches(old))
+            self.assertIn(f"worktree {old}\n", self.git(main, "worktree", "list", "--porcelain"))
+            worktrees.relocate_linked_checkout(old, new, identity)
+        self.assertTrue(identity.matches(new))
+        self.assertIn(f"worktree {new}\n", self.git(main, "worktree", "list", "--porcelain"))
+
     def test_unit_rename_repairs_git_after_a_stop_before_the_repair(self) -> None:
         self.layout_fixture()
         main = self.migration_main()
