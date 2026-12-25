@@ -4680,20 +4680,26 @@ process.stdout.write($("leftover-rows").innerHTML);
         _ = (source / "memory_live.html").write_text("<html></html>")
         _ = (source / "memory.json").write_text("{}")
         _ = (source / "report.json").write_text("{}")
-        python = self.root / "unexpected-python"
-        _ = python.write_text('#!/bin/sh\ntouch "$PYTHON_REPORT"\nexit 1\n')
+        python = self.root / "python"
+        _ = python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "$PYTHON_REPORT"\nexec {sys.executable} "$@"\n')
         python.chmod(0o755)
         chrome = self.root / "chrome"
         _ = chrome.write_text('#!/bin/sh\ntouch "$CHROME_REPORT"\nexit 1\n')
         chrome.chmod(0o755)
         python_report = self.root / "python-started"
         chrome_report = self.root / "chrome-started"
-        environment = {**os.environ, "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
+        caller = self.root / "caller"
+        caller.mkdir()
+        environment = {**os.environ, "TMPDIR": str(caller), "PYTHON": str(python), "PYTHON_REPORT": str(python_report),
                        "CHROME": str(chrome), "CHROME_REPORT": str(chrome_report)}
         result = run_process_group([executable, str(Path(memory_feed.__file__).with_name("memory_page_proof.mjs")),
                                     str(self.root / "proof"), "--aws-cost-shots", str(source)],
                                    env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        self.assertFalse(python_report.exists())
+        # The only Python program is the one that holds Chrome.
+        self.assertEqual(python_report.read_text(), textwrap.dedent("""\
+            -c
+            from scripts.build_queue.test_memory_feed_render import hold_proof_chrome; hold_proof_chrome()
+            """))
         self.assertTrue(chrome_report.is_file(), result.stderr)
         self.assertIn("Chrome closed before its debugger started", result.stderr)
 
