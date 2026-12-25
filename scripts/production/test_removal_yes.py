@@ -760,6 +760,18 @@ class CommandTests(YesCase):
                 self.assertTrue(removal_approval.yes_path(kind).is_file())
                 self.assertEqual(self.fault(kind), "")
 
+    def test_a_yes_for_finished_worktrees_counts_and_reads_no_worktree(self) -> None:
+        kind = RemovalKind.FINISHED_WORKTREE
+        listing = self.publish("4a", sweep.FINISHED_WORKTREE_REASON)
+        tab, lists = self.show(kind.value)
+        mark = removal_approval.list_mark(kind, removal_approval.list_digest(listing.read_text().splitlines()))
+        self.assertIn(f"{kind.words}: 1 rows, 0 go now and 1 stay, no build folders to remove {mark}", json.dumps(tab.rows))
+        _ = tab.typed("yes")
+        with mock.patch.object(sweep, "judge_finished_worktree", side_effect=AssertionError("approve reads no worktree")):
+            status, printed = self.run_sweep("approve", "--words", "yes", *lists)
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(self.fault(kind), "")
+
     def test_one_fault_records_no_kind(self) -> None:
         tab, lists = self.show("build-output", "old-unit")
         _ = tab.typed("yes")
