@@ -21,7 +21,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
-from scripts.build_queue import admission_protocol as wire, placement
+from scripts.build_queue import admission_client, admission_protocol as wire, placement
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.lib import build_folders
@@ -178,7 +178,46 @@ class OffloadCommandTests(MacCommandFixture):
             result = self.check_failed_gate_link("link_failed")
         self.assertIn("mac_test: no command started on the Mac. "
                       + "The claim stays until a check proves that the Mac is clear.\n", result.stderr)
+        self.assertNotIn("did not confirm exact release", result.stderr)
         self.assertTrue(self.claim_file.exists())
+
+    def test_failed_gate_link_after_a_program_closes_the_attempt_with_a_kept_claim(self) -> None:
+        with (self.refused_claim_release(),
+              mock.patch.object(admission_client, "report_execution") as report_execution):
+            result = self.check_failed_gate_link("link_failed_after_start")
+        self.assertIn("mac_test: the provider did not confirm exact release: ", result.stderr)
+        self.assertNotIn("no command started", result.stderr)
+        self.assertTrue(self.claim_file.exists())
+        report = cast(wire.ExecutionReport, report_execution.call_args.args[0])
+        self.assertEqual((report.evidence, report.outcome, report.path), (
+            execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("unreachable"),
+            placement.DispatchPathSettled()))
+
+    def cut_folder_confirmation(self, end: str) -> subprocess.CompletedProcess[str]:
+        """End the holder after the runner's order and before the folder confirmation."""
+        _ = self.install_fixed_folder_ssh(drop_clearance=False)
+        ssh = self.bin_directory / "ssh"
+        source = ssh.read_text()
+        confirmation = 'print("build_folder_confirmed", flush=True)\n'
+        self.assertIn(confirmation, source)
+        _ = ssh.write_text(source.replace(confirmation, end + "\n"))
+        result = self.command(separate_stderr=True)
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertEqual(self.events_for("rsync"), [])
+        self.assertTrue(self.claim_file.exists())
+        return result
+
+    def test_lost_link_before_the_folder_confirmation_gives_the_step_back(self) -> None:
+        result = self.cut_folder_confirmation(
+            'print("client_loop: send disconnect: Broken pipe", file=sys.stderr, flush=True)\nsys.exit(255)')
+        self.assert_wire("declined", "unreachable")
+        self.assertIn("mac_test: no command started on the Mac. "
+                      + "The claim stays until a check proves that the Mac is clear.\n", result.stderr)
+
+    def test_missing_folder_confirmation_without_a_lost_link_stays_lost(self) -> None:
+        result = self.cut_folder_confirmation("sys.exit(1)")
+        self.assertEqual(self.wire_result()["mac"], "lost", result.stdout + result.stderr)
+        self.assertNotIn("no command started", result.stdout + result.stderr)
 
     def test_failed_gate_link_brings_back_no_fix(self) -> None:
         with mock.patch.object(offload, "return_fix") as return_fix:
@@ -249,17 +288,20 @@ class OffloadCommandTests(MacCommandFixture):
                         f"the provider did not confirm exact release: {cause}"))
                 self.assertEqual(controller.claim_identity, identity)
 
-    def test_busy_mirror_process_keeps_the_claim_when_clearance_is_unconfirmed(self) -> None:
-        _, holder = self.install_fixed_folder_ssh(drop_clearance=True)
+    def check_busy_mirror_process(self, *, cut_link: bool) -> None:
+        _, holder = self.install_fixed_folder_ssh(drop_clearance=True, cut_link=cut_link)
         detail = "pid 314 cargo (cwd)"
         self.copy_refusal_stub(12, f"copies: /mirror/hana: busy; held by {detail} (mirror process check)",
                                "rsync error: code 12")
         self.add_mirror_refusal_result('    exit "$rsync_status"', "$*",
                                        {"check": "mirror process check", "processes": detail})
 
-        result = self.command()
+        result = self.command(separate_stderr=True)
 
-        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertIn("mac_test: no command started on the Mac. "
+                      + "The claim stays until a check proves that the Mac is clear.\n", result.stderr)
+        self.assertNotIn("frees its build folder by itself", result.stderr)
         self.assert_wire("declined", "busy")
         self.assertEqual(self.wire_result().get("holder"), f"mirror processes: {detail}")
         self.assertEqual(holder.read_text(), "clearance lost")
@@ -268,6 +310,12 @@ class OffloadCommandTests(MacCommandFixture):
         pending = claim_state.claim_pending_start(
             claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim)
         self.assertEqual(pending.read_text(), offload.MIRROR_OBSERVATION_ONLY)
+
+    def test_busy_mirror_process_keeps_the_claim_when_clearance_is_unconfirmed(self) -> None:
+        self.check_busy_mirror_process(cut_link=False)
+
+    def test_busy_mirror_process_with_a_lost_clear_order_names_the_check(self) -> None:
+        self.check_busy_mirror_process(cut_link=True)
 
     def test_fixed_mac_holder_reports_held_when_ssh_exits_zero(self) -> None:
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")

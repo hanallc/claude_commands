@@ -76,7 +76,7 @@ lint_scope() {
                 ;;
         esac
     done
-    "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/scope.py" "$@"
+    with_gate_report "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/scope.py" "$@"
 }
 
 # Populate the SCOPE array from lint_scope. macOS ships bash 3.2, which has no
@@ -131,7 +131,7 @@ case "$CMD" in
                     esac
                     shift
                 done
-                env ${BUILD_METADATA_ENV[@]+"${BUILD_METADATA_ENV[@]}"} \
+                with_gate_report env ${BUILD_METADATA_ENV[@]+"${BUILD_METADATA_ENV[@]}"} \
                   cargo metadata --no-deps --format-version 1 ${BUILD_METADATA_ARGS[@]+"${BUILD_METADATA_ARGS[@]}"} | python3 -c \
                   'import json, sys; print("build_target_directory=" + json.load(sys.stdin)["target_directory"])' ;;
   check)        resolve_scope "$@"

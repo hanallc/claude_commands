@@ -2725,6 +2725,20 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual((replacement.episode, replacement.since), (assignment.episode, assignment.since))
                 self.assertNotEqual(replacement.attempt, assignment.attempt)
 
+                # The kept claim holds the Mac for every other step until the claim goes.
+                evidence = fixture.provider_evidence[fixture.server.host_evidence_key(request, assignment.destination)]
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertEqual([held.reference for held in evidence.claims], [claim])
+                peer = placement_request(fixture, session=OwningSession("peer-session"))
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, peer, claims=evidence.claims)
+                waiting, = fixture.server.handle_request(peer)
+                assert isinstance(waiting, wire.PlacementWait), waiting
+                self.assertEqual(waiting.eligibility[0].eligibility, placement.TemporaryExclusion("busy"))
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, peer)
+                self.assertEqual(assignment_for(fixture, peer).destination, assignment.destination)
+
     def assert_mac_busy_report_requires_fresh_evidence(self, outcome: placement.PrelaunchRefused | placement.AttemptDeclined,
                                                        path: placement.DispatchPathState) -> None:
         with PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker):

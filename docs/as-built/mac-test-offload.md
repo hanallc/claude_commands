@@ -714,18 +714,29 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   If the log writer cannot start nextest, the runner reports a setup failure with a keyed and a legacy `mac_nextest_setup=failed` marker.
 - **Cargo gate without an answer.** The runner gives the Mac cargo gate a file name in `MAC_GATE_REPORT`, one name for each attempt.
   The gate removes the name before it starts the real program, so a program of the run cannot write the file.
-  The gate writes `started` before it starts the program and `refused` when it refuses because of the placement.
-  It writes `link_failed` when the placement check gives no answer or fails.
-  It writes `link_failed_after_start` when an earlier call of the step has a different answer in the file.
+  `invoke.sh` takes the name out of its environment and writes `ready`. Only `with_gate_report` gives the name back, to a Cargo command of the step.
+  The build log calls of the step do not get the name, so they cannot change the answer.
+  The gate writes `started` before it starts the program. When the program ends, `with_gate_report` changes this word to `passed` or `failed`.
+  The gate writes `refused` when it refuses because of the placement. The words `failed` and `refused` stay for the rest of the step.
+  A failed link is one of three results of the placement check: no answer in the time limit, status 255 of ssh, or status 2 with the text `admission service unavailable`.
+  Each other status of the check is a refusal.
+  After a failed link, the gate writes `link_failed` when no command of the step started.
+  It writes `link_failed_after_start` when each earlier command ended with success.
+  In every other case it writes `refused`: a command failed, its end is not known, or the file is missing.
   The reporter reads the file only after a nonzero status, and adds `mac_gate=<answer>` to the keyed verdict for the two lost link answers.
-  The runner then returns `MacGateLinkFailed` with the reason `unreachable`, and the queue places the step again. No files come back from the Mac.
+  The runner then returns `MacGateLinkFailed` with the reason `unreachable`, and no files come back from the Mac.
+  It reports that nothing of the step runs. The queue closes the attempt at once and places the step again from its start.
+  A kept claim holds only the Mac, so a step that permits another machine moves there. A Mac-only step waits in the queue until the claim goes.
   Text or an exit status of a program cannot make this result.
   An `invalid placement answer`, a missing placement and a closed or unknown placement stay a failure of the step.
 - **Refusal before a command starts.** The attempt keeps its own refusal reason, also when the runner cannot prove that the build folder is clear.
   When the holder gives no reply to the clear order because the link failed, the reasons `state` and `copy` become `unreachable`.
-  The run prints one of two sentences. The claim watcher releases a kept claim, and the queue can place the step before that.
-  - The link failed: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
-  - Another cause: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
+  A link that fails before the folder confirmation also gives `unreachable`, because the runner sends a command only after it.
+  Without proof of a failed link, a missing confirmation is a lost run.
+  When the claim stays, or when the link of the gate failed before a command started, the run prints one of two sentences.
+  The claim watcher releases a kept claim, and the queue can place the step before that.
+  - The clear order got no reply, or the gate link failed and the claim is released: `mac_test: the link to the Mac failed before a command started. The Mac frees its build folder by itself.`
+  - Another cause, or a process on the Mac holds the folder: `mac_test: no command started on the Mac. The claim stays until a check proves that the Mac is clear.`
 - A lost run with unconfirmed cleanup prints `mac_test: the Mac did not confirm the end of the run: <detail>. The claim stays until a check proves that the Mac is clear.`
 - The native Mac runner reports an attempt-keyed verdict and a legacy `mac_exit=<n>` line.
   `stream_mac_run` requires the matching key for a native verdict.

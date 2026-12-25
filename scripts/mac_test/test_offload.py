@@ -137,7 +137,7 @@ for = ["fixture"]
             root = Path(directory)
             invoke = root / ".claude/scripts/lint/invoke.sh"
             invoke.parent.mkdir(parents=True)
-            _ = invoke.write_text('run() { "$@"; }\n')
+            _ = invoke.write_text('run() { "$@"; }\nwith_gate_report() { "$@"; }\n')
             cargo = root / "cargo"
             output = str(root / "cargo output")
             _ = cargo.write_text(f'#!{sys.executable}\nimport json, sys\n'
@@ -168,7 +168,7 @@ for = ["fixture"]
             root = Path(directory)
             invoke = root / ".claude/scripts/lint/invoke.sh"
             invoke.parent.mkdir(parents=True)
-            _ = invoke.write_text('run() { "$@"; }\n')
+            _ = invoke.write_text('run() { "$@"; }\nwith_gate_report() { "$@"; }\n')
             workspace = root / "other workspace"
             workspace.mkdir()
             manifest = workspace / "Cargo.toml"
@@ -232,7 +232,8 @@ for = ["fixture"]
             library.mkdir()
             _ = shutil.copy2(scripts / "lib/py", library / "py")
             _ = (lint_dir / "invoke.sh").write_text(
-                'run() { printf "%s\\n" "$@"; }\n'
+                'with_gate_report() { "$@"; }\n'
+                + 'run() { printf "%s\\n" "$@"; }\n'
                 + 'invoke_clippy() { printf "%s\\n" cargo clippy "$@"; }\n'
                 + 'invoke_mend() { printf "%s\\n" cargo mend "$@"; }\n')
             workspace = root / "workspace"

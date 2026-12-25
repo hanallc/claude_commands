@@ -2369,7 +2369,7 @@ def caller_signs_of_life(order_stream: IO[bytes]) -> Generator[None]:
 
 
 class MacFolderReceiptUnavailable(OSError):
-    """The holder sent no complete folder receipt before transport loss or timeout."""
+    """The holder sent no complete folder receipt or confirmation before transport loss or timeout."""
 
 
 def holder_link_failed(status: int, errors: IO[bytes]) -> bool:
@@ -2449,11 +2449,19 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 pending.parent.mkdir(parents=True, exist_ok=True)
                 write_text_atomic(pending, pending_start_key(identity))
                 armed = True
-                _ = holder.stdin.write(b"+")
-                holder.stdin.flush()
-                _, confirmation = next(replies, (RunStream.RUNNER, b""))
+                confirmation = b""
+                with suppress(BrokenPipeError):
+                    _ = holder.stdin.write(b"+")
+                    holder.stdin.flush()
+                    try:
+                        _, confirmation = next(replies, (RunStream.RUNNER, b""))
+                    except TimeoutError as error:
+                        raise MacFolderReceiptUnavailable("the remote build folder confirmation timed out") from error
                 if confirmation not in (folder_record.FOLDER_CONFIRMED,
                                         folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT):
+                    if (not confirmation.endswith(b"\n")
+                            and holder_link_failed(holder.wait(timeout=max(0, deadline - time.monotonic())), holder_errors)):
+                        raise MacFolderReceiptUnavailable("SSH exited 255 before the build folder confirmation")
                     raise ValueError("the remote host did not confirm the build folder lease")
                 # An old holder reads each byte as an order.
                 signs = (caller_signs_of_life(holder.stdin)
@@ -5170,10 +5178,11 @@ def claim_refusal(controller: ProcessController, request: OffloadRequest, claim:
     return declined(claim.reason, started)
 
 
-def never_started(result: MacOffloadResult | ClaimReleaseConfirmed, evidence: AttemptEvidence) -> bool:
+def never_started(result: MacOffloadResult | ClaimReleaseConfirmed,
+                  execution: execution_identity.ExecutionEvidence) -> bool:
     """The attempt declined and no command started on the Mac."""
     return (isinstance(result, (DeclinedMacRun, BusyMacDecline)) and not isinstance(result, MacRecoveryPending)
-            and isinstance(evidence.execution, execution_identity.ExecutionNotStarted))
+            and isinstance(execution, execution_identity.ExecutionNotStarted))
 
 
 def report_failed_start_link(request: OffloadRequest) -> None:
@@ -5191,7 +5200,8 @@ def keep_refused_claim(controller: ProcessController, request: OffloadRequest, r
     if isinstance(result, MacGateLinkFailed) and result.program_started:
         return result
     label = machine_label(request.target)
-    if controller.fixed_clearance is not FixedOffloadClearance.NO_REPLY:
+    if controller.fixed_clearance is not FixedOffloadClearance.NO_REPLY or isinstance(result, BusyMacDecline):
+        # The holder does not clear a folder that a process or a claim on the Mac holds.
         print(f"mac_test: no command started on the {label}. "
               + f"The claim stays until a check proves that the {label} is clear.", file=sys.stderr, flush=True)
         return result
@@ -5256,6 +5266,10 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 if isinstance(controller.pending, SettledDispatchOperations):
                     _ = release_claim(controller, request.target)
                 if not isinstance(controller.pending, SettledDispatchOperations):
+                    if isinstance(error, MacFolderReceiptUnavailable):
+                        # The runner sends a command only after the folder confirmation.
+                        return keep_refused_claim(controller, request, DeclinedMacRun(
+                            "unreachable", elapsed_seconds(started), str(error)), started)
                     return LostMacRun(elapsed_seconds(started), str(error))
                 if isinstance(error, (BlockingIOError, copies.BusyRemoteMirror)):
                     return BusyMacDecline(LostRunLeftovers(), elapsed_seconds(started))
@@ -5271,14 +5285,15 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
         if release_ready:
             released = finish_offload_claim(controller, request.target,
                 deadline=command_capture.CommandTimeLimit(config.leftover_timeout_s))
-    if (process_refusal or (isinstance(result, MacGateLinkFailed) or never_started(result, controller.attempt_evidence))
-            and not isinstance(controller.mac_restart, MacAttemptRestarted)):
-        # A process refusal proves the command did not start.
-        if isinstance(released, ClaimReleaseUnconfirmed):
+    earlier_program = isinstance(result, MacGateLinkFailed) and result.program_started
+    # No command of the step runs on the Mac: it did not start, or each started Cargo command ended.
+    nothing_runs = process_refusal or earlier_program or never_started(result, controller.attempt_evidence.execution)
+    if nothing_runs and (process_refusal or not isinstance(controller.mac_restart, MacAttemptRestarted)):
+        if earlier_program and isinstance(released, ClaimReleaseUnconfirmed):
             print(f"mac_test: {released.reason}", file=sys.stderr, flush=True)
         if not release_ready or isinstance(released, ClaimReleaseUnconfirmed):
             return keep_refused_claim(controller, request, result, started)
-        if isinstance(result, MacGateLinkFailed) and not result.program_started:
+        if isinstance(result, MacGateLinkFailed) and not earlier_program:
             report_failed_start_link(request)
         return result
     if (not release_ready
@@ -5587,8 +5602,12 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
     evidence = controller.attempt_evidence
     provider = evidence.provider
     process_refusal = isinstance(result, BusyMacDecline) and _mirror_process_holder(result.holder)
+    # The gate refused the start of the next Cargo command, and each earlier one ended with success.
+    # The queue then places the step again at once, and a kept claim holds only the Mac.
+    execution = (execution_identity.ExecutionNotStarted() if isinstance(result, MacGateLinkFailed)
+                 else evidence.execution)
     path = (placement.DispatchPathSettled()
-            if (process_refusal or never_started(result, evidence)
+            if (process_refusal or never_started(result, execution)
                 or isinstance(controller.pending, SettledDispatchOperations))
             else placement.DispatchPathPending("a claim or start child remains active"))
     if direct and assigned.destination.provider == "mac" and isinstance(result, BusyMacDecline):
@@ -5630,14 +5649,14 @@ def report_placement_result(controller: ProcessController, request: OffloadReque
                    if not evidence.launch_authorized and isinstance(evidence.execution, execution_identity.ExecutionNotStarted)
                    else placement.AttemptDeclined(reason))
     elif (isinstance(result, (DeclinedMacRun, BusyMacDecline))
-          and isinstance(evidence.execution, execution_identity.ExecutionNotStarted)):
+          and isinstance(execution, execution_identity.ExecutionNotStarted)):
         outcome = placement.PrelaunchRefused(result.reason)
     elif isinstance(result, (DeclinedMacRun, BusyMacDecline)) and evidence.completion == "confirmed":
         outcome = placement.AttemptDeclined(result.reason)
     else:
         outcome = placement.AttemptOutcomeUnavailable("the provider has unresolved execution or cleanup")
     _ = admission_client.report_execution(wire.ExecutionReport(uuid.uuid4().hex, assigned, provider,
-                                                               evidence.execution, outcome, path))
+                                                               execution, outcome, path))
 
 
 def write_attempt_records(controller: ProcessController, request: OffloadRequest, result: MacOffloadResult, started: float,
