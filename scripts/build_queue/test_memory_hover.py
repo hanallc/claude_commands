@@ -2542,6 +2542,19 @@ document.querySelector('#result').textContent = JSON.stringify({
                     "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
                 self.assertEqual(hover[1], "Showrunner  fixture-production\nTokens  —\n" + expected.removesuffix("\n"))
 
+    def test_a_running_gpu_row_shows_its_download_below_the_spot_price(self) -> None:
+        run = {"name": "fixture nextest", "unit": "fixture", "used": 1, "reserved": 0, "counted": 1, "queued": True,
+               "keep_text": "", "started_at": 100, "machine": "hana-gpu", "aws_region": "eu-south-2"}
+        place = "Tokens  —\nRuns on  hana-gpu\nAWS region  eu-south-2"
+        for download, expected in (({"size_bytes": 10_415_295_693, "usd": "0.20830591386"}, "\nDownload  9.7 GiB · $0.21"),
+                                   ({"size_bytes": 10_415_295_693, "usd": "0"}, "\nDownload  9.7 GiB · $0.00"),
+                                   (None, "")):
+            with self.subTest(download=download):
+                row = {**run, **({"download": download} if download else {})}
+                hover = cast(list[str], self.page_expression(
+                    "tipText('row:fixture-run-0', data)", {"read_at": 400, "walk": [row]}))
+                self.assertEqual(hover[1], place + expected)
+
     def test_running_trial_row_and_hover_show_the_wait_and_its_details(self) -> None:
         run: dict[str, object] = {"name": "fixture nextest", "unit": "fixture", "queued": True,
             "reserved": 0, "counted": 0, "started_at": 100, "machine": "hana-gpu", "assignment_target": "hana-gpu"}

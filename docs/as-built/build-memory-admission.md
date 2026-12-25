@@ -3881,6 +3881,9 @@ The feed can also show the box type from an older saved command.
 After launch, `launch.json` supplies the actual instance type when it has that field.
 The feed reads `launched_at` and `spot_price` from the box's `launch.json`.
 The Cost cell uses the saved hourly price and increases while the box runs on the live page.
+The row box shows `Spot price`, then `Download` with the size of the input files and the price to bring them to the box (List 2208, Nate approved 2026-12-03).
+The feed reads both `Download` values from `download` in the box's `request.json`. Only GPU rows have this line.
+Inputs in the region of the box cost `$0.00`, but the first booking after a regional copy has the price of that copy. A request with no known size shows no `Download` line.
 
 Before a CPU gate selects a box, the feed shows the only eligible configured type when there is one.
 For an older saved gate command, the feed can show its box type.
