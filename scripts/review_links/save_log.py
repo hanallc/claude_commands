@@ -7,7 +7,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -98,22 +98,45 @@ class LastRecord:
 
     target: Target
     state: State | Literal["none"]
+    # The first store of the press. A refusal ends that run, so the next store starts a new one.
+    stored: float = 0.0
+    # The end of the run. A confirmation tells only that the page read it.
+    result: Literal["none", "applied", "refused", "kept by rule 3", "undone"] = "none"
+
+    def after(self, entry: Mapping[str, str]) -> LastRecord:
+        press = Target(entry["item"], entry["action"]) if self.state == "none" else self.target
+        state = cast(State, entry["state"])
+        stored, result = self.stored, self.result
+        if state == "stored":
+            stored = stored or datetime.fromisoformat(entry["time"]).timestamp()
+            result = "none" if result == "refused" else result
+        elif state == "refused":
+            stored, result = 0.0, state
+        elif state != "confirmed":
+            result = state
+        elif result == "none":
+            # The line of the result is missing, and it can be a refusal.
+            # The page already read that result, so the press does not run again.
+            result = "applied"
+        return LastRecord(press, state, stored, result)
 
 
 def last_records(folder: Path, requests: Iterable[str]) -> dict[str, LastRecord]:
-    """Return the item, the action and the last state of each request. The first line of a request names its press."""
+    """Return what the log says about each request. The first line of a request names its press."""
     found = dict.fromkeys(requests, LastRecord(Target("", ""), "none"))
+    named = re.compile("|".join(map(re.escape, found)))
     try:
         lines = (folder / FILE).read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
         return found
     for line in lines:
+        if not named.search(line):
+            continue
         try:
             entry = cast(dict[str, str], json.loads(line))
             last = found.get(entry["request_id"])
             if last is not None:
-                press = Target(entry["item"], entry["action"]) if last.state == "none" else last.target
-                found[entry["request_id"]] = LastRecord(press, cast(State, entry["state"]))
+                found[entry["request_id"]] = last.after(entry)
         except (ValueError, KeyError, TypeError):
             continue
     return found
