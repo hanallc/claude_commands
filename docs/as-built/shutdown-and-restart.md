@@ -1014,6 +1014,13 @@ If a rename stops, the same command continues from the saved step.
 While the producer of the record has a staff row, a different new name is refused. The message gives the saved new name.
 If that producer has no staff row, `agents rename` removes the record. A new producer with the old name can then be renamed.
 If the staff record is incomplete and has no such row, the command fails and keeps the record. It prints the retry command.
+Before `agents rename` or `agents retire` removes the record of a stopped rename, it completes the vault lines:
+- If only the new folder exists, the command changes the full old path in the vault to the new path.
+- If only the old folder exists, or the rename moves no folder, the lines are correct and stay.
+- If both folders exist, a new producer can own the old folder. The command changes no line and prints both folders and the files with the old path.
+- If another staff row has the old name now, `agents rename` does the same.
+- If the two folders are missing, `agents retire` uses the present folder of the producer as the new folder. Without such a folder, the command changes no line and prints the files.
+- If a search or a write fails, or a file still has the old path, the command fails, keeps the record and prints the retry command.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
 If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
@@ -1027,11 +1034,11 @@ The command removes the staff record after a final read confirms that no open Li
 It keeps the conversation files.
 The command removes the producer's own creation, cast, saved clone and rename records, and its idle lock files.
 It does this for the current name and each former name, so another producer can use these names.
-It also removes the rename records that have the staff ID or the conversation ID in the file name.
+It also removes each other rename record that holds its staff ID, for example a record with an ID in the file name.
 A record belongs to the producer when it holds its staff ID or its conversation ID. A rename record holds only the staff ID.
 The command keeps a record of another producer.
 A damaged record names no owner. The command removes it only if no staff row and no open creation has the name.
-No member can have an ID as its name, so the command removes a damaged rename record with an ID in the file name.
+A damaged rename record with an ID in the file name stays. It blocks no command that uses a name.
 It prints one line for each damaged record. If it keeps the record, the line says that the name is in use.
 If a record is damaged and the staff record is incomplete, the command fails and keeps the damaged record and the receipt.
 The command prints the retry command with the staff ID.

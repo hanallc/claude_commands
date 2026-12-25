@@ -91,6 +91,8 @@ def forget_absent_producer_rename(old: str, new: str) -> None:
             return
         if record.completeness is not staff.StaffCompleteness.COMPLETE:
             raise ValueError(f"{path}: incomplete staff record. Run agents rename {old} {new} again.")
+        _complete_vault_lines(path, saved, f"agents rename {old} {new}",
+                              old_name_in_use=any(row.name == saved.get("old") for row in record.all_rows))
         path.unlink(missing_ok=True)
 
 
@@ -274,27 +276,41 @@ def _name_is_free(name: str, record: staff.StaffSnapshot) -> bool:
 def _forget_producer_creation(row: staff.StaffRow) -> None:
     """Remove the producer's own start and rename records, so another producer can use its names."""
     for name in dict.fromkeys((*row.current_and_former_names, _document_folder(row).name)):
+        is_free = partial(_name_is_free, name)
         with staff.slot_operation("producer-first-" + name, name):
             for path, is_own in ((producer_creation.record_path(name), _creation_is_of),
                                  (producer_creation.cast_path(name), _cast_is_of),
-                                 (producer_creation.clone_path(name), _clone_is_of),
-                                 (_path("rename", name), _rename_is_of)):
-                _forget_own_record(row, path, is_own, partial(_name_is_free, name))
-    # A rename command can give the staff ID or the conversation ID as the old name.
-    # The ID can be the earlier conversation of another producer, so the content names the owner.
-    for reference in dict.fromkeys((row.id, row.current_session)):
-        # No member can have an ID as its name.
-        _forget_own_record(row, _path("rename", reference), _rename_is_of, lambda _record: True)
+                                 (producer_creation.clone_path(name), _clone_is_of)):
+                _forget_own_record(row, path, is_own, is_free)
+            path = _path("rename", name)
+            _forget_own_record(row, path, _rename_is_of, is_free,
+                               before_remove=partial(_complete_retired_vault_lines, row, path))
+    # A rename command can give an ID as the old name, and the conversation ID can change later.
+    # The content names the owner, not the file name. A damaged record names no owner and blocks no name.
+    for path in sorted(pane_record.record_directory().glob(".producer-rename-*")):
+        try:
+            saved = producer_creation.read_record(path)
+        except (OSError, ValueError):
+            continue
+        if _rename_is_of(row, saved):
+            _complete_retired_vault_lines(row, path, saved)
+            path.unlink(missing_ok=True)
+
+
+def _complete_retired_vault_lines(row: staff.StaffRow, path: Path, saved: Mapping[str, object]) -> None:
+    _complete_vault_lines(path, saved, f"agents retire {row.id}", row_folder=_document_folder(row))
 
 
 def _forget_own_record(row: staff.StaffRow, path: Path,
                        is_own: Callable[[staff.StaffRow, Mapping[str, object]], bool],
-                       is_free: Callable[[staff.StaffSnapshot], bool]) -> None:
+                       is_free: Callable[[staff.StaffSnapshot], bool], *,
+                       before_remove: Callable[[Mapping[str, object]], None] = lambda _saved: None) -> None:
     """Remove the record if the producer owns it, or if it is damaged and its name is free."""
     if not path.exists():
         return
     try:
-        remove = is_own(row, producer_creation.read_record(path))
+        saved = producer_creation.read_record(path)
+        remove = is_own(row, saved)
     except ValueError as error:
         # A damaged record names no owner. No start can use it.
         record = staff.authority_snapshot()
@@ -304,6 +320,9 @@ def _forget_own_record(row: staff.StaffRow, path: Path,
         result = ("removed a damaged record: " + " ".join(str(error).splitlines()) if remove
                   else "kept a damaged record: the name is in use")
         print(f"anomaly: {path}: {result}", file=sys.stderr)
+    else:
+        if remove:
+            before_remove(saved)
     if remove:
         path.unlink(missing_ok=True)
 
@@ -402,7 +421,7 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
                 _ = repair_displays(row, previous)
                 print(f"{row.name}: the document folder remains {folder}")
                 return 0
-            destination = Path(value) if isinstance(value := saved.get("destination"), str) else folder
+            destination = _saved_destination(saved, folder)
             # The stop ends the session that runs this command, so that session hands the rest to a detached process.
             hand_off = _runs_in(row) and destination != folder and os.path.lexists(folder)
             if not hand_off:
@@ -420,6 +439,11 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
         return 0
     print(f"{new}: the document folder is {destination}")
     return 0
+
+
+def _saved_destination(saved: Mapping[str, object], folder: Path) -> Path:
+    """Give the new folder of a saved rename. A record without this value moves no folder."""
+    return Path(value) if isinstance(value := saved.get("destination"), str) else folder
 
 
 def _runs_in(row: staff.StaffRow) -> bool:
@@ -473,12 +497,16 @@ def _current(row: staff.StaffRow) -> staff.StaffRow:
     return current
 
 
+class _GitGrepFailed(ValueError):
+    """Git could not search the files."""
+
+
 def _git_grep(directory: Path, *options: str) -> str:
     result = subprocess.run(["git", "-C", str(directory), "grep", "-l", "--no-color", "--no-full-name",
                              "--no-recurse-submodules", *options],
                             check=False, capture_output=True, text=True)
     if result.returncode not in (0, 1):
-        raise ValueError(f"{directory}: git grep failed: {result.stderr.strip()}")
+        raise _GitGrepFailed(f"{directory}: git grep failed: {result.stderr.strip()}")
     return result.stdout
 
 
@@ -572,6 +600,39 @@ def _require_no_old_path(folder: Path, destination: Path, command: str) -> None:
     if remaining := _old_path_files(folder, destination):
         raise ValueError("\n".join((f"These vault files still have {_full_path_text(folder)}:", *map(str, remaining),
                                     f"Run {command} again.")))
+
+
+def _complete_vault_lines(path: Path, saved: Mapping[str, object], command: str, *,
+                          row_folder: Path | None = None, old_name_in_use: bool = False) -> None:
+    """Correct the vault lines of a stopped rename before its record goes away.
+
+    The lines change only if the old folder is gone and the new folder exists. A new producer can own a folder
+    at the old path, here or on the other machine, so its lines must not change.
+    A later rename can move the new folder. The folder of the staff row then gives the new path.
+    """
+    if not isinstance(value := saved.get("folder"), str):
+        print(f"anomaly: {path}: the vault lines are not checked: the saved rename lacks folder", file=sys.stderr)
+        return
+    folder = Path(value)
+    destination = _saved_destination(saved, folder)
+    old_exists, new_exists = os.path.lexists(folder), os.path.lexists(destination)
+    if destination == folder or old_exists and not new_exists:
+        return
+    if not old_exists and not new_exists and row_folder is not None and os.path.lexists(row_folder):
+        destination, new_exists = row_folder, True
+    state = ("both folders exist" if old_exists else "the two folders are missing" if not new_exists
+             else f"another staff row has the name {saved.get('old')} now" if old_name_in_use else "")
+    try:
+        if state:
+            if files := _old_path_files(folder, destination):
+                print(f"anomaly: the rename from {folder} to {destination} stopped, and {state}. These vault files "
+                      + f"still have {_full_path_text(folder)}: {', '.join(map(str, files))}", file=sys.stderr)
+            return
+        if lines := rewrite_old_paths(folder, destination):
+            print(f"{destination.name}: {lines} vault lines have the new folder path")
+        _require_no_old_path(folder, destination, command)
+    except (OSError, UnicodeError, _GitGrepFailed) as error:
+        raise ValueError(f"{error}. Run {command} again.") from error
 
 
 def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:
