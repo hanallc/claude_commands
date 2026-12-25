@@ -1074,6 +1074,7 @@ The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) 
 3. No open phase, worker, running command, process or file claim uses the folder. An open phase keeps the folder of a Closed item.
 4. The folder has no `KEEP` file and no `bulk/KEEP` file.
 5. Nothing in the folder changed in the last 4 hours, and its Git work is saved.
+6. No work folder directly in the folder stays. Later work of a List item can be in `L<n>/<name>`.
 A folder with an unreadable record, or with an item that the List cannot find or read, stays. The sweep names it.
 A folder with no `work.json` is outside this kind.
 `progress_history.py work-folder` writes the record when it makes the folder, also before the phase starts.

@@ -54,13 +54,15 @@ from scripts.lib import copy_record, session_folder
 PUNCTUATION = ";&|(){}<>\n"
 COMMENT_BEFORE = frozenset(" \t\r\n;&|()")  # a comment starts after one of these characters
 # shlex joins adjacent operators, as in `)>`. A process substitution starts a command, as a parenthesis does.
-OPERATOR = re.compile(r"&>>?|>>|>\||>&|<<<|<<|<>|<&|[<>]\(|.", re.DOTALL)
+OPERATOR = re.compile(r"&&|\|\||\|&|\(\)|&>>?|>>|>\||>&|<<<|<<|<>|<&|[<>]\(|.", re.DOTALL)
 WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
 OTHER_REDIRECTS = frozenset({"<", "<<", "<<<", "<>", "<&"})
 HEREDOC = re.compile(r"(?<!<)<<-?\s*(?:(['\"])(.+?)\1|\\?([A-Za-z_][\w.-]*))")
 ENVIRONMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 # A command follows each of these words.
-LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "time"})
+LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "time", "builtin", "command"})
+PIPES = frozenset({"|", "|&"})
+FOLDER_COMMANDS = frozenset({"cd", "pushd", "popd"})
 FILE_NUMBER = re.compile(r"[0-9]*-?")
 ENV_VALUE_OPTIONS = frozenset({"-C", "--chdir", "-u", "--unset", "-S", "--split-string"})
 SESSION_SCRATCHPAD = re.compile(r"claude-[0-9]+")
@@ -74,7 +76,7 @@ CLONE_VALUE_OPTIONS = frozenset({"-b", "--branch", "-o", "--origin", "--depth", 
                                  "-j", "--jobs", "--template", "--shallow-since", "--shallow-exclude",
                                  "--bundle-uri", "--server-option", "--reference-if-able"})
 FILE_COPY_VALUE_OPTIONS = frozenset({"-t", "--target-directory", "-S", "--suffix"})
-MKTEMP_VALUE_OPTIONS = frozenset({"-p", "--tmpdir", "--suffix"})
+MKTEMP_VALUE_OPTIONS = frozenset({"-p", "--suffix"})
 TOUCH_VALUE_OPTIONS = frozenset({"-d", "--date", "-r", "--reference", "-t", "--time"})
 WORKTREE_VALUE_OPTIONS = frozenset({"-b", "-B", "--reason"})
 CARGO_VALUE_OPTIONS = frozenset({"--name", "--vcs", "--edition", "--registry", "--config", "-Z"})
@@ -185,7 +187,7 @@ def temporary_session_folder(folder: Path) -> bool:
 
 def loose_file(path: Path) -> bool:
     """Whether `path` is a new file directly in a shared temporary folder."""
-    return path.parent in (real("/tmp"), real("/tmp/claude")) and not os.path.lexists(path)
+    return path.parent in (real("/tmp"), real("/tmp/claude")) and not allowed(path) and not os.path.lexists(path)
 
 
 def loose_session_file(path: Path) -> bool:
@@ -225,14 +227,17 @@ def managed_creation(path: Path, *, repository_copy: bool = False) -> Path | Non
     return None
 
 
-def expanded(word: str, cwd: Path) -> Path | None:
-    """`word` as a real path from `cwd`, or None when it holds an expansion this hook cannot follow."""
+def expanded(word: str, cwd: Path | None) -> Path | None:
+    """`word` as a real path from `cwd`. None when it holds an expansion this hook cannot follow, or when it is
+    relative to a folder that this hook does not know."""
     text = KNOWN_VARIABLES.sub(lambda match: os.environ.get(match[1] or match[2], ""), word)
     if "$" in text or "`" in text or any(char in text for char in "*?["):
         return None
     if text.startswith("~"):
         text = os.path.expanduser(text)
-    return Path(os.path.realpath(cwd / text))
+    if cwd is None and not os.path.isabs(text):
+        return None
+    return Path(os.path.realpath(text if cwd is None else cwd / text))
 
 
 def without_heredoc_bodies(text: str) -> str:
@@ -315,6 +320,8 @@ class Command:
     written: list[str]
     # The parentheses around the command, by their place in the text. A `cd` in a subshell ends with it.
     subshell: tuple[int, ...] = ()
+    # The operator after the command, or nothing at the end of the text.
+    ended: str = ""
 
 
 def commands(text: str) -> Iterator[Command]:
@@ -346,7 +353,7 @@ def commands(text: str) -> Iterator[Command]:
                     redirect = operator
                     continue
                 if words or written:
-                    yield Command(words, written, subshell)
+                    yield Command(words, written, subshell, operator)
                 words, written = [], []
                 following, redirect = words, ""
                 if operator.endswith("("):
@@ -411,12 +418,12 @@ def copy_arguments(words: list[str], *, rsync: bool) -> tuple[list[str], str | N
     return operands(words, FILE_COPY_VALUE_OPTIONS), copy_target_directory(words)
 
 
-def copy_targets(words: list[str], cwd: Path, *, rsync: bool = False) -> list[Path | None]:
+def copy_targets(words: list[str], cwd: Path | None, *, rsync: bool = False) -> list[Path | None]:
     """Return the destination folders of a recursive copy."""
     return destinations(*copy_arguments(words, rsync=rsync), cwd)
 
 
-def destinations(names: list[str], target_folder: str | None, cwd: Path) -> list[Path | None]:
+def destinations(names: list[str], target_folder: str | None, cwd: Path | None) -> list[Path | None]:
     """Return the path that a copy or a move gives each source."""
     if target_folder is None:
         if len(names) < 2:
@@ -429,8 +436,12 @@ def destinations(names: list[str], target_folder: str | None, cwd: Path) -> list
         return [None]
     if not target.is_dir():
         return [target]
-    return [target / Path(source.rstrip("/")).name if not source.endswith("/") else target
-            for source in sources]
+    return [target if source.endswith("/") else copied_name(target, Path(source).name) for source in sources]
+
+
+def copied_name(folder: Path, name: str) -> Path | None:
+    """The path of a source in `folder`. A name with an expansion, such as `*.md`, gives no path."""
+    return folder / name if expanded(name, folder) is not None else None
 
 
 def has_flag(words: list[str], letter: str, name: str) -> bool:
@@ -438,26 +449,20 @@ def has_flag(words: list[str], letter: str, name: str) -> bool:
     return any(word == name or re.fullmatch(rf"-[a-zA-Z]*{letter}[a-zA-Z]*", word) for word in words)
 
 
-def mktemp_target(words: list[str]) -> list[Path | None]:
+def mktemp_target(words: list[str], cwd: Path | None) -> list[Path | None]:
     """The file or folder that mktemp makes."""
-    folder: str | None = None
     words = list(separated(words, MKTEMP_VALUE_OPTIONS))
-    for index, word in enumerate(words):
-        if word in ("-p", "--tmpdir") and index + 1 < len(words):
-            folder = words[index + 1]
-        elif word.startswith("--tmpdir="):
-            folder = word.split("=", 1)[1]
     names = operands(words, MKTEMP_VALUE_OPTIONS)
-    template = names[0] if names else "tmp.XXXXXXXXXX"
-    if "/" in template and folder is None:
-        return [expanded(template, Path("/"))]
-    base = folder or os.environ.get("TMPDIR") or "/tmp"
-    resolved = expanded(base, Path("/"))
-    return [None if resolved is None else resolved / template]
+    folder = next((words[index + 1] for index, word in enumerate(words[:-1]) if word == "-p"),
+                  next((word.split("=", 1)[1] for word in words if word.startswith("--tmpdir=")), ""))
+    if names and not folder and not has_flag(words, "t", "--tmpdir"):
+        return [expanded(names[0], cwd)]
+    resolved = expanded(folder or os.environ.get("TMPDIR") or "/tmp", cwd)
+    return [None if resolved is None else resolved / (names[0] if names else "tmp.XXXXXXXXXX")]
 
 
-def tar_targets(words: list[str], cwd: Path) -> list[Path | None]:
-    """A tar extraction into a root: every entry of the archive lands loose in it."""
+def tar_targets(words: list[str], cwd: Path | None) -> list[Path | None]:
+    """A tar extraction into a root or a session folder: every entry of the archive lands loose in it."""
     flags = words[0] if words and not words[0].startswith("-") else ""
     extracting = "x" in flags or any(word in ("-x", "--extract", "--get") or re.fullmatch(r"-[a-zA-Z]*x[a-zA-Z]*", word)
                                      for word in words)
@@ -468,10 +473,10 @@ def tar_targets(words: list[str], cwd: Path) -> list[Path | None]:
     target = expanded(folder, cwd) if folder is not None else cwd
     if target is None:
         return [None]
-    return [target / "(archive entries)"] if target in roots() else []
+    return [target / "(archive entries)"] if target in roots() or target.parent == session_root() else []
 
 
-def git_targets(words: list[str], cwd: Path) -> list[Path | None]:
+def git_targets(words: list[str], cwd: Path | None) -> list[Path | None]:
     index = 0
     while index < len(words) and words[index].startswith("-"):
         if words[index] == "-C" and index + 1 < len(words):
@@ -515,13 +520,13 @@ def rsync_preview(words: list[str]) -> bool:
     return False
 
 
-def targets(words: list[str], cwd: Path) -> list[Path | None]:
+def targets(words: list[str], cwd: Path | None) -> list[Path | None]:
     """The folders the command makes; None for one this hook cannot follow."""
     verb, arguments = Path(words[0]).name, words[1:]
     if verb == "mkdir":
         return [expanded(word, cwd) for word in operands(arguments, frozenset({"-m", "--mode", "-Z", "--context"}))]
     if verb == "mktemp":
-        return mktemp_target(arguments) if has_flag(arguments, "d", "--directory") else []
+        return mktemp_target(arguments, cwd) if has_flag(arguments, "d", "--directory") else []
     if verb == "git":
         return git_targets(arguments, cwd)
     if verb == "cp" and any(word in ("--recursive", "--archive") or re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*", word)
@@ -539,7 +544,7 @@ def targets(words: list[str], cwd: Path) -> list[Path | None]:
     return []
 
 
-def file_targets(words: list[str], cwd: Path) -> list[Path | None]:
+def file_targets(words: list[str], cwd: Path | None) -> list[Path | None]:
     """The files the command makes; None for one this hook cannot follow."""
     verb, arguments = Path(words[0]).name, words[1:]
     if verb == "tee":
@@ -549,11 +554,11 @@ def file_targets(words: list[str], cwd: Path) -> list[Path | None]:
     if verb == "cp":
         return destinations(operands(arguments, FILE_COPY_VALUE_OPTIONS), copy_target_directory(arguments), cwd)
     if verb == "mktemp" and not has_flag(arguments, "d", "--directory") and not has_flag(arguments, "u", "--dry-run"):
-        return mktemp_target(arguments)
+        return mktemp_target(arguments, cwd)
     return []
 
 
-def move_targets(words: list[str], cwd: Path) -> Iterator[tuple[Path, bool]]:
+def move_targets(words: list[str], cwd: Path | None) -> Iterator[tuple[Path, bool]]:
     """Each path that mv makes, and whether its source is a folder."""
     if Path(words[0]).name != "mv":
         return
@@ -566,7 +571,7 @@ def move_targets(words: list[str], cwd: Path) -> Iterator[tuple[Path, bool]]:
             yield path, origin is not None and origin.is_dir()
 
 
-def repository_copy(words: list[str], cwd: Path) -> bool:
+def repository_copy(words: list[str], cwd: Path | None) -> bool:
     """Identify repository creation without changing ordinary temporary-file rules."""
     verb = Path(words[0]).name
     if verb == "git":
@@ -592,49 +597,86 @@ def nested_build_copy(path: Path) -> bool:
 
 @dataclass(frozen=True)
 class PlacedCommand:
-    """A simple command without its environment words, and the folder in which it runs."""
+    """A simple command without its environment words, and the folder in which it runs, when the text gives it."""
 
     command: Command
-    cwd: Path
+    cwd: Path | None
 
 
 def without_env(words: list[str]) -> tuple[list[str], str | None]:
     """The command that `env` starts, and the folder that it starts it in."""
     folder: str | None = None
-    words = list(separated(words, ENV_VALUE_OPTIONS))
     while words and (words[0].startswith("-") or ENVIRONMENT_WORD.fullmatch(words[0])):
-        if words[0] in ("-C", "--chdir") and len(words) > 1:
-            folder = words[1]
-        elif words[0].startswith("--chdir="):
-            folder = words[0].split("=", 1)[1]
-        words = words[2 if words[0] in ENV_VALUE_OPTIONS else 1:]
+        option = list(separated(words[:1], ENV_VALUE_OPTIONS))
+        words = words[1:]
+        if option[-1] in ENV_VALUE_OPTIONS and words:
+            option, words = [*option, words[0]], words[1:]
+        if option[0].startswith("--chdir="):
+            folder = option[0].split("=", 1)[1]
+        elif option[-2:-1] in (["-C"], ["--chdir"]):
+            folder = option[-1]
     return words, folder
+
+
+def entered_folder(words: list[str], cwd: Path | None) -> Path | None:
+    """The working folder after cd, pushd or popd, or None when this hook cannot follow it."""
+    names = operands(words[1:], frozenset())
+    if words[0] == "cd" and not names:
+        return real("~")
+    # `cd -`, `pushd +1`, `popd` and `pushd` with no folder use a folder of the past.
+    if words[0] == "popd" or not names or names[0] == "-" or names[0].startswith("+"):
+        return None
+    return expanded(names[0], cwd)
+
+
+class WorkingFolders:
+    """The working folder of each command in a shell text."""
+
+    def __init__(self, cwd: Path) -> None:
+        self.folders: dict[tuple[int, ...], Path | None] = {(): cwd}  # by subshell
+        # The folder before the command list that runs now, and the last operator, by subshell.
+        self.list_start: dict[tuple[int, ...], Path | None] = {}
+        self.ended: dict[tuple[int, ...], str] = {}
+        self.piped: bool = False
+        self.certain: bool = True
+
+    def folder_for(self, command: Command) -> Path | None:
+        """The folder in which the command runs."""
+        shell = command.subshell
+        ended = self.ended.get(shell, "")
+        if ended == "&" and shell in self.list_start:
+            self.folders[shell] = self.list_start[shell]  # the whole list ran in the background
+        cwd = next(self.folders[shell[:depth]] for depth in range(len(shell), -1, -1) if shell[:depth] in self.folders)
+        if ended not in ("&&", "||", *PIPES):
+            self.list_start[shell] = cwd
+        self.piped = command.ended in PIPES or ended in PIPES
+        self.ended[shell] = command.ended
+        # No function call and no branch of a `case` is followed.
+        if command.words[:1] in (["case"], ["function"]) or command.ended == "()" and len(command.words) == 1:
+            self.certain = False
+        return cwd
+
+    def enter(self, command: Command, folder: Path | None) -> None:
+        """Move the later commands. Each command of a pipeline has its own shell."""
+        if not self.piped:
+            self.folders[command.subshell] = folder if self.certain else None
 
 
 def placed_commands(text: str, cwd: Path) -> Iterator[PlacedCommand]:
     """Follow environment words and working folders."""
-    folders: dict[tuple[int, ...], Path] = {(): cwd}  # the working folder of each subshell
+    folders = WorkingFolders(cwd)
     for command in commands(text):
-        words = command.words
-        cwd = next(folders[command.subshell[:depth]] for depth in range(len(command.subshell), -1, -1)
-                   if command.subshell[:depth] in folders)
+        words, folder = command.words, folders.folder_for(command)
         while words and (words[0] in LEADING_WORDS or ENVIRONMENT_WORD.fullmatch(words[0])):
             words = words[1:]
         if words and Path(words[0]).name == "env":
-            words, folder = without_env(words[1:])
-            moved = expanded(folder, cwd) if folder is not None else cwd
-            if moved is None:
-                continue
-            yield PlacedCommand(Command(words, []), moved)
-            yield PlacedCommand(Command([], command.written), cwd)  # the shell opens these files itself
-            continue
-        if words and Path(words[0]).name == "cd":
-            moved = expanded(words[1], cwd) if len(words) > 1 else real("~")
-            if moved is None:
-                return
-            folders[command.subshell] = moved
-            continue
-        yield PlacedCommand(Command(words, command.written), cwd)
+            words, moved = without_env(words[1:])
+            yield PlacedCommand(Command(words, []), expanded(moved, folder) if moved is not None else folder)
+            yield PlacedCommand(Command([], command.written), folder)  # the shell opens these files itself
+        elif words and words[0] in FOLDER_COMMANDS:
+            folders.enter(command, entered_folder(words, folder))
+        else:
+            yield PlacedCommand(Command(words, command.written), folder)
 
 
 @dataclass(frozen=True)
@@ -677,19 +719,19 @@ def judged_commands(text: str, cwd: Path) -> Refused:
     """Judge each command, following `cd` between them."""
     refused = Refused()
     for placed in placed_commands(text, cwd):
-        words, cwd = placed.command.words, placed.cwd
-        files = [expanded(word, cwd) for word in placed.command.written]
+        words, folder = placed.command.words, placed.cwd
+        files = [expanded(word, folder) for word in placed.command.written]
         if words:
-            copying = repository_copy(words, cwd)
-            for path in targets(words, cwd):
+            copying = repository_copy(words, folder)
+            for path in targets(words, folder):
                 if path is not None:
                     refused.add_folder(path, repository_copy=copying)
-            for path, is_folder in move_targets(words, cwd):
+            for path, is_folder in move_targets(words, folder):
                 if is_folder:
                     refused.add_folder(path)
                 else:
                     refused.add_file(path)
-            files.extend(file_targets(words, cwd))
+            files.extend(file_targets(words, folder))
         for path in files:
             if path is not None:
                 refused.add_file(path)
@@ -777,8 +819,8 @@ def bash_input(raw: str) -> tuple[str, Path] | None:
     return command, real(cwd)
 
 
-def remake_session_temp(raw: str) -> None:
-    """Restore only the input session's folder and name its TMPDIR; an error leaves the call allowed."""
+def remake_session_temp(raw: str, *, claude: bool = True) -> None:
+    """Restore only the input session's folder; an error leaves the call allowed."""
     try:
         hook_input = cast(HookInput, json.loads(raw))
         session_id = hook_input.get("session_id")
@@ -786,19 +828,20 @@ def remake_session_temp(raw: str) -> None:
         return
     if not isinstance(session_id, str) or not session_folder.SESSION_ID.fullmatch(session_id):
         return
-    session_folder.restore(session_id)
-    # A session that started without a folder exports TMPDIR only to its Bash commands, not to its hooks.
-    if (not os.environ.get("TMPDIR") and (root := session_folder.session_root()) is not None
-            and (folder := session_folder.folder_for(root, session_id)) is not None):
+    # A Claude session that started without a folder exports TMPDIR only to its Bash commands, not to its hooks.
+    if (claude and not os.environ.get("TMPDIR") and (root := session_folder.session_root()) is not None
+            and (folder := session_folder.indexed_path(root, session_id)) is not None):
         os.environ["TMPDIR"] = str(session_folder.temp_folder(folder))
+    session_folder.restore(session_id)
 
 
-def main() -> None:
+def main(*, claude: bool = True) -> None:
+    """Judge one tool call. A Codex session exports no TMPDIR of its own to its shell."""
     try:
         raw = sys.stdin.read()
     except UnicodeDecodeError:
         return
-    remake_session_temp(raw)
+    remake_session_temp(raw, claude=claude)
     found = bash_input(raw)
     refused = judged_commands(*found) if found is not None else judged_write(raw)
     reason = "\n".join(refused.reasons())

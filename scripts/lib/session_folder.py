@@ -328,14 +328,19 @@ def root_lock(root: Path, *, deadline: float = math.inf) -> Generator[None]:
         yield
 
 
-def folder_for(root: Path, session_id: str) -> Path | None:
-    """Read the folder path from the index. The record establishes ownership."""
+def indexed_path(root: Path, session_id: str) -> Path | None:
+    """The folder path that the index gives. The folder can be absent."""
     try:
         name = os.readlink(root / INDEX / session_id)
     except OSError:
         return None
-    folder = root / name
-    return folder if not name.startswith(".") and Path(name).name == name and not folder.is_symlink() and folder.is_dir() else None
+    return root / name if name and not name.startswith(".") and Path(name).name == name else None
+
+
+def folder_for(root: Path, session_id: str) -> Path | None:
+    """Read the path of a present folder from the index. The record establishes ownership."""
+    folder = indexed_path(root, session_id)
+    return folder if folder is not None and not folder.is_symlink() and folder.is_dir() else None
 
 
 def _indexed_folder(root: Path, session_id: str) -> Path | None:

@@ -3097,6 +3097,21 @@ class EndedWorkTests(RunDataCase):
         named = {line.split(": ")[1] for line in errors.getvalue().splitlines() if line.startswith("tmp sweep: ")}
         self.assertEqual(named, {str(folders[3]), str(folders[4])})
 
+    def test_open_work_in_an_item_folder_keeps_the_item_folder(self) -> None:
+        self.items = {"L1": self.days_ago(20)}
+        beside = self.tmp.parent / "new" / "devtools"
+        _ = self.run_owner(beside / "unit", ENDED_SESSION)
+        outer = self.work("L1", item="L1", parent=beside)
+        inner = self.work("next", item="L1", started=1, parent=outer)
+        roots = replace(self.roots(), units=(str(beside / "unit"),))
+        for kept, reason in ((True, tmp_sweep.HOLDS_WORK), (False, tmp_sweep.ENDED_WORK_REASON)):
+            with self.subTest(kept=kept):
+                entries = {Path(entry.path): entry.reason
+                           for entry in tmp_sweep.judge_entries(roots, self.now, str(self.proc))}
+                self.assertEqual(entries[outer], reason)
+                self.assertEqual(entries[inner] == ended_work.WorkKeepReason.RECENT_END.value, kept)
+            _ = self.work("next", item="L1", parent=outer)
+
     def test_an_unreadable_record_keeps_the_folder_and_names_it(self) -> None:
         folder = self.work("work")
         for text in ("{", "[]", '{"kind": "phase", "id": "", "item": "", "start": "x", "end": ""}'):

@@ -2812,7 +2812,7 @@ The guard also judges these places:
 - **A new folder directly in `/session/<name>`.** The same commands and a file write into a new folder are refused.
   `unit`, `run`, `claude-<uid>` and each folder that exists stay allowed. A session with `TMPDIR` at `/session/<name>` can make folders there.
   The refusal names `progress_history.py work-folder` when that session folder has the state of a unit run, and `$TMPDIR/<name>` for other files.
-- **A new file directly in /tmp, /tmp/claude or `/session/<name>`.** The guard judges `>`, `>>`, `>|`, `&>` and `&>>`, tee, touch, cp, mv, mktemp, Write and NotebookEdit.
+- **A new file directly in /tmp, /tmp/claude or `/session/<name>`.** The guard judges `>`, `>>`, `>|`, `&>`, `&>>` and `>&`, tee, touch, cp, mv, mktemp, Write and NotebookEdit.
   A file, socket or folder that exists stays allowed. A session with `TMPDIR` at `/session/<name>` can make files there.
   The refusal names `$TMPDIR/<name>`.
 

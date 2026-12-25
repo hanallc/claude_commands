@@ -72,6 +72,11 @@ def unit_work_folders(unit: Path) -> Iterator[WorkFolder]:
                               if path.relative_to(unit.parent).parts[0] not in (session_folder.RUN, session_folder.UNIT)), unit)
 
 
+def inner_work_folders(work: WorkFolder) -> tuple[WorkFolder, ...]:
+    """Give each work folder directly in a work folder: more work of a List item is one level lower."""
+    return tuple(_recorded(work.path.glob(f"[!.]*/{work_record.FILE}"), work.run))
+
+
 def _recorded(records: Iterable[Path], run: Path) -> Iterator[WorkFolder]:
     yield from (WorkFolder(path.parent, run) for path in sorted(records) if removal_guard.is_real_directory(path.parent))
 

@@ -252,6 +252,7 @@ LIST_COPY = "no record proves that the run of this List copy ended"
 UNREADABLE = "it cannot be read"
 PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
+HOLDS_WORK = "a work folder in it stays"
 WORKER_USES = "a live worker uses it"
 UNSAVED_WORK = "it holds unsaved git work"
 NOT_EMPTY = "the folder holds a file or too many folders"
@@ -1941,6 +1942,9 @@ def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.W
             return KeptEntry(name, "the work folder is not a real directory")
         if kept := work_use(work, use) or work_keep_marker(path):
             return KeptEntry(name, kept)
+        if any(isinstance(ended_work_folder(inner, items, kept_for, use, now, paths), KeptEntry)
+               for inner in ended_work.inner_work_folders(work)):
+            return KeptEntry(name, HOLDS_WORK)
     except (OSError, ValueError, recorder_state.OldRecorderState):
         return KeptEntry(name, UNREADABLE)
     idle = idle_run_data(path, now, paths)
@@ -1952,7 +1956,7 @@ def ended_work_folder(work: ended_work.WorkFolder, items: dict[str, ended_work.W
 def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
                paths: ProcessUsesKnown) -> Iterator[KeptEntry | RunData]:
     """Judge each work folder. A retired run goes as one folder, so its work folders get no row."""
-    records = (work_record.read(work.path) for work in works)
+    records = (work_record.read(folder.path) for work in works for folder in (work, *ended_work.inner_work_folders(work)))
     items = ended_work.item_ends(record.item for record in records
                                  if isinstance(record, work_record.WorkRecord) and record.item)
     kept_for = ended_work.keep_seconds()

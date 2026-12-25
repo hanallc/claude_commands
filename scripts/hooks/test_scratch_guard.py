@@ -24,6 +24,10 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.cli_fixture import process_boundary, process_boundary_for_case
 
 
+class TempRestore(Protocol):
+    def __call__(self, raw: str, *, claude: bool = True) -> None: ...
+
+
 class RootCache(Protocol):
     def cache_clear(self) -> None: ...
 
@@ -34,7 +38,7 @@ HOOK = Path(__file__).with_name("pre-tool-use-scratch-guard.py")
 BYTECODE = tempfile.TemporaryDirectory(prefix="scratch-guard-bytecode-")
 scratch_guard = importlib.import_module(f"scripts.hooks.{HOOK.stem}")
 hook_main = cast(Callable[[], None], scratch_guard.main)
-remake_session_temp = cast(Callable[[str], None], scratch_guard.remake_session_temp)
+remake_session_temp = cast(TempRestore, scratch_guard.remake_session_temp)
 session_root_cache = cast(RootCache, scratch_guard.session_root)
 configured_roots_cache = cast(RootCache, scratch_guard.configured_roots)
 
@@ -419,7 +423,7 @@ class ScratchGuardTests(unittest.TestCase):
         folder = session / "notes"
         refused = (f"Refused: this makes a new folder in a session folder ({folder}). No cleanup knows it.\n")
         for command in (f"mkdir {folder}", f"mkdir -p {folder}/a/b", f"cp -r ~/rust/hana {folder}", f"mv ~/rust/hana {folder}",
-                        f"mktemp -d {folder}", f"cd {session} && mkdir notes"):
+                        f"mktemp -d {folder}", f"cd {session} && mkdir notes", f"pushd {session}; mkdir notes"):
             with self.subTest(command=command):
                 self.assertEqual(self.reason(self.run_hook(command, temp=own)),
                                  refused + "For other files, use $TMPDIR/<name>")
@@ -430,7 +434,11 @@ class ScratchGuardTests(unittest.TestCase):
                          + "  ~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py work-folder "
                          + f"--session-dir {session}/unit --phase-id <id>\n"
                          + "For other files, use $TMPDIR/<name>")
+        self.assertIn(f"({session}/(archive entries))",
+                      self.reason(self.run_hook(f"tar -xf a.tar -C {session}", temp=own)))
         for command in (f"mkdir -p {session}/unit/a {session}/run/a {session}/claude-1000/a",
+                        f"cp -r ~/rust/hana {session}/run", f"cp -r ~/rust/hana {session}/claude-1000",
+                        f"tar -xf a.tar -C {session}/L12", f"cp $TMPDIR/*.md {session}/", f"cp {own}/*.md {session}/",
                         f"mkdir -p {session}/L12 {session}/L12/a", f"touch {session}/L12/a.log", f"ls {folder}"):
             with self.subTest(command=command):
                 self.assertEqual(self.run_hook(command, temp=own), "")
@@ -465,7 +473,10 @@ class ScratchGuardTests(unittest.TestCase):
                             f"mv ~/a {path}", f"mktemp {path}", f"cd {shared} && touch {self.name}",
                             f"(cd {shared}; date > {self.name})", f"env -C {shared} A=1 touch {self.name}",
                             f"for i in 1 2; do touch {path}; done", f"make >& {path}", f"# don't\ntouch {path}",
-                            f"[[ -d a ]] && date > {path}", f"mktemp -p{shared} {self.name}"):
+                            f"[[ -d a ]] && date > {path}", f"mktemp -p{shared} {self.name}",
+                            f"cd {shared} && mktemp {self.name}", f"cd {shared}; make & touch {self.name}",
+                            f"cd ~ | cat; cd {shared}; touch {self.name}", f"cd $OUT; touch {path}",
+                            f"command touch {path}", f"env -u A -C{shared} touch {self.name}"):
                 with self.subTest(command=command):
                     self.assertEqual(self.reason(self.run_hook(command, temp=own)), text)
             for tool, key in (("Write", "file_path"), ("NotebookEdit", "notebook_path")):
@@ -491,12 +502,20 @@ class ScratchGuardTests(unittest.TestCase):
                             f"echo a \\> {path}", f"date # > {path}", f"touch -c {path}", f"mktemp -u {path}",
                             f"cat <<< '> {path}'", f"cat <<'END-1'\na > {path}\nEND-1", f"cat <<\\EOF\na > {path}\nEOF",
                             f"(cd /tmp && ls) > {self.name}", f"a=$(cd /tmp && pwd); date > {self.name}",
-                            f"env -C /tmp ls > {self.name}", "mktemp", "date > $TMPDIR/a", "mkdir ~/rust 2>/dev/null"):
+                            f"env -C /tmp ls > {self.name}", f"env A=1 cp -uv {present.name} ~/a", f"mktemp {self.name}.XXXX",
+                            f"cp -r ~/rust/hana /tmp/claude-{secrets.randbits(40)}",
+                            # Each of these leaves the shell in its folder, or this hook cannot follow it.
+                            f"cd /tmp & touch {self.name}", f"cd /tmp && ls & touch {self.name}",
+                            f"cd /tmp | touch {self.name}", f"ls |\n cd /tmp; touch {self.name}",
+                            f"f() {{ cd /tmp; ls; }}; touch {self.name}", f"function f {{ cd /tmp; }}; touch {self.name}",
+                            f"case $x in a) cd /tmp;; b) touch {self.name};; esac", f"cd /tmp; cd -; touch {self.name}",
+                            "mktemp", "date > $TMPDIR/a", "mkdir ~/rust 2>/dev/null"):
                 with self.subTest(command=command):
                     self.assertEqual(self.run_hook(command, temp=own), "")
             self.assertEqual(self.write_hook("Write", "file_path", Path(present.name)), "")
         for command in (f"[[ a > {self.name} ]]", f"(( a > {self.name} ))", f"echo $((a > {self.name}))",
-                        "make 2>&1", "make >&2", "touch -mt 202601010000 ~/a"):
+                        "make 2>&1", "make >&2", "touch -mt 202601010000 ~/a", f"pushd ~/rust; date > {self.name}",
+                        f"builtin cd ~/rust && touch {self.name}", f"pushd ~/rust; popd; touch {self.name}"):
             with self.subTest(command=command):
                 self.assertEqual(self.run_hook(command, Path("/tmp"), temp=own), "")
 
@@ -506,6 +525,18 @@ class ScratchGuardTests(unittest.TestCase):
             self.assertEqual(self.run_hook("mktemp"), "")
             self.assertEqual(self.run_hook("mktemp -d"), "")
             self.assertIn("Use $TMPDIR/<name>", self.reason(self.run_hook(f"touch {folder}/a.log")))
+            self.assertTrue((folder / "unit" / "tmp").is_dir())
+
+    def test_a_codex_session_with_no_tmpdir_gets_no_recorded_folder(self) -> None:
+        # Codex exports no TMPDIR to the shell of its commands.
+        folder = self.recorded_session_folder()
+        payload = json.dumps({"session_id": "scratch-session"})
+        with mock.patch.dict(os.environ, {"TMPDIR": ""}):
+            remake_session_temp(payload, claude=False)
+            self.assertEqual(os.environ["TMPDIR"], "")
+            self.assertTrue(folder.is_dir())
+            remake_session_temp(payload)
+            self.assertEqual(os.environ["TMPDIR"], str(folder / "unit" / "tmp"))
 
 
 def tearDownModule() -> None:
