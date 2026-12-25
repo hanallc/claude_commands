@@ -1515,10 +1515,11 @@ def tool_request(pending: PendingTool) -> str | None:
 def script_description(pending: PendingTool) -> str:
     """The description of a code mode script. A Poll call waits for the newest REPL call before it."""
     arguments = pending.input
+    nothing: dict[str, object] = {}
     if pending.name == "Poll" and pending.transcript is not None:
         with suppress(OSError):
-            arguments = next((block.get("input", {}) for line in lines_from_end(pending.transcript) if b'"REPL"' in line
-                              for block in reversed(blocks_of(transcript_entry(line))) if block.get("name") == "REPL"), {})
+            arguments = next((block.get("input", nothing) for line in lines_from_end(pending.transcript) if b'"REPL"' in line
+                              for block in reversed(blocks_of(transcript_entry(line))) if block.get("name") == "REPL"), nothing)
     description = arguments.get("description")
     return " ".join(description.split()).rstrip(".") if isinstance(description, str) else ""
 
