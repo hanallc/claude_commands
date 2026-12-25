@@ -2630,6 +2630,12 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 return AdmissionRefused(f"{run}: the run has ended dispatch admission")
             allowed = worker_admission.WorkerStartAllowed(name.value, parent, run,
                 worker_admission.ExistingWorkerSlot(existing) if existing is not None else worker_admission.NewWorkerSlot())
+            conversation = worker_admission.SourceConversation.HAND_OFF
+            if last in (LastPass.OPEN_PHASE, LastPass.OTHER_WORK):
+                conversation = worker_admission.SourceConversation.LEAVE
+            elif (last is LastPass.THIS_PHASE and existing is not None
+                    and worker_admission.replaced_session(run, existing) is not None):
+                conversation = worker_admission.SourceConversation.FROM_REPLACED
             target = SelectedWorkers(frozenset({name.value})) if selection == "by_name" else selection
             with worker_admission.worker_operation(allowed):
                 if fields is None:
@@ -2647,9 +2653,7 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 result = _start_locked(owner, name, role, policy, account, allowed, held, codex, paths,
                                        keep_model=keep_model, selection=target, dispatch_run=dispatch_run,
                                        recorder_lock=recorder_lock, berth_session=berth_session, binding=binding,
-                                       conversation=(worker_admission.SourceConversation.LEAVE
-                                                     if last in (LastPass.OPEN_PHASE, LastPass.OTHER_WORK)
-                                                     else worker_admission.SourceConversation.HAND_OFF))
+                                       conversation=conversation)
                 if isinstance(result, OpenWorker) and existing is not None:
                     wake_worker_results(held, result.row.id)
                 if isinstance(result, OpenWorker) and result.row.role != staff.KnownWorkerRole(role):
@@ -3140,9 +3144,12 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
     try:
         if switching:
             request = hashlib.sha256(f"{row.current_session if row else ''}:{policy.settings.kind}".encode()).hexdigest()
+            linked = progress_history.recorded_dispatch_run(row.id) if row is not None else None
+            last_run = (linked.directory if isinstance(linked, progress_history.RecordedDispatchRun)
+                        and linked.directory != allowed.run.resolve() else None)
             published = worker_admission.switch_worker(allowed, policy.settings.kind, start=start,
                 dispatch=worker_admission.DispatchOwner.TURN_SUBMISSION, cleanup=cleanup, request=request,
-                launch_home=launch_home, conversation=conversation)
+                launch_home=launch_home, conversation=conversation, last_run=last_run)
             row = published.row
             switched = True
         else:

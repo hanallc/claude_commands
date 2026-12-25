@@ -25,7 +25,7 @@ from types import SimpleNamespace
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import asdict, replace
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from typing import Literal, TextIO, cast, final, override
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -563,11 +563,16 @@ class WorkerCommandTests(unittest.TestCase):
 
     def next_phase(self, phase: str) -> None:
         """Finish the open phase, then start the named one."""
-        for arguments in (["finish-phase", "--status", "completed"],
-                          ["start-phase", "--phase-id", phase, "--phase-title", "Next phase"]):
-            with (patch.object(sys, "argv", ["progress_history.py", *arguments, "--session-dir", str(self.run_dir)]),
-                  redirect_stdout(io.StringIO())):
-                progress_history.main()
+        self.record_phase("finish-phase", "--status", "completed")
+        self.open_phase(phase)
+
+    def open_phase(self, phase: str) -> None:
+        self.record_phase("start-phase", "--phase-id", phase, "--phase-title", "Next phase")
+
+    def record_phase(self, *arguments: str) -> None:
+        with (patch.object(sys, "argv", ["progress_history.py", *arguments, "--session-dir", str(self.run_dir)]),
+              redirect_stdout(io.StringIO())):
+            progress_history.main()
 
     @contextmanager
     def rename_at_worker_lock(self, row: staff.StaffRow, name: str, *, replacement: staff.StaffRow | None = None
@@ -3902,41 +3907,111 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertEqual(current.id, staff_id)
                     self.assertNotEqual(current.current_session, stopped.current_session)
 
+    def assign_work(self, phase: str, name: str = "repair") -> worker.DispatchSubmission | worker.ExitCode:
+        prompt = self.prompt.with_name(f"{name}-{phase}.md")
+        atomic_file.write_text_atomic(prompt, f"Do the {name} of phase {phase}.\n")
+        return worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse("impl"), "impl", prompt,
+            session_dir=self.run_dir, slot="impl", phase=phase, kind="impl",
+            launcher_command=["assign.sh", "--phase", phase, "--prompt", str(prompt)],
+            reply=self.run_dir / f"{name}-{phase}-reply.md")
+
+    def stop_before_the_prompt(self, row: staff.StaffRow, phase: str) -> staff.StaffRow:
+        """Publish a new session for the phase, then stop its start before the pass begins."""
+        with (patch.object(progress_history, "begin_dispatch", side_effect=OSError("stopped")),
+              self.assertRaises(OSError)):
+            _ = self.assign_work(phase)
+        stopped = staff.by_id(row.id)
+        assert stopped is not None
+        self.assertNotEqual(stopped.current_session, row.current_session)
+        _ = self.fixture.world.stop(stopped, self.fixture.world)
+        for path in Path(os.environ["NOTIFIER_SESSIONS_DIR"]).glob("*.json"):
+            if stopped.current_session in path.read_text():
+                path.unlink()
+        return stopped
+
+    def assert_prompt_names_extract(self, row: staff.StaffRow) -> staff.StaffRow:
+        """The last prompt names an extract of the given session. Return the row that got the prompt."""
+        pane, line = self.agent.submitted[-1]
+        extract = worker_admission.handoff_path(self.run_dir, row)
+        self.assertTrue(line.startswith(f"Read the transcript extract: {extract}.\n"), line)
+        self.assertIn(str(row.current_session), extract.read_text().splitlines()[0])
+        current = self.agent.row(pane)
+        self.assertEqual(current.id, row.id)
+        self.assertNotEqual(current.current_session, row.current_session)
+        return current
+
+    def repair_after_stopped_new_work(self, starts: AbstractContextManager[object]) -> None:
+        with fake_unit_host.private_process_registry(), starts:
+            self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+            row = self.agent.row(self.agent.submitted[-1][0])
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+            self.open_phase("9")
+            stopped = self.stop_before_the_prompt(row, "9")
+            self.assertIs(self.assign_work("8"), worker.DispatchSubmission.SUBMITTED)
+            current = self.assert_prompt_names_extract(row)
+            self.assertNotEqual(current.current_session, stopped.current_session)
+            self.assertIsNone(worker_admission.replaced_session(self.run_dir, current))
+
+    def test_a_codex_repair_gets_the_extract_after_stopped_new_work(self) -> None:
+        self.repair_after_stopped_new_work(
+            patch.object(stop_resume, "release_source", side_effect=self.fixture.release_source))
+
+    def test_a_claude_repair_gets_the_extract_after_stopped_new_work(self) -> None:
+        self.use_claude_workers()
+        self.repair_after_stopped_new_work(self.starts_without_transcript())
+
+    def test_a_repair_gets_the_extract_after_a_failed_launch_of_new_work(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        self.assertIsInstance(staff.backend(row), staff.CodexBackend)
+        self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+        self.use_claude_workers()
+        self.open_phase("9")
+        with fake_unit_host.private_process_registry(), self.starts_without_transcript():
+            with patch.object(staff, "update_current_session", side_effect=staff.StaffRefused("publication unavailable")):
+                self.assertIsNot(self.assign_work("9"), worker.DispatchSubmission.SUBMITTED)
+            kept = staff.by_id(row.id)
+            assert kept is not None
+            self.assertEqual(kept.current_session, row.current_session)
+            self.assertIs(self.assign_work("8"), worker.DispatchSubmission.SUBMITTED)
+            _ = self.assert_prompt_names_extract(row)
+
+    def test_a_second_repair_after_an_accepted_family_change_keeps_the_session(self) -> None:
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        row = self.agent.row(self.agent.submitted[-1][0])
+        self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+        self.use_claude_workers()
+        with fake_unit_host.private_process_registry():
+            with self.starts_without_transcript():
+                self.assertIs(self.assign_work("8"), worker.DispatchSubmission.SUBMITTED)
+            current = self.assert_prompt_names_extract(row)
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+            extract = worker_admission.handoff_path(self.run_dir, row)
+            saved, prompts = extract.read_bytes(), len(self.agent.submitted)
+            self.assertIs(self.assign_work("8", "second-repair"), worker.DispatchSubmission.SUBMITTED)
+        self.assertEqual(len(self.agent.submitted), prompts + 1)
+        pane, line = self.agent.submitted[-1]
+        self.assertEqual(self.agent.row(pane).current_session, current.current_session)
+        self.assertNotIn("Read the transcript extract", line)
+        self.assertEqual(extract.read_bytes(), saved)
+
     def assign_after_a_stopped_family_change(self, phase: str) -> tuple[str, Path]:
         """Stop a Codex to Claude change before its prompt in phase 8, then assign work in the named phase."""
-        parent = self.fixture.parent
-        repair = self.prompt.with_name("repair.md")
-        atomic_file.write_text_atomic(repair, "Repair the phase.\n")
-
-        def assign(target: str) -> worker.DispatchSubmission | worker.ExitCode:
-            return worker.dispatch(parent.id, staff.WorkerName.parse("impl"), "impl", repair,
-                session_dir=self.run_dir, slot="impl", phase=target, kind="impl",
-                launcher_command=["assign.sh", "--phase", target], reply=self.run_dir / f"repair-{target}.md")
-
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         row = self.agent.row(self.agent.submitted[-1][0])
         self.assertIsInstance(staff.backend(row), staff.CodexBackend)
         self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
         self.use_claude_workers()
         with fake_unit_host.private_process_registry(), self.starts_without_transcript():
-            with (patch.object(progress_history, "begin_dispatch", side_effect=OSError("stopped")),
-                  self.assertRaises(OSError)):
-                _ = assign("8")
-            stopped = staff.by_id(row.id)
-            assert stopped is not None
-            self.assertNotEqual(stopped.current_session, row.current_session)
+            stopped = self.stop_before_the_prompt(row, "8")
             extract = worker_admission.handoff_path(self.run_dir, row)
             saved = extract.read_bytes()
             self.assertIs(worker_admission.dispatch_record(self.run_dir, row.name).state,
                           worker_admission.SwitchState.CREATION_INTENT_RECORDED)
-            _ = self.fixture.world.stop(stopped, self.fixture.world)
-            for path in Path(os.environ["NOTIFIER_SESSIONS_DIR"]).glob("*.json"):
-                if stopped.current_session in path.read_text():
-                    path.unlink()
             if phase != "8":
                 self.next_phase(phase)
             prompts = len(self.agent.submitted)
-            self.assertIs(assign(phase), worker.DispatchSubmission.SUBMITTED)
+            self.assertIs(self.assign_work(phase), worker.DispatchSubmission.SUBMITTED)
             self.assertEqual(len(self.agent.submitted), prompts + 1)
             pane, line = self.agent.submitted[-1]
             current = self.agent.row(pane)

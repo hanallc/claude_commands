@@ -31,6 +31,9 @@ A start can stop before the first prompt and leave a closed Claude worker whose 
 The next assignment starts a new session for that worker, because Claude cannot resume such a session.
 If that assignment has the same run and phase after a change of model family, its prompt names the extract that the stopped start saved.
 If that assignment is new work, or no extract was saved, its prompt names no extract.
+The switch record keeps `replaced_session`, the session of the last pass, from a session change until the next pass begins.
+If new work replaced that session and stopped before its pass began, a repair starts a new session, and its prompt names an extract of `replaced_session`.
+If the transcript of `replaced_session` is missing, the launcher refuses the repair with one line.
 If a Claude home is unreadable, that assignment stops and starts no session.
 A stopped pass of an earlier session does not hold a worker that has a new session.
 If the last pass or its phase is unreadable, the launcher refuses with one line and starts no session.

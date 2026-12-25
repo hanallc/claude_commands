@@ -1947,6 +1947,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
         finally:
             if enrolled and record_status:
                 os.environ[progress_history.ASSIGN_STATUS_FILE_ENV] = record_status
+        worker_admission.forget_replaced_session(session_dir, current.name)
         saved = pass_recorder.dispatch_delivery(worker_panes.worker_pass(started.row, session_dir))
         if not saved.line:
             dispatch_id = dispatch_id or instance
