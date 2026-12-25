@@ -148,12 +148,14 @@ A damaged approved report gives no compare. The error goes to stderr and stops n
 Run `~/.claude/scripts/lib/py -B ~/.claude/scripts/production/check_changes_view.py --backup <backup of the stop> --tables <saved tables> --moved-at <ISO time with zone> --json <file>`.
 `--moved-at` must not be earlier than the last log event that the move wrote. A later time is safe.
 Exit 0 means no difference, or only permitted classes. Exit 1 means a difference. Exit 2 means that the input is not usable, or that the page cannot read or show a record.
-Remove the older result file before you start that command. Run the command directly before `full`. Continue only if it wrote a new file.
+Use only a file that the command on the current main wrote, because an older version can miss a lost change. Remove the older result file before you start that command. Run the command directly before `full`. Continue only if it wrote a new file.
 Exit code 0 or 1 alone does not prove a new file, because Python also gives exit code 1 if the program cannot start.
 The keys of the file are `time`, `total`, `total_before`, `different`, `permitted`, `after_move` and `classes`. Each class has `class`, `count`, `permitted` and `examples`.
 The command `full` reads the file before it removes a file, and saves it as `changes.json` in the report folder. It saves the file before it makes the copy. An absent file, or a file that is not UTF-8, stops the command with an error before it removes a file.
-All differences in `different` are one failure on the page. An old change that the new view lost is in `different`. Its class starts with "not shown now" if an item showed the change before, and with "not read now" if no item showed it.
-An old change that the new view does not read is always in `different`, also if its item changed after the move.
+All differences in `different` are one failure on the page.
+An old change that the new view does not read is in `different`, also if its item changed after the move.
+An old change that the new view reads but does not show on its item is in `after_move` if the item changed after the move. If not, it is in `different`.
+`permitted` counts the three classes that are always permitted, and each class that `--permit <class>` names. The help text of the command gives the three classes.
 The page shows `total` and `total_before` as information. Two different numbers alone are not a failure, because a person can file a change after the move.
 The page shows the time of the check. A file is damaged if a key is absent, a count is not a whole number of 0 or more, or a total is 0.
 It is also damaged if the time has no zone, or if the counts of the classes do not add up to `different` and `permitted`.
