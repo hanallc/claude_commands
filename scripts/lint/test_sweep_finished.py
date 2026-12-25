@@ -33,6 +33,7 @@ from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_hold import build_hold, cargo_folder
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
+from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
 from scripts.lib import judged_outputs, removal_approval, session_folder, target_leftovers
@@ -224,6 +225,12 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertRegex(printed, r"(?m)^sweep steps: ")
         self.assertIn("sweep notices stopped: a stop signal\n", printed)
 
+    def publish_empty_queue(self) -> None:
+        """Select a private build log with the fresh view of an empty queue."""
+        build_log = self.base / "buildlog"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(build_log)})))
+        publish_queue_view(build_log)
+
     def finished_output_for_removal(self) -> Path:
         folder, = self.finished_outputs_for_removal("proof")
         return folder
@@ -238,7 +245,7 @@ class FinishedFolderTests(unittest.TestCase):
         names = removal_guard.KnownNames(frozenset(repositories), frozenset({"unit"}))
         guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
         _ = self.enterContext(mock.patch.object(removal_guard, "read", return_value=guard))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.base / "buildlog")})))
+        self.publish_empty_queue()
         _ = self.enterContext(mock.patch.object(finished_output, "form_folder_use", partial(
             finished_output.form_folder_use, check_hold=lambda _: False,
             read_linux_uses=partial(finished_output.process_uses, proc=str(self.proc)),
@@ -985,6 +992,7 @@ class FinishedFolderTests(unittest.TestCase):
             self.assertEqual((folder / "debug" / "output").read_text(), CANARY)
 
     def test_finished_outputs_share_one_process_scan(self) -> None:
+        self.publish_empty_queue()
         (self.worktrees / "proof").mkdir(parents=True)
         idle = output(self.build, "idle")
         busy_file = output(self.build, "busy-file")
