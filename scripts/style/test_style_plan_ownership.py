@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import remove_ledger_guards, ticket_owner_id
 
 import sqlite3
 import unittest
@@ -289,7 +289,9 @@ class StylePlanTests(StylePlanFixture):
         ledger = self.ledger()
         ledger.ticket_assign(ticket, "main")
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            put_back = remove_ledger_guards(connection, "guard_ticket_decision")
             _ = connection.execute("UPDATE tickets SET finding_ids='[]' WHERE id=?", (ticket,))
+            put_back()
             _ = connection.execute("UPDATE held_findings SET build_ticket=''")
         self.write(self.sources[0], "pub fn approved_change() {}\n")
         code, message = self.reference_gate(ticket)

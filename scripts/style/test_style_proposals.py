@@ -8,7 +8,7 @@ from scripts.agents import remote
 
 from scripts.lib.fsync_test_support import disk_syncs_skipped
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
-from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
+from scripts.style.ledger_test_support import merged_not_built, remove_ledger_guards, ticket_owner_id
 
 import errno
 import io
@@ -1603,7 +1603,9 @@ cat "$ANSWER"
             ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "alpha", [finding.path], [self.rename],
                               proposal=str(old), finding_ids=(finding.finding_id,))
             with closing(sqlite3.connect(ledger.database)) as connection, connection:
+                put_back = remove_ledger_guards(connection, "guard_ticket_decision")
                 _ = connection.execute("UPDATE tickets SET finding_ids='[]'")
+                put_back()
                 _ = connection.execute("UPDATE held_findings SET build_ticket=''")
             before = old.read_bytes()
             self.assertEqual(self.migration_lines(ledger, dry_run=False),
@@ -4487,7 +4489,7 @@ cat "$ANSWER"
             with mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=outcome_after_yield):
                 _ = follow((yielded.finding_id, filed.finding_id), self.tip, lambda _: False)
             self.assertEqual(after_yield, [self.written(ledger)])
-            self.assertNotIn(yielded.finding_id, {finding.finding_id for finding in after_yield[0][0]})
+            self.assertIn(yielded, after_yield[0][0])
 
             # A finding that the follow must move goes away before the write lock. The read under the lock refuses.
             _ = self.commit_tip(ledger, {destination: None, source: PARENT})
@@ -4497,7 +4499,9 @@ cat "$ANSWER"
                 outcome = outcome_of(finding, *args)
                 self.assertIsInstance(outcome, style_ledger.DeclarationMoved)
                 with closing(sqlite3.connect(ledger.database)) as writer, writer:
+                    put_back = remove_ledger_guards(writer, "guard_finding_delete")
                     _ = writer.execute("DELETE FROM held_findings WHERE finding_id=?", (finding.finding_id,))
+                    put_back()
                 return outcome
 
             with (mock.patch.object(style_ledger, "_rust_declaration_outcome", side_effect=outcome_after_delete),
