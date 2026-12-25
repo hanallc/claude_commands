@@ -656,7 +656,7 @@ Both modes print `kept <worktree>: <reason>` for each worktree that stays, for e
 On Linux, a sweep that a land starts runs as a transient user unit. Its lines go to the user journal with the identifier `python3`.
 The sweep checks the rule above again before `finish` reads origin, and again under the publication names of the checkout (`sweep.WorktreeEndCheck`).
 Under the `<worktree>.lock` file it checks the open work and HEAD again, and requests normal release of the checkout's Berth reservations.
-A refusal keeps the worktree and prints the reason. After the release, it takes the move lock for `git worktree remove`, which refuses a changed worktree. It does not wait for the move lock.
+A refusal keeps the worktree and prints the reason. After the release, it takes the move lock and checks HEAD one more time. Then it runs `git worktree remove`, which refuses a changed worktree. It does not wait for the move lock.
 If another worktree command holds the move lock, the checkout stays until the next sweep, without its reservations.
 The sweep holds the worktree lock through the removal.
 If a process takes that lock after the check, the sweep keeps the worktree.

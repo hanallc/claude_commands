@@ -6582,14 +6582,16 @@ def worktree_end_marker(path: Path) -> Path:
 def registered_worktree(source: Path, path: Path) -> bool:
     """Tell if the path is a checkout that the repository registers. The rest of a broken removal is not.
 
-    A failed read raises OSError, because it does not prove a broken removal.
+    A failed read raises OSError, because it does not prove a broken removal. An absent repository is such a read.
     """
     try:
-        common = git_files.at(path).common_dir
-        return (common == git_files.at(source).common_dir
-                and any(tree.path == path for tree in worktrees.linked_trees(source)))
-    except (git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
-        return False
+        common = git_files.at(source).common_dir
+        try:
+            if git_files.at(path).common_dir != common:
+                return False
+        except (git_files.NotACheckout, git_files.MissingReferencedGitDirectory):
+            return False
+        return any(tree.path == path for tree in worktrees.linked_trees(source))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, worktree_records.Refused) as error:
         raise OSError(f"cannot tell if Git registers the checkout: {removal_guard.single_line(error)}") from error
 

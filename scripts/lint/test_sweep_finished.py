@@ -1392,6 +1392,40 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.parts(), (True, True, True, True), printed)
         self.assertFalse(sweep.worktree_end_marker(landed).exists())
 
+    def test_a_head_that_changes_in_the_reservation_release_keeps_every_part(self) -> None:
+        from scripts.direct import phase_reservation
+
+        landed = self.push_landed(built=True)
+
+        def release(checkout: Path, *_arguments: object, **_options: object) -> list[str]:
+            self.git(checkout, "switch", "-q", "--detach")
+            self.git(checkout, "commit", "-q", "--allow-empty", "-m", "Work without a branch")
+            return []
+
+        with mock.patch.object(phase_reservation, "release_before_removal", release):
+            printed = self.sweep("remove")
+        self.assertIn(f"kept {str(landed)!r}: HEAD is detached; expected refs/heads/landed\n", printed)
+        self.assertEqual(self.parts(), (True, True, True, True), printed)
+        self.assertFalse(sweep.worktree_end_marker(landed).exists())
+
+    def test_a_marker_stays_when_the_repository_of_a_checkout_is_absent(self) -> None:
+        landed = self.push_landed()
+        marker = sweep.worktree_end_marker(landed)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        _ = marker.write_text(str(landed))
+        _ = self.source.rename(self.base / "moved")
+        notices = sweep.SweepNotices()
+        token = sweep.SWEEP_NOTICES.set(notices)
+        try:
+            with redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(sweep.unfinished_worktree_ends(removal_guard.RemovalList(removal_guard.Tool.BUILD)), [])
+        finally:
+            sweep.SWEEP_NOTICES.reset(token)
+        self.assertIn(f"kept {landed}: cannot tell if Git registers the checkout: ", printed.getvalue())
+        self.assertNotIn("remove the rest by hand", printed.getvalue())
+        self.assertIn(landed, notices.failures)
+        self.assertTrue(marker.exists())
+
     def test_the_reservation_release_runs_without_the_move_lock(self) -> None:
         from scripts.direct import phase_reservation
 

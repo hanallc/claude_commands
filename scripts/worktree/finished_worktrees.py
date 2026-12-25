@@ -470,6 +470,9 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked
         with worktrees.move_lock():
             if reason := build_folders.publication_removal_use(names):
                 return worktrees.Kept(path, reason)
+            # The release can take long. A commit on a detached HEAD would have no ref after the removal.
+            if recheck is not None and (reason := worktrees.head_branch_change(path, branch)):
+                return worktrees.Kept(path, reason)
             failed = git_remove_checkout(path, repository, discard=discard)
             if recheck is not None and not os.path.lexists(path):
                 recheck.removed()
