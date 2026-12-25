@@ -9763,12 +9763,15 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key),changed:ended=>{
- for(const [id,{key,show}] of unsavedSends){
-  const isUnsaved=waitingRows.showsUnsaved(id,key);
+ // The save holds again before its row can leave, so the table keeps the details of that row open.
+ for(const [id,send] of unsavedSends) if(!waitingRows.isFailed(id)) holdRefresh(send,true);
+ for(const [id,{item,show,showsOthers}] of unsavedSends){
+  const isUnsaved=waitingRows.showsUnsaved(id,showsOthers ? item : undefined);
   if(isUnsaved!==undefined) show(isUnsaved);
  }
  tableView.apply(false);
  markSavedAnswers();
+ for(const [id,send] of unsavedSends) if(waitingRows.isFailed(id)) holdRefresh(send,false);
  if(ended){
   returnRefusedWords();
   void pageRefresh.refresh(true);
@@ -9776,21 +9779,51 @@ const waitingRows=createWaitingPresses({resolve:key=>resolveListKey(content,key)
 }});
 // The page of a send brings its item back while the server has not saved the press.
 const unsavedSends=new Map();
-/** Call `show` when a send, or a different press on the item of `key`, is not saved, and again when it is. */
-function followSend(send,show,key){
+/**
+ * Call `show` when this send on `item` is not saved, and again when it is. With `showsOthers`, a different press on the item counts too.
+ * The caller starts the List save before the send, and ends it after the send. `send` calls its second argument if the caller ends it before that.
+ */
+function followSend(item,send,show,showsOthers=false){
+ const press={item,show,showsOthers,holdsRefresh:true};
  let sendId;
- return send(id=>{sendId=id;unsavedSends.set(id,{key,show});}).finally(()=>{
+ return send(id=>{sendId=id;unsavedSends.set(id,press);},()=>{
+  if(!press.holdsRefresh){holdRefresh(press,true);refreshAfterListSave(true);}
+  press.saveEnded=true;
+ }).finally(()=>{
   // This page has the refusal, so no later page gives the words back again.
   returnRefusedWords();
+  holdRefresh(press,true);
   unsavedSends.delete(sendId);
  });
 }
-function followHold(hold,show,key){
+function followHold(item,hold,show,showsOthers){
  const post=hold.post;
- hold.post=(url,options,...args)=>followSend(follow=>post(url,{...options,onRequestId(id){
+ hold.post=(url,options,...args)=>followSend(item,(follow,endSave)=>post(url,{...options,onRequestId(id){
   follow(id);
   options.onRequestId?.(id);
- }},...args),show,key);
+ },
+ // The form ends its List save when the server has the press and only the delivery waits.
+ onPending:options.onPending && (async reply=>{
+  const isSaved=await options.onPending(reply);
+  if(isSaved) endSave();
+  return isSaved;
+ })},...args),show,showsOthers);
+}
+/** A failed save can take minutes, so it does not stop the refresh of the other rows. Its own row waits for its result. */
+function holdRefresh(send,holds){
+ if(send.saveEnded || send.holdsRefresh===holds) return;
+ send.holdsRefresh=holds;
+ if(holds){
+  startListSave();
+  refreshNeeded=true;
+ }else{
+  saving--;
+  refreshAfterListSave(true);
+ }
+}
+/** The items with a press of this page that is not saved. */
+function unsavedItems(){
+ return new Set([...unsavedSends.values()].filter(send=>!send.holdsRefresh).map(send=>resolveListKey(content,send.item)));
 }
 waitingRows.read(content.dataset.waitingPresses,-Infinity);
 /** Show the text in place of the buttons in the open item. */
@@ -11493,7 +11526,7 @@ function markNewQuestionAnswers(shown,latest){
  }
 }
 function showStudioQuestionUpdate(item,show){
- if(saving || !studioQuestionUpdateIsPending(item)) return;
+ if(saving || unsavedItems().has(item.dataset.key) || !studioQuestionUpdateIsPending(item)) return;
  const latest=pendingStudioQuestionUpdate.latest;
  const shown=recordDetails(item),incoming=recordDetails(latest);
  const focus=show===document.activeElement;
@@ -11598,7 +11631,7 @@ function bindStudioQuestion(item,card,form,view){
   let endUnsaved;
   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!staysInPlace,
    undoPressed:()=>endUnsaved ? undefined : takeBack()});
-  followHold(hold,isUnsaved=>{
+  followHold(key,hold,isUnsaved=>{
    if(isUnsaved===Boolean(endUnsaved)) return;
    if(isUnsaved){
     if(!staysInPlace){hold.restore();preview?.restore();}
@@ -11785,7 +11818,7 @@ async function replaceOldDetail(key,view,old){
   return row?.dataset.key===key && view.openSession===session && old.hasAttribute('data-old-detail') &&
    recordDetails(row).contains(old) ? row : null;
  };
- const inUse=row=>saving || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
+ const inUse=row=>saving || unsavedItems().has(key) || listEditorOpen(row) || dateTimePickerOpen(recordDetails(row)) || sequenceFieldInUse(row);
  try{
   while(shown()){
    const version=shown().dataset.listCardVersion,saveVersion=listSaveVersion;
@@ -11926,6 +11959,8 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
    refreshAfterListSave(Boolean(result));
   };
  },
+ // The rows of the section show the press in their own way.
+ followGo:(key,send)=>followSend(key,send,()=>{}),
  changed:({held,questions})=>{
   stopQuestions=new Set(questions.map(key=>resolveListKey(content,key)));
   tableView.apply(false);
@@ -12550,7 +12585,7 @@ function bindAgentReply(form,item,view){
    if(row.hidden) focusAfterAsk(item.dataset.key);
   };
   try{
-   const {response,result}=await followSend(follow=>postListAction(data,{hasWords:Boolean(field.value.trim()),
+   const {response,result}=await followSend(item.dataset.key,follow=>postListAction(data,{hasWords:Boolean(field.value.trim()),
     buttonName:button.getAttribute('aria-label') || button.textContent.trim(),
     onRequestId:id=>{follow(id);pending.requestId=id;},onStored:showStored}),showUnsaved);
    reply=result;
@@ -13431,7 +13466,7 @@ function bindFeedbackForm(form,view=tableView){
      previewSave(previewed);
     }
    };
-   followHold(hold,showUnsavedSend,key);
+   followHold(key,hold,showUnsavedSend,true);
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
     const undoConfirms=heldSave && result.unpark_outcome==='cleared';
@@ -14770,7 +14805,7 @@ document.addEventListener('submit',async event=>{
  const answer=readAnswer(key);
  let refreshListToken=false,result;
  try{
-  result=await followSend(follow=>sendGoAnswer(path,data,()=>{},(reason,refused)=>{
+  result=await followSend(key,follow=>sendGoAnswer(path,data,()=>{},(reason,refused)=>{
    finish(false);
    answer.end(false);
    if(refused) draft?.returned();
@@ -15130,7 +15165,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!current()) return;
  await applyDelivery(response);
  if(!current() || pageRefresh.pageHidden()) return;
- const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen() ||
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || unsavedItems().size>0 || studioPointerHold || listEditorOpen() ||
   sequenceFieldInUse(tableView.openItem));
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
@@ -15166,6 +15201,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   }
   // The rows show the change after the dialog closes.
   if(readPresses()) refreshNeeded=true;
+  if(unsavedItems().has(item.dataset.key)){
+   markSavedAnswers([item]);
+   return;
+  }
   restoreAnswerFailures([snapshot]);
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
@@ -15260,7 +15299,29 @@ function applyListSnapshot(fresh){
   else answerNotices.delete(key);
  }
 }
+/** Put the present row of each press that is not saved in place of its fresh row, so the buttons of the press do not come back. */
+function keepUnsavedRows(fresh,unsaved){
+ const rows=fresh.studioRows;
+ for(const key of unsaved){
+  const row=rowIn(content,key);
+  if(!row) continue;
+  const freshKey=resolveListKey(fresh,key);
+  const next=rows ? [...rows.keys()].find(other=>other.dataset.key===freshKey) : rowIn(fresh,key);
+  row.dataset.key=freshKey;
+  if(next===row) continue;
+  if(next) row.dataset.order=next.dataset.order;
+  if(rows){
+   rows.set(row,rows.get(next) ?? Number(row.dataset.order));
+   rows.delete(next);
+   // The Closed row of an open item is not in the map.
+   if(!next) rowIn(fresh,key)?.remove();
+  }else if(next) next.replaceWith(row);
+  else studioTable(fresh).append(row);
+ }
+}
 function replaceListRows(fresh){
+ const unsaved=unsavedItems();
+ if(fresh.studioUpdates) fresh.studioUpdates=fresh.studioUpdates.filter(([old])=>!old || !unsaved.has(old.dataset.key));
  // A row edit usually leaves every control in place. Keep focus, drafts and scroll in the live tree.
  if(fresh.sameShell && fresh.studioUpdates && !clearsAwaitingSnapshot.size &&
     !fresh.querySelector('[data-closed-row]') && fresh.studioUpdates.every(([old,row])=>
@@ -15316,6 +15377,7 @@ function replaceListRows(fresh){
   patchStudioList(fresh);
   fresh=content;
  }else{
+  keepUnsavedRows(fresh,unsaved);
   installStudioRows(fresh);
   keepClosedRows(fresh);
   for(const row of content.querySelectorAll('[data-list-item]')){
@@ -15374,8 +15436,9 @@ function replaceListRows(fresh){
  if(tabScroll) controls.scrollTop=tabScroll;
  const clearingOverlay=activeListCard()?.item;
  const clearingKey=clearingOverlay?.dataset.key;
- const overlaySnapshot=clearsAwaitingSnapshot.has(clearingKey) && rowIn(content,clearingKey);
- for(const key of clearsAwaitingSnapshot){
+ const savedClears=clearsAwaitingSnapshot.difference(unsaved);
+ const overlaySnapshot=savedClears.has(clearingKey) && rowIn(content,clearingKey);
+ for(const key of savedClears){
   const detail=recordDetails(rowIn(content,key));
   const form=detail?.querySelector('[data-feedback-form][data-sending]');
   if(!form) continue;
@@ -15383,7 +15446,7 @@ function replaceListRows(fresh){
 ''', WorkPreview(r'''  showRunningPlan(detail);
 '''), r'''  form.syncRepair?.();
  }
- clearsAwaitingSnapshot.clear();
+ for(const key of savedClears) clearsAwaitingSnapshot.delete(key);
  if(overlaySnapshot && recordDetails(overlaySnapshot).firstElementChild){
   const view=activeListCard().view;
   view.presentItemRevision(clearingOverlay,overlaySnapshot.dataset.detailRevision,
