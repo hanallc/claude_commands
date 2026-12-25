@@ -184,7 +184,7 @@ from scripts.production import staff
 state, (identity, *names) = review_hold.message_state_directory(), sys.argv[1:]
 member = staff.local_snapshot().by_id(staff.StaffId(identity))
 if member is None:
-    raise LookupError(f"the staff record of this machine has no row {{identity}}")
+    raise LookupError(f"the staff record of this machine has no row {{identity}}. Its copy of the record can be old")
 print(json.dumps({{"rows": [*scan_mail(state, identity, names, {ADDRESS_FIELDS})],
                   "files": [*scan_groups(member), *scan_pause(member), *scan_attempts(member, names)]}}))
 """

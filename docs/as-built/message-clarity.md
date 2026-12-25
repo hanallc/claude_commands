@@ -133,18 +133,18 @@ The claim stays until a result ends it. A repeat that finds the claim follows th
 A claim has a time limit. The repeat window of the present send sets it:
 
 - With a window above zero, the limit is the window, but not less than the longest time of the `send` call and the `status` call of the earlier send.
-- Without a window, or with a window of zero, the limit is `courier.receipt.keep_hours` in `config/send.conf`.
+- Without a window, or with a window of zero, the limit is `courier.receipt.keep_hours` in `config/send.conf`, or 24 hours without this setting. A `--once-per-key` key also has this limit.
 - With a window of zero, another text is a new message. It gets a new claim and a new ID at once. The same text uses the saved ID inside the limit, if no other text came between them. If text A comes again after text B, it is a new message.
 
 A send after the limit is a new message. It gets a new claim and a new ID, also with another text and also when it is urgent.
-The claim of a `--once-per-key` key has no time limit. Its `PENDING` result and its refusal name the `send.py reopen` command that removes the claim.
+The `PENDING` result and the refusal of a `--once-per-key` key name the `send.py reopen` command that removes the claim before the limit. After the limit, the member can get the message two times, and no message is lost.
 The claim of a `--delivery-id` send has no time limit.
 
 A key can have a marker of the old transport: an earlier delivery of `send.py` to this member that has no result.
 The limit of a claim applies to the marker too. Inside the limit, the marker gives `PENDING` and `send.py` does not start the program.
 This is not so for an uncertain send to a worker or to a Codex conversation whose member moved during that send. Its marker does not name `cargo-courier` or a saved delivery. The next send can then give the message a second time, and no message is lost.
 With a window of zero, the marker of another text ends at once. After the end, the hand-over removes the marker and sends the new message with a new ID.
-The marker of a `--once-per-key` key or a `--delivery-id` send has no time limit, and the `PENDING` result of a `--once-per-key` key names the `send.py reopen` command.
+The marker of a `--delivery-id` send has no time limit.
 A hand-over does not remove the marker of a message group. A send to a member that is not transferred does not remove a marker of the old transport by this limit.
 
 | Result of cargo-courier | Result of send.py | Key |
@@ -167,8 +167,19 @@ A send to a test role with `--delivery-id` and without `--once-per-key` also has
 After the result line, `send.py` prints `SEND_HANDOFF`, `SEND_ID`, `SEND_STATE` and `SEND_ACTION` when `cargo-courier` gives them.
 For a test role with `--delivery-id`, a `PENDING` result says `delivery '<id>' is uncertain`.
 
-These sends are refused, because `cargo-courier` cannot keep their rules: `--review-delivery`, an announcement of the user and a pause message.
+These sends are refused, because `cargo-courier` cannot keep their rules: an announcement of the user and a pause message.
 A program can start `cargo-courier send` without `send.py`, when `session_send.send_argv` selects it. The outbox then has no copy, and the program must use the exit code.
+
+#### Words of the user from a page
+
+A page sends the words of the user with `--review-delivery`. It sends the same key again until it reads a proof of arrival. Only `SENT` with the state `confirmed` is a proof.
+
+- If `cargo-courier` accepts the words without a proof, the claim stays. Each repeat of the page starts only `cargo-courier status` with the saved ID. No repeat makes a second copy, also when the page has another text.
+- If `status` gives a proof, the key is accepted and the page closes the reply.
+- If `status` gives `FAILED`, the page gets `FAILED`. It shows the failure and warns the showrunner.
+- If there is no record, no usable result or no program, the page gets `PENDING` and asks again.
+- After `session_batch_minutes` without a proof, `send.py` prints `NOT_ARRIVED` before `SEND_ID`. The reader for failed messages gets one copy of the words, and the page keeps the reply open.
+- If the first send gives `REFUSED` or `FAILED`, or the program is absent, the page gets a failure at once. The outbox has no copy, and the key is free.
 
 #### The outbox of a transferred member
 

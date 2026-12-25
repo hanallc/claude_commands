@@ -21,6 +21,8 @@ SUBMITTED = CourierResult(
     0, f"SENT: the session of the recipient accepted the message; no record is proved yet\n{ID}SEND_STATE: submitted\n"
     + "SEND_ACTION: do not send again; the session takes the message at its next step. "
     + "status has no record of direct mail\n", accepted=True)
+CONFIRMED = CourierResult(
+    0, f"SENT: the recipient recorded the message\n{ID}SEND_STATE: confirmed\n", accepted=True, proved=True)
 UNCERTAIN = CourierResult(
     5, f"PENDING: the delivery is uncertain\n{ID}SEND_STATE: uncertain\nSEND_ACTION: do not send again; "
     + "the mailbox keeps the message\n")
@@ -44,7 +46,7 @@ RESULT_TABLE = (
     CourierResult(0, f"KEPT: saved; another task delivers the message\n{ID}SEND_STATE: saved\n", accepted=True),
     CourierResult(0, f"KEPT: saved; the mailbox continues the delivery\n{ID}SEND_STATE: saved\n", accepted=True),
     CourierResult(0, f"KEPT: saved and submitted; receipt checks continue\n{ID}SEND_STATE: submitted\n", accepted=True),
-    CourierResult(0, f"SENT: the recipient recorded the message\n{ID}SEND_STATE: confirmed\n", accepted=True, proved=True),
+    CONFIRMED,
     CourierResult(5, f"PENDING: another task stores this message now\n{ASK}"),
     CourierResult(5, f"PENDING: a reason\n{ASK}"),
     CourierResult(5, "PENDING: the mailbox did not take the message and has no record of it; it can be full\n"
