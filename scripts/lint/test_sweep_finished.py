@@ -38,7 +38,7 @@ from scripts.lib import build_copies, build_folder_lock, build_folders, conf, fi
 from scripts.lib import judged_outputs, removal_approval, session_folder, target_leftovers
 from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, private_copy_config, record_legacy_worktree
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, proved_build_output
+from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, ProvedRule, RemovalSandbox, inventory, proved_build_output
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.message import session_send
 from scripts.lib.berth_test_support import write_unconfigured_berth
@@ -923,6 +923,35 @@ class FinishedFolderTests(unittest.TestCase):
                 self.assertEqual(result, removal_guard.Kept(expected))
                 self.assertEqual((path / "debug" / "output").read_text(), CANARY)
                 self.assertEqual(deleted, [])
+
+    def test_the_folder_form_must_fit_the_reason_of_the_row(self) -> None:
+        host = conf.local_host_key_name()
+        templates = " ".join(str(self.build.joinpath(*form.value)) for form in (
+            removal_guard.Form.SHORT, removal_guard.Form.MAIN, removal_guard.Form.VERIFY))
+        _ = write_config_fixture(conf.path("build_folders"), f"removal.path_templates.{host}={templates}\n")
+        names = removal_guard.KnownNames(frozenset({"proof"}), frozenset({"unit"}))
+        short = self.build / "proof/unit/short"
+        main = self.build / "proof/main"
+        verify = self.build / "proof/.verify" / f"w-{'0' * 64}"
+        for path in (short, main, verify):
+            path.mkdir(parents=True)
+        guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
+        unfit = removal_guard.Kept("the folder form does not fit the reason of the row")
+        reached = removal_guard.Kept("the row reached the removal")
+        idle = finished_output.IDLE_WORKTREE_OUTPUT_REASON
+        rule = sweep.IDLE_WORKTREE_OUTPUT_RULE
+        proved = ProvedRule(rule.rule, rule.record, rule.reasons)
+        with (mock.patch.object(sweep, "IDLE_WORKTREE_OUTPUT_RULE", proved),
+              mock.patch.object(finished_output, "remove_listed_output", return_value=reached)):
+            for path, reason, expected in (
+                    (verify, idle, reached), (short, idle, reached), (main, idle, unfit),
+                    (verify, finished_output.FINISHED_REASON, unfit), (verify, sweep.IDLE_REASON, unfit),
+                    (verify, target_leftovers.Kind.OLD_UNIT.value, unfit),
+                    (short, finished_output.FINISHED_REASON, reached), (main, sweep.IDLE_REASON, reached)):
+                with self.subTest(path=path, reason=reason):
+                    row = removal_guard.ListedEntry(removal_guard.Tool.BUILD, path, path, 0,
+                                                    removal_guard.UnknownMaker.NO_EVIDENCE, reason, "", 0)
+                    self.assertEqual(sweep.remove_listed_output(row, guard), expected)
 
     def test_only_output_of_a_removed_worktree_is_assessed(self) -> None:
         (self.worktrees / "proof" / "unit" / "present").mkdir(parents=True)
@@ -3104,7 +3133,7 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class VerifyOutputProofTests(unittest.TestCase):
-    """The verify-output kind removes only a whole, unused Verify output. No other kind removes one or a part of it."""
+    """Only the idle-worktree-output kind removes a Verify output: whole and unused. No kind removes a part of one."""
 
     CHECKOUTS: ClassVar[dict[str, str]] = {
         "free": "rust/proof/free", "plain": "plain/free", "recent": "rust/proof/recent", "lease": "rust/proof/lease",
@@ -3122,7 +3151,7 @@ class VerifyOutputProofTests(unittest.TestCase):
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         sandbox.write_proof(target_leftovers.OLD_UNIT_RULE.record)
         if proved:
-            sandbox.write_proof(sweep.VERIFY_OUTPUT_RULE.record)
+            sandbox.write_proof(sweep.IDLE_WORKTREE_OUTPUT_RULE.record)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
         # This finished output shows that the sweep removes the rows of the approved kinds.
@@ -3179,7 +3208,8 @@ class VerifyOutputProofTests(unittest.TestCase):
         self.assertEqual({path: after.get(path) for path in stays}, stays, printed)
         [listing] = sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl")
         rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
-        self.assertEqual({row.path for row in rows if sweep.row_kind(row) is removal_approval.RemovalKind.VERIFY_OUTPUT},
+        kind = removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT
+        self.assertEqual({row.path for row in rows if sweep.row_kind(row) is kind},
                          {places[name] for name in self.FREE}, printed)
         return sandbox, {name: folders[name] for name in self.FREE}, printed
 
@@ -3193,9 +3223,10 @@ class VerifyOutputProofTests(unittest.TestCase):
         sandbox, folders, printed = self.run_sweep("report")
         self.assertNotIn("removed ", printed)
         self.assert_free_outputs_stay(folders)
-        listed = sandbox.script("scripts/lint/sweep.py", "first-run", "verify-output")
+        listed = sandbox.script("scripts/lint/sweep.py", "first-run", "idle-worktree-output")
         self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
-        self.assertEqual(listed.stdout.count(f" GiB\t{finished_output.VERIFY_REASON}\n"), len(folders), listed.stdout)
+        self.assertEqual(listed.stdout.count(f" GiB\t{finished_output.IDLE_WORKTREE_OUTPUT_REASON}\n"), len(folders),
+                         listed.stdout)
         self.assertIn(f"total: {len(folders)} rows, ", listed.stdout)
         self.assertRegex(listed.stdout, r"(?m)^first_run_sha256: [0-9a-f]{64}$")
 
@@ -3207,16 +3238,16 @@ class VerifyOutputProofTests(unittest.TestCase):
 
     def test_without_the_approval_each_output_stays(self) -> None:
         """The build-output and old-unit approvals and proofs remove no Verify output and no part of one."""
-        _, folders, printed = self.run_sweep("remove", withdraw=(removal_approval.RemovalKind.VERIFY_OUTPUT,))
+        _, folders, printed = self.run_sweep("remove", withdraw=(removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT,))
         self.assert_free_outputs_stay(folders)
-        self.assertEqual(printed.count("verify-output (unused Verify build output) waits for nate's approval"),
-                         len(folders), printed)
+        waits = "idle-worktree-output (unused build output of open worktrees) waits for nate's approval"
+        self.assertEqual(printed.count(waits), len(folders), printed)
 
     def test_without_the_proof_record_each_output_stays(self) -> None:
         _, folders, printed = self.run_sweep("remove", proved=False)
         self.assert_free_outputs_stay(folders)
-        self.assertEqual(printed.count("unused Verify build output waits for the verify-output proof record"),
-                         len(folders), printed)
+        waits = "unused output of an open worktree waits for the idle-worktree-output proof record"
+        self.assertEqual(printed.count(waits), len(folders), printed)
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")

@@ -10,8 +10,8 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch,
-session or verify-output.
+Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, idle-worktree-output, old-unit,
+retired-unit-run, scratch or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -2389,8 +2389,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         return removal_guard.Kept(fault)
     if kind is removal_approval.RemovalKind.BUILD_OUTPUT and not BUILD_OUTPUT_RULE.proved():
         return removal_guard.Kept("old build output waits for the build-output proof record")
-    if kind is removal_approval.RemovalKind.VERIFY_OUTPUT and not VERIFY_OUTPUT_RULE.proved():
-        return removal_guard.Kept("unused Verify build output waits for the verify-output proof record")
+    # On the Mac each row is of the kind mac, so this check reads the reason.
+    if row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON and not IDLE_WORKTREE_OUTPUT_RULE.proved():
+        return removal_guard.Kept("unused output of an open worktree waits for the idle-worktree-output proof record")
     on_failure = SWEEP_NOTICES.get().record_failure
     try:
         if row.path != row.anchor:
@@ -2402,7 +2403,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                 raise
         # The guard checks the path template before the removal opens any folder.
         _, form = guard.checked_location(row.path)
-        if (form is removal_guard.Form.VERIFY) != (row.reason == finished_output.VERIFY_REASON):
+        idle_forms = (removal_guard.Form.VERIFY, removal_guard.Form.SHORT)
+        if (form not in idle_forms if row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON
+                else form is removal_guard.Form.VERIFY):
             return removal_guard.Kept("the folder form does not fit the reason of the row")
         with build_folders.authorized_removal_parent(row.path, root=guard.root) as parent:
             result = finished_output.remove_listed_output(
@@ -5985,14 +5988,14 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
 
     kinds = removal_approval.RemovalKind
     return {kinds.BUILD_OUTPUT: BUILD_OUTPUT_RULE,
+            kinds.IDLE_WORKTREE_OUTPUT: IDLE_WORKTREE_OUTPUT_RULE,
             kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
             kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
             kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
-            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE,
-            kinds.VERIFY_OUTPUT: VERIFY_OUTPUT_RULE}
+            kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
 
 
 def prove_main(argv: list[str]) -> int:
@@ -6014,9 +6017,10 @@ BUILD_OUTPUT_REASONS = frozenset({
 BUILD_OUTPUT_RULE = removal_proof.RemovalProof(
     removal_approval.RemovalKind.BUILD_OUTPUT.value,
     f"{removal_approval.RemovalKind.BUILD_OUTPUT.value}-removal-proof.json", BUILD_OUTPUT_REASONS)
-VERIFY_OUTPUT_RULE = removal_proof.RemovalProof(
-    removal_approval.RemovalKind.VERIFY_OUTPUT.value,
-    f"{removal_approval.RemovalKind.VERIFY_OUTPUT.value}-removal-proof.json", frozenset({finished_output.VERIFY_REASON}))
+IDLE_WORKTREE_OUTPUT_RULE = removal_proof.RemovalProof(
+    removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value,
+    f"{removal_approval.RemovalKind.IDLE_WORKTREE_OUTPUT.value}-removal-proof.json",
+    frozenset({finished_output.IDLE_WORKTREE_OUTPUT_REASON}))
 
 
 def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | None:
@@ -6028,6 +6032,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.MAC
     if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.RETIRED_BUILD_REASON:
         return kinds.RETIRED_UNIT_BUILD
+    if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.IDLE_WORKTREE_OUTPUT_REASON:
+        return kinds.IDLE_WORKTREE_OUTPUT
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
     if row.tool is removal_guard.Tool.TEMPORARY:
@@ -6040,8 +6046,6 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
         return kinds.FINISHED_WORKTREE
-    if row.reason == finished_output.VERIFY_REASON:
-        return kinds.VERIFY_OUTPUT
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
         return kinds.OLD_UNIT
     # A numbered copy name is a decimal number; a worktree short name has another character.

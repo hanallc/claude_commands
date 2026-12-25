@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -795,6 +796,38 @@ class RemovalGuardTests(unittest.TestCase):
                 _ = guard.matching_form(parts)
             self.assertIs(result.exception.reason, reason, parts)
         self.assertIs(guard.matching_form(("sample", "unit", name)), removal_guard.Form.SHORT)
+
+    def refused_forms(self, guard: removal_guard.RemovalGuard, cases: tuple[tuple[str, ...], ...],
+                      reason: removal_guard.RefusalReason) -> None:
+        for parts in cases:
+            with self.subTest(parts=parts), self.assertRaises(removal_guard.Refused) as result:
+                _ = guard.matching_form(parts)
+            self.assertIs(result.exception.reason, reason, parts)
+
+    def test_the_dot_name_alone_is_refused_in_each_other_form(self) -> None:
+        names = removal_guard.KnownNames(frozenset(("sample", ".verify")), frozenset(("unit", ".verify")))
+        guard = replace(self.guard(), names=names)
+        self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            (".verify", "unit", "short"), (".verify", "unit"), (".verify", "main"), (".verify",),
+        ), removal_guard.RefusalReason.UNMATCHED_FORM)
+
+    def test_the_repository_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        self.assertIs(guard.matching_form(("verify", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+        self.refused_forms(guard, (
+            ("verify", "unit", "short"), ("verify", "unit", "42"), ("verify", "unit"), ("verify", "main"), ("verify",),
+        ), removal_guard.RefusalReason.UNAPPROVED_REPO)
+
+    def test_the_unit_name_verify_alone_is_refused_in_each_other_form(self) -> None:
+        guard = self.guard()
+        # Without the dot rule, only the list of unit names refuses the name.
+        with mock.patch.object(removal_guard, "NAME", removal_guard.PART_NAME):
+            self.assertIs(guard.matching_form(("sample", ".verify", f"w-{'0' * 64}")), removal_guard.Form.VERIFY)
+            self.refused_forms(guard, (
+                ("sample", ".verify", "short"), ("sample", ".verify", "42"), ("sample", ".verify"),
+            ), removal_guard.RefusalReason.UNAPPROVED_UNIT)
 
     def test_a_verify_output_needs_its_config_entry_and_has_no_parts(self) -> None:
         path = self.root / "sample" / ".verify" / f"w-{'0' * 64}"

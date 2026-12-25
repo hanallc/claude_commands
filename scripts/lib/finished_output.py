@@ -52,7 +52,8 @@ if TYPE_CHECKING:
 
 FINISHED_REASON = "finished build folder"
 RETIRED_BUILD_REASON = "the build folder belongs to a retired unit"
-VERIFY_REASON = "unused Verify build output"
+# The worktree still exists, and no build used its output for folders.unused_days (List 6356).
+IDLE_WORKTREE_OUTPUT_REASON = "unused output of an open worktree"
 NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
@@ -1719,10 +1720,11 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
 
             for path in verify:
                 assess_whole_folder(
-                    guard, path, plan, VERIFY_REASON, runner_uses, check_use=check_verify_use, on_failure=on_failure,
+                    guard, path, plan, IDLE_WORKTREE_OUTPUT_REASON, runner_uses, check_use=check_verify_use,
+                    on_failure=on_failure,
                 )
     whole = {*finished, *copy_paths, *saved, *saved_locations}
-    # A Verify output goes whole, with its own approval. No parts rule applies to it.
+    # A Verify output goes whole, with the approval of idle-worktree-output. No parts rule applies to it.
     kept = tuple(path for path, _ in forms
                  if path not in whole and path.parent.name != build_folder_lock.VERIFY_UNIT)
     return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)),
