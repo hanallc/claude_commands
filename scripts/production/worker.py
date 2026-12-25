@@ -3934,7 +3934,8 @@ class RestoreReport:
     failures: dict[StaffId, tuple[str, str]] = field(default_factory=dict)
     run_failures: dict[Path, str] = field(default_factory=dict)
     skipped: dict[StaffId, str] = field(default_factory=dict)
-    held_names: dict[StaffId, str] = field(default_factory=dict)
+    # The names of the skipped workers that the report names.
+    named_skips: dict[StaffId, str] = field(default_factory=dict)
     record_busy: set[StaffId] = field(default_factory=set)
     failure_actions: dict[StaffId, RestoreFailureAction] = field(default_factory=dict)
 
@@ -4044,7 +4045,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             return
         report.skipped[row.id] = hold_reason or "No-worker mode keeps this worker stopped"
         if hold_reason:
-            report.held_names[row.id] = row.name
+            report.named_skips[row.id] = row.name
 
     def deliver_finished_reply(state: worker_panes.StoppedWorker | worker_panes.ClosedWorker, director: staff.StaffRow,
                                run: Path, passed: dict[str, object], hold: worker_panes.WorkerLockHold,
@@ -4073,19 +4074,14 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             keep_stopped(row, reason)
             return True
         recovery = CompletionRecovery.NO_PENDING_NOTICE
+        removed = "The restore delivered the finished reply and removed the worker"
         try:
             recovery = deliver_finished_reply(state, director, run, passed, hold, record)
         except worker_panes.ReplyEvidenceUnknown as error:
             cause = " ".join(str(error).splitlines())
-            reason = f"{reason}. It can have a finished reply, but the restore cannot read it: {cause}"
-        if staff.authority_snapshot().by_id(row.id) is None:
-            removed = "The restore delivered the finished reply and removed the worker"
-            if report is None:
-                print(f"{row.name}: {removed}")
-            else:
-                report.skipped[row.id] = removed
-            return True
-        keep_stopped(row, reason)
+            unreadable = f"It can have a finished reply, but the restore cannot read it: {cause}"
+            reason, removed = f"{reason}. {unreadable}", f"The worker is removed. {unreadable}"
+        keep_stopped(row, removed if staff.authority_snapshot().by_id(row.id) is None else reason)
         if recovery is CompletionRecovery.PENDING_CLOSE:
             failed(row, recovery.value, notice=f"{row.name}: {recovery.value}")
         return True

@@ -1424,7 +1424,9 @@ class WorkerCommandTests(unittest.TestCase):
     def test_a_normal_restore_reports_the_unreadable_reply_of_a_canceled_task(self) -> None:
         self.check_restore_reports_an_unreadable_reply(canceled=True)
 
-    def test_a_normal_restore_names_no_resume_for_an_exited_worker_that_it_removes(self) -> None:
+    @contextmanager
+    def exited_worker_to_remove(self) -> Generator[staff.StaffRow]:
+        """Give an exited worker with a finished reply whose assignment ends the worker."""
         self.assertIs(worker.dispatch(self.fixture.parent.id, staff.WorkerName.parse("impl"), "impl", self.prompt,
             session_dir=self.run_dir, slot="impl", phase="8", kind="impl", launcher_command=["assign.sh"], reply=self.reply,
             completion_actions=progress_history.CompletionActions(end_worker=True)), worker.DispatchSubmission.SUBMITTED)
@@ -1433,6 +1435,37 @@ class WorkerCommandTests(unittest.TestCase):
         _ = staff.set_hold(row.id, staff.Exited("now", "user", "Fixture exit."))
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch("scripts.production.staff_sources.require_worker_stopped")):
+            yield row
+
+    def test_the_restore_report_names_an_exited_worker_that_the_restore_removes(self) -> None:
+        from scripts.agents import restart
+
+        parent, report = self.fixture.parent, worker.RestoreReport()
+        with self.exited_worker_to_remove() as row:
+            self.assertIs(worker.restore(parent.id, report=report), worker.ExitCode.OK)
+        self.assertIsNone(staff.by_id(row.id))
+        with redirect_stdout(io.StringIO()) as output:
+            restart.WorkerRestoreReports({parent.id: (parent, report)}).report()
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"{parent.name}: worker {row.name}: The restore delivered the finished reply and removed the worker",
+            f"{parent.name}: 0 workers restored"])
+
+    def test_a_normal_restore_claims_no_delivery_for_a_removed_worker_with_an_unreadable_reply(self) -> None:
+        def remove(row: staff.StaffRow, *_arguments: object, **_options: object) -> None:
+            _ = staff.retire(row.id)
+            raise worker_panes.ReplyEvidenceUnknown("Fixture cause.")
+
+        with self.exited_worker_to_remove() as row, patch.object(turn_end, "recover_completion", side_effect=remove):
+            code, output, errors = self.command("restore")
+        self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
+        self.assertIsNone(staff.by_id(row.id))
+        self.assertIn(f"{row.name}: The worker is removed. "
+                      + "It can have a finished reply, but the restore cannot read it: Fixture cause.\n", output)
+        self.assertNotIn("delivered", output)
+        self.assertNotIn("agents resume", output)
+
+    def test_a_normal_restore_names_no_resume_for_an_exited_worker_that_it_removes(self) -> None:
+        with self.exited_worker_to_remove() as row:
             code, output, errors = self.command("restore")
         self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
         self.assertIsNone(staff.by_id(row.id))

@@ -1397,7 +1397,7 @@ class WorkerRestoreReports:
             failures: dict[staff.StaffId, tuple[str, str]] = {}
             run_failures: dict[Path, str] = {}
             skipped: dict[staff.StaffId, str] = {}
-            held_names: dict[staff.StaffId, str] = {}
+            named_skips: dict[staff.StaffId, str] = {}
             record_busy: set[staff.StaffId] = set()
             failure_actions: dict[staff.StaffId, RestoreFailureAction] = {}
             waiting_for_result: set[staff.StaffId] = set()
@@ -1406,7 +1406,7 @@ class WorkerRestoreReports:
                 failures.update(result.failures)
                 run_failures.update(result.run_failures)
                 skipped.update(result.skipped)
-                held_names.update(result.held_names)
+                named_skips.update(result.named_skips)
                 record_busy.update(result.record_busy)
                 failure_actions.update(result.failure_actions)
                 waiting_for_result.update(result.waiting_for_result)
@@ -1450,7 +1450,7 @@ class WorkerRestoreReports:
             for run, reason in sorted(run_failures.items()):
                 print(f"restart anomaly: {owner.name}: cannot reap detached runs in {run}: "
                       + " ".join(reason.splitlines()), file=sys.stderr)
-            for identity, name in sorted(held_names.items(), key=lambda item: item[1]):
+            for identity, name in sorted(named_skips.items(), key=lambda item: item[1]):
                 print(f"{owner.name}: worker {name}: {skipped[identity]}")
             not_restored = len(failures.keys() - restored)
             if not_restored:
