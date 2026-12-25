@@ -163,18 +163,28 @@ class CourierSelectionTests(StaffTestCase):
     def test_an_unknown_owner_stops_the_send_and_names_the_row(self) -> None:
         row, reader = self.unit("odd"), self.unit("reader")
         _ = staff.move_duty(staff.Duty.MESSAGE_OWNER_NOTICES, reader.id)
+
+        def assert_refused(value: object, *interpreter_options: str) -> None:
+            self.set_mailbox(row, value)
+            python, *program = session_send.send_argv("--to", row.name, "--text", "x", urgent=False)
+            result = subprocess.run([python, *interpreter_options, *program], cwd=Path(__file__).resolve().parents[2],
+                                    env=os.environ, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (
+                2, f"REFUSED: odd ({row.id}): the staff row names an unknown mailbox owner: {value!r}\n", ""))
+
         for value in ("other", "", 1, None, "other"):
             with self.subTest(value=value):
-                self.set_mailbox(row, value)
-                command = session_send.send_argv("--to", row.name, "--text", "x", urgent=False)
-                result = subprocess.run(command, cwd=Path(__file__).resolve().parents[2], env=os.environ,
-                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (
-                    2, f"REFUSED: odd ({row.id}): the staff row names an unknown mailbox owner: {value!r}\n", ""))
+                assert_refused(value)
         # Each wrong value gives the holder of the message notices one notice.
         notices = self.queued_notices("unknown mailbox owner")
         self.assertEqual(len(notices), 4)
         self.assertTrue(all(f"staff:{reader.id}" in text for text in notices), notices)
+        # The test guard puts PYTHONPATH back in a child environment, so -E makes the child ignore it.
+        # The guard still refuses a write to the live message state. The private queue proves the private folders.
+        assert_refused("no python path", "-E")
+        plain = self.queued_notices("no python path")
+        self.assertEqual(len(plain), 1)
+        self.assertIn(f"staff:{reader.id}", plain[0])
 
     def test_a_failed_notice_keeps_the_refusal(self) -> None:
         row = self.unit("odd")
