@@ -5096,7 +5096,6 @@ class MoveStarted:
     stdout: str
     stderr: str
     returncode: int
-    outcomes: tuple[SessionMoveOutcome, ...] = field(default=(), kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -5106,7 +5105,6 @@ class MoveStartFailed:
     stdout: str
     stderr: str
     returncode: int
-    outcomes: tuple[SessionMoveOutcome, ...] = field(default=(), kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -6826,7 +6824,7 @@ def _move_pane_worker(row: staff.StaffRow, target: str, *, dry_run: bool, why: s
             raise
         progress.finish(moved.row, target, moved.outcome)
     stdout, stderr, code = _move_output((moved.outcome,), moved.notices)
-    return (MoveStartFailed if code else MoveStarted)(row.id, target, stdout, stderr, code, outcomes=(moved.outcome,))
+    return (MoveStartFailed if code else MoveStarted)(row.id, target, stdout, stderr, code)
 
 
 @settings_report_scope()
