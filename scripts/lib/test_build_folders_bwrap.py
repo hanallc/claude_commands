@@ -1083,6 +1083,27 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         self.assert_child_ok(result)
         self.assertEqual(result.stdout, f"{stage} StageUnproved another user owns the lock file of the stage\n")
 
+    def test_a_stage_with_a_folder_that_the_sweep_cannot_open_goes_to_a_person(self) -> None:
+        sandbox = self.sandbox()
+        unit = sandbox.build / "proof/unit"
+        stages = [self.make_stage(sandbox, unit, index, "ready") for index in range(2)]
+        bad_lock = sandbox.host_path(stages[0]).with_suffix(".lock")
+        bad_lock.with_name("other").hardlink_to(bad_lock)
+        for stage in stages:
+            local = sandbox.host_path(stage)
+            local.chmod(0)
+            self.addCleanup(local.chmod, 0o700)
+        result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+        self.assert_child_ok(result)
+        [listing] = cast(list[str], re.findall(r"^removal list: (.+)$", result.stdout, re.M))
+        rows = [cast(dict[str, object], json.loads(line))
+                for line in sandbox.host_path(Path(listing)).read_text().splitlines()]
+        for stage in stages:
+            self.assertIn(f"kept {str(stage)!r}: cannot open the stage folder: ", result.stdout)
+            self.assertTrue(sandbox.host_path(stage).is_dir())
+            self.assertEqual([row["reason"] for row in rows if row["path"] == str(stage)],
+                             ["a stopped removal of this folder has content and no valid record"])
+
     def test_a_waiter_never_holds_a_lock_that_the_sweep_deleted(self) -> None:
         # A waiter that makes the lock gets the new file. A waiter that only opens it finds no lock.
         for create, then in (("open", "absent"), ("create", "held")):

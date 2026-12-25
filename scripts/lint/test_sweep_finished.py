@@ -4151,8 +4151,8 @@ class OldUnitProofTests(unittest.TestCase):
     def test_a_held_publication_name_ends_the_output_at_its_first_row(self) -> None:
         """List 2901: one held name made 800 tries and 800 lines; now the first try ends the output."""
         sandbox, live, _, printed = self.run_one_output(HELD_NAME_PROOF, str(PRIVATE / "live"))
-        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
-                r"stopped at row 1 of 3: .*the staff publication name is held; held by pid \d+ \(exclusive\)")
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\), "
+                r"longest Cargo lock hold \d+\.\d\d s \((?:names|checks) \d+\.\d\d s\); stopped at row 1 of 3: .*the staff publication name is held; held by pid \d+ \(exclusive\)")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         self.assertEqual(sorted(self.intact(live)), ["old_crate", "old_unit", "session"], printed)
         self.assertEqual(self.removed_parts(sandbox), [], printed)
@@ -4165,8 +4165,8 @@ class OldUnitProofTests(unittest.TestCase):
                 self.addCleanup(live[key].chmod, 0o755)
 
         _, live, _, printed = self.run_one_output(LEFTOVER_PROOF, prepare=read_only)
-        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\); "
-                r"stopped at row 1 of 3: \[Errno 13\] Permission denied")
+        line = (rf"^sweep parts of {re.escape(str(PRIVATE / 'live'))}: 3 listed \([^)]+\), 0 removed \([^)]+\), "
+                r"longest Cargo lock hold \d+\.\d\d s \((?:names|checks|rename|delete) \d+\.\d\d s\); stopped at row 1 of 3: \[Errno 13\] Permission denied")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         # The first row can lose the files below its read-only folder; the other two rows are not tried.
         self.assertGreaterEqual(len(self.intact(live)), 2, printed)
@@ -4310,7 +4310,7 @@ def publish_lease(path, *args):
 
 def open_stage(*args):
     if case == "full-disk":
-        raise OSError(errno.ENOSPC, "the disk is full")
+        raise OSError(errno.ENOSPC, "the disk is full", str(build_folders.removal_stage_path(output)))
     if case == "name-held" and first():
         raise BlockingIOError("another program holds the name")
     return make_stage(*args)
@@ -4513,6 +4513,8 @@ class PartStageProofTests(unittest.TestCase):
         sandbox, sizes, result = self.run_case("full-disk")
         self.assert_all_removed(sandbox, sizes, result)
         self.assertIn(f"no removal stage beside {PRIVATE / 'live'}: [Errno {errno.ENOSPC}] the disk is full", result.stderr)
+        # Each part tries again with a new stage name, but the output gets one line.
+        self.assertEqual(result.stderr.count("no removal stage beside"), 1, result.stderr)
         self.assertRegex(result.stdout, r"longest Cargo lock hold \d+\.\d\d s \((?:names|checks|delete) \d+\.\d\d s\)")
 
     def test_a_folder_that_took_the_place_of_the_part_goes_back(self) -> None:

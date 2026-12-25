@@ -726,7 +726,8 @@ class PartStage:
     taken: int = 0
     # The place in the stage where the last entry stays.
     left: Path | None = None
-    fault: str = ""
+    # The last printed error of the stage, without its text: that has the random name of the stage.
+    fault: tuple[type[Exception], int | None] | None = None
     # The longest Cargo lock hold of the output, and its longest step.
     lock_seconds: float = 0.0
     lock_step: str = ""
@@ -740,9 +741,9 @@ class PartStage:
         try:
             self.stage = self.opened.enter_context(build_folders.removal_stage(self.output))
         except (OSError, ValueError) as error:
-            fault = removal_guard.single_line(error)
+            fault = type(error), error.errno if isinstance(error, OSError) else None
             if fault != self.fault:
-                print(f"no removal stage beside {self.output}: {fault}", file=sys.stderr)
+                print(f"no removal stage beside {self.output}: {removal_guard.single_line(error)}", file=sys.stderr)
             self.fault = fault
 
     def hold_names(self, checked: removal_guard.CheckedEntry) -> AbstractContextManager[object]:

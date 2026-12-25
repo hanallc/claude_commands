@@ -5705,12 +5705,12 @@ def removal_stage(output: Path) -> Generator[RemovalStage | None]:
 
 
 def _end_removal_stage(path: Path, parent: AuthorizedRemovalParent, lease: HeldFolderRemovalLease) -> None:
-    """Remove the empty stage. A stage with content stays with its lock and its lease for the next full sweep."""
+    """Remove the empty stage. A stage with content stays with its lock, and the next full sweep reviews it."""
     try:
         with hold_removal_names(path, parent):
             _retire_empty_stage(path, parent, lease, lease.removal_metadata(parent))
     except (OSError, ValueError) as error:
-        print(f"{path} stays for the next full sweep: {error}", file=sys.stderr)
+        print(f"{path} stays, and the next full sweep reviews it: {error}", file=sys.stderr)
 
 
 def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.stat_result, *,
@@ -7685,6 +7685,10 @@ class ReadyStage:
     test_repositories: bool = False
 
 
+class StageClosed(PermissionError):
+    """The sweep user cannot open the stage folder, so only a person can review it."""
+
+
 def _stage_is_empty(path: Path, parent: AuthorizedRemovalParent) -> bool:
     """Tell whether the stage folder is absent or has no entry."""
     try:
@@ -7693,8 +7697,11 @@ def _stage_is_empty(path: Path, parent: AuthorizedRemovalParent) -> bool:
         return True
     if not stat.S_ISDIR(info.st_mode) or parent.protects(info):
         return False
-    with parent.open_child(path.name, info) as folder:
-        return not os.listdir(folder.directory)
+    try:
+        with parent.open_child(path.name, info) as folder:
+            return not os.listdir(folder.directory)
+    except PermissionError as error:
+        raise StageClosed(str(error)) from error
 
 
 def _bad_lock_file(path: Path, directory: int) -> bool:
@@ -7888,6 +7895,8 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                     return ReadyStage(path, identity, original is not None, test_repositories)
                 if action.has_folder != (original is not None):
                     return StageKept("the presence of the stage folder changed after review")
+        except StageClosed as error:
+            return StageUnproved.error("cannot open the stage folder", error)
         except (OSError, ValueError) as error:
             return StageKept.error("cannot verify the stage", error)
         if original is not None:

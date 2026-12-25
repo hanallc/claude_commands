@@ -378,6 +378,7 @@ In `.verify`, that place is no exception, so Git data there keeps the stage.
 A stage in a unit folder with other Git data stays. It gets a row for a person with the reason `a stopped removal of this folder holds Git data`.
 A stage with content and no valid lock or lease also stays. Its row for a person has the reason `a stopped removal of this folder has content and no valid record`.
 A lock or lease that is a link or has a second link is not valid. A lock file of another user is not valid. A stage whose lock a program holds gets no row.
+A stage with a folder that the sweep user cannot open gets the same row for a person.
 It lists each ready stage before it removes anything.
 In remove mode, it checks each stage again under its lock and completes one removal at a time.
 A stop request leaves the remaining stages for the next sweep.
@@ -676,8 +677,8 @@ Under the Cargo locks are only the checks and one rename for each part (`finishe
 - One hold of the publication names spans the rename and the delete. The sweep takes it under the Cargo locks with no wait.
 - The stage has no lease until the sweep finds that the moved part is the checked part. The sweep deletes the lease after the part is gone.
 - An entry that is not the checked part goes back to its place. If it cannot go back, it stays in the stage for a person.
-- The sweep holds the lock of the stage until the stage is gone. If the sweep stops during the delete, or the delete fails, the next full sweep completes the stage. If the sweep stops between the rename and the lease, or cannot write the lease before such a stop, the stage gets a row for a person.
-- After an entry stays in a stage, the next part gets a new stage. If the sweep cannot make a stage, only that part goes in place, and the next part tries again.
+- The sweep holds the lock of the stage until the stage is gone. If the sweep stops during the delete, or the delete fails, the next full sweep completes a stage that has its lease. A stage with content and no lease gets a row for a person. The lease is absent after a stop between the rename and the lease, or when the sweep cannot write it.
+- After an entry stays in a stage, the next part gets a new stage. If the sweep cannot make a stage, only that part goes in place, and the next part tries again. The output gets one line on stderr for the same error.
 - The sweep deletes the part in place, under the Cargo locks, when it cannot move the part. The causes are a full disk, another mount, no write permission, or a stage that the sweep cannot make.
 - It also deletes in place on the Mac and in `ci`, `main` and `p-<suffix>` unit folders, because the full sweep looks for no stage there.
 - `PartStageProofTests` proves this in bubblewrap.
