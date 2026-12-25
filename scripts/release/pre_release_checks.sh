@@ -57,6 +57,7 @@ done
 # scope — direct/verify.sh does the same for its per-package rules.
 # shellcheck source=/dev/null
 source "$HOME/.claude/scripts/lint/invoke.sh"
+trap lint_remove_run_folder EXIT
 
 # As a release gate, this keeps config/lint.conf toggles from skipping steps.
 export LINT_CONFIG_FORCE=1

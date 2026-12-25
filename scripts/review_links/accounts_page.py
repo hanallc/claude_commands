@@ -212,9 +212,28 @@ def nav_quota(root: Path) -> NavQuota:
 
 
 def is_setting(fields: Mapping[str, list[str]]) -> bool:
-    """Keep move commands, login reads and profile actions on their own routes."""
-    return set(fields) in ({"context_role", "context_tokens"}, {"key", "value"},
-                           {"credit_account", "credit_use"}, {"quota_account", "quota_level", "quota_reset"})
+    """Find the forms that the server keeps, so that it knows a repeat by its request ID."""
+    names = set(fields)
+    return names in ({"context_role", "context_tokens"}, {"key", "value"},
+                     {"credit_account", "credit_use"}, {"quota_account", "quota_level", "quota_reset"},
+                     {"group", "to", "percent", "measure"}, {"group", "to", "reset"}, {"group", "clear"},
+                     {"clear_moves"}) or changes_sessions(fields)
+
+
+UNFINISHED_ACTION = "The console did not finish this action. Read the page, then try again if it is necessary."
+MOVE_NOT_STARTED = "The move did not start. Try again."
+
+
+def changes_sessions(fields: Mapping[str, list[str]]) -> bool:
+    """Find the forms that start or stop sessions: Now, Retry, Stop and Move back."""
+    names = set(fields)
+    return (names in ({"group", "move_now"}, {"retry_move", "member"})
+            or names == {"clear_moves"} and any("/" in value for value in fields["clear_moves"]))
+
+
+def runs_once(fields: Mapping[str, list[str]]) -> bool:
+    """Find the forms that change more when they run a second time."""
+    return set(fields) == {"group", "clear"} or changes_sessions(fields)
 
 
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
@@ -380,7 +399,8 @@ def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | Mo
     except accounts.AccountsError as error:
         return Refused(str(error))
     try:
-        if any(move.active for move in moves.read_move_progress()):
+        # A workers move can run for more than an hour, and it changes no other group.
+        if any(move.active and move.group != "workers" for move in moves.read_move_progress()):
             return MoveInProgress()
         if (move_group is not None and directory is not None
                 and (refusal := accounts.stored_hand_move_capacity_refusal(move_group, target, directory))):
@@ -2003,7 +2023,7 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
         for account in reading.rows for observed in account.sessions if observed["state"] in ("busy", "idle"))
     checks = moves.local_move_retry_observations(local, live, {move.batch_id for move in local})
     for records in remote.values():
-        checks.update((key, moves.MoveRetryObservation(check)) for key, check in moves.recorded_move_retry_checks(records).items())
+        checks.update(moves.recorded_move_retry_observations(records))
     retryable = {key for key, observation in checks.items() if isinstance(observation.check, moves.MoveRetryAllowed)}
 
     def checked_member(batch: str, row: moves.MoveMemberProgress) -> moves.MoveMemberProgress:
@@ -2020,7 +2040,8 @@ def checked_move_history(history: Sequence[moves.MoveProgress], reading: account
         if running is not None or observation.check is moves.MoveRetryRefusal.LATER_SUCCESS:
             return replace(row, state=moves.MemberMoved(
                 confirmed, state.elapsed, target=state.target,
-                later=observation.check is moves.MoveRetryRefusal.LATER_SUCCESS))
+                later=observation.check is moves.MoveRetryRefusal.LATER_SUCCESS,
+                kept_stopped=observation.kept_stopped and running is None))
         return row
 
     return tuple(replace(move, members=tuple(checked_member(move.batch_id, row) for row in move.members))
@@ -2042,6 +2063,12 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "", *,
             return "The move ended before it reached this row." + (" Try again." if retry else "")
         case moves.MoveFailureKind.USER_STOP:
             return moves.USER_STOP_REASON + "."
+        case moves.MoveFailureKind.WORKER_PAUSED:
+            return "The worker is paused."
+        case moves.MoveFailureKind.PROGRAM_CHANGE_OPEN:
+            return "Its change between Claude and Codex did not finish."
+        case moves.MoveFailureKind.NO_USAGE:
+            return "The account has no usage left."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again." if retry else ""
 
@@ -2099,7 +2126,9 @@ _MOVE_COUNT_ORDER = (*_MOVING_STAGES, "running", "elsewhere", "failed", "not mov
 def _member_stage(state: moves.MoveMemberState, destination: moves.MoveDestination, active: bool) -> str:
     match state:
         case moves.MemberMoved(target=target) | moves.MemberAlreadyOnTarget(target=target):
-            return "elsewhere" if isinstance(target, str) and isinstance(destination, str) and target != destination else "running"
+            if isinstance(target, str) and isinstance(destination, str) and target != destination:
+                return "elsewhere"
+            return "kept stopped" if state.kept_stopped else "running"
         case moves.MemberRetainedOnAccount():
             return "elsewhere"
         case moves.MemberMoving(stopped=True):
@@ -2141,7 +2170,8 @@ def _move_count_text(counts: Counter[str]) -> str:
 
 
 def _move_bar(counts: Counter[str]) -> str:
-    total = counts.total()
+    # A worker that the move kept stopped has no part in the bar.
+    total = sum(counts[stage] for stage in _MOVE_COUNT_ORDER)
     if not total:
         return ""
     label = ", ".join(f"{counts[stage]} {stage}" for stage in _MOVE_COUNT_ORDER if counts[stage])
@@ -2238,7 +2268,8 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
     durations = [row.state.elapsed.total_seconds() for past in history
                  if past.group == move.group and past.machine == move.machine
                  for row in past.members if isinstance(row.state, moves.MemberMoved)
-                 and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
+                 and not row.state.later and not row.state.kept_stopped
+                 and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
     if durations:
         return max(durations)
     return _move_default_seconds()
@@ -2255,6 +2286,7 @@ def _group_move_budget_seconds(move: moves.MoveProgress, history: Sequence[moves
     previous = [past for past in history
                 if past.group == move.group and past.machine == move.machine and past.cause == move.cause
                 and (past.selection_id or past.batch_id) != selection and not past.retry_of
+                and past.scope is moves.MoveScope.GROUP
                 and not past.writer_dead and past.stopped is None and not past.active
                 and past.ended_at is not None and past.ended_at <= move.started
                 and not any(row.retry_batch for row in past.members)]
@@ -2314,7 +2346,8 @@ def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | N
         elif isinstance(state, moves.MemberMoving) and now is not None and (now - state.started).total_seconds() > usual:
             extra = (now - state.started).total_seconds() - usual
             text = f"takes {_move_duration(extra)} longer than usual."
-        elif (row.waited_for or row.retry_batch) and isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)):
+        elif isinstance(state, (moves.MemberMoved, moves.MemberAlreadyOnTarget)) and (
+                row.waited_for or row.retry_batch or _member_stage(state, move.target, move.active) == "kept stopped"):
             text = "moved."
         else:
             continue
@@ -2358,8 +2391,10 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
     for move in history:
         batch = html.escape(move.batch_id, quote=True)
         counts, _ = _move_counts(move)
-        result = _move_count_text(counts)
         active = move.active
+        result = _move_count_text(counts) + "".join(
+            f'<p class="mv-line mv-kept-stopped">{html.escape(row.member.name)} moved.</p>' for row in move.members
+            if _member_stage(row.state, move.target, active) == "kept stopped")
         if active:
             if not result:
                 result = _move_stage(move, zone)
@@ -2695,7 +2730,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     request_timeout = settings.whole("page_request_timeout_seconds")
     stop_timeout = request_timeout + account_settings.whole("group_stop_drain_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
-    retry_refusals = html.escape(json.dumps([reason.value for reason in moves.MoveRetryRefusal]), quote=True)
+    retry_refusals = html.escape(json.dumps([*(reason.value for reason in moves.MoveRetryRefusal), UNFINISHED_ACTION]), quote=True)
     endpoint = ' data-accounts-move-endpoint' if serve_move_form else ''
     resets = {row.label: (reset.isoformat(), _reset_text(reset, reading.zone))
               for row in reading.rows if (reset := accounts.profile_account_reset(row, reading.checked_at)) is not None}
@@ -2817,6 +2852,7 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 #accounts-faults-dialog a{color:var(--accent)}
 .fault-note{margin:12px 0 0;font-size:.93rem}
 [data-moves-history] td:nth-child(3),[data-moves-history] .mv-line{white-space:normal;overflow-wrap:anywhere;min-width:16ch}
+[data-moves-history] .mv-kept-stopped{margin:0;font-size:inherit}
 [data-moves-history] td:nth-child(4){width:100%}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
@@ -3487,12 +3523,21 @@ const moveUnavailable=moveForm.querySelector('[data-move-unavailable]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
 const servedMoveForm=view.hasAttribute('data-accounts-move-endpoint');
+// The browser keeps this action and repeats it until the server answers. The server knows a repeat by its request ID.
+async function sendAccountAction(buttonName,body,requestTimeoutSeconds){
+ const id=heldFetch.newId();
+ const response=await heldFetch.setting(location.pathname,{method:'POST',
+  ...(requestTimeoutSeconds ? {requestTimeoutSeconds} : {signal:pageRequestSignal()}),
+  holdRequestId:id,itemName:'Accounts',buttonName,keepRefusal:true,
+  headers:{'Content-Type':typeof body==='string' ? 'application/json' : 'application/x-www-form-urlencoded'},body});
+ if(!response.ok) showRefusedActions(id);
+ return response;
+}
 async function requestMove(action,fields){
- // The browser keeps a scheduled save and repeats it until the server answers.
- const send=fields.when ? heldFetch.setting : fetch;
- const response=await send(location.pathname,{method:'POST',signal:pageRequestSignal(),
-  ...(fields.when && {itemName:'Accounts',buttonName:'Save',keepRefusal:true}),
-  headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})});
+ const body=JSON.stringify({action,...fields});
+ const response=await (action==='preview'
+  ? fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),headers:{'Content-Type':'application/json'},body})
+  : sendAccountAction(action==='cancel-profile-next' ? 'Cancel move' : 'Save',body));
  return moveReply(action,response);
 }
 async function moveReply(action,response){
@@ -3502,7 +3547,7 @@ async function moveReply(action,response){
   const failure=response.status<500 ? new PageSaveRefusal(result.reason) : new Error(result.reason);
   throw Object.assign(failure,{reason:result.reason,short_reason:result.short_reason,refused:result.state==='refused'});
  }
- if(action!=='preview' && result.state!=='moving') noteAccountSuccess('Accounts');
+ if(action!=='preview' && !['moving','failed'].includes(result.state)) noteAccountSuccess('Accounts');
  return result;
 }
 const moveReadFailure='The Accounts move data could not be read.';
@@ -3727,9 +3772,7 @@ document.addEventListener('click',async event=>{
   else earlier.innerHTML=history.querySelector('.mv-current') ? '' : '<p class="next-muted">No earlier moves.</p>';
  }
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-   body:new URLSearchParams({clear_moves:batch}).toString()});
+  const response=await sendAccountAction('Clear',new URLSearchParams({clear_moves:batch}));
   await pageSaveReply(response);
   noteAccountSuccess('Accounts');
  }catch(error){
@@ -3743,18 +3786,16 @@ document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-stop-move],[data-move-back]') : null;
  if(!button || button.disabled || button.hidden) return;
  const {stopMove,moveBack}=button.dataset;
- const form={clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack};
+ const form=new URLSearchParams({clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack});
  const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
- const fallback=stopMove ? 'The move could not be stopped.' : 'The move back could not start.';
  const save={form}, back=leaveAtPress(button);
  pendingMoves.add(save);updates.abandon();
  showActionFailure(failure);
  try{
-  const signal=stopMove
-   ? AbortSignal.timeout(Number(document.querySelector('[data-stop-timeout-seconds]').dataset.stopTimeoutSeconds)*1000)
-   : pageRequestSignal();
-  const response=await fetch(location.pathname,{method:'POST',signal,
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString()});
+  // Stop waits for the admitted members, so its request has a longer time limit.
+  const response=await (stopMove
+   ? sendAccountAction('Stop move',form,Number(document.querySelector('[data-stop-timeout-seconds]').dataset.stopTimeoutSeconds))
+   : sendAccountAction('Move back',form));
   await pageSaveReply(response);
   noteAccountSuccess('Accounts');
  }catch(error){
@@ -4861,13 +4902,8 @@ async function refreshMoveReceipts(version){
    if(!move.answered) continue;
    const known=[...moves,...receipts].some(({request_id})=>request_id===move.request_id) ||
     move.when && moveEndpoint.queued_profiles.some(({id})=>id===move.request_id);
-   if(known || move.state==='moving' && !move.lost) pressedMoves.delete(key);
-   else if(move.lost){
-    const error=move.lost;
-    move.lost=null;move.state='failed';move.reason=error.reason || 'The server did not answer. Try again.';
-    move.short_reason=error.short_reason;
-    void showAccountFailure(document.createElement('span'),'Accounts',error,moveFailureText(move));
-   }else if(moves.some(other=>other.state==='moving' && moveScopeKey(other.scope)===key) ||
+   if(known || move.state==='moving') pressedMoves.delete(key);
+   else if(moves.some(other=>other.state==='moving' && moveScopeKey(other.scope)===key) ||
     (move.row ??= moveRowValues(move.scope))!==moveRowValues(move.scope)) pressedMoves.delete(key);
   }
   if(movePeriod()!==period) updates.restart();
@@ -5045,34 +5081,27 @@ function keepMoveFocus(){
  }
  return null;
 }
-async function saveMove(form,button=null){
+async function retryMove(button){
+ const form=new URLSearchParams({retry_move:button.dataset.retryMove,member:button.dataset.moveMember});
  const save={form};
- const failure=button?.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
+ const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
  const {retryFailure,retryRefusals}=document.querySelector('main').dataset;
- const fallback=button ? retryFailure : 'The move could not be saved.';
- const back=button ? leaveAtPress(button) : null;
- if(button) updates.abandon();
+ const back=leaveAtPress(button);
+ updates.abandon();
  pendingMoves.add(save);showActionFailure(failure);
  let saved=false;
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},
-   body:new URLSearchParams(form).toString()});
-  let result;
-  try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
-  if(!response.ok || (button && result?.state!=='saved')){
-   const reason=result?.reason || fallback;
-   const fault=response.ok || response.status>=500;
-   if(!button) throw fault ? new Error(reason) : new PageSaveRefusal(reason);
-   const refused=response.status===400 && JSON.parse(retryRefusals).includes(result?.reason);
-   if(fault) showAccountFailure(failure,'Accounts',new Error(reason),fallback);
-   else showActionFailure(failure,refused ? result.reason : fallback);
-  }
-  else{saved=true;noteAccountSuccess('Accounts');}
+  const response=await sendAccountAction('Move again',form);
+  const result=await response.json();
+  saved=response.ok && result?.state==='saved';
+  if(saved) noteAccountSuccess('Accounts');
+  else if(response.ok) throw new Error('The server did not confirm the retry.');
+  else showAccountFailure(failure,'Accounts',new (result?.fault ? PageActionFault : PageSaveRefusal)(result?.reason),
+   JSON.parse(retryRefusals).includes(result?.reason) ? result.reason : retryFailure);
  }catch(error){
-  showAccountFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
+  showAccountFailure(failure,'Accounts',error,retryFailure);
  }finally{
-  if(!saved) back?.();
+  if(!saved) back();
   pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
@@ -5145,7 +5174,7 @@ document.addEventListener('click',async event=>{
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-retry-move]') : null;
  if(!button || button.disabled || button.hidden) return;
- void saveMove({retry_move:button.dataset.retryMove,member:button.dataset.moveMember},button);
+ void retryMove(button);
 });
 document.addEventListener('click',async event=>{
  let button=event.target instanceof Element ? event.target.closest('[data-next-button],[data-move-profile-entry]') : null;
@@ -5276,31 +5305,37 @@ function pressMove({scope,target,when,request_id}){
  pressedMoves.set(moveScopeKey(scope),move);
  return move;
 }
-// A scheduled save can wait longer than the page that sent it. A new page shows it until the server answers.
-function showWaitingMoves(){
+// An action can wait longer than the page that sent it. A new page shows a profile move until the server answers.
+function showWaitingActions(){
  for(const entry of saveOutbox.active.values()){
-  if(entry.path!==location.pathname || entry.final || !entry.body?.startsWith('{')) continue;
-  void finishMove(pressMove(JSON.parse(entry.body)),
-   saveOutbox.send(entry).then(response=>moveReply('submit',response)));
+  if(entry.path!==location.pathname || entry.final || !entry.keepRefusal) continue;
+  showKeptAction(entry.body,saveOutbox.send(entry).then(response=>{
+   if(!response.ok) showRefusedActions(entry.id);
+   return response;
+  }));
  }
 }
-// A different page can get the refusal of a scheduled save. This page then shows it one time.
-function showRefusedMoves(shown){
- for(const {body,response} of saveOutbox.takeRefusals(location.pathname)){
-  const request=JSON.parse(body);
-  if(request.request_id!==shown) void finishMove(pressMove(request),moveReply('submit',response));
+// A different page can get the refusal of an action. This page then shows it one time.
+function showRefusedActions(shown){
+ for(const {id,body,response} of saveOutbox.takeRefusals(location.pathname)){
+  if(id!==shown) showKeptAction(body,Promise.resolve(response));
  }
+}
+function showKeptAction(body,sent){
+ const request=body.startsWith('{') ? JSON.parse(body) : {};
+ if(request.scope) void finishMove(pressMove(request),sent.then(response=>moveReply('submit',response)));
+ else void sent.then(pageSaveReply).catch(error=>{
+  if(error instanceof PageSaveRefusal || error instanceof PageActionFault) showAccountFailure(message,'Accounts',error);
+ }).finally(()=>{if(!hold()) void updates.refresh(true);});
 }
 async function finishMove(move,reply){
  try{
   await reply;
  }catch(error){
-  if(error instanceof PageSaveRefusal){move.state='failed';move.reason=error.message;move.short_reason=error.short_reason;}
-  // The server can have this request. The next read of the moves shows if it does.
-  else move.lost=error;
+  move.state='failed';move.reason=error.message;move.short_reason=error.short_reason;
+  void showAccountFailure(document.createElement('span'),'Accounts',error,moveFailureText(move));
  }
  move.answered=true;
- if(move.when) showRefusedMoves(move.request_id);
  moveDataReading=null;moveDataVersion++;
  renderMemberProfiles();updates.restart();
  if(!hold()) void updates.refresh(true);
@@ -5341,19 +5376,18 @@ async function submitMoveDialog(){
  let reason='';
  let fault=null;
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(fields)});
+  const response=await sendAccountAction('Save',new URLSearchParams(fields));
   let result;
   try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
   busy=now && response.status===409 && result?.state==='move-in-progress';
   accepted=response.ok && result?.state==='saved';
-  if(!response.ok && (!now || response.status===400) && typeof result?.reason==='string'){
+  if(!response.ok && typeof result?.reason==='string'){
    reason=result.reason;
    capacityRefused=now && result.state==='capacity-refused';
    if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
   }
   if(accepted) noteAccountSuccess('Accounts');
-  else if(response.ok || response.status>=500) fault=new Error(result?.reason || 'The server did not confirm the save.');
+  else if(response.ok || result?.fault) fault=new Error(result?.reason || 'The server did not confirm the save.');
  }catch(error){
   // Use the action's message for a failed request.
   fault=error;
@@ -5431,8 +5465,8 @@ quotaClear.addEventListener('click',async()=>{
  }
 });
 saveOutbox.resume();
-showRefusedMoves();
-showWaitingMoves();
+showRefusedActions();
+showWaitingActions();
 renderMemberProfiles();
 void readMoveReceipts();
 for(const name of ['resize','scroll']) addEventListener(name,()=>closeQuota(false),{passive:true});

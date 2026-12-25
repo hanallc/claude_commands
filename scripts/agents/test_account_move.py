@@ -419,6 +419,8 @@ class AccountMoveTests(ShutdownTestCase):
                 (moves.MoveInProgress("held", "claude2", command), "A move to claude2 already runs."),
                 (stop_results.ResumePending("held", "claude2", "The pane did not start."),
                  "The session stopped and waits to start on claude2."),
+                (stop_results.WorkerKeptStopped("held", "The worker is paused and stays stopped. Run `agents resume held`", "claude2"),
+                 "The worker is paused and stays stopped."),
                 (accounts.SessionMoveRefused("held", "nothing to move"), "Nothing to move.")):
             with self.subTest(outcome=type(outcome).__name__):
                 line = accounts.move_result_line(outcome)

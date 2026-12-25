@@ -11,7 +11,6 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import html
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 import io
 from importlib import import_module
 from io import StringIO
@@ -44,16 +43,17 @@ from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.hooks import prompt_steps
-from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
+from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, ssh_command, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import use_default_code_mode
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
 from scripts.review_links import (
-    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, save_receipts, send_hold, serve, studio_cache,
+    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, review_page, save_receipts, send_hold, serve,
+    studio_cache,
 )
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import JoiningHTTPServer, started_review_server
 from scripts.review_links.setting_controls_test_support import (
     assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
 )
@@ -431,6 +431,7 @@ class MovesBoardTests(unittest.TestCase):
             for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
                              replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
                              replace(other, writer_dead=True), replace(other, ended_at=now),
+                             replace(other, scope=moves.MoveScope.MEMBER),
                              replace(other, stopped=moves.StoppedGroupMove("claude2", other_end, True))):
                 with self.subTest(clock=clock, excluded=excluded.batch_id):
                     card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
@@ -520,18 +521,49 @@ class MovesBoardTests(unittest.TestCase):
         failed = replace(move.members[1], member=moves.MoveMember(identity, "praxis"))
         old = replace(move, members=(move.members[0], failed))
         at = AT + timedelta(seconds=80)
-        retry = replace(old, batch_id="e" * 32, started=at, members=(
-            replace(old.members[1], state=moves.MemberMoved(at, timedelta(seconds=10), target="claude1")),))
+        success = moves.MemberMoved(at, timedelta(seconds=10), target="claude1")
+        stopped = moves.MemberAlreadyOnTarget(at, timedelta(), "claude1", kept_stopped=True)
         reading = replace(sort_reading(), checked_at=at - timedelta(seconds=1),
                           live_claude_accounts=frozenset({(identity, "claude2")}))
-        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(shutdown_record, "active", return_value=False),
-              patch.object(moves, "recorded_move_routes", return_value={"": moves.LocalMoveRoute()})):
-            history, actions = accounts_page.checked_move_history((retry, old), reading)
-        board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
-        self.assertIn('aria-label="2 running"', board)
-        self.assertNotIn("mv-attention", board)
-        self.assertFalse(actions)
+        for route in (moves.LocalMoveRoute(), machines.MachineAlias("mac")):
+            for state, running, lines in ((success, 2, 0), (stopped, 1, 1)):
+                retry = replace(old, batch_id="e" * 32, started=at, members=(replace(failed, state=state),))
+                with (self.subTest(route=route, state=state),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                      patch.object(shutdown_record, "active", return_value=False),
+                      patch.object(moves, "recorded_move_routes", return_value={"": route})):
+                    history, actions = accounts_page.checked_move_history((retry, old), reading)
+                    board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
+                    self.assertIn(f'aria-label="{running} running"', board)
+                    self.assertEqual(board.count("praxis moved."), lines)
+                    self.assertNotIn("mv-attention", board)
+                    self.assertFalse(actions)
+
+    def test_a_worker_that_stays_stopped_has_its_line_and_no_running_count(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        for running, stopped, head in ((3, 2, "5 workers"), (0, 1, "1 worker"), (1, 0, "1 worker")):
+            with self.subTest(running=running, stopped=stopped):
+                move = replace(move_progress_fixture(), group="workers", members=tuple(
+                    moves.MoveMemberProgress(moves.MoveMember(str(index), f"writer-{index}"), moves.MemberMoved(
+                        AT, timedelta(seconds=5), target="claude1", kept_stopped=index >= running), moves.MoveMemberKind.STAFF)
+                    for index in range(running + stopped)))
+                if running and stopped:
+                    record = moves.TrackedMove(move, moves.own_claim_owner(), AT)
+                    moves.finish_move_progress(record)
+                    # A record from before this fact has no field for it, and reads as running.
+                    self.assertEqual(moves.encode_move_progress(record).count('"kept_stopped"'), stopped)
+                    move, = moves.read_move_progress()
+                    self.assertEqual([row.state.kept_stopped for row in move.members if isinstance(row.state, moves.MemberMoved)],
+                                     [False] * running + [True] * stopped)
+                card = accounts_page.moves_board((move,), AT, timezone.utc)
+                self.assertIn(f"{head} · ", card)
+                self.assertEqual([f'aria-label="{running} running"' in card, 'style="width:100.000%"' in card, "mv-bar" in card],
+                                 [running > 0] * 3)
+                for page in (card, accounts_page.moves_dialog((move,), timezone.utc)):
+                    self.assertEqual(re.findall(r">(writer-\d) moved\.<", page), [f"writer-{running + index}" for index in range(stopped)])
+                    self.assertEqual(f'data-move-stage="running">{running}</b> running' in page, running > 0)
+                    self.assertNotIn("kept stopped", page)
 
     def test_a_held_member_waits_for_a_named_job_then_moves(self) -> None:
         move = move_progress_fixture()
@@ -580,6 +612,45 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(text, card)
             self.assertIn(f'aria-label="{count}"', card)
             self.assertNotIn("mv-attention", card)
+
+    @staticmethod
+    def failed_worker_move() -> moves.MoveProgress:
+        move = move_progress_fixture()
+        return replace(move, group="workers", members=(replace(move.members[1], kind=moves.MoveMemberKind.STAFF),))
+
+    def test_a_later_good_move_settles_a_failed_move_and_its_retries_on_one_card(self) -> None:
+        parent = self.failed_worker_move()
+        retries = tuple(replace(parent, batch_id=batch * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE,
+                                started=AT + timedelta(minutes=minute)) for batch, minute in (("a", 2), ("b", 3)))
+        at = AT + timedelta(minutes=4)
+        for attempts in (0, 1, 2):
+            with self.subTest(attempts=attempts):
+                for saved in (parent, *retries[:attempts]):
+                    moves.finish_move_progress(moves.TrackedMove(saved, moves.own_claim_owner(), at))
+                boards: list[str] = []
+                for _ in range(2):
+                    history, actions = accounts_page.checked_move_history(moves.read_move_progress(), sort_reading())
+                    self.assertEqual([item.batch_id for item in history], [parent.batch_id])
+                    boards.append(accounts_page.moves_board(history, at, timezone.utc, actions))
+                    # The good move goes to another account than the failed moves.
+                    moves.settle_failed_rows("member-2", "claude2")
+                self.assertEqual([board.count('class="mv-current"') for board in boards], [1, 1])
+                self.assertEqual(["mv-attention" in board for board in boards], [True, False])
+                self.assertEqual(len(moves.read_move_progress()), attempts + 1)
+                _ = moves.clear_moves(None)
+
+    def test_a_good_move_keeps_a_running_retry_in_its_first_move(self) -> None:
+        parent = self.failed_worker_move()
+        at = AT + timedelta(minutes=2)
+        retry = replace(parent, batch_id="a" * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE, started=at,
+                        members=(replace(parent.members[0], state=moves.MemberMoving(at, "claude1")),))
+        moves.finish_move_progress(moves.TrackedMove(parent, moves.own_claim_owner(), at))
+        moves.write_move_progress(moves.TrackedMove(retry, moves.own_claim_owner(), at))
+        before = moves.read_move_progress()
+        moves.settle_failed_rows("member-2", "claude2")
+        self.assertEqual(moves.read_move_progress(), before)
+        shown, = accounts_page.join_move_retries(before)
+        self.assertTrue(shown.active)
 
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
@@ -885,6 +956,9 @@ class MovesBoardTests(unittest.TestCase):
             ("Another operation held this row.", moves.MoveFailureKind.OTHER, "Another task held its row."),
             ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row."),
             ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row."),
+            ("Fixture pause.", moves.MoveFailureKind.WORKER_PAUSED, "The worker is paused."),
+            ("Fixture change.", moves.MoveFailureKind.PROGRAM_CHANGE_OPEN, "Its change between Claude and Codex did not finish."),
+            ("Fixture usage.", moves.MoveFailureKind.NO_USAGE, "The account has no usage left."),
             ("No saved session was found.", "fixture future kind", ""),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -941,17 +1015,28 @@ class MovesBoardTests(unittest.TestCase):
                                       failure_kind=moves.MoveFailureKind.ROW_HELD)
         live_id = staff.native_id("c278a59b-8f28-4b73-9e28-32dbfca17648")
         target_dir = scratch / ".claude6"
-        live_member = staff.StaffRow(live_id, "unit", "live-on-target", staff.StaffRoot(),
-                                     current_session=live_id, home=staff.SessionHome(target_dir),
-                                     unit_type=staff.UnitDetails("direct"))
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        # A saved pause does not stop the count of a session that the page finds.
+        live_member = staff.StaffRow(live_id, "worker", "live-on-target", staff.StaffRoot(),
+                                     current_session=live_id, home=staff.SessionHome(target_dir), paused=pause)
+        ended_ids = [staff.native_id(f"0000000{index}-8f28-4b73-9e28-32dbfca17648") for index in range(4)]
+        ended_members = (
+            staff.StaffRow(ended_ids[0], "worker", "paused worker", staff.StaffRoot(), current_session=ended_ids[0], paused=pause),
+            staff.StaffRow(ended_ids[1], "worker", "exited worker", staff.StaffRoot(), current_session=ended_ids[1],
+                           exited=staff.Exited("now", "user", "Fixture exit.")),
+            staff.StaffRow(ended_ids[2], "worker", "other worker", staff.StaffRoot(), current_session=ended_ids[2]),
+            # A paused director holds at its prompt, so its session runs.
+            staff.StaffRow(ended_ids[3], "unit", "paused unit", staff.StaffRoot(), current_session=ended_ids[3], paused=pause))
         move = replace(move_progress_fixture(), target="claude6", members=tuple(
             moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
-            for reference in ("started-on-target", "still-elsewhere", "no-home")) + (
-                moves.MoveMemberProgress(moves.MoveMember(live_id, live_member.name), held, moves.MoveMemberKind.STAFF),))
+            for reference in ("started-on-target", "still-elsewhere", "no-home")) + tuple(
+                moves.MoveMemberProgress(moves.MoveMember(row.id, row.name), held, moves.MoveMemberKind.STAFF)
+                for row in (live_member, *ended_members)))
         moves.finish_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
         homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
         record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
-                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member])
+                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member]
+                      + [replace(row, home=staff.SessionHome(target_dir)) for row in ended_members])
         session = session_records.SessionRecord(pid=456, sessionId=live_id, procStart="generation",
                                                 name="", messagingSocketPath="", updatedAt=0, tmux="", formerNames=[])
         registry = session_records.RegistryRead((session_records.RegistryObservation(session, {}),), ())
@@ -968,11 +1053,15 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(states[1:3], [held, held])
         self.assertEqual(states[3], moved_later)
         self.assertEqual(moves.read_tracked_move(move.batch_id).progress.members[3].state, moved_later)
+        kept_stopped = replace(moved_later, kept_stopped=True)
+        self.assertEqual(states[4:], [kept_stopped, kept_stopped, moved_later, moved_later])
         board = accounts_page.moves_dialog((saved,), timezone.utc)
-        self.assertIn('data-move-stage="running">2</b> running', board)
+        self.assertIn('data-move-stage="running">4</b> running', board)
         waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
         card = accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc)
-        self.assertIn('aria-label="1 waiting, 2 running, 2 not moved"', card)
+        self.assertIn('aria-label="1 waiting, 4 running, 2 not moved"', card)
+        for page in (board, card):
+            self.assertEqual(re.findall(r'<p class="mv-line[^>]*>([^<]+) moved\.<', page), ["paused worker", "exited worker"])
         self.assertNotIn("live-on-target", card)
         self.assertNotIn("started-on-target", card)
 
@@ -1097,9 +1186,11 @@ class MovesBoardTests(unittest.TestCase):
 
 
 MENU_SETUP = '''<script>
-let reads=0;const saves=[];const realFetch=fetch;let freshPage=FRESH_PAGE;
+let reads=0;const saves=[], reports=[];const realFetch=fetch;let freshPage=FRESH_PAGE;
 // A save fault report is not a page save: it answers with no notice.
-window.fetch=(path,options)=>path===''' + json.dumps(page_frame.PAGE_SAVE_REPORT_PATH) + ''' ? Promise.resolve({ok:true,json:async()=>({})})
+window.fetch=(path,options)=>path===''' + json.dumps(page_frame.PAGE_SAVE_REPORT_PATH) + '''
+ ? (reports.push(Object.fromEntries(options.body)),Promise.resolve({ok:true,json:async()=>({})}))
+ : String(path).endsWith('/confirm') ? Promise.resolve(Response.json({}))
  : options?.method==='POST' ? new Promise((resolve,reject)=>saves.push({options,resolve,reject}))
  : (reads++,Promise.resolve({ok:true,text:async()=>freshPage}));
 </script>'''
@@ -1120,7 +1211,12 @@ MOVE_DIALOG_PROBE = '''<script>
  const hint=()=>form.querySelector('[data-move-hint]').textContent;
  let nativeValidation=0;form.addEventListener('invalid',()=>nativeValidation++,true);
  const fields=index=>JSON.stringify(Object.fromEntries(new URLSearchParams(saves[index].options.body)));
- const reply=(index,ok,result)=>saves[index].resolve({ok,json:async()=>result});
+ const reply=(index,ok,result,status=ok ? 200 : 400)=>saves[index].resolve(Response.json(result,{status}));
+ const until=async done=>{for(const end=performance.now()+5000;!done() && performance.now()<end;) await flush();await flush();};
+ const settled=()=>until(()=>!form.hasAttribute('aria-busy'));
+ // The page waits before it repeats a request. The test ends that wait.
+ const repeated=count=>until(()=>{saveOutbox.resume();return saves.length>=count;});
+ const requestId=index=>new Headers(saves[index].options.headers).get(''' + json.dumps(send_hold.REQUEST_HEADER) + ''');
  const key=(name,shiftKey=false)=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
   {key:name,bubbles:true,cancelable:true,shiftKey}));
  const starts=group=>{button(group).focus();key('Enter');};
@@ -1190,48 +1286,69 @@ MOVE_DIALOG_PROBE = '''<script>
   check(fields(0)===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
    'Save sends the target, percent, and measure');
   const saveReason='The queue is busy.';
-  reply(0,false,{reason:saveReason});await flush();
+  reply(0,false,{reason:saveReason});await settled();
   const moveFailure='The move did not start. Try again.';
   check(dialog.open && !error.hidden && error.textContent===saveReason && percent.value==='9.25',
    'Save failure keeps the dialog and edits and shows the server reason');
-  save.click();reply(1,true,{state:'saved'});await flush();await flush();
+  save.click();reply(1,true,{state:'saved'});await settled();await flush();
   check(!dialog.open && document.activeElement===button('units'),'Save closes the dialog and keeps focus across a refresh');
   starts('units');
   when('reset').click();save.click();
   check(fields(2)===JSON.stringify({group:'units',to:'claude2',reset:'2026-11-16T15:00:00+00:00'}),
    'Save sends the reset time of the target');
   const passed='The reset time has passed. Reload the page.';
-  reply(2,false,{reason:passed});await flush();
+  reply(2,false,{reason:passed});await settled();
   check(dialog.open && error.textContent===passed && when('reset').checked,'a reset refusal shows the server reason');
   cancel.click();
   starts('units');
   target('claude3').click();percent.value='88';measure('all-models').click();when('now').click();save.click();
   check(fields(3)===JSON.stringify({group:'units',move_now:'claude3'}),'now posts only the role and target');
-  saves[3].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
-  await flush();
+  reports.length=0;reply(3,false,{state:'move-in-progress',reason:'fixture details'},409);
+  await settled();
+  check(!reports.length,'a move in progress sends no fault report');
   check(dialog.open && error.textContent==='Another move is in progress. Try again when it ends.',
    'now shows the in-progress message');
-  save.click();reply(4,false,{reason:'private launcher error'});await flush();
-  check(dialog.open && error.textContent===moveFailure,'a launch refusal shows the move message');
-  save.click();saves[5].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
-  check(dialog.open && error.textContent===moveFailure,'a move timeout shows the move message');
-  save.click();reply(6,true,{state:'saved'});await flush();await flush();
+  reports.length=0;
+  const reported=(reason,label)=>{
+   const sent=reports.splice(0);
+   check(sent.length===1 && sent[0].outcome==='failed' && sent[0].reason===reason,label+' sends one fault report');
+  };
+  save.click();reply(4,false,{reason:moveFailure,fault:true},409);await settled();
+  check(dialog.open && error.textContent===moveFailure,'a launch failure shows the move message');
+  reported(moveFailure,'a failed Now');
+  const unfinished=''' + json.dumps(accounts_page.UNFINISHED_ACTION) + ''';
+  save.click();reply(5,false,{reason:unfinished,fault:true},409);await settled();
+  check(dialog.open && error.textContent===unfinished,'a move that the server did not finish shows the reason');
+  reported(unfinished,'an unfinished Now');
+  save.click();
+  saves[6].resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated(8);
+  saves[7].reject(new TypeError('fixture network error'));await repeated(9);
+  check(!dialog.open && error.hidden && saves.length===9 && [7,8].every(index=>fields(index)===fields(6) &&
+   requestId(6) && requestId(index)===requestId(6)),'a lost now reply shows no failure and the page repeats the same request');
+  save.click();reply(8,true,{state:'saved'});await settled();await flush();
   starts('units');
   check(percent.value==='4.5' && measure('fable').checked && when('percent').checked,'now did not save the edits');
-  target('').click();check(whenSet.disabled && saves.length===7,'No next move turns off the When choices and sends no request');
+  target('').click();check(whenSet.disabled && saves.length===9,'No next move turns off the When choices and sends no request');
   percent.value='';save.click();
-  check(fields(7)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
+  check(fields(9)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
   const clearReason='The group has no next move.';
-  reply(7,false,{reason:clearReason});await flush();
+  reports.length=0;reply(9,false,{reason:clearReason});await settled();
   check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked && whenSet.disabled,
    'Clear failure keeps the dialog and selection and shows the server reason');
-  save.click();saves[8].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
-  check(dialog.open && error.textContent===saveFailure,'a bad Clear reply shows the save message');
-  save.click();saves[9].reject(new TypeError('fixture network error'));await flush();
-  check(dialog.open && error.textContent===saveFailure,'a Clear network error shows the save message');
+  check(!reports.length,'a refused Clear sends no fault report');
+  save.click();reply(10,false,{reason:saveReason,fault:true},409);await settled();
+  check(dialog.open && error.textContent===saveReason,'a failed Clear shows its reason');
+  reported(saveReason,'a failed Clear');
   save.click();
+  saves[11].resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated(13);
+  check(!dialog.open && error.hidden && saves.length===13 && fields(12)===fields(11) &&
+   requestId(11) && requestId(12)===requestId(11),'a bad Clear reply shows no failure and the page repeats the same request');
+  saves[12].reject(new TypeError('fixture network error'));await repeated(14);
+  check(!dialog.open && error.hidden && saves.length===14 && fields(13)===fields(11) && requestId(13)===requestId(11),
+   'a Clear network error shows no failure and the page repeats the same request');
   freshPage=CLAUDE_ROUTE_PAGE;
-  reply(10,true,{state:'saved'});await flush();await flush();
+  reply(13,true,{state:'saved'});await settled();await flush();
+  check(!dialog.open && error.hidden && saves.length===14,'the reply to the repeated Clear ends the save');
   starts('units');
   check(percent.value==='0' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
@@ -1269,7 +1386,7 @@ MOVE_DIALOG_PROBE = '''<script>
   check(save.disabled && whenSet.disabled && percent.matches(':disabled') && document.activeElement===cancel,
    'an unavailable queue disables Save and the choices and focuses Cancel');
   key('Tab');check(document.activeElement===cancel,'focus stays in the unavailable dialog');
-  save.click();check(saves.length===11,'an unavailable queue sends no POST');
+  save.click();check(saves.length===14,'an unavailable queue sends no POST');
   cancel.click();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1473,7 +1590,7 @@ class AccountsPageTests(unittest.TestCase):
             self.test_empty_pilot_roster_keeps_next_on_the_account_form.__name__,
             self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
-            self.test_lost_now_result_reads_the_move_from_the_server.__name__,
+            self.test_a_lost_now_result_repeats_the_same_request.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
             self.test_live_next_does_not_wait_for_pilot_data.__name__,
             self.test_default_accounts_render_includes_member_moves.__name__,
@@ -1804,8 +1921,14 @@ window.fetch=(path,options)=>{
               patch.object(staff, "row_activity", return_value=staff.RowAvailable())):
             page = accounts_page.page().decode()
         setup = """<script>
-const realFetch=fetch, realTimeout=AbortSignal.timeout, deadlines=new WeakMap();
+const realFetch=fetch, realTimeout=AbortSignal.timeout, realAny=AbortSignal.any, deadlines=new WeakMap();
 const posts=[];
+// The page joins the time limit and its close signal. The shortest limit ends the request.
+AbortSignal.any=signals=>{
+ const joined=realAny.call(AbortSignal,signals);
+ deadlines.set(joined,Math.min(...signals.map(signal=>deadlines.get(signal) ?? Infinity)));
+ return joined;
+};
 AbortSignal.timeout=milliseconds=>{
  const signal=realTimeout.call(AbortSignal,milliseconds);
  deadlines.set(signal,milliseconds);
@@ -1870,19 +1993,67 @@ window.fetch=(path,options)=>{
             self.assertIsInstance(moves.read_tracked_move(batch).progress.stopped, moves.StoppedGroupMove)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_the_next_page_shows_the_refusal_of_a_session_action_one_time(self) -> None:
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
+            page = accounts_page.page().decode()
+        cases = (("group=units&move_now=claude2", accounts_page.MOVE_NOT_STARTED),
+                 ("clear_moves=stop%2Funits", accounts_page.UNFINISHED_ACTION),
+                 ("clear_moves=back%2F" + "b" * 32, accounts_page.UNFINISHED_ACTION),
+                 ("retry_move=" + "b" * 32 + "&member=fixture", accounts_page.UNFINISHED_ACTION))
+        for body, reason in cases:
+            with self.subTest(body=body):
+                setup = """<script>
+const realFetch=fetch, reports=[];
+window.fetch=(path,options)=>{if(path===REPORT_PATH) reports.push(options.body.get('reason'));return new Promise(()=>{});};
+localStorage.setItem('console-refused:'+'a'.repeat(24),JSON.stringify({path:location.pathname,body:BODY,
+ reply:{status:409,headers:{'Content-Type':'application/json'},body:JSON.stringify({reason:REASON,fault:true})}}));
+</script>""".replace("BODY", json.dumps(body)).replace("REASON", json.dumps(reason)).replace(
+                    "REPORT_PATH", json.dumps(page_frame.PAGE_SAVE_REPORT_PATH))
+                probe = """<script>
+(async()=>{
+ const line=document.querySelector('[data-color-save-error]');
+ for(const end=performance.now()+5000;line.hidden && performance.now()<end;) await new Promise(resolve=>setTimeout(resolve,20));
+ const kept=Object.keys(localStorage).filter(key=>key.startsWith('console-refused:'));
+ await realFetch('/results',{method:'POST',body:JSON.stringify([line.textContent,kept,reports])});
+})();</script>"""
+                shown = page.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+                self.assertEqual(firefox_probe_results(shown.encode()), [[reason, [], [reason]]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_a_refused_stop_or_clear_brings_the_action_back(self) -> None:
         running = replace(move_progress_fixture(), batch_id="a" * 32, selection_id="a" * 32, stop_allowed=True)
         ended = replace(running, batch_id="c" * 32, selection_id="c" * 32, members=(running.members[1],))
         setup = """<script>
-const realFetch=fetch, answers=[];
-window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>answers.push(resolve))
- : new Promise(()=>{});
-</script>"""
+const realFetch=fetch, answers=[], posts=[], reports=[];
+window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve(Response.json({}))
+ : path===REPORT_PATH ? (reports.push(Object.fromEntries(options.body)),Promise.resolve(Response.json({})))
+ : options?.method==='POST' ? new Promise((resolve,reject)=>{
+  posts.push([String(options.body),new Headers(options.headers).get(REQUEST_HEADER)]);
+  answers.push({resolve,reject});
+ }) : new Promise(()=>{});
+</script>""".replace("REQUEST_HEADER", json.dumps(send_hold.REQUEST_HEADER)).replace(
+            "REPORT_PATH", json.dumps(page_frame.PAGE_SAVE_REPORT_PATH))
         start = """<script>
 (async()=>{
  const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const refuse=()=>answers.shift()({ok:false,status:400,json:async()=>({reason:'Fixture refusal.'})});
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,0))));
+ const until=async done=>{for(const end=performance.now()+5000;!done() && performance.now()<end;) await paint();await paint();};
+ const answer=(reply,status=200)=>answers.shift().resolve(Response.json(reply,{status}));
+ const reported=(outcome,reason,name)=>{
+  const sent=reports.splice(0);
+  check(sent.length===1 && sent[0].outcome===outcome && sent[0].reason===reason,name+' sends one report: '+JSON.stringify(sent));
+ };
+ const fault=()=>JSON.parse(localStorage.getItem('console-account-command-fault'));
+ // The page waits before it repeats a request. The test ends that wait.
+ const repeated=()=>until(()=>{saveOutbox.resume();return answers.length;});
+ const lostTwice=async(button,line,name)=>{
+  posts.length=0;button.click();await until(()=>answers.length);
+  answers.shift().resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}));await repeated();
+  answers.shift().reject(new TypeError('fixture network error'));await repeated();
+  check(button.hidden && line.hidden && posts.length===3 && posts[0][1] &&
+   posts.every(post=>JSON.stringify(post)===JSON.stringify(posts[0])),name+' repeats the same request and shows no failure');
+ };
  try{"""
         end = """
  }catch(error){failures.push(String(error));}
@@ -1892,33 +2063,46 @@ window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>ans
   const stop=document.querySelector('[data-stop-move]');
   stop.click();
   check(stop.hidden,'Stop leaves at the press');
-  refuse();await paint();
+  const line=document.querySelector('[data-color-save-error]');
+  answer({reason:'Fixture refusal.'},400);await until(()=>!stop.hidden);
   check(!stop.hidden,'a refused Stop brings the button back');
-  check(document.querySelector('[data-color-save-error]').textContent==='Fixture refusal.',
-   'a refused Stop shows the reason');
+  check(line.textContent==='Fixture refusal.','a refused Stop shows the reason');
+  check(!reports.length && !fault(),'a refused Stop sends no report');
   stop.click();
-  answers.shift()(Response.json({reason:'Stop failed.'},{status:503}));
-  await paint();
-  const fault=()=>JSON.parse(localStorage.getItem('console-account-command-fault'));
-  check(fault()?.reason==='Stop failed.' && fault()?.outcome==='failed','Stop keeps the unsent fault');
-  answers.shift()(Response.json({}));
-  await paint();
-  stop.click();
-  answers.shift()(Response.json({}));
-  await paint();
-  check(fault()?.outcome==='saved','Stop keeps the recovery report until it arrives');
-  answers.shift()(Response.json({}));
-  await paint();
-  check(!fault(),'Stop clears the confirmed report');"""
+  answer({reason:'Stop failed.',fault:true},409);await until(()=>!stop.hidden);
+  check(line.textContent==='Stop failed.','a failed Stop shows its reason');
+  reported('failed','Stop failed.','a failed Stop');
+  check(fault()?.reason==='Stop failed.' && fault()?.sent,'Stop keeps the fault until a Stop works');
+  await lostTwice(stop,line,'Stop');
+  check(!reports.length,'a lost Stop sends no report');
+  answer({reason:'UNFINISHED',fault:true},409);await until(()=>!stop.hidden);
+  check(line.textContent==='UNFINISHED' && !line.hidden,'a Stop that the server did not finish shows the reason');
+  reported('failed','UNFINISHED','an unfinished Stop');
+  stop.click();answer({state:'saved'});await until(()=>reports.length);
+  reported('saved','','a good Stop');
+  check(!fault(),'a good Stop clears the fault');""".replace(
+            "UNFINISHED", accounts_page.UNFINISHED_ACTION)
         clear = """
   const row=()=>document.querySelector('[data-moves-history] [data-move-row="BATCH"]');
   row().querySelector('[data-clear-move]').click();
   check(!row(),'Clear removes the move at the press');
-  refuse();await paint();
+  answer({reason:'Fixture refusal.'},400);await until(row);
   check(row(),'a refused Clear puts the move back');
   check(document.getElementById('moves-clear-failure').textContent==='Fixture refusal.',
    'a refused Clear shows the reason');""".replace("BATCH", ended.batch_id)
+        stopped = replace(running, batch_id="b" * 32, selection_id="b" * 32, stop_allowed=False,
+                          members=tuple(replace(row, state=moves.MemberMoved(AT, timedelta(), "start", "claude5"))
+                                        for row in running.members),
+                          stopped=moves.StoppedGroupMove("claude6", AT, restored=True, restored_account="claude6"))
+        move_back = """
+  const button=document.querySelector('#accounts-moves-dialog [data-move-back]');
+  const line=document.getElementById('moves-clear-failure');
+  await lostTwice(button,line,'Move back');
+  answer({reason:'Move back failed.',fault:true},409);await until(()=>!button.hidden);
+  check(line.textContent==='Move back failed.','a failed Move back shows its reason');
+  reported('failed','Move back failed.','a failed Move back');"""
         for tracked, steps in ((moves.TrackedMove(running, moves.own_claim_owner(), AT), stop),
+                               (moves.TrackedMove(stopped, moves.own_claim_owner(), AT, ended=AT), move_back),
                                (moves.TrackedMove(ended, moves.own_claim_owner(), AT, ended=AT), clear)):
             moves.write_move_progress(tracked)
             with (patch.object(accounts, "read_status", return_value=sort_reading()),
@@ -1981,18 +2165,20 @@ window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>ans
               patch.object(staff, "row_activity", return_value=staff.RowAvailable())):
             page = accounts_page.page().decode()
         setup = """<script>
-const realMoveFetch=fetch, retryPosts=[];
+const realMoveFetch=fetch, retryPosts=[], reports=[];
 let completeRetry, retryError;
 window.fetch=(path,options)=>{
+ if(String(path).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+ if(path===REPORT_PATH){reports.push(options.body.get('reason'));return Promise.resolve(Response.json({}));}
  if(options?.method==='POST' && path===location.pathname){
-  if(retryError) return retryError();
+  if(retryError) return retryError(options);
   retryPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
   const response=realMoveFetch(path,options);
   return new Promise(resolve=>{completeRetry=()=>resolve(response);});
  }
  return realMoveFetch(path,options);
 };
-</script>"""
+</script>""".replace("REPORT_PATH", json.dumps(page_frame.PAGE_SAVE_REPORT_PATH))
         probe = """<script>
 (async()=>{
  const failures=[];
@@ -2040,20 +2226,39 @@ window.fetch=(path,options)=>{
   check(await macMessage==='The member is already on the destination account.','show the Mac refusal');
   dialog.close();
   const refusal='The retry did not start. Try again.';
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({reason:refusal}),{status:503}));
+  check(!reports.length,'a refused retry sends no fault report');
+  retryError=()=>Promise.resolve(Response.json({reason:refusal,fault:true},{status:409}));
   check(await retryMessage()===refusal,'show the retry failure text');
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({reason:'Fixture private diagnostic.'}),{status:400}));
+  check(JSON.stringify(reports.splice(0))===JSON.stringify([refusal]),'a failed retry sends one fault report');
+  retryError=()=>Promise.resolve(Response.json({reason:'Fixture private diagnostic.'},{status:400}));
   check(await retryMessage()===refusal,'use the same text for an unexpected JSON reason');
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({reason:'Fixture private diagnostic.'}),{status:200}));
+  check(!reports.length,'an unexpected refusal sends no fault report');
+  retryError=()=>Promise.resolve(Response.json({reason:'Fixture private diagnostic.'}));
   check(await retryMessage()===refusal,'show the failure when a successful HTTP response lacks a state');
-  retryError=()=>Promise.resolve(new Response(JSON.stringify({state:'queued'}),{status:200}));
+  retryError=()=>Promise.resolve(Response.json({state:'queued'}));
   check(await retryMessage()===refusal,'show the failure when the state is not saved');
-  retryError=()=>Promise.reject(new Error('fixture network failure'));
-  check(await retryMessage()===refusal,'use the same text after a request failure');
+  const sent=[], shown=[];
+  retryError=options=>{
+   sent.push(String(options.body)+new Headers(options.headers).get(REQUEST_HEADER));
+   shown.push(!notice.hidden);
+   return sent.length===1 ? Promise.resolve(new Response('fixture bad JSON',{headers:{'Content-Type':'application/json'}}))
+    : sent.length===2 ? Promise.reject(new TypeError('fixture network failure'))
+    : Promise.resolve(Response.json({reason:UNFINISHED,fault:true},{status:409}));
+  };
+  reports.length=0;
+  // The page waits before it repeats a request. The test ends that wait.
+  const resume=setInterval(()=>saveOutbox.resume(),20);
+  check(await retryMessage()===UNFINISHED,'show that the server did not finish the retry');
+  clearInterval(resume);
+  check(sent.length===3 && new Set(sent).size===1 && !sent[0].endsWith('null') && !shown.includes(true),
+   'a lost retry reply shows no failure and the page repeats the same request');
+  check(JSON.stringify(reports)===JSON.stringify([UNFINISHED]),'an unfinished retry sends one fault report');
  }catch(error){failures.push(String(error));}
  await realMoveFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>""".replace("MAC_BATCH", mac_move.batch_id)
+</script>""".replace("MAC_BATCH", mac_move.batch_id).replace(
+            "REQUEST_HEADER", json.dumps(send_hold.REQUEST_HEADER)).replace(
+            "UNFINISHED", json.dumps(accounts_page.UNFINISHED_ACTION))
         page = page.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
         self.review_root.mkdir()
         fixture = self.review_root.parent
@@ -3587,6 +3792,11 @@ window.fetch=(url,options)=>{
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ // The page reads each reply in its own time. Wait for the result, not for a number of frames.
+ const until=async(test,label)=>{
+  for(const end=performance.now()+300000;performance.now()<end;await paint()) if(test()) return;
+  throw Error(label);
+ };
  try{
   const off=document.querySelector('[data-credit-account=codex1]');
   const on=document.querySelector('[data-credit-account=codex2]');
@@ -3605,14 +3815,18 @@ window.fetch=(url,options)=>{
    'the second request names the account and off');
   requests[1].reply(Response.json({state:'saved'}));await paint();
   check(on.getAttribute('aria-checked')==='false','success keeps the requested state');
-  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));await paint();
+  requests[0].reply(Response.json({reason:'first failure',credit_use:false},{status:400}));
+  await until(()=>requests.length===3,'the last press follows the first save');await paint();
   check(status.hidden && off.getAttribute('aria-checked')==='true','the result of an older press changes nothing');
-  check(requests.length===3 && requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
-  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));await paint();
+  check(requests[2].form.credit_use==='on','the last press follows and the press between is replaced');
+  requests[2].reply(Response.json({reason:'fixture failure',credit_use:false},{status:400}));
+  await until(()=>!status.hidden,'the page shows the second failure');
   check(off.getAttribute('aria-checked')==='false','failure shows the live state');
-  check(!status.hidden && status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
+  check(status.textContent.startsWith('codex1: fixture failure'),'the page shows the save error');
   off.click();
-  requests[3].reply(Response.json({reason:'no live state'},{status:400}));await paint();
+  await until(()=>requests.length===4,'the press after a failure sends a request');
+  requests[3].reply(Response.json({reason:'no live state'},{status:400}));
+  await until(()=>!status.hidden,'the page shows the last failure');
   check(off.getAttribute('aria-checked')==='false','the switch keeps the previous state without a live state');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -4956,7 +5170,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       stored_weekly_reset=reset, resets_at=accounts.StatusUnavailable(), fable_left_percent=45,
                       read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
-        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginProbeRefused("refused"))
+        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginRenewalFailed("refused"))
         with patch.object(accounts, "login_renewal_attempts", return_value={row.label: attempt}):
             markup = accounts_page.board(reading)
         first, second = [part.split("</tr>", 1)[0] for part in markup.split('data-account-row="claude1"')[1:]]
@@ -6184,7 +6398,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
     def test_claude_credit_switch_forwards_the_action_from_the_mac(self) -> None:
         args = ["claude1", "off", "--why", "Fixture reason.", "--user-words", "Fixture approval."]
         with (patch.object(platform, "system", return_value="Darwin"),
-              patch.object(main_publish, "forward", return_value=0) as forward,
+              patch.object(ssh_command, "forward", return_value=0) as forward,
               patch.object(tune, "change", side_effect=AssertionError("The Mac must forward the Save.")),
               patch.dict(os.environ, {"ZONE_SSH": "fixture-ssh", "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": ""})):
             self.assertEqual(console_tune.main(args), 0)
@@ -6497,6 +6711,20 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual((wait.group, wait.target, wait.initiator), ("units", "claude2", moves.MoveInitiator.CONSOLE))
             self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
 
+    def test_a_running_workers_move_blocks_no_group_move_and_a_units_move_blocks_each(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for running, expected in (("workers", accounts_page.Saved()), ("units", accounts_page.MoveInProgress())):
+            with (self.subTest(running=running), scratch_account_home(home / running, {}, clear=True),
+                  patch.object(accounts, "claude_account_dir", return_value=home / ".claude2"),
+                  patch.object(accounts, "validate_workers_move_target"),
+                  patch.object(stop_resume, "detach", return_value=home / "move.log") as detach):
+                record = replace(move_progress_fixture(), group=running)
+                moves.write_move_progress(moves.TrackedMove(record, moves.own_claim_owner(), AT))
+                self.assertTrue(moves.read_move_progress()[0].active)
+                for group, target in (("units", "claude2"), ("workers", "codex2")):
+                    self.assertEqual(accounts_page.move_group_now(group, target), expected)
+                self.assertEqual(detach.call_count, 2 if running == "workers" else 0)
+
     def test_two_detached_group_starts_refuse_the_second_before_selection(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         first_log, second_log = home / "first.log", home / "second.log"
@@ -6559,12 +6787,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         def no_studio_inputs() -> studio_cache.StudioInputs:
             raise AssertionError("The Accounts route must not read the Studio.")
 
-        class AccountsPostServer(ThreadingHTTPServer):
+        class AccountsPostServer(JoiningHTTPServer):
             studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
             root: Path = home
             bound_address: str = "127.0.0.1"
+            forward: None = None
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
+            review_cache: review_page.ReviewSnapshotCache = review_page.ReviewSnapshotCache(home, start_worker=False)
 
             def reset_accounts_cache(self) -> None:
                 self.accounts_cache = serve.AccountsPageCache(render_page=self.accounts_cache.render_page)
@@ -6635,7 +6865,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     with patch.object(moves, "read_move_progress", return_value=(move_progress_fixture(),)):
                         status, body = post(action)
                     self.assertEqual(status, 409)
-                    self.assertEqual(json.loads(body)["state"], "move-in-progress")
+                    self.assertEqual(json.loads(body), {"state": "move-in-progress", "reason": moves.GROUP_MOVE_BUSY_REASON})
                     detach.assert_not_called()
                     self.assertEqual(post(action)[0], 200)
                     detach.assert_called_once_with(["console-group-move", "units", "claude4"], "move",
@@ -6643,7 +6873,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 with (patch.object(stop_resume, "detach", side_effect=OSError("fixture launch failure")),
                       redirect_stderr(io.StringIO()) as errors):
                     status, body = post(action)
-                    self.assertEqual((status, json.loads(body)), (503, {}))
+                    self.assertEqual((status, json.loads(body)), (409, {"reason": accounts_page.MOVE_NOT_STARTED, "fault": True}))
                     self.assertEqual(errors.getvalue().count("fixture launch failure"), 1)
                 self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
                 self.assertEqual(post({"clear": "first"})[0], 200)
@@ -6716,11 +6946,11 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         setup = """<script>
 const realFetch=fetch;
 const posts=[];
-window.fetch=(path,options)=>options?.method==='POST'
- ? (posts.push(options),Promise.resolve({ok:false,status:400,json:async()=>({
+window.fetch=(path,options)=>String(path).endsWith('/confirm') ? Promise.resolve(Response.json({})) : options?.method==='POST'
+ ? (posts.push(options),Promise.resolve(Response.json({
   state:'capacity-refused',
   reason:'claude4 has 0% left this week. The showrunners cannot move to it now.'
- })})) : realFetch(path,options);
+ },{status:400}))) : realFetch(path,options);
 </script>"""
         probe = """<script>
 (async()=>{
@@ -6751,7 +6981,9 @@ window.fetch=(path,options)=>options?.method==='POST'
   const meters=positive.closest('label');
   check(meters.querySelector('.move-all').textContent==='0.4%' &&
    meters.querySelector('.move-fable').textContent==='0.4%','both meters show positive balances below 1%');
-  save.click();await new Promise(resolve=>setTimeout(resolve,0));
+  save.click();
+  for(const end=performance.now()+5000;performance.now()<end && !hint.textContent.startsWith('claude4');)
+   await new Promise(resolve=>setTimeout(resolve,20));
   blocked('claude4 has 0% left this week. The showrunners cannot move to it now.',
    'a stale page shows the server refusal in the hint');
   check(posts.length===1 && field('[data-move-error]').hidden,'the server refusal appears once');
@@ -7054,6 +7286,18 @@ const queuedProfiles=[], timedSaves=new Set();
 let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={}, changeStart='now', canMove=true, failPreview='';
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
+let accountReplyGate=null, releaseAccountReply;
+const holdAccountReply=()=>{accountReplyGate=new Promise(resolve=>{releaseAccountReply=resolve;});};
+// The page ignores Next and Move until an account save ends. It then removes aria-busy from the move form.
+const accountSaveEnd=()=>new Promise(resolve=>{
+ const form=document.querySelector('[data-move-dialog] form');
+ if(!form.hasAttribute('aria-busy')){resolve();return;}
+ const watch=new MutationObserver(()=>{
+  if(form.hasAttribute('aria-busy')) return;
+  watch.disconnect();resolve();
+ });
+ watch.observe(form,{attributes:true,attributeFilter:['aria-busy']});
+});
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
  const rows=(scope.role ? members.filter(member=>(!NORMAL_PAGE || member.live) && (scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
@@ -7079,9 +7323,10 @@ window.fetch=async(path,options)=>{
    queued_profiles:queuedProfiles,moves:runs});
  }
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
- if(options.headers['Content-Type']==='application/x-www-form-urlencoded'){
+ if(new Headers(options.headers).get('Content-Type')==='application/x-www-form-urlencoded'){
   accountPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
-  return reply({state:'saved'});
+  await accountReplyGate;
+  return Response.json({state:'saved'});
  }
  const request=JSON.parse(options.body);
  requests.push(request);
@@ -7107,7 +7352,7 @@ window.fetch=async(path,options)=>{
  if(failSubmit){
   const {scope,target,request_id}=request;
   runs=[{scope,target,request_id,state:'failed',reason:failSubmit}];failSubmit='';
-  return reply({state:'moving'});
+  return Response.json({state:'moving'});
  }
  if(delaySubmit) await new Promise(resolve=>{respondSubmit=resolve;});
  runs=[];
@@ -7123,7 +7368,7 @@ window.fetch=async(path,options)=>{
   roles.find(role=>role.role===request.scope.role).profile=request.target.profile;
  const saved=result.map(row=>({...row,state:'saved',operation_id:request.request_id,request_id:request.request_id}));
  receipts.push(...saved);
- return reply({state:'moving'});
+ return Response.json({state:'moving'});
 };
 </script>""".replace("NORMAL_PAGE", json.dumps(normal)).replace("ROLES", json.dumps(roles)).replace(
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
@@ -7195,25 +7440,28 @@ window.fetch=async(path,options)=>{
   rejectSubmit=true;field('[data-move-submit]').click();await flush();
   await flush();
   const failed=()=>row().querySelector('button[data-move-member-mark]');
-  check(!dialog.open && failed()?.textContent==='Not moved: The server did not answer. Try again.' &&
-   JSON.stringify(submits.at(-1).target)==='{"account":"claude1"}','Show a lost account move.');
-  failed().click();await flush();
-  check(dialog.open && field('[name=target][value=claude1]').checked,'The failure opens the saved account.');
+  const lost=submits.at(-1), sent=submits.length;
+  check(!dialog.open && !failed() && row().innerText.includes('Moving'),'A lost account move shows no failure.');
+  // The page waits before it repeats a request. The test ends that wait.
+  saveOutbox.resume();await flush();respondSubmit();await flush();await flush();
+  check(submits.length===sent+1 && JSON.stringify(submits.at(-1))===JSON.stringify(lost) &&
+   JSON.stringify(lost.target)==='{"account":"claude1"}' && !row().innerText.includes('mov') && members.find(({id})=>id==='producer-1').account==='claude1',
+   'The page repeats the same account move.');
+  row().querySelector('button').click();
+  field('[name=target][value=claude2]').click();await flush();
   failSubmit='Move failed.';field('[data-move-submit]').click();await flush();await flush();
   check(failed()?.textContent==='Not moved: Move failed.','Show a failed member.');
+  failed().click();await flush();
+  check(dialog.open && field('[name=target][value=claude2]').checked,'The failure opens the saved account.');
+  field('[data-move-cancel]').click();
   row().querySelector('button').click();
   const effort=field('[data-pilot-effort]');
   effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await flush();
   check(when()==='now' && requests.at(-1).target.profile==='claude:opus:medium','A live profile changes now.');
-  rejectSubmit=true;field('[data-move-submit]').click();await flush();
-  const lost=submits.at(-1).target;
-  await flush();
-  check(!dialog.open && failed()?.textContent.startsWith('Not moved: ') && lost.profile==='claude:opus:medium' && lost.account,
-   'Show a lost profile and account move.');
-  failed().click();await flush();
-  submitReply={...reply({state:'refused',reason:'Account full.'}),ok:false,status:400};
-  field('[data-move-submit]').click();await flush();
-  check(!dialog.open && failed()?.textContent==='Not moved: Account full.','Show a refused move.');
+  submitReply=Response.json({state:'refused',reason:'Account full.'},{status:400});
+  field('[data-move-submit]').click();await flush();await flush();
+  check(!dialog.open && failed()?.textContent==='Not moved: Account full.' &&
+   submits.at(-1).target.profile==='claude:opus:medium' && submits.at(-1).target.account,'Show a refused move.');
   failed().click();await flush();
   check(dialog.open && effort.value==='medium','Keep the failed edit.');
   delaySubmit=false;field('[data-move-submit]').click();await flush();await flush();
@@ -7625,7 +7873,7 @@ Object.defineProperty(window,'saveOutbox',{get:()=>store,set(outbox){
  for(const role of ['producer','showrunner']) store.start('left-'+role,location.pathname,
   new Headers({'Content-Type':'application/json'}),JSON.stringify({action:'submit',scope:{role},
    target:{profile:'claude:opus:high',account:'claude1'},preview_id:'p',request_id:'timed-'+role,
-   when:{source:'claude3',percent:7,measure:'all-models'}}),'Accounts','Save');
+   when:{source:'claude3',percent:7,measure:'all-models'}}),'Accounts','Save',undefined,undefined,undefined,undefined,true);
 }});
 </script>"""
         probe = r"""<script>
@@ -7803,7 +8051,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   if(!dialog.open || dialog.hasAttribute('data-profile-mode'))
    failures.push('Next opens the account form before pilot data loads.');
   field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-  field('[data-move-submit]').click();await flush();
+  field('[data-move-submit]').click();await accountSaveEnd();await flush();
   if(dialog.open || JSON.stringify(accountPosts.at(-1))!==JSON.stringify({group:'units',move_now:'claude2'}) || requests.length)
    failures.push('Next sends the account request.');
   releaseMoveData();await flush();
@@ -7860,6 +8108,12 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
  const dialog=document.querySelector('[data-move-dialog]');
  const field=selector=>dialog.querySelector(selector);
  const next=group=>document.querySelector('[data-next-button][data-move-group='+group+']');
+ // Hold each reply past two frames, as a slow machine does.
+ const save=async()=>{
+  holdAccountReply();
+  field('[data-move-submit]').click();
+  const ended=accountSaveEnd();await flush();releaseAccountReply();await ended;
+ };
  try{
   for(const failed of [false,true]){
    for(const group of ['showrunners','workers']){
@@ -7867,7 +8121,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     check(dialog.open && !dialog.hasAttribute('data-profile-mode') &&
      field('#move-title').textContent==='Next move of '+group,'Live Next opens the account form at once.');
     field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-    field('[data-move-submit]').click();await flush();
+    await save();
     check(!dialog.open && JSON.stringify(accountPosts.at(-1))===JSON.stringify({group,move_now:'claude2'}) &&
      !requests.length,'Live Next uses the existing account request.');
    }
@@ -7878,7 +8132,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     check(dialog.open && !error.hidden && error.textContent==='The Accounts move data could not be read.',
      'The dialog shows the pilot read error.');
     field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-    field('[data-move-submit]').click();await flush();
+    await save();
     check(!dialog.open && accountPosts.at(-1)?.group==='units' && accountPosts.at(-1)?.move_now==='claude2' &&
      !requests.length,'The account controls still save the move.');
    }
@@ -7953,7 +8207,9 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     when(timing).click();
    }
    submit.click();await flush();
+   for(const end=performance.now()+5000;form.hasAttribute('aria-busy') && performance.now()<end;) await flush();
    check(JSON.stringify(accountPosts.at(-1))===JSON.stringify(fields),'The '+timing+' fields match the account form.');
+   check(!dialog.open,'The '+timing+' save closes the form.');
    if(dialog.open) cancel.click();
   }
   check(openNext().outerHTML===baseline && !requests.length,
@@ -8047,11 +8303,11 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   keepAccount?.click();choose('sonnt');await flush();
   check(title.textContent==='Move report' && !submit.disabled && requests.at(-1).scope.member==='test-unit-1' &&
    requests.at(-1).target.account==='claude1','Member Move previews the chosen profile and current account.');
-  rejectSubmit=true;submit.click();await flush();
+  submitReply=Response.json({state:'refused',reason:'The account is full.'},{status:409});submit.click();await flush();
   await flush();
-  const lostMove=find('[data-profile-member=test-unit-1] button[data-move-member-mark]');
-  check(!dialog.open && lostMove?.textContent.startsWith('Not moved: '),'The row shows an unknown result.');
-  lostMove.click();await flush();
+  const refused=find('[data-profile-member=test-unit-1] button[data-move-member-mark]');
+  check(!dialog.open && refused?.textContent==='Not moved: The account is full.','The row shows a refused move.');
+  refused.click();await flush();
   delaySubmit=true;submit.click();submit.click();
   check(submits.length===2 && JSON.stringify(submits[0].target)===JSON.stringify(submits[1].target) &&
    submits[0].request_id!==submits[1].request_id,'A second Save sends one new request.');
@@ -8083,7 +8339,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   check(!dialog.open && accountPosts.length===posts,'Save preserves the unchanged legacy choice.');
   workers.click();
   field('[name=target][value=codex2]').click();when('now').click();
-  submit.click();await flush();
+  submit.click();await accountSaveEnd();await flush();
   check(accountPosts.length===posts+1 && accountPosts.at(-1).group==='workers' &&
    accountPosts.at(-1).move_now==='codex2' && requests.length===profileRequests,
    'Move now sends the workers account request.');
@@ -8393,7 +8649,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
-    def test_lost_now_result_reads_the_move_from_the_server(self) -> None:
+    def test_a_lost_now_result_repeats_the_same_request(self) -> None:
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
@@ -8416,10 +8672,15 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   };
   field('[data-move-submit]').click();await flush();
   await flush();
-  check(!dialog.open && submits.length===1 && saved && !saved.when && !saved.request_id.startsWith('timed-') &&
+  const mark=()=>document.querySelector('[data-pilot-role=unit] [data-move-member-mark]')?.textContent;
+  check(!dialog.open && submits.length===1 && !mark()?.startsWith('Not moved'),'A lost result shows no failure.');
+  // The page waits before it repeats a request. The test ends that wait.
+  saveOutbox.resume();await flush();await flush();
+  check(submits.length===2 && JSON.stringify(submits[1])===JSON.stringify(saved) && !saved.when &&
+   !saved.request_id.startsWith('timed-') &&
    !document.querySelector('[data-pilot-role=unit] [data-move-member-mark]') &&
    members.filter(member=>member.role==='unit').every(member=>member.profile==='codex:sol:high'),
-   'A move that the server has shows no failure.');
+   'The page repeats the same request, and the row shows the result.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -8545,7 +8806,8 @@ window.fetch=async(path,options)=>{
    roles,profiles:[actual,desired,worker.profile,'codex:sol:high','codex:astra:xhigh','codex:astra:medium'],
    model_labels:{},capacity,receipts:[...publications.values()],accounts:[],moves:[...runs.values()]});
  }
- if(options?.method!=='POST' || options.headers['Content-Type']!=='application/json') return fixtureFetch(path,options);
+ if(String(path).endsWith('/confirm')) return Response.json({});
+ if(options?.method!=='POST' || new Headers(options.headers).get('Content-Type')!=='application/json') return fixtureFetch(path,options);
  const {action,...request}=JSON.parse(options.body);
  if(action==='preview'){
   const preview_id=prefix+'-preview-'+previews.length;
@@ -8557,13 +8819,13 @@ window.fetch=async(path,options)=>{
  const failed=resultRows.find(result=>result.state==='failed');
  const reason=refuse || failed?.reason || applyReason;
  runs.set(JSON.stringify(request.scope),{...request,state:moving ? 'moving' : reason ? 'failed' : 'ended',reason});
- if(refuse || moving) return data({state:'moving'});
+ if(refuse || moving) return Response.json({state:'moving'});
  for(const result of resultRows){
   const published=publications.get(result.operation_id);
   publications.set(result.operation_id,published ? {...published,state:result.state,proof:result.proof,reason:result.reason} :
    {...result,scope:request.scope,target:request.target,request_id:request.request_id,preview_id:request.preview_id});
  }
- return data({state:'moving'});
+ return Response.json({state:'moving'});
 };
 </script>""".replace("FIXTURE_PREFIX", json.dumps(prefix)).replace("FIXTURE_SOURCE", json.dumps(source))
         probe = r"""<script>
@@ -8784,11 +9046,12 @@ window.fetch=async(path,options)=>{
   check(!dialog.open && mark(unit)==='not moved: the preview is stale.','The row shows a refusal.');
   refuse='';lost=true;
   again().click();await flush();submit.click();await flush();await flush();
-  check(mark(unit)==='not moved: the server did not answer. try again.','The row shows a lost answer.');
-  const lostId=applies.at(-1).request_id;
+  const lostMove=applies.at(-1), sent=applies.length;
+  check(mark(unit)==='moving','A lost answer shows no failure.');
   lost=false;resultRows=[{...combined,operation_id:prefix+'-again-op',state:'saved'}];
-  again().click();await flush();submit.click();await flush();await refresh();await flush();
-  check(applies.at(-1).request_id!==lostId && mark(unit)==='saved','A second Save sends a new request.');
+  // The page waits before it repeats a request. The test ends that wait.
+  saveOutbox.resume();await flush();await refresh();await flush();
+  check(applies.length===sent+1 && same(applies.at(-1),lostMove) && mark(unit)==='saved','The page repeats the same request.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -9303,6 +9566,7 @@ window.fetch=async(path,options)=>{
 
         if not WINDOW_BROWSERS:
             self.skipTest("Chrome or Firefox is required for the window rule.")
+        _ = conf.path("workflow").write_bytes((conf.repository_root() / "config/workflow.conf").read_bytes())
         reading = accounts.StatusReading((status_row("claude1"), status_row("claude2")), (), (), timezone.utc, AT)
         with patch.object(accounts, "read_status", return_value=reading):
             content = accounts_page.page()

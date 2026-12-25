@@ -297,8 +297,7 @@ class QueuePlaceFixture(ExitStack):
         self.lifeline_read, self.lifeline_write = os.pipe()
         _ = self.callback(os.close, self.lifeline_read)
         _ = self.callback(os.close, self.lifeline_write)
-        self.root: Path = Path(self.enter_context(tempfile.TemporaryDirectory(
-            prefix="queue-place-test-", dir=os.environ.get("TMPDIR"))))
+        self.root: Path = Path(self.enter_context(tempfile.TemporaryDirectory(prefix="queue-place-test-")))
         self.log: Path = self.root / "log"
         self.proc: Path = self.root / "proc"
         self.proc.mkdir()
@@ -521,6 +520,63 @@ class QueuePlaceTests(unittest.TestCase):
                   mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
                 self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
             self.assertEqual(log.getvalue().splitlines(), ["waiting for mac: busy"])
+
+    def test_the_log_names_the_wait_for_one_machine_one_time_for_each_cause(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import placement_request
+
+        absent = ("unreachable", "backoff", placement.RETRY_DEADLINE_WAIT, placement.MAC_OUTAGE_WAIT, "unreachable")
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            mac = request.constraints.candidates[0].destination
+
+            def waits(target: str, *reasons: str) -> list[wire.PlacementWait]:
+                destination = replace(mac, target=target)
+                return [wire.PlacementWait(request.episode, request.since, 1,
+                    (placement.CandidateEligibility(destination, placement.TemporaryExclusion(reason)),),
+                    wire.PlacementResourceWait(target, reason)) for reason in reasons]
+
+            for target, reasons, lines in (
+                ("mac", (*absent, "blocked", "blocked", "backoff"), [
+                    "the Mac does not answer", "the Mac is blocked", "the Mac does not answer"]),
+                ("hana-gpu", (placement.HANA_GPU_RUN_LIMIT_WAIT,) * 2, [placement.HANA_GPU_RUN_LIMIT_WAIT]),
+            ):
+                with (self.subTest(target=target), mock.patch.object(queue, "time", fixture.clock),
+                      mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                      mock.patch.object(client, "acquire_placement",
+                                        side_effect=[*waits(target, *reasons), client.LeftQueue()]),
+                      mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                    self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+                self.assertEqual(log.getvalue().splitlines(), [f"waiting for {target}: {line}" for line in lines])
+
+            absent_wait, = waits("mac", "unreachable")
+            disk = replace(absent_wait, wait=wire.PlacementEvidenceWait(), eligibility=(
+                placement.CandidateEligibility(mac, placement.TemporaryExclusion("disk")),))
+            answers = (absent_wait, disk, absent_wait, absent_wait)
+            lines = ["waiting for mac: the Mac does not answer", "queue: all targets excluded · mac: "
+                     + placement.PLACEMENT_REASON_TEXT["disk"], "waiting for mac: the Mac does not answer"]
+            with (self.subTest("a different line ends the named wait"), mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  mock.patch.object(client, "acquire_placement", side_effect=[*answers, client.LeftQueue()]),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+                self.assertEqual(log.getvalue().splitlines(), lines)
+
+            # place-step keeps the last resource wait in its saved state while the exclusion line prints.
+            path = fixture.root / "place.wait"
+            with (self.subTest("the saved state forgets the named wait"),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  redirect_stderr(io.StringIO()) as log):
+                for answer in answers:
+                    output = client.WaitOutput()
+                    if (saved := client.read_wait_notice(path)) is not None:
+                        client.resume_wait_output(output, saved)
+                    output.placement_notices(answer, placement_events=False)
+                    if isinstance(answer.wait, wire.PlacementResourceWait):
+                        output.resource_wait(answer.wait)
+                    client.save_wait_notice(path, output, wire.PlacementResourceWait("mac", "unreachable"),
+                                            fixture.clock.monotonic(), request.episode)
+                self.assertEqual(log.getvalue().splitlines(), lines)
 
     def test_placement_logs_exclusions_once_per_change(self) -> None:
         from scripts.build_queue import placement

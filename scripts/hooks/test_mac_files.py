@@ -15,7 +15,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.agents import remote
-from scripts.hooks import compaction_marker, conversation_pause, mac_files
+from scripts.hooks import compaction_marker, conversation_pause, mac_files, prompt_steps
 from scripts.lib import unit_runs
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import escalate
@@ -123,6 +123,7 @@ class MacFilesTests(unittest.TestCase):
             mock.patch.object(conversation_pause, "is_showrunner_or_unit_director", return_value=False),
             # A typed prompt records activity in every session: keep it off the live auto silence state.
             mock.patch.object(os, "posix_spawnp"),
+            mock.patch.object(prompt_steps, "record_courier_prompt"),
             mock.patch.object(unit_runs, "open_run", return_value=None),
             mock.patch.object(escalate, "typed"),
             mock.patch.object(conversation_pause, "message_arrived", new=pause),

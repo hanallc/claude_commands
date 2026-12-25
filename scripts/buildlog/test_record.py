@@ -610,16 +610,13 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             TEST_METADATA=json.dumps({"workspace_root": str(self.repo),
                                       "target_directory": str(self.repo / "metadata-output")}),
             TEST_KNOWN_FOLDER=str(self.repo / "known-output"))
-        for sync in ("1", "0"):
-            with self.subTest(sync=sync):
-                first = str(self.repo / f"first-{sync}")
-                environment.update(BUILDLOG_SYNC=sync, TEST_FIRST_FOLDER=first)
-                result = subprocess.run(["bash", "-eu", "-c", shell + 'export CARGO_TARGET_DIR="$TEST_FIRST_FOLDER"' + completion], cwd=self.repo, env=environment,
-                                        capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(listener.recv(32), b"done")
-                self.assertEqual(result.stdout, "")
-                self.assertEqual(self.records()[-1]["target_dir"], first)
+        result = subprocess.run(["bash", "-eu", "-c", shell + 'export CARGO_TARGET_DIR="$TEST_FIRST_FOLDER"' + completion],
+                                cwd=self.repo, env=environment, capture_output=True, text=True,
+                                timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(listener.recv(32), b"done")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.records()[-1]["target_dir"], str(self.repo / "first"))
 
         result = subprocess.run(["bash", "-eu", "-c", shell + 'export CARGO_TARGET_DIR="$TEST_FIRST_FOLDER"' + refresh],
                                 cwd=self.repo, env=environment, capture_output=True, text=True,
@@ -783,7 +780,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
                     XDG_RUNTIME_DIR=str(runtime.parent),
                     BUILDLOG_OFF="0", BUILDLOG_SCOPE="1",
                     BUILDLOG_MEMINFO=str(meminfo), BUILDLOG_MEM_POLL_S="1", BUILDLOG_MEM_WAIT_LIMIT_S="5",
-                    BUILDLOG_SYNC="1", TEST_STEP_FINISHED=str(self.base / "step-finished"),
+                    TEST_STEP_FINISHED=str(self.base / "step-finished"),
                 ),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
@@ -948,7 +945,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             cwd=self.repo,
             env=self.environment(PATH=f"{self.base}:{os.environ['PATH']}", BUILDLOG_OFF="0", BUILDLOG_SCOPE="0",
                                  BUILDLOG_MEMINFO=str(meminfo), BUILDLOG_MEM_POLL_S="1",
-                                 BUILDLOG_MEM_WAIT_LIMIT_S="0", BUILDLOG_SYNC="1"),
+                                 BUILDLOG_MEM_WAIT_LIMIT_S="0"),
             capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -974,7 +971,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             ["bash", "-c", command, "bash", str(SCRIPT.parent.parent / "lint" / "invoke.sh"), str(SCRIPT), str(step)],
             cwd=self.repo,
             env=self.environment(BUILDLOG_OFF="0", BUILDLOG_SCOPE="0", BUILDLOG_MEMINFO=str(meminfo),
-                                 BUILDLOG_MEM_POLL_S="1", BUILDLOG_MEM_WAIT_LIMIT_S="5", BUILDLOG_SYNC="1",
+                                 BUILDLOG_MEM_POLL_S="1", BUILDLOG_MEM_WAIT_LIMIT_S="5",
                                  STEP_MARKER=str(marker)),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
@@ -1334,7 +1331,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
                     recorder.ssh_attempt({
                         "call_id": call_id, "target": "mac" if caller == "verify-mac" else "aws",
                         "repo_identity": "https://example.org/source", "queued_at": START,
-                        "departed_at": START + 1, "slot": 1, "outcome": "passed",
+                        "departed_at": START + 1, "outcome": "passed",
                         "completion": "confirmed", "cleanup": "confirmed", "unresolved_count": 0,
                         "evidence_at": START + 2,
                     })
@@ -1604,7 +1601,7 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
             recorder.ssh_attempt({
                 "call_id": CALL_ID, "target": target,
                 "repo_identity": "github.com/example/hana",
-                "queued_at": START, "departed_at": START + 100, "slot": 2,
+                "queued_at": START, "departed_at": START + 100,
                 "outcome": outcome, "completion": completion,
                 "cleanup": "unconfirmed", "unresolved_count": 2,
                 "evidence_at": START + 150,
@@ -1619,8 +1616,8 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         self.assertEqual([(row["target"], row["outcome"]) for row in attempts],
                          [("aws", "failed"), ("aws", "lost"), ("spare", "declined"), ("aws", "no_tests")])
         for row in attempts:
-            self.assertEqual((row["call_id"], row["queued_at"], row["departed_at"], row["slot"]),
-                             (CALL_ID, START, START + 100, 2))
+            self.assertEqual((row["call_id"], row["queued_at"], row["departed_at"]),
+                             (CALL_ID, START, START + 100))
             self.assertEqual((row["cleanup"], row["unresolved_count"], row["evidence_at"]),
                              ("unconfirmed", 2, START + 150))
         final = next(row for row in rows if row["kind"] == "call")

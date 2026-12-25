@@ -217,7 +217,7 @@ verify_helper() { printf '%s\n' "$@"; }
 tree_key
 """
         with tempfile.TemporaryDirectory() as directory:
-            for options in ((), ("--replace", "11:22", "--replace", "33:44")):
+            for options in ((), ("--replace", "20261225T082204-11-96dd", "--replace", "20261225T082204-33-96dd")):
                 with self.subTest(options=options):
                     result = subprocess.run(["bash", "--noprofile", "--norc", "-c", parser, "key", "test", "sample",
                                              *options, "--features", "a"], cwd=directory, env=verify_test_environment(),

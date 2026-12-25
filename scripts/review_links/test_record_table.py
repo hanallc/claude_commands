@@ -54,11 +54,16 @@ window.fetch=(path,options={})=>{
  const action=ACTION;
  let failures=[];
  const check=(ok,message)=>{if(!ok) failures.push(message);};
- const clear=()=>status.hidden && !status.textContent;
+ // Review shows the reason of its latest action. The List shows the reason of each failed item action.
+ const reasons=new Map();
+ const shown=()=>{
+  const text=[...reasons.values()].join(' ');
+  return status.hidden===!text && status.textContent===text;
+ };
  if(sessionStorage.getItem(reloadKey)){
   failures=JSON.parse(sessionStorage.getItem(reloadKey));
   sessionStorage.removeItem(reloadKey);
-  check(clear(),'reload clears the failure');
+  check(shown(),'reload clears each failure');
  }else try{
   if(action==='remove') document.getElementById('filter-show-working').click();
   const [first,second,third,older,newer,next,reload,anchor]=document.querySelectorAll('[data-list-item]');
@@ -83,7 +88,9 @@ window.fetch=(path,options={})=>{
    finishPost=undefined;
    form.requestSubmit(form.querySelector('button[value="'+action+'"]'));
    if(!finishPost) throw new Error('The save did not start.');
-   check(clear(),'the next save clears the notice at submission');
+   if(action==='works') reasons.clear();
+   else reasons.delete(row.dataset.key);
+   check(shown(),'a save clears its old notice at submission');
    const finish=finishPost;
    return {row,form,finish:async (reason,refused=false)=>{finish(reason,refused);await settled;}};
   };
@@ -104,28 +111,30 @@ window.fetch=(path,options={})=>{
    // A lost Remove restores the row. Collapse it to check the table notice.
    if(action==='remove' && recordIsOpen(row)) row.querySelector('.list-toggle').click();
    const label=action==='works' ? row.dataset.key : 'Item '+row.dataset.number;
-   check(!status.hidden && status.textContent===label+': '+reason,
-    'the table shows only '+reason);
+   reasons.set(row.dataset.key,label+': '+reason);
+   check(shown(),'the table shows '+[...reasons.values()].join(' '));
   };
   for(const row of [first,second,third]){
    await save(row);
-   check(clear(),'a successful save leaves no notice');
+   check(shown(),'a successful save leaves no notice');
   }
   const refused=action==='works';
   await save(older,'Fixture first failure',refused);failure(older,'Fixture first failure');
   await save(newer,'Fixture latest failure');failure(newer,'Fixture latest failure');
   await save(next);
-  check(clear(),'a later success leaves no notice');
+  check(shown(),'a later success adds no notice');
   for(const newerReason of ['Fixture newer overlapping failure','']){
    const olderSave=await startSave(older),newerSave=await startSave(newer);
    if(action==='works') open(anchor);
    await newerSave.finish(newerReason);
+   if(newerReason) failure(newer,newerReason);
    await olderSave.finish('Fixture older overlapping failure');
+   if(action==='remove') failure(older,'Fixture older overlapping failure');
+   else check(shown(),'an older failure changes no Review notice');
    if(newerReason){
-    failure(newer,newerReason);
     check(newerSave.form.querySelector('[data-send-status]').textContent.includes(newerReason),
      'the newer failure stays on its row');
-   }else check(clear(),'an older failure adds no notice after a newer success');
+   }
    check(olderSave.form.querySelector('[data-send-status]').textContent.includes('Fixture older overlapping failure'),
     'the older failure stays on its row');
   }

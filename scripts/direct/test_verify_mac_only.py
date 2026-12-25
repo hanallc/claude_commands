@@ -324,6 +324,28 @@ class VerifyMacOnlyTests(VerifyMacOnlyFixture):
                 self.assertEqual(self.cargo_events(), [])
                 self.assertEqual(self.call_records(), [])
 
+    def test_fetch_asks_git_about_the_link_above_the_folder(self) -> None:
+        repository = self.root / "parser-repository"
+        ignore = repository / ".gitignore"
+        self.addCleanup(ignore.write_text, ignore.read_text())
+        output = self.root / "build-output"
+        output.mkdir()
+        for name in ("target", "linked"):
+            link = repository / name
+            link.symlink_to(output, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        folders = ("target", "target/shots", "linked/shots", "src/shots")
+        # A line with an end slash matches a folder only, so Git does not ignore the link.
+        for line, accepted in (("/target\n", ("target", "target/shots")), ("target/\n", ())):
+            _ = ignore.write_text(line)
+            results = self.parser_results([("test", "sample", "--mac", "why", "--fetch", folder) for folder in folders])
+            for folder, result in zip(folders, results, strict=True):
+                with self.subTest(line=line, folder=folder):
+                    refusal = (f"verify.sh: --fetch {folder}: git does not ignore it; "
+                               + "name a folder the tests write, such as one under target/.\n")
+                    self.assertEqual((result.returncode, result.stderr),
+                                     (0, "") if folder in accepted else (2, refusal))
+
     def test_forwarding_rejects_reserved_names_and_nonplain_folders(self) -> None:
         names = (
             "PATH", "HOME", "MACOSX_DEPLOYMENT_TARGET", "RUSTFLAGS", "RUSTDOCFLAGS",

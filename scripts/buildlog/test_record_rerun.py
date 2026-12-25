@@ -385,6 +385,21 @@ class RecordRerunTests(unittest.TestCase):
     def test_failed_log_save_keeps_both_sources_for_the_next_collect(self) -> None:
         self.assert_step_recovers(StepRecordingFault.LOG_SAVE_FAILURE)
 
+    def test_a_retry_finishes_the_row_when_the_held_log_left_with_its_run(self) -> None:
+        with mock.patch.object(record, "keep_log", side_effect=OSError("saving the failed log failed")):
+            self.assertEqual(self.run_step(), 0)
+        self.assertEqual(self.step_records(), [])
+        # The end of the run removes its folder with the log and the peak reading.
+        self.held.unlink()
+        self.peak.unlink()
+        _ = self.fresh_cli("launches")
+        row, = self.step_records()
+        self.assertEqual((row["step"], row["status"]), ("nextest", 1))
+        self.assertIsNone(row["log"])
+        self.assertEqual(list(record.pending_steps_root().glob("*.json")), [])
+        _ = self.fresh_cli("launches")
+        self.assertEqual(self.step_records(), [row])
+
     def test_failed_row_publication_keeps_sources_and_the_original_id(self) -> None:
         self.assert_step_recovers(StepRecordingFault.PUBLICATION_FAILURE)
 

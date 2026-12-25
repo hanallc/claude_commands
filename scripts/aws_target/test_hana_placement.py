@@ -82,7 +82,7 @@ class HanaGpuPlacementTests(CostFixture):
         process = process_start.process_start(pid)
         assert isinstance(process, process_start.Started)
         self.assignment = placement.PlacementAssignment('episode', 'attempt',
-            placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', KEY), 1),
+            placement.PlacementDestination('ssh', 'hana-gpu', 'hana-gpu', claim_state.RepositoryScope('hana', KEY)),
             execution_identity.SourceKeyKnown('source'), placement.SubmittingOwner(store.host_name(), pid, process.start),
             OwningSession('fixture-session'), 0)
 
@@ -180,6 +180,55 @@ class HanaGpuPlacementTests(CostFixture):
                 self.assertEqual(adapter.gpu_setup(transport), hana.HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
                 self.assertEqual(adapter.gpu_setup(transport, standard_spot=True),
                                  hana.HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
+
+    def check_setup_read(self, refusal: Callable[[], str]) -> None:
+        """Check a read of the target with the GPU test lane open and closed. An empty refusal means usable."""
+        registry = self.root / 'build_targets.conf'
+        transport = HanaGpuNextestTransport(self.gpu_settings, 'hana-gpu')
+        gpu_only = json.dumps({'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
+        checks_only = json.dumps({'instance_types': ['c7a.4xlarge']})
+        both = self.grants.read_text()
+        for lanes, grants, expected in (
+                (4, both, ''), (4, gpu_only, ''), (4, checks_only, adapter.GPU_SETUP_REQUIRED),
+                (0, both, ''), (0, checks_only, ''), (0, gpu_only, adapter.GPU_SETUP_REQUIRED)):
+            with self.subTest(gpu_test_lanes=lanes, grants=grants):
+                _ = write_config_fixture(registry, f'lanes.hana-gpu.hana.gpu_tests={lanes}\n')
+                _ = self.grants.write_text(grants)
+                self.assertEqual(refusal(), expected)
+        self.assertEqual(adapter.gpu_setup(transport), hana.HanaStepRefused(adapter.GPU_SETUP_REQUIRED))
+        _ = write_config_fixture(registry, 'lanes.hana-gpu.hana=0\nlanes.hana-gpu.hana.gpu_tests=0\n')
+        _ = self.grants.write_text(both)
+        self.assertEqual(refusal(), adapter.GPU_SETUP_REQUIRED)
+
+    def test_target_state_uses_the_check_setup_when_the_gpu_test_lane_is_closed(self) -> None:
+        from scripts.build_targets import targets
+
+        target = target_config.SshTarget('hana-gpu', 'linux', self.gpu_settings)
+
+        def refusal() -> str:
+            state = build_targets.target_state(target)
+            return state.reason if isinstance(state, targets.Unreachable) else ''
+
+        with mock.patch.object(targets, 'target_state', return_value=targets.Free()):
+            self.check_setup_read(refusal)
+
+    def test_machine_watch_uses_the_check_setup_when_the_gpu_test_lane_is_closed(self) -> None:
+        from scripts.build_targets import targets
+        from scripts.buildlog import machine_watch
+
+        target = target_config.SshTarget('hana-gpu', 'linux', self.gpu_settings)
+        transport = HanaGpuNextestTransport(self.gpu_settings, 'hana-gpu')
+
+        def refusal() -> str:
+            found = machine_watch.unusable(target, transport)
+            if not isinstance(found, machine_watch.Outage):
+                return ''
+            assert isinstance(found.cause, machine_watch.Unusable)
+            return found.cause.reason
+
+        with (mock.patch.object(targets, 'ssh_target_state', return_value=targets.Free()),
+              mock.patch.object(machine_watch, 'refused_credential', return_value=machine_watch.USABLE)):
+            self.check_setup_read(refusal)
 
     def run_fake_gpu(self, code: int | str | TypeError, *, error_after_service: bool = False,
                      confirm_cleanup: bool = True, refuse_start: bool = False,

@@ -8,7 +8,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-from contextlib import nullcontext
 import os
 import sqlite3
 import subprocess
@@ -690,8 +689,7 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--pilot", action="append", default=[], metavar="UNIT[=CRATE,...]")
     args = parser.parse_args(argv)
     try:
-        with (_rule_request.repository_setup() if style_config.ticket_source() is style_config.ReaderSource.RUST
-              else nullcontext()):
+        with _rule_request.repository_setup():
             return _run_setup(args)
     except (Refusal, staff.StaffRefused, worktree_records.Refused, rules.RuleValidationError, style_ledger.LedgerError,
             ReaderError, OSError, ValueError, sqlite3.Error) as error:

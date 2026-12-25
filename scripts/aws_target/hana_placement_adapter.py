@@ -149,6 +149,10 @@ def price_caps(text: str) -> dict[str, Decimal]:
     return maximums
 
 
+def supports_hana_gpu_tests(size: str, vcpus: int) -> bool:
+    return vcpus >= 8 and re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size) is not None
+
+
 def hana_spot_policy(settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolicy:
     """Read the Hana lane that runs this step."""
     lane = 'hana-gpu.hana.gpu_tests' if gpu_tests else 'hana-gpu.hana'
@@ -156,17 +160,33 @@ def hana_spot_policy(settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolic
     if gpu_tests:
         for size in policy.types:
             machine = machines.spec(size, settings)
-            if (machine is None or machine.list_name != 'test_machines' or machine.vcpus < 8
-                    or not re.fullmatch(r'(?:g4dn|g5|g6|g6e)\.[1-9][0-9]*xlarge', size)):
+            if (machine is None or machine.list_name != 'test_machines' or not supports_hana_gpu_tests(size, machine.vcpus)):
                 raise ValueError(f'{size}: Hana GPU tests need a supported test machine with at least 8 vCPUs')
     return policy
 
 
-def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
-    """Read the caps for Hana Standard Spot types."""
+@dataclass(frozen=True)
+class LaneCapForAllTypes:
+    """The configuration has no map of type caps, so the lane cap applies to all types."""
+
+
+@dataclass(frozen=True)
+class HanaLaneCaps:
+    """The cap of a Hana lane and the real cap of each type that the lane can use."""
+    lane: Decimal
+    types: dict[str, Decimal]
+
+
+def hana_type_caps(settings: conf.ConfigRead, *, gpu_tests: bool) -> dict[str, Decimal] | LaneCapForAllTypes:
+    """Read the map of type caps for a Hana lane. A map with no type left permits no type."""
     from scripts.aws_target import ledger
 
-    caps = settings.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
+    key = 'hana_gpu_spot_max_usd_per_hour' if gpu_tests else 'hana_cpu_spot_max_usd_per_hour'
+    absent: dict[str, Decimal] | LaneCapForAllTypes = LaneCapForAllTypes()
+    caps = settings.value(key, price_caps, default=absent, recover_invalid=False)
+    if gpu_tests or isinstance(caps, LaneCapForAllTypes):
+        return caps
+    caps = {size: cap for size, cap in caps.items() if machines.spec(size, settings) is not None}
     for size in caps:
         if (ledger.spot_quota_class(size, settings) is not ledger.SpotQuotaClass.STANDARD
                 or not ledger.gate_vcpus(size, settings)):
@@ -174,14 +194,36 @@ def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
     return caps
 
 
-def hana_spot_prices(settings: conf.ConfigRead, *, gpu_tests: bool) -> dict[str, Decimal]:
-    """Apply the lane cap and the configured cap for each type."""
+def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
+    """Read the caps for Hana Standard Spot types."""
+    caps = hana_type_caps(settings, gpu_tests=False)
+    return {} if isinstance(caps, LaneCapForAllTypes) else caps
+
+
+def hana_types_outside_map(settings: conf.ConfigRead) -> frozenset[str]:
+    """Find the listed types, on or off, that the map of their Hana lane does not permit."""
+    outside: set[str] = set()
+    for gpu_tests in (False, True):
+        caps = hana_type_caps(settings, gpu_tests=gpu_tests)
+        if not isinstance(caps, LaneCapForAllTypes):
+            kind = 'gpu' if gpu_tests else 'cpu'
+            outside.update(name for name, machine in machines.read_lists(settings).items()
+                           if machine.kind == kind and name not in caps)
+    return frozenset(outside)
+
+
+def hana_lane_caps(settings: conf.ConfigRead, *, gpu_tests: bool) -> HanaLaneCaps:
+    """Apply the lower of the lane cap and the type cap to each type that the lane can use."""
     policy = hana_spot_policy(settings, gpu_tests=gpu_tests)
-    caps = (settings.value('hana_gpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
-            if gpu_tests else hana_cpu_spot_caps(settings))
-    if not caps:
-        return dict.fromkeys(policy.types, policy.cap)
-    return {size: min(policy.cap, caps[size]) for size in policy.types if size in caps}
+    caps = hana_type_caps(settings, gpu_tests=gpu_tests)
+    if isinstance(caps, LaneCapForAllTypes):
+        return HanaLaneCaps(policy.cap, dict.fromkeys(policy.types, policy.cap))
+    return HanaLaneCaps(policy.cap, {size: min(policy.cap, caps[size]) for size in policy.types if size in caps})
+
+
+def hana_spot_prices(settings: conf.ConfigRead, *, gpu_tests: bool) -> dict[str, Decimal]:
+    """Give the real cap of each type that the Hana lane can use."""
+    return hana_lane_caps(settings, gpu_tests=gpu_tests).types
 
 
 def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False,
@@ -191,6 +233,19 @@ def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False
     if reason := _gpu_lane_refusal(gpu_tests=not standard_spot):
         return HanaStepRefused(reason)
     return _gpu_granted_sizes(transport, standard_spot=standard_spot, configuration=configuration)
+
+
+def open_setup(transport: HanaGpuNextestTransport) -> tuple[str, ...] | HanaStepRefused:
+    """Read the setup of the Hana checks when the GPU test lane is closed, else the setup of the GPU tests."""
+    from scripts.build_targets import target_config
+    from scripts.lib import conf
+
+    try:
+        checks_only = isinstance(target_config.lane_limit(conf.read('build_targets'), 'hana-gpu', 'hana', gpu_tests=True,
+                                                          required=True), target_config.ClosedLane)
+    except conf.Unusable:
+        checks_only = False  # gpu_setup returns the refusal that names this key
+    return gpu_setup(transport, standard_spot=checks_only)
 
 
 def _gpu_lane_refusal(*, gpu_tests: bool = False) -> str:
@@ -655,7 +710,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         'submitting_session': claim_state.session_id(assignment.session), 'pid': holder.pid,
         'proc_start': holder.start_time, 'what': f'{label} {claim_kind}', 'worktree': str(repo),
         'since': datetime.now(UTC).isoformat(), 'repo_name': scope.name, 'repo_key': scope.key,
-        'slot': 1, 'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),
+        'remote_host': transport.host, 'instance_generation': gpu_command_generation(command),
         'gpu_region': region_pin, 'gpu_region_pin': region_pin,
     }
 

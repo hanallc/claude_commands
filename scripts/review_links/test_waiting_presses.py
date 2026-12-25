@@ -1,0 +1,349 @@
+"""Test the answers of nate that the server or the browser still holds."""
+from __future__ import annotations
+
+import json
+import unittest
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import cast
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from scripts.production import list_records, staff, the_list
+from scripts.review_links import change_page, for_you, go_ledger, list_page, new_item_dialog, studio_page, waiting_presses
+from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
+from scripts.review_links.list_page_test_support import load_tests as load_tests
+from scripts.review_links.waiting_presses import WaitingPress
+
+LIST_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
+
+# The page loses each answer while "block" is set. The server refuses it with "refuse".
+# The server has it but cannot save it with "fail". With "wait", the server has it and has no result yet.
+LOSE_ANSWERS = r"""
+const networkFetch=window.fetch;
+window.fetch=(path,options={})=>{
+ const mode=localStorage.getItem('test-answers');
+ const url=new URL(String(path),location.href).pathname;
+ if(mode && options.method==='POST' && ANSWER_PATHS.includes(url)){
+  if(mode==='fail' || mode==='wait') return Promise.resolve(Response.json({hold:new Headers(options.headers).get('X-Undo-Request'),seconds:0},
+   {status:202,headers:{'X-Send-Hold':'held'}}));
+  if(mode==='refuse') return Promise.resolve(Response.json({reason:'Disk full.'},{status:400}));
+  return Promise.reject(new TypeError('The reply was lost.'));
+ }
+ if((mode==='fail' || mode==='wait') && url.startsWith('/send-hold/') && options.method!=='POST')
+  return Promise.resolve(Response.json({pending:true,save_failed:mode==='fail'},{status:202,headers:{'X-Send-Hold':'pending'}}));
+ return networkFetch(path,options);
+};
+""".replace("ANSWER_PATHS", json.dumps([go_ledger.GO_PATH, go_ledger.GO_NO_PATH, *sorted(LIST_PATHS)]))
+
+
+class HeldBodies:
+    def __init__(self, bodies: dict[str, tuple[bytes, ...]]) -> None:
+        self.bodies: dict[str, tuple[bytes, ...]] = bodies
+
+    def active_bodies(self, path: str) -> tuple[bytes, ...]:
+        return self.bodies.get(path, ())
+
+
+def body(**fields: str) -> bytes:
+    return urlencode({name.replace("_", "-") if name == "delivery_mode" else name: value for name, value in fields.items()}).encode()
+
+
+class WaitingPressReadTests(ListPageFixture):
+    def test_the_list_names_each_answer_and_no_words(self) -> None:
+        item = self.add("Approve the report")
+        approval = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what="Approve the report.",
+                                    why="Check the result.", config=False, requester=MORTY.id, source="morty")
+        place = {"keeper": str(MORTY.id), "id": item.id, "token": "secret-token", "words": "Private words."}
+        held = HeldBodies({
+            go_ledger.GO_PATH: (body(**place, ask=approval.ask_id), body(**place, ask="A9", answer="Keep"),
+                                body(**place, ask="A8", delivery_mode="words")),
+            go_ledger.GO_NO_PATH: (body(**place, ask="A7"),),
+            studio_page.PAGE_PATH: (body(**place, action="works"), body(**place, action="tell"), body(**place, action="park"),
+                                    body(**place, action="answer-question", question_id="question/one", answer="words"), b"%ff=1", b""),
+            new_item_dialog.STUDIO_CARD_PATH: (
+                body(studio_item=f"{MORTY.id}/{item.id}", row="question/two", outcome="answer", words="Private words."),
+                body(studio_item=f"{MORTY.id}/{item.id}", row="question/two", outcome="question", words="Private words.")),
+        })
+        presses = waiting_presses.read(held, LIST_PATHS)
+        key = f"{MORTY.id}/{item.id}"
+        self.assertEqual(presses, (
+            WaitingPress(key, approval.ask_id, "Approved"), WaitingPress(key, "A9", "Keep"), WaitingPress(key, "A7", "No"),
+            WaitingPress(key, "question/two", "Answer"), WaitingPress(key, "", "Works"), WaitingPress(key, "", "Tell"),
+            WaitingPress(key, "question/one", "Answer")))
+        text = waiting_presses.text(presses)
+        self.assertTrue(text.isascii())
+        for private in ("Private words.", "secret-token"):
+            self.assertNotIn(private, text)
+
+    def test_a_page_without_held_answers_has_an_empty_list(self) -> None:
+        self.assertEqual(waiting_presses.text(waiting_presses.read(HeldBodies({}), LIST_PATHS)), "[]")
+
+
+class SavedAnswerTests(ListPageFixture):
+    """Show saved answers below the rows that wait for nate."""
+
+    def ask(self, title: str, kind: list_records.AskKind) -> tuple[list_records.ListItem, str]:
+        item = self.add(title)
+        ask = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what=title + ".", why="Check the result.",
+                               config=False, requester=MORTY.id, source="morty")
+        return item, ask.ask_id
+
+    @contextmanager
+    def held(self, *presses: WaitingPress) -> Generator[list[WaitingPress]]:
+        """Let the server hold these answers. A test can change the list."""
+        waiting = list(presses)
+
+        def read(_holds: waiting_presses.ActiveBodies, _paths: frozenset[str]) -> tuple[WaitingPress, ...]:
+            return tuple(waiting)
+
+        with patch.object(waiting_presses, "read", read):
+            yield waiting
+
+    def shown(self) -> dict[str, object]:
+        """Read what nate sees in Needs me."""
+        return cast(dict[str, object], self.studio_evaluate(r"""(()=>{
+ const seen=node=>Boolean(node?.getClientRects().length),text=node=>node.innerText.replace(/\s+/g,' ').trim();
+ const saved=document.querySelector('[data-saved-answers]');
+ const rows=[...document.querySelectorAll('[data-saved-answer]')].filter(row=>row.matches('.stop-row') && seen(row));
+ return {
+  heading:seen(saved) ? saved.querySelector('h2').textContent : '',
+  saved:rows.map(row=>text(row.querySelector('[data-saved-text]'))),
+  // The title opens the item. It sends nothing.
+  buttons:rows.flatMap(row=>[...row.querySelectorAll('button:not(.stop-heading button),input,textarea')].filter(seen).map(text)),
+  below:rows.every(row=>[...document.querySelectorAll('.stop-row:not([data-saved-answer])')].filter(seen)
+   .every(other=>other.getBoundingClientRect().bottom<=row.getBoundingClientRect().top+1)),
+  open:[...document.querySelectorAll('.stop-row:not([data-saved-answer])')].filter(seen).length,
+  chip:document.getElementById('filter-show-needs-me').dataset.filterCount,
+  count:document.querySelector('[data-list-count]').textContent,
+ };
+})()"""))
+
+    def console_count(self) -> list[object]:
+        return cast(list[object], self.studio_evaluate(
+            "fetch('/console/for-you.json').then(reply=>reply.json()).then(value=>[value.count,value.saved ?? null])"))
+
+    def waiting_text(self, action: str) -> str:
+        return f"You pressed {action}. Your answer is saved and waits. You do not need to do anything."
+
+    def test_saved_answers_leave_each_count_and_come_last(self) -> None:
+        publish, go = self.ask("Publish the change", list_records.AskKind.GO)
+        report, approval = self.ask("Approve the report", list_records.AskKind.APPROVAL)
+        _ = self.ask("Approve the picture", list_records.AskKind.APPROVAL)
+        _ = self.add("Read the plan")
+        presses = (WaitingPress(f"{MORTY.id}/{publish.id}", go, "Go"), WaitingPress(f"{MORTY.id}/{report.id}", approval, "Approved"))
+        snapshot = for_you.ForYouSnapshot((), (), members=staff.snapshot())
+        with (patch.object(for_you, "read_for_console", return_value=snapshot), self.held(*presses) as waiting,
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_wait("document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]').length===2")
+            self.assertEqual(self.shown(), {
+                "heading": "Your saved answers · 2 · not yet applied", "saved": [self.waiting_text("Go"), self.waiting_text("Approved")],
+                "buttons": [], "below": True, "open": 1, "chip": "1", "count": "1 thing needs you"})
+            self.assertEqual(self.console_count(), [3, 2])
+
+            waiting.clear()
+            self.reload_studio()
+            self.studio_wait("document.querySelector('[data-stops-count]')?.textContent==='1'")
+            shown = self.shown()
+            self.assertEqual((shown["heading"], shown["saved"], shown["open"], shown["chip"]), ("", [], 3, "3"))
+            self.assertEqual(self.console_count(), [3, None])
+
+    def test_only_saved_answers_show_no_empty_page(self) -> None:
+        report, approval = self.ask("Approve the report", list_records.AskKind.APPROVAL)
+        with self.held(WaitingPress(f"{MORTY.id}/{report.id}", approval, "Approved")), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
+            shown = self.shown()
+            self.assertEqual((shown["heading"], shown["open"], shown["chip"]), ("Your saved answers · 1 · not yet applied", 0, "0"))
+            self.assertIs(self.studio_evaluate("""[...document.querySelectorAll('[data-empty-result],[data-empty],[data-waits-heading]')]
+                .some(node=>node.getClientRects().length)"""), False)
+
+    def test_an_open_item_shows_the_saved_answer_and_keeps_its_composer(self) -> None:
+        report, approval = self.ask("Approve the report", list_records.AskKind.APPROVAL)
+        for answer, action in ((approval, "Approved"), ("", "Tell")):
+            with (self.subTest(action=action), self.held(WaitingPress(f"{MORTY.id}/{report.id}", answer, action)),
+                  self.studio_review_server() as origin):
+                self.open_studio_review_fixture(origin, "#show=all")
+                self.studio_review_check(f"""
+ const detail=await openRow(row({report.number}));
+ const ask=detail.querySelector('.list-ask[data-ask]');
+ await until(()=>ask.hasAttribute('data-saved-answer'));
+ check(ask.querySelector('[data-saved-text]').textContent==={json.dumps(self.waiting_text(action))},'Show the saved answer.');
+ check(ask.querySelector('h3').textContent==='Your approval','The heading asks for nothing.');
+ check(![...ask.querySelectorAll('button')].some(button=>button.getClientRects().length),'Show no button in the ask.');
+ check(detail.querySelector('[data-feedback-form]').getClientRects().length,'Keep the composer.');
+""")
+
+    def test_a_saved_answer_ends_with_its_result(self) -> None:
+        """A refused answer gets its buttons back. An applied answer leaves the page and shows no button on its way."""
+        for kind, place in ((list_records.AskKind.GO, "[data-stops-now]"), (list_records.AskKind.APPROVAL, "[data-wait-cell]")):
+            for refused in (True, False):
+                with self.subTest(kind=kind, refused=refused):
+                    self.check_result(kind, place, refused=refused)
+
+    def test_a_dialog_shows_one_saved_answer_and_gets_its_buttons_back(self) -> None:
+        """The dialog copies the loaded details of the row, which already show the saved answer."""
+        report, _ = self.ask("Approve the report", list_records.AskKind.APPROVAL)
+        source = self.add("Read the plan")
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (report.number,)}, source="morty")
+        ask = "document.querySelector('[data-list-linked-overlay] .list-ask[data-ask]')"
+        button = f"{ask}?.querySelector('[data-go-form] button')"
+        with self.lost_answers(report) as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            self.studio_review_check(f"""
+ (await openRow(row({report.number}))).querySelector('.list-ask [data-go-form] button').click();
+""")
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+
+            self.reload_studio()
+            self.studio_review_check(f"""
+ const detail=await openRow(row({report.number}));
+ await until(()=>detail.querySelector('[data-saved-text]'));
+ (await openRow(row({source.number}))).querySelector('[data-list-linked-card]').click();
+ check(recordDetails(row({report.number})).querySelectorAll('[data-saved-text]').length===1,'The closed row keeps its line.');
+ await until(()=>dialog.querySelector('[data-list-linked-overlay] .list-ask[data-saved-answer]'));
+ // The copied row has its own line in a cell that the dialog does not show.
+ const lines=[...dialog.querySelectorAll('[data-saved-text]')].filter(line=>line.getClientRects().length).map(line=>line.textContent);
+ check(JSON.stringify(lines)===JSON.stringify(['Your answer is not saved yet. The page tries again.']),'Show one line: '+lines);
+""")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','wait');dispatchEvent(new Event('online'))")
+            self.studio_wait("[...document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]')]"
+                             + ".filter(line=>line.getClientRects().length).map(line=>line.textContent).join()==="
+                             + json.dumps(self.waiting_text("Approved")))
+
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.assertEqual(self.studio_evaluate(f"""[[...document.querySelectorAll('[data-list-linked-overlay] [data-saved-text]')]
+                .filter(line=>line.getClientRects().length).length,{ask}.querySelector('h3').textContent]"""), [0, "Needs your approval"])
+            _ = self.studio_evaluate("localStorage.removeItem('test-answers')")
+            self.studio_click(button)
+            self.studio_wait(f"!{ask} && !document.sendActive()")
+            self.assertFalse(any(saved.is_open for saved in list_records.load(MORTY.id, report.id).asks))
+
+    @contextmanager
+    def lost_answers(self, item: list_records.ListItem) -> Generator[str]:
+        """Start a page that can lose or refuse the answers of nate."""
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            browser = self.chrome()
+            added = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": LOSE_ANSWERS}, browser.session)
+            try:
+                yield origin
+            finally:
+                _ = self.studio_evaluate("localStorage.clear()")
+                _ = browser.command("Page.removeScriptToEvaluateOnNewDocument", {"identifier": added["identifier"]}, browser.session)
+                if not list_records.load(MORTY.id, item.id).closed:
+                    _ = the_list.close(MORTY.id, item.id, "The test is complete.", source="nate")
+
+    def test_an_answer_does_not_say_saved_before_the_server_has_it(self) -> None:
+        item, _ = self.ask("Publish the change", list_records.AskKind.GO)
+        button = "document.querySelector('[data-stops-now] .stop-row:not([data-saved-answer]) .stop-controls button')"
+        with self.lost_answers(item) as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.studio_click(button)
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            self.reload_studio()
+            # The page draws the row one time. Its text then follows the server without a reload.
+            for mode, text in (("block", "Your answer is not saved yet. The page tries again."),
+                               ("wait", self.waiting_text("Go")),
+                               ("fail", "Your answer is not saved yet. The server tries again."),
+                               ("wait", self.waiting_text("Go"))):
+                with self.subTest(mode=mode):
+                    _ = self.studio_evaluate(f"localStorage.setItem('test-answers','{mode}');dispatchEvent(new Event('online'))")
+                    self.studio_wait("[...document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]')]"
+                                     + f".map(line=>line.textContent).join()==={json.dumps(text)}")
+            _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
+            self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+            self.assertEqual([ask.is_open for ask in list_records.load(MORTY.id, item.id).asks], [False])
+
+    def test_no_window_keeps_the_failure_text_after_the_save_succeeds(self) -> None:
+        item, _ = self.ask("Publish the change", list_records.AskKind.GO)
+        button = "document.querySelector('[data-stops-now] .stop-row:not([data-saved-answer]) .stop-controls button')"
+        failed = "Your answer is not saved yet. The server tries again."
+
+        def wait_for_text(session: str, text: str) -> None:
+            _ = browser.command("Page.bringToFront", {}, session)
+            with patch.object(browser, "session", session):
+                self.studio_wait("[...document.querySelectorAll('.stop-row[data-saved-answer] [data-saved-text]')]"
+                                 + f".map(line=>line.textContent).join()==={json.dumps(text)}")
+
+        with self.lost_answers(item) as origin:
+            browser, first = self.chrome(), self.chrome().session
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','wait')")
+            self.studio_wait(f"{button}?.getClientRects().length")
+            self.studio_click(button)
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            self.reload_studio()
+            wait_for_text(first, self.waiting_text("Go"))
+            # The first window reads its next result only after both windows show the failure.
+            _ = self.studio_evaluate("""(()=>{
+ const read=window.fetch;
+ window.fetch=async(path,options)=>{
+  while(String(path).startsWith('/send-hold/') && localStorage.getItem('test-first-waits')) await new Promise(done=>setTimeout(done,20));
+  return read(path,options);
+ };
+ localStorage.setItem('test-first-waits','1');
+})()""")
+
+            browser.open_fixture_tab()
+            _ = browser.command("Page.addScriptToEvaluateOnNewDocument", {"source": LOSE_ANSWERS}, browser.session)
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            wait_for_text(browser.session, self.waiting_text("Go"))
+            # The second window reads the failure one time. Its next read gets no reply.
+            _ = self.studio_evaluate("""(()=>{
+ const read=window.fetch;
+ let reads=0;
+ window.fetch=(path,options)=>!String(path).startsWith('/send-hold/') ? read(path,options)
+  : reads++ ? new Promise(()=>{})
+  : Promise.resolve(Response.json({pending:true,save_failed:true},{status:202,headers:{'X-Send-Hold':'pending'}}));
+})()""")
+            for text in (failed, self.waiting_text("Go")):
+                for session in (first, browser.session):
+                    wait_for_text(session, text)
+                _ = self.studio_evaluate("localStorage.removeItem('test-first-waits')")
+            # End the press before the cleanup closes the item.
+            _ = browser.command("Page.bringToFront", {}, first)
+            with patch.object(browser, "session", first):
+                _ = self.studio_evaluate("localStorage.removeItem('test-answers');dispatchEvent(new Event('online'))")
+                self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+
+    def check_result(self, kind: list_records.AskKind, place: str, *, refused: bool) -> None:
+        item, _ = self.ask("Publish the change", kind)
+        with self.lost_answers(item) as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            _ = self.studio_evaluate("localStorage.setItem('test-answers','block')")
+            button = json.dumps(place + " .stop-row:not([data-saved-answer]) .stop-controls button")
+            self.studio_wait(f"document.querySelector({button})?.getClientRects().length")
+            self.studio_click(f"document.querySelector({button})")
+            self.studio_wait("Object.values(localStorage).some(value=>value.includes('pressedAt'))")
+            # The page of the press takes the row away and shows no saved answer.
+            self.studio_wait(f"!document.querySelector({button})?.getClientRects().length")
+            self.assertEqual(self.shown()["saved"], [])
+
+            self.reload_studio()
+            self.studio_wait("document.querySelector('.stop-row[data-saved-answer] [data-saved-text]')")
+            shown = self.shown()
+            self.assertEqual((shown["buttons"], shown["open"], shown["chip"]), ([], 0, "0"))
+
+            if refused:
+                _ = self.studio_evaluate("localStorage.setItem('test-answers','refuse');dispatchEvent(new Event('online'))")
+                self.studio_wait(f"document.querySelector({button})?.getClientRects().length")
+                self.assertEqual(self.shown()["saved"], [])
+                return
+            _ = self.studio_evaluate(f"""(()=>{{
+ window.testButtonShown=false;
+ const look=()=>{{window.testButtonShown ||= Boolean(document.querySelector({button})?.getClientRects().length);requestAnimationFrame(look);}};
+ look();localStorage.removeItem('test-answers');dispatchEvent(new Event('online'));
+}})()""")
+            self.studio_wait("![...document.querySelectorAll('.stop-row')].some(row=>row.getClientRects().length)")
+            self.assertIs(self.studio_evaluate("window.testButtonShown"), False)
+            self.assertFalse(any(ask.is_open for ask in list_records.load(MORTY.id, item.id).asks))
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

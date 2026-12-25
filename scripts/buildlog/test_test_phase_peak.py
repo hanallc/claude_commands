@@ -118,7 +118,7 @@ class TestPhasePeakTests(unittest.TestCase):
     def invoke_environment(self, timeline: SampleTimeline, *, caller: str = "verify") -> dict[str, str]:
         return self.recovery.fixture.environment(
             HOME=str(self.recovery.fixture.base), BUILDLOG_PROC=str(timeline.proc),
-            BUILDLOG_SYNC="1", BUILDLOG_OFF="0", LINT_INVOKE_SOURCED="",
+            BUILDLOG_OFF="0", LINT_INVOKE_SOURCED="",
             TEST_PHASE_RECORDER=str(Path(record.__file__).resolve()),
             **self.recovery.runner_sessions, BUILDLOG_CALLER=caller,
             BUILDLOG_CALL_ID="original-phase-call", USER_ZONE="UTC", TZ="UTC", OSTYPE="linux-gnu",

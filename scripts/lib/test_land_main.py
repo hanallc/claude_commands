@@ -8,7 +8,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import sys
@@ -53,23 +55,99 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
         common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "post-push-completed"
 
-    def test_exact_hook_checkout_keeps_its_prefix_until_cleanup(self) -> None:
+    @contextmanager
+    def private_hook_folder(self) -> Generator[None]:
+        """Make each hook checkout in a private build root with private folder rules."""
         from scripts.buildlog.store import host_name
         from scripts.lib.build_copies_test_support import write_private_build_roots
-        from scripts.lint.memory_test_support import require_prefix_before_legacy
 
         config = config_environment(self.root / "config")
         write_private_build_roots(Path(config["CONF_DIR"]) / "build_folders.conf", self.root, host_name())
         managed = self.root / "build"
         managed.mkdir(parents=True, exist_ok=True)
-        commit = self.git("rev-parse", "HEAD").stdout.strip()
         with (mock.patch.dict(os.environ, config),
               mock.patch.object(tempfile, "gettempdir", return_value=str(managed))):
+            yield
+
+    def test_exact_hook_checkout_keeps_its_prefix_until_cleanup(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with self.private_hook_folder():
             with land_main.exact_hook_checkout(self.repo, commit) as exact:
                 require_prefix_before_legacy(exact)
                 self.assertEqual(self.git("-C", str(exact), "rev-parse", "HEAD").stdout.strip(), commit)
             self.assertFalse(exact.exists())
 
+    def registered_worktrees(self) -> int:
+        return self.git("worktree", "list", "--porcelain").stdout.count("worktree ")
+
+    def replace_with_work(self, exact: Path) -> None:
+        _ = exact.rename(self.root / "retired")
+        exact.mkdir()
+        _ = (exact / "work").write_text("kept\n")
+
+    def hook_that_loses_its_checkout(self, status: int) -> str:
+        _ = self.write(self.repo / land_main.HOOK_PATH,
+                       f'mv "$PWD" {shlex.quote(str(self.root / "retired"))}\nmkdir "$PWD"\nexit {status}\n')
+        _ = self.git("add", land_main.HOOK_PATH)
+        commit = self.next_commit()
+        _ = self.git("push", "origin", "main")
+        return commit
+
+    def test_exact_hook_checkout_keeps_a_checkout_that_replaced_it(self) -> None:
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with (self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors,
+              land_main.exact_hook_checkout(self.repo, commit) as exact):
+            _ = shutil.copy2(exact / ".git", self.root / "entry")
+            self.replace_with_work(exact)
+            _ = shutil.copy2(self.root / "entry", exact / ".git")
+        self.assertEqual((exact / "work").read_text(), "kept\n")
+        self.assertRegex(errors.getvalue(), f"^land_main: kept {re.escape(str(exact))}: .*the removal folder changed.*\n$")
+
+    def test_exact_hook_checkout_leaves_no_folder_when_git_makes_no_checkout(self) -> None:
+        with (self.private_hook_folder(), self.assertRaises(land_main.LandError),
+              land_main.exact_hook_checkout(self.repo, "0" * 40)):
+            self.fail("Git made a checkout of an absent commit")
+        self.assertEqual(list((self.root / "build").glob("promotion-hook-*")), [])
+
+    def test_exact_hook_checkout_removes_many_and_read_only_files(self) -> None:
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with self.private_hook_folder(), land_main.exact_hook_checkout(self.repo, commit) as exact:
+            output = exact / "output/nested"
+            output.mkdir(parents=True)
+            for number in range(500):
+                (output / str(number)).touch(mode=0o400)
+            (output / "outside").symlink_to(self.repo)
+            output.chmod(0o500)
+            output.parent.chmod(0)
+        self.assertFalse(exact.parent.exists())
+        self.assertEqual(self.registered_worktrees(), 1)
+        self.assertTrue((self.repo / "seed.txt").is_file())
+
+    def test_exact_hook_checkout_keeps_the_body_error_first(self) -> None:
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with (self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors,
+              self.assertRaisesRegex(ValueError, "body failed"),
+              land_main.exact_hook_checkout(self.repo, commit) as exact):
+            self.replace_with_work(exact)
+            raise ValueError("body failed")
+        self.assertIn(f"land_main: kept {exact}: ", errors.getvalue())
+
+    def test_a_failed_hook_stays_the_result_when_the_checkout_removal_fails(self) -> None:
+        commit = self.hook_that_loses_its_checkout(9)
+        with self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors:
+            result = land_main.retry_hook(self.repo, commit, "main", "")
+        assert isinstance(result, land_main.HookFailed), result
+        self.assertEqual(result.exit_code, 9)
+        self.assertIn("land_main: kept ", errors.getvalue())
+
+    def test_a_successful_hook_stays_the_result_when_the_checkout_removal_fails(self) -> None:
+        commit = self.hook_that_loses_its_checkout(0)
+        with self.private_hook_folder(), redirect_stderr(io.StringIO()) as errors:
+            result = land_main.retry_hook(self.repo, commit, "main", "")
+        self.assertIsInstance(result, land_main.HookDone)
+        self.assertIn("land_main: kept ", errors.getvalue())
 
     def test_fetches_the_symbolic_remote_head_without_updating_local_refs(self) -> None:
         writer = self.root / "writer"
@@ -208,10 +286,62 @@ os.execvp(program, [program, {str(self.remote)!r}])
         return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", f"--working-directory={self.repo}", "--",
                 sys.executable, "-u", str(SCRIPTS / "worktree/tips.py"), "landed"]
 
+    def sweep_submission(self, *branches: str) -> list[str]:
+        return ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
+                sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo),
+                *(f"--branch={branch}" for branch in branches)]
+
+    def linked_worktree(self, branch: str, commit: str) -> Path:
+        linked = self.root / f"linked-{branch}"
+        _ = self.git("worktree", "add", "-b", branch, str(linked), commit)
+        return linked
+
+    def push_and_capture(self, commit: str) -> tuple[list[list[str]], str]:
+        with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              self.capture_sweep_submissions() as submissions, redirect_stderr(io.StringIO()) as errors):
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        return submissions, errors.getvalue()
+
+    def test_one_push_of_two_merged_branches_submits_one_sweep_of_both(self) -> None:
+        _ = self.linked_worktree("earlier", self.git("rev-parse", "HEAD").stdout.strip())
+        _ = self.linked_worktree("first", self.next_commit("first\n"))
+        _ = self.linked_worktree("second", self.next_commit("second\n"))
+        merged = self.git("rev-parse", "HEAD").stdout.strip()
+        waiting = self.linked_worktree("waiting", merged)
+        _ = self.git("-C", str(waiting), "commit", "--allow-empty", "-m", "Work not on main")
+        _ = self.git("branch", "no-worktree", merged)
+        submissions, errors = self.push_and_capture(merged)
+        self.assertEqual(submissions, [self.sweep_submission("first", "second"), self.tips_landed_submission()])
+        self.assertEqual(errors, "")
+
+    def test_a_push_without_a_merged_worktree_submits_no_sweep_and_says_so(self) -> None:
+        submissions, errors = self.push_and_capture(self.next_commit())
+        self.assertEqual(submissions, [self.tips_landed_submission()])
+        self.assertEqual(errors, f"lint sweep: {self.repo}: no merged branch has a worktree; "
+                                 + "the timer sweep covers all folders\n")
+
+    def test_a_push_with_no_known_old_main_submits_no_sweep_and_says_so(self) -> None:
+        commit = self.next_commit()
+        _ = self.linked_worktree("phase", commit)
+        _ = self.git("update-ref", "-d", "refs/remotes/origin/main")
+        submissions, errors = self.push_and_capture(commit)
+        self.assertEqual(submissions, [self.tips_landed_submission()])
+        self.assertIn("the merged branches are not known: ", errors)
+        self.assertIn("; the timer sweep covers all folders\n", errors)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires a file name that is not UTF-8")
+    def test_an_unreadable_branch_name_does_not_stop_the_tips_submission(self) -> None:
+        commit = self.next_commit()
+        _ = subprocess.run([b"git", b"-C", os.fsencode(self.repo), b"update-ref", b"refs/heads/bad-\xff", commit.encode()],
+                           check=True, capture_output=True, timeout=30)
+        submissions, errors = self.push_and_capture(commit)
+        self.assertEqual(submissions, [self.tips_landed_submission()])
+        self.assertIn("the merged branches are not known: ", errors)
+
     def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
         commit = self.next_commit()
-        linked = self.root / "linked"
-        _ = self.git("worktree", "add", "--detach", str(linked), commit)
+        linked = self.linked_worktree("phase", commit)
         with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
               self.capture_sweep_submissions(exit_status=1) as submissions,
               redirect_stderr(io.StringIO()) as errors):
@@ -219,9 +349,7 @@ os.execvp(program, [program, {str(self.remote)!r}])
             self.assertIsInstance(land_main.land(linked, commit).push, land_main.AlreadyLanded)
         self.assertIsInstance(result.push, land_main.Pushed)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
-                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        self.assertEqual(submissions, [command])
+        self.assertEqual(submissions, [self.sweep_submission("phase")])
         self.assertIn("lint sweep: submission failed:", errors.getvalue())
 
     @unittest.skipUnless(sys.platform == "linux", "requires systemd submission")
@@ -252,9 +380,8 @@ with Path({str(log)!r}).open("a") as out:
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
         self.assertTrue(log.exists(), result.stderr)
         submissions = log.read_text().splitlines()
-        self.assertEqual(len(submissions), 2)
-        self.assertEqual(cast(list[str], json.loads(submissions[0]))[-3:], ["--unused-folders", "--repo", str(self.repo)])
-        self.assertEqual(cast(list[str], json.loads(submissions[1])), self.tips_landed_submission()[1:])
+        # The configured checkout does not have the commit of the clone, so its merged branches are not known.
+        self.assertEqual([cast(list[str], json.loads(line)) for line in submissions], [self.tips_landed_submission()[1:]])
 
         fork = self.root / "fork" / self.remote.name
         fork.parent.mkdir()
@@ -273,6 +400,7 @@ with Path({str(log)!r}).open("a") as out:
         _ = self.git("-C", str(clone), "remote", "set-url", "--push", "origin", str(self.remote))
         _ = self.git("-C", str(clone), "remote", "set-url", "origin", str(fork))
         commit = self.next_commit()
+        _ = self.linked_worktree("phase", commit)
         _ = self.git("-C", str(clone), "fetch", str(self.repo), commit)
         config = config_environment(self.root / "config")
         _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
@@ -280,21 +408,13 @@ with Path({str(log)!r}).open("a") as out:
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(clone, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 2)
-        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
-        self.assertEqual(submissions[1], self.tips_landed_submission())
+        self.assertEqual(submissions, [self.sweep_submission("phase"), self.tips_landed_submission()])
 
-    def test_retirement_submits_the_same_repository_sweep_as_a_main_push(self) -> None:
-        commit = self.next_commit()
+    def test_retirement_submits_a_sweep_of_the_whole_repository(self) -> None:
         with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
               self.capture_sweep_submissions() as submissions):
-            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
             finished_output.submit_unused_folder_sweep(self.repo)
-
-        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
-                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
-        tips = self.tips_landed_submission()
-        self.assertEqual(submissions, [command, tips, command, tips])
+        self.assertEqual(submissions, [self.sweep_submission(), self.tips_landed_submission()])
 
     def test_a_relative_ssh_push_path_does_not_match_an_absolute_origin(self) -> None:
         relative = "git@example.invalid:group/remote.git"
@@ -322,13 +442,12 @@ with Path({str(log)!r}).open("a") as out:
         _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
                                  f"main_checkout.alias={self.repo}\n")
         commit = self.next_commit()
+        _ = self.linked_worktree("phase", commit)
 
         with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
             _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
-        self.assertEqual(len(submissions), 2)
-        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
-        self.assertEqual(submissions[1], self.tips_landed_submission())
+        self.assertEqual(submissions, [self.sweep_submission("phase"), self.tips_landed_submission()])
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()
@@ -413,7 +532,7 @@ with Path({str(log)!r}).open("a") as out:
 
         Path(self.environment["TEST_HOOK_FAIL"]).unlink()
         # The lock path read in main_push_lock is outside the landing Git calls.
-        with mock.patch.object(land_main, "run_git", wraps=land_main.run_git) as commands:
+        with self.private_hook_folder(), mock.patch.object(land_main, "run_git", wraps=land_main.run_git) as commands:
             self.assertIsInstance(land_main.retry_hook(self.repo, commit, "main", "", git_config=settings),
                                   land_main.HookDone)
         self.assertTrue(commands.call_args_list)

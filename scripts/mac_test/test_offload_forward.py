@@ -116,7 +116,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
             + nextest_log.capture_function(nextest_log.output_limits(config.settings)) + " && "
             + 'PATH="$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH" '
             + "CARGO_TARGET_DIR=/fixture/build/hana/mac/target CARGO_BUILD_BUILD_DIR=/fixture/build/hana/mac/target "
-            + "BUILDLOG_CALLER=verify-mac BUILDLOG_PINNED_TARGET='' BUILDLOG_CALL_ID=call-forward BUILDLOG_SYNC=1 "
+            + "BUILDLOG_CALLER=verify-mac BUILDLOG_PINNED_TARGET='' BUILDLOG_CALL_ID=call-forward "
             + 'LINT_SKIP_SWEEP=1 LINT_SWEEP_BUDGET_GIB=64 MACOSX_DEPLOYMENT_TARGET=14.0 '
             + 'run_nextest_logged ~/.claude/scripts/lint/lint nextest --workspace || echo mac_nextest_setup=failed; '
             + """{ if cd ''/'fixture'/'build'/'hana'/'mac'; then trim_started=$(date +%s); """
@@ -151,6 +151,10 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
                                             fetch_prepared_by_mirror=True)
         self.assertTrue(fetch.startswith(setup + "run_nextest_logged() "))
         self.assertTrue(fetch.endswith("; echo mac_cleanup=kept"))
+        kept = offload.remote_test_command(replace(config, values={**config.values, "delete_build_output": "off"}),
+                                           request, HANA)
+        self.assertTrue(kept.startswith("cd /fixture/build/hana/mac && run_nextest_logged() "), kept[:200])
+        self.assertTrue(kept.endswith("; echo mac_cleanup=kept"))
         self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, fetch)
         self.assertNotIn("rm -rf -- target/shots", command)
         self.assertNotIn("clear_mirror_fetch_folder", expected)

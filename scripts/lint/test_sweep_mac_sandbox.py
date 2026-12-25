@@ -11,9 +11,9 @@ import unittest
 
 from scripts.lib import removal_guard
 from scripts.lib.atomic_file import write_bytes_atomic
-from scripts.lib.removal_bwrap_test_support import RemovalSandbox
+from scripts.lib.removal_bwrap_test_support import RemovalSandbox, set_removal_mode
 from scripts.lint import sweep, test_removal_bwrap
-from scripts.lint.test_sweep_finished import OLD, cargo_profile, output, set_removal_mode, write_fixed_folder_claim
+from scripts.lint.test_sweep_finished import OLD, cargo_profile, output, write_fixed_folder_claim
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires macOS sandbox-exec")
@@ -66,7 +66,7 @@ class MacSweepSandboxTests(unittest.TestCase):
                 for key in ("examples", "newest", "working", "unit"):
                     self.assertEqual((parts[key] / "output").read_text(), test_removal_bwrap.CANARY)
                 self.assertEqual((fixed / "Cargo.toml").read_text(), test_removal_bwrap.CANARY)
-                self.assertEqual((kept / "debug/output").read_text(), test_removal_bwrap.CANARY)
+                self.assertEqual((kept / "debug/output.d").read_text(), test_removal_bwrap.CANARY)
                 self.assertEqual(sandbox.outside.read_bytes(), outside)
                 self.assertFalse(ssh.with_name("ssh.called").exists(), printed)
                 if claim is not None:

@@ -91,9 +91,8 @@ def load_metadata(manifest_path: Path | None) -> CargoMetadata | None:
     return data
 
 
-def resolve(manifest_path: Path | None) -> list[str]:
+def resolve(metadata: CargoMetadata | None) -> list[str]:
     """Work out the scope flags for the tree the caller's argv targets."""
-    metadata = load_metadata(manifest_path)
     if metadata is None:
         return ["--workspace"]
     if len(metadata["packages"]) <= 1:
@@ -104,9 +103,11 @@ def resolve(manifest_path: Path | None) -> list[str]:
 
 
 def main() -> int:
-    for token in resolve(manifest_path_of(sys.argv[1:])):
+    """Print the flags. Status 1 says that cargo metadata failed and the flags are the fallback."""
+    metadata = load_metadata(manifest_path_of(sys.argv[1:]))
+    for token in resolve(metadata):
         print(token)
-    return 0
+    return 1 if metadata is None else 0
 
 
 if __name__ == "__main__":

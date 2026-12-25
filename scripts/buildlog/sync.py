@@ -38,7 +38,7 @@ from scripts.buildlog.transfer_bytes import (
 from pathlib import Path
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.build_targets.target_config import SshTarget, read_targets
+from scripts.build_targets.target_config import SshTarget, main_macos_name, read_targets
 from scripts.lib import conf
 
 REMOTE_ROOT = ".local/state/buildlog/"
@@ -186,9 +186,15 @@ def read_status(peer: str = "") -> SyncStatus | NeverSynced:
 
 
 
+def _keeps_mac_status(target: str) -> bool:
+    """`sync.json` holds the status of one Mac: the Mac that takes the macOS steps (List 2782)."""
+    macs = record.mac_targets()
+    return target in macs and target == main_macos_name(macs)
+
+
 def read_target_status(target: str) -> SyncStatus | NeverSynced:
     status = read_status(target)
-    if isinstance(status, NeverSynced) and target in record.mac_targets():
+    if isinstance(status, NeverSynced) and _keeps_mac_status(target):
         return read_status()
     return status
 
@@ -212,7 +218,7 @@ def write_status(peer: str, ok: bool, target: str = "mac",
     elif isinstance(previous, SyncStatus) and isinstance(previous.last_failure, SyncFailure):
         status['last_failure'] = previous.last_failure.at
     write_text_atomic(status_path(peer), json.dumps(status) + "\n")
-    if target in record.mac_targets():
+    if _keeps_mac_status(target):
         write_text_atomic(status_path(), json.dumps(status) + "\n")
 
 

@@ -6,7 +6,7 @@ import hashlib
 import json
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -29,7 +29,7 @@ from scripts.production.list_exchange import (
     QuestionRecord, QuestionSlot, ReplyOrigin, TaggedReply, UnboundExchange, ReplyWithoutEvent,
 )
 from scripts.review_links import (
-    image_store, new_item_dialog, question_path, question_record,
+    image_store, new_item_dialog, pasted_image, question_path, question_record,
     review_events, review_items, review_submissions,
 )
 from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
@@ -1287,6 +1287,9 @@ class ExchangeVerifier:
         native = isinstance(source, update_registration.QuestionRecord)
         accepted = self.resolve(key, ())
         exchanges = tuple(exchange for exchange in accepted.exchanges if _eligible(exchange))
+        if native and update_registration.list_question_path(source.path):
+            # The List item holds this question, so its conversation replaces the filed copy.
+            saved = tuple(map(list_exchange.FiledExchange.from_exchange, exchanges))
         card_can_move = native or self.report is not None
         current = {content for exchange in exchanges if (content := self._handoff_content(
             list_exchange.FiledExchange.from_exchange(exchange))) is not None}
@@ -1963,6 +1966,7 @@ class NoExchangeFiling(StrEnum):
     UNRESOLVED_QUESTION = "The question has no verified List destination."
 
 
+@the_list.start_notices_after_locks()
 def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadExchanges, *,
                 question_filing: the_list.QuestionFiling = the_list.QuestionFiling.LIVE,
                 submission_question: list_records.NativeQuestionItem | list_records.NoQuestionItem = list_records.NoQuestionItem.ORDINARY
@@ -2010,7 +2014,8 @@ def file_source(plan: FilingPlan, members: staff.StaffSnapshot, reload: ReloadEx
             owner = staff.StaffId(actor) if not isinstance(actor, RecordedAnswerer) else staff.StaffId("")
         if not first.question.strip():
             raise list_records.ListError("The source question has no text.")
-        title = first.source_title or review_submissions.submission_title(first.question)
+        title = first.source_title or review_submissions.submission_title(
+            pasted_image.without_images(first.question).strip() or "Question about a picture")
         if submission_question is list_records.NoQuestionItem.ORDINARY:
             submission_question = first.question_origin
         try:
@@ -2944,6 +2949,14 @@ def apply_review_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, 
     current = the_list.ReviewHandoffIndex(zone) if index is None else index
     return project_review_handoffs(items, keys, keys.read(sources, zone, current), zone,
                                    staff.snapshot() if members is None else members, sources)
+
+
+def apply_page_handoffs(items: list[review_items.ReviewItem], zone: ZoneInfo, *, sources: list[Path] | None = None,
+                        members: staff.StaffSnapshot,
+                        opened: Sequence[list_records.ScannedListRow] = ()) -> list[review_items.ReviewItem]:
+    """Apply the handoffs of the saved index. Read the opened items instead of their index rows."""
+    return apply_review_handoffs(items, zone, sources=sources, members=members,
+                                 index=the_list.ReviewHandoffIndex.for_page(zone, opened))
 
 
 def project_review_handoffs(items: list[review_items.ReviewItem], keys: ReviewHandoffKeys,

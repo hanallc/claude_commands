@@ -48,13 +48,16 @@ Launch, resume, account move, rename, and compaction select the command from thi
   The director writes Work Orders and dispatches workers.
   The director controls gates, checkpoints, and reports.
   The director writes no implementation code.
+  In no-worker mode, the director writes the code, the tests and the repairs.
+  It runs at most one subagent at a time, only for a review or a test; in the Hana repository, none (`docs/direct/no_worker_mode.md`).
 - **Worker** — a staff member under a unit or showrunner, with a native Claude or Codex conversation in a pane.
   Launchers use the run's existing transport pin.
-  Pane assignments reuse an idle or resumable worker in role-number order.
+  Pane assignments reuse an idle or resumable worker: first a worker of this phase, then a worker whose last phase is not open, then the others.
+  Each group is in role-number order. Pane assignments do not start a paused or exited worker.
   Dispatch reads the transcript before submission and completes on the matching `DONE <dispatch id>` reply.
   Wrap and promote stop workers and keep their rows and conversations for restore.
 - **Reviewer** — a unit's read-only worker, role `review`.
-  Its native conversation retains context across phases and plans.
+  Each new item or phase starts an empty native conversation. A later pass of the same phase continues it.
   Its standing instructions are in `config/review/code.md`.
 - **Merge branch** — the Git branch that receives unit checkpoints.
 - **Parent, child and root showrunner** — a production's showrunner may report
@@ -88,8 +91,9 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Source plans:** <path(s)> — split on <date> by /producer:to_production
 - **Kind:** style — optional; absent means a product production. A style production
   reads `~/.claude/docs/style_production.md`
-- **Branch point:** `<branch>` — style productions only: the parent's merge branch
-  to sync from and hand back to
+- **Branch point:** `<branch>` — the parent's merge branch. A style production syncs from it
+  and hands back to it. A child production also uses it when its parent merges its units.
+  The claims of those units then target that branch
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
@@ -284,7 +288,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    stop and ask the user about one of these, ask the showrunner.
 
    After the owner moves to the List, nate settles each add-on. The director
-   asks it under "Found work" in `~/.claude/docs/direct_plan_format.md`. A later
+   follows "Found work" in `~/.claude/docs/direct_plan_format.md`. A later
    showrunner answer to an old add-on is only recorded, as that section says.
 
    Two kinds stay the user's, and no showrunner message is the user's approval
@@ -354,7 +358,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
 
    ```
    phase <N> checkpoint <hash> — <title>. Shots: <paths | none, no visible change>. Phase <next> ETA: <HH:MM zone>
-   review trial: ux <N> findings, code <N> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
+   review trial: ux <N or unknown> findings, code <N or unknown> findings, review-worker minutes <M>, ux check minutes <U>, ux repair minutes <R>
    design check: <pass | N defects, each moved to <phase>> — fresh check on exactly these shots, built from <hash>
    ```
 
