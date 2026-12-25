@@ -29,6 +29,7 @@ from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader, pass_not
 from scripts.lib import models_registry, unit_runs
 from scripts.lib.conf_fixture import TEST_CONFIG_DEFAULTS
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.recorder_snapshot import OldRecorderState
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
@@ -1405,6 +1406,20 @@ class WorkerSwitchCommandTests(unittest.TestCase):
                 shown = case.press_retry(source)
                 self.assertIsInstance(shown.members[0].state, moves.MemberAlreadyOnTarget)
                 self.assertNotIn("attention", case.moves_window())
+
+    def test_a_session_move_shows_the_reason_when_the_move_of_a_worker_that_paused_raises(self) -> None:
+        for error in (staff.StaffNotFound(staff.StaffId("missing")), OldRecorderState(Path("/fixture"))):
+            with self.held_worker("claude", HOLDS[0]) as (case, source, account):
+                case.fixture.world.end_agent(case.pane(source))
+                with case.paused_before_its_row_lock(source, Mock(side_effect=error)), self.assertRaises(type(error)) as raised:
+                    _ = accounts.move(source.id, account)
+                self.assertIs(raised.exception, error)
+                state, = (row.state for move in moves.read_move_progress() for row in move.members)
+                assert isinstance(state, moves.MemberMoveFailed), state
+                self.assertEqual((state.reason, state.target), (str(error), account))
+                _, rows = case.shown_moves()
+                self.assertEqual(len(rows), 1, rows)
+                self.assertIn("1 not moved 1 worker needs attention", rows[0])
 
     def test_a_session_retry_of_a_worker_that_paused_ends_the_failed_row(self) -> None:
         with self.held_worker("claude", HOLDS[0]) as (case, source, account):

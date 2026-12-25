@@ -5517,8 +5517,8 @@ class _WorkerMoveProgress:
         print(f"accounts: could not write move progress ({type(error).__name__})", file=sys.stderr)
 
 
-def _raised_worker_move(row: staff.StaffRow, error: Exception) -> SessionMoveRefused:
-    return SessionMoveRefused(row.id, " ".join(str(error).splitlines()) or type(error).__name__)
+def raised_worker_move(member: staff.StaffId, error: Exception) -> SessionMoveRefused:
+    return SessionMoveRefused(member, " ".join(str(error).splitlines()) or type(error).__name__)
 
 
 @settings_report_scope()
@@ -5576,7 +5576,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                         return destination_label, _move_worker_row(
                             pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command)
                 except Exception as error:
-                    return destination_label, _raised_worker_move(row, error)
+                    return destination_label, raised_worker_move(row.id, error)
 
             def move(row: staff.StaffRow) -> tuple[str, SessionMoveOutcome]:
                 destination_label, outcome = attempt(row)
@@ -6774,8 +6774,8 @@ class PaneWorkerMove:
     notices: tuple[str, ...]
 
 
-def _run_pane_worker_move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, *, why: str,
-                          account_config: conf.ConfigRead) -> PaneWorkerMove | SessionMoveRefused:
+def _check_and_move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, *, why: str,
+                           account_config: conf.ConfigRead) -> PaneWorkerMove | SessionMoveRefused:
     """Check the account and move one worker. The caller keeps the progress record."""
     from scripts.production import staff
 
@@ -6814,12 +6814,12 @@ def _move_pane_worker(row: staff.StaffRow, target: str, *, dry_run: bool, why: s
         progress.queue([row], record)
         progress.start(row, target)
         try:
-            moved = _run_pane_worker_move(row, record, target, why=why, account_config=account_config)
+            moved = _check_and_move_worker(row, record, target, why=why, account_config=account_config)
             if isinstance(moved, SessionMoveRefused):
                 progress.finish(row, target, moved)
                 return MoveRefused(moved.reason)
         except Exception as error:
-            progress.finish(row, target, _raised_worker_move(row, error))
+            progress.finish(row, target, raised_worker_move(row.id, error))
             if isinstance(error, (OSError, ValueError)):
                 # move() writes a second record for these errors.
                 return MoveRefused(str(error))
@@ -6838,10 +6838,10 @@ def move_held_worker(member: staff.StaffId, target: str, *, why: str) -> Session
         row = pane_move_worker(member, target)
         if row is None:
             return SessionMoveRefused(member, "the worker changed during the move; run the move again")
-        moved = _run_pane_worker_move(row, staff.local_snapshot(), target, why=why,
-                                      account_config=read_account_settings(CURRENT_ACCOUNT_SETTINGS))
+        moved = _check_and_move_worker(row, staff.local_snapshot(), target, why=why,
+                                       account_config=read_account_settings(CURRENT_ACCOUNT_SETTINGS))
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-        return SessionMoveRefused(member, " ".join(str(error).splitlines()))
+        return raised_worker_move(member, error)
     return moved.outcome if isinstance(moved, PaneWorkerMove) else moved
 
 

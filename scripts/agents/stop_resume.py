@@ -6390,7 +6390,8 @@ def _update_move_progress(batch: MoveBatch, session: str,
     row = next((row for row in progress.members if row.member.reference == reference), None)
     if row is None or not isinstance(row.state, (moves.MoveQueued, moves.MemberMoving, moves.MemberWaiting)):
         return
-    # A retry keeps its row, because the result replaces the failed row of the first move.
+    # A retry with its own record keeps its row, because the result replaces the failed row of the first record.
+    # A retry in the first record has no other failed row.
     failed_row_elsewhere = batch.is_retry_command and (bool(progress.retry_of) or not batch.preserves_saved_request())
     if isinstance(result, WorkerKeptStopped) and not failed_row_elsewhere:
         # The move started nothing, so it has no result to show for this worker.
@@ -6726,7 +6727,11 @@ def _run_pane_move(batch: MoveBatch, session: str, member: StaffId, why: str) ->
     """Finish the move of a worker that paused or exited before the batch locked its row."""
     target = batch.destinations.get(session, batch.target)
     _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), target))
-    outcome = accounts.move_held_worker(member, target, why=why)
+    try:
+        outcome = accounts.move_held_worker(member, target, why=why)
+    except Exception as error:
+        _write_move_progress(batch, session, accounts.raised_worker_move(member, error))
+        raise
     if isinstance(outcome, accounts.SessionIdlePaneClosed):
         return WorkerKeptStopped(member, accounts.move_result_line(outcome).partition(": ")[2])
     if isinstance(outcome, accounts.SessionMoveRefused):
