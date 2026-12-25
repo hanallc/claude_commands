@@ -994,9 +994,10 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
 class Survey:
     """What one walk of an entry records (List 2901).
 
-    size is the allocated bytes of the entries below the root, and newest is the newest change time of the root
-    and its entries, in nanoseconds. A walk with no checked entry also records the device and mount of each folder
-    and any Git metadata, so accept_survey can check the entry later with no second walk.
+    size is the allocated bytes of the entries below the root, with each hard-linked file one time. newest is the
+    newest change time of the root and its entries, in nanoseconds. A walk with no checked entry also records the
+    device and mount of each folder and any Git metadata, so accept_survey can check the entry later with no second
+    walk.
     """
 
     fingerprint: str
@@ -1030,14 +1031,21 @@ def refuse_near_git(checked: CheckedEntry) -> None:
         waiting += [path for name, path, is_folder in children if is_folder and (folder != root or name == "tmp")]
 
 
-def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
-    """Record the identity, size and newest change of each entry without following links."""
+BARE_REPOSITORY_NAMES = frozenset({"HEAD", "objects", "refs"})
+
+
+def survey(path: Path, checked: CheckedEntry | None = None, *, refuse_bare: bool = False) -> Survey:
+    """Record the identity, size and newest change of each entry without following links.
+
+    With refuse_bare, a folder that has the names of a bare Git repository also counts as Git data.
+    """
     digest = hashlib.sha256()
     size = 0
     newest = 0
     root: tuple[int, ...] = ()
     mounts: set[tuple[int, str]] = set()
     has_git = False
+    linked: set[tuple[int, int]] = set()
     stop_requested = WALK_STOP.get()
 
     def visit(parent: int, name: str, relative: str) -> None:
@@ -1049,7 +1057,10 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
         newest = max(newest, info.st_mtime_ns)
         if relative == ".":
             root = _stamp(info)
-        else:
+        elif stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+            size += info.st_blocks * 512
+        elif (inode := (info.st_dev, info.st_ino)) not in linked:
+            linked.add(inode)
             size += info.st_blocks * 512
         if stat.S_ISDIR(info.st_mode):
             descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -1062,6 +1073,8 @@ def survey(path: Path, checked: CheckedEntry | None = None) -> Survey:
                     raise ChangedEntry("folder changed during assessment")
                 with os.scandir(descriptor) as entries:
                     names = sorted(entry.name for entry in entries)
+                if refuse_bare and BARE_REPOSITORY_NAMES.issubset(names):
+                    raise ChangedEntry(GIT_METADATA)
                 for child in names:
                     if child.casefold() == ".git":
                         if checked is not None:

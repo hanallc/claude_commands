@@ -1,15 +1,17 @@
 """Check request isolation and recovery through real helper processes."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
-from typing import BinaryIO, cast, override
+from typing import IO, BinaryIO, cast, override
 import unittest
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
@@ -17,6 +19,7 @@ from scripts.agents.detached_runs import RunRecord
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import process_start
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 DIRECT = Path(__file__).resolve().parent
@@ -440,6 +443,34 @@ PATH="$4:$PATH" verify_helper --require-helper "$3" "$WRITTEN"
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "queue diagnostic\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "The live stderr path uses /proc.")
+    def test_the_wait_for_a_held_build_folder_shows_before_the_release(self) -> None:
+        build = self.root.resolve() / "build"
+        output = build / "repo/unit/held"
+        output.mkdir(parents=True)
+        config = self.root / "config"
+        host = socket.gethostname().partition(".")[0]
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.build.{host}={build}\n")
+        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + r'''
+VERIFY_START_DIR=$1; PY=$2
+verify_helper --start
+folders="$(verify_helper "$VERIFY_START_DIR/verify_target.py" "$3" "$$")" || exit 2
+printf '%s\n' "$folders"
+'''
+        with output.with_name("held.lock").open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            process = self.enterContext(subprocess.Popen(
+                ["bash", "-c", script, "helper-test", DIRECT, sys.executable, self.root], cwd=self.root,
+                env={**verify_test_environment(), "CONF_DIR": str(config), "CARGO_TARGET_DIR": str(output)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0))
+            assert process.stderr is not None
+            # The lock stays held here, so the line can come only from a live stream.
+            self.assertTrue(select.select([process.stderr], [], [], TEST_HANG_GUARD_SECS)[0], "no line before the release")
+            line = cast(IO[bytes], process.stderr).readline().decode()
+        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(line, f"verify.sh: waiting for the lock of the build folder {output}\n")
+        self.assertEqual((process.returncode, stdout.decode(), stderr), (0, f"{output}\n{output}\n", b""))
 
     def test_failed_or_truncated_environment_leaves_the_helper_ready(self) -> None:
         env = self.root / "env"

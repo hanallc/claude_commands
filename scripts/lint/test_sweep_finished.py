@@ -33,6 +33,7 @@ from scripts.agents.remote import local_machine
 from scripts.alerts import switch
 from scripts.build_hold import build_hold, cargo_folder
 from scripts.build_hold.shared_state_defaults import ssh_hold_target
+from scripts.build_queue.queue_view_test_support import publish_queue_view
 from scripts.lib import checkout_safety, folder_publication, output_sweep_request
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, finished_output, git_files, machines, removal_guard
 from scripts.lib import judged_outputs, removal_approval, scratch, session_folder, target_leftovers
@@ -212,6 +213,12 @@ class FinishedFolderTests(unittest.TestCase):
         self.assertRegex(printed, r"(?m)^sweep steps: ")
         self.assertIn("sweep notices stopped: a stop signal\n", printed)
 
+    def publish_empty_queue(self) -> None:
+        """Select a private build log with the fresh view of an empty queue."""
+        build_log = self.base / "buildlog"
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(build_log)})))
+        publish_queue_view(build_log)
+
     def finished_output_for_removal(self) -> Path:
         folder, = self.finished_outputs_for_removal("proof")
         return folder
@@ -226,7 +233,7 @@ class FinishedFolderTests(unittest.TestCase):
         names = removal_guard.KnownNames(frozenset(repositories), frozenset({"unit"}))
         guard = removal_guard.read(build_top=self.build, names=names, mount_reader=lambda: (Path("/"), self.build))
         _ = self.enterContext(mock.patch.object(removal_guard, "read", return_value=guard))
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.base / "buildlog")})))
+        self.publish_empty_queue()
         _ = self.enterContext(mock.patch.object(finished_output, "form_folder_use", partial(
             finished_output.form_folder_use, check_hold=lambda _: False,
             read_linux_uses=partial(finished_output.process_uses, proc=str(self.proc)),
@@ -582,19 +589,123 @@ class FinishedFolderTests(unittest.TestCase):
         if ahead:
             git("commit", "-q", "--allow-empty", "-m", "not on main")
 
-    def test_expired_output_of_a_worktree_with_commits_outside_main_stays(self) -> None:
-        # The 17:15 HKT sweep of Dec 14 listed tonnage/p5 and praxis/p11 while their worktrees had unmerged commits.
+    def test_expired_output_of_a_worktree_with_unmerged_work_is_listed_and_the_worktree_stays(self) -> None:
+        # List 6356: unmerged commits and changed files keep the worktree. They do not keep its unused build output.
         source, path = self.old_output()
         self.git_worktree(source, ahead=True)
-        printed = self.sweep()
-        self.assertNotIn(f"{path} (sweep, expired build folder)", printed)
-        self.assertIn(f"kept {str(path)!r}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}", printed)
-        self.assertTrue(path.is_dir())
+        changed = source / "changed.rs"
+        _ = changed.write_text("not committed\n")
+        commit = self.head_commit(source)
+        for platform, printed in self.sweep_each_platform():
+            with self.subTest(platform=platform):
+                self.assertNotIn(f"{path} (sweep, expired build folder)", printed)
+                if platform == "linux":
+                    self.assertEqual(self.assessed, [(path, finished_output.IDLE_WORKTREE_OUTPUT_REASON)])
+                else:
+                    self.assertEqual(self.assessed, [])
+                    self.assertIn(
+                        f"kept {str(path)!r}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}", printed)
+                self.assertTrue(path.is_dir())
+                self.assertEqual(self.head_commit(source), commit)
+                self.assertEqual(changed.read_text(), "not committed\n")
 
-    def test_expired_output_of_a_worktree_on_main_is_listed(self) -> None:
+    def test_expired_output_of_a_worktree_on_main_is_listed_with_its_own_reason(self) -> None:
         source, path = self.old_output()
         self.git_worktree(source, ahead=False)
-        self.assertIn(f"{path} (sweep, expired build folder)", self.sweep())
+        for platform, printed in self.sweep_each_platform():
+            with self.subTest(platform=platform):
+                if platform == "linux":
+                    self.assertEqual(self.assessed, [(path, finished_output.IDLE_WORKTREE_OUTPUT_REASON)])
+                    self.assertNotIn(f"{path} (sweep, expired build folder)", printed)
+                else:
+                    self.assertIn(f"{path} (sweep, expired build folder)", printed)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process data")
+    def test_an_unreadable_process_table_keeps_an_unused_output(self) -> None:
+        source, path = self.old_output()
+        self.git_worktree(source, ahead=False)
+
+        def keep() -> str:
+            return finished_output.unused_output_first_keep(path, self.build, time.time(), finished_output.building_programs())
+
+        self.assertEqual(keep(), "")
+        ended = self.proc / "17"
+        ended.mkdir()
+        self.assertEqual(keep(), "")
+        (ended / "cmdline").mkdir()
+        self.assertIn("cannot read the command of pid 17", keep())
+        (ended / "cmdline").rmdir()
+        builder = self.process(18, uid=os.geteuid(), cwd=self.base)
+        _ = (builder / "cmdline").write_bytes(b"rustdoc\0")
+        self.assertEqual(keep(), "")
+        (builder / "cwd").unlink()
+        (builder / "cwd").mkdir()
+        self.assertIn("cannot read the work folder of rustdoc pid 18", keep())
+        with mock.patch.object(tmp_sweep, "PROC_DIR", str(self.base / "absent")):
+            self.assertIn("cannot read the process table", keep())
+
+    def test_a_stop_ends_the_unused_outputs_and_keeps_the_rows(self) -> None:
+        names = ("first", "second", "third", "fourth", "fifth")
+        paths = tuple(self.build / "proof/unit" / name for name in names)
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        stop = sweep.SweepStop()
+        judged: list[Path] = []
+
+        def assess(path: Path, rows: removal_guard.RemovalList, _on_failure: object) -> None:
+            judged.append(path)
+            if len(judged) == 2:
+                # The stop ends the walk of the second output.
+                stop.requested = True
+                return
+            _ = rows.add_manual(removal_guard.Tool.BUILD, path, path, 0, "proof row")
+
+        token = sweep.SWEEP_STOP.set(stop)
+        try:
+            with (mock.patch.object(removal_guard, "read"),
+                  mock.patch.object(finished_output.UnusedOutputAssessment, "read",
+                                    return_value=mock.Mock(assess=assess)),
+                  redirect_stdout(io.StringIO()) as printed):
+                status = sweep.sweep_idle_outputs(
+                    finished_output.FinishedBuildFolders(idle_worktree_outputs=paths), plan, 0, sweep.SweepNotices(),
+                    removing=False)
+        finally:
+            sweep.SWEEP_STOP.reset(token)
+        self.assertEqual(status, 0)
+        self.assertEqual(list(plan.rows), judged[:1])
+        self.assertIn("the sweep stopped, 4 of 5 not assessed", printed.getvalue())
+
+    def test_the_random_order_sets_the_order_of_the_unused_outputs(self) -> None:
+        paths = tuple(self.build / "proof/unit" / name for name in ("first", "second", "third"))
+        order = [paths[1], paths[2], paths[0]]
+        judged: list[Path] = []
+
+        def assess(path: Path, _rows: removal_guard.RemovalList, _on_failure: object) -> None:
+            judged.append(path)
+
+        with (mock.patch.object(removal_guard, "read"),
+              mock.patch.object(finished_output.UnusedOutputAssessment, "read",
+                                return_value=mock.Mock(assess=assess)),
+              mock.patch("random.sample", return_value=list(order)) as sample):
+            status = sweep.sweep_idle_outputs(
+                finished_output.FinishedBuildFolders(idle_worktree_outputs=paths),
+                removal_guard.RemovalList(removal_guard.Tool.BUILD), 0, sweep.SweepNotices(), removing=False)
+        self.assertEqual(status, 0)
+        sample.assert_called_once_with(paths, len(paths))
+        # The sweep takes the outputs from the end of the list.
+        self.assertEqual(judged, order[::-1])
+
+    def head_commit(self, source: Path) -> str:
+        return subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, timeout=30).stdout.strip()
+
+    def sweep_each_platform(self) -> Iterator[tuple[str, str]]:
+        """Give the printed text of one sweep for each platform. The Mac keeps the older Git checks."""
+        for platform in ("linux", "darwin") if sys.platform == "linux" else ("darwin",):
+            self.assessed = []
+            system = mock.Mock(wraps=sys, platform=platform)
+            with mock.patch.object(tmp_sweep, "sys", system), mock.patch.object(finished_output, "sys", system):
+                printed = self.sweep()
+            yield platform, printed
 
     def test_expired_output_without_a_process_or_staff_home_is_listed(self) -> None:
         _source, path = self.old_output()
@@ -943,6 +1054,7 @@ class FinishedFolderTests(unittest.TestCase):
             self.assertEqual((folder / "debug" / "output").read_text(), CANARY)
 
     def test_finished_outputs_share_one_process_scan(self) -> None:
+        self.publish_empty_queue()
         (self.worktrees / "proof").mkdir(parents=True)
         idle = output(self.build, "idle")
         busy_file = output(self.build, "busy-file")
@@ -2108,6 +2220,24 @@ exec "$real_git" "$@"
         self.assertIn(f"kept {str(path)!r}: a process works in the checkout", printed)
         self.assertTrue(stage.is_dir())
 
+    def test_stage_of_a_copy_stays_without_the_approval_of_copies(self) -> None:
+        path = self.idle_copy(1)
+        stage = interrupt_copy_after_staging(path)
+
+        def fault(kind: removal_approval.RemovalKind) -> str:
+            return "idle copies wait" if kind is removal_approval.RemovalKind.IDLE_COPY else ""
+
+        with (mock.patch.object(removal_approval, "approval_fault", side_effect=fault),
+              subprocess.Popen([sys.executable, "-c", HOLD, str(stage)], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True) as child):
+            assert child.stdout is not None
+            self.assertEqual(child.stdout.readline(), "ready\n")
+            status, printed = self.run_sweep("remove")
+            _ = child.communicate(timeout=10)
+        self.assertEqual(status, 0, printed)
+        self.assertIn(f"kept {str(stage)!r}: the removal of the numbered copy {path} owns this stage", printed)
+        self.assertTrue(stage.is_dir())
+
     def test_saved_removal_with_no_started_delete_keeps_the_git_checks(self) -> None:
         # The hand command and the unit release save a removal with no Git check.
         path = self.idle_copy(1)
@@ -2320,6 +2450,13 @@ exec "$real_git" "$@"
 
     @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
     def test_remove_mode_removes_an_idle_numbered_copy_in_bubblewrap(self) -> None:
+        self.run_in_bubblewrap("test_remove_mode_removes_an_idle_numbered_copy_and_records_it")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+    def test_stage_of_a_copy_stays_in_bubblewrap(self) -> None:
+        self.run_in_bubblewrap("test_stage_of_a_copy_stays_without_the_approval_of_copies")
+
+    def run_in_bubblewrap(self, test: str) -> None:
         sandbox = RemovalSandbox(self.root / "sandbox")
         sandbox.configure()
         outside = sandbox.outside.read_bytes()
@@ -2339,8 +2476,7 @@ FinishedNumberedCopyTests.fixed_process_check = False
 unittest.main(module=None)
 """,
             str(LINUX_CHECKOUT), str(Path(git).resolve().parent),
-            "scripts.lint.test_sweep_finished.FinishedNumberedCopyTests."
-            + "test_remove_mode_removes_an_idle_numbered_copy_and_records_it",
+            f"scripts.lint.test_sweep_finished.FinishedNumberedCopyTests.{test}",
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Ran 1 test", result.stderr)
@@ -3212,7 +3348,7 @@ class OldUnitProofTests(unittest.TestCase):
                 r".*; stopped at row 1 of 3: a stop signal$")
         self.assertEqual(len(re.findall(line, printed, re.M)), 1, printed)
         self.assertIn("stopped by a signal after 1 outputs", printed)
-        self.assertRegex(printed, r"(?m)^sweep steps: judge \d+\.\d s, .*parts \d+\.\d s$")
+        self.assertRegex(printed, r"(?m)^sweep steps: first marks \d+\.\d s, judge \d+\.\d s, .*parts \d+\.\d s$")
         removed = self.removed_parts(sandbox)
         self.assertEqual(len(removed), 1, printed)
         self.assertIn(removed[0], rows)
@@ -3654,12 +3790,13 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class ExpiredFolderProofTests(unittest.TestCase):
-    """The expired-folder rule keeps a folder in use and the output of a worktree with work not on main."""
+    """An unused output of an open worktree goes, also with work not on main. A folder in use stays."""
 
     def run_sweep(self, mode: str) -> tuple[dict[str, Path], str]:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-expired-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
+        sandbox.write_proof(sweep.IDLE_WORKTREE_OUTPUT_RULE.record)
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         outside = sandbox.outside.read_bytes()
         build = sandbox.host_path(Path("/build"))
@@ -3673,26 +3810,30 @@ class ExpiredFolderProofTests(unittest.TestCase):
         result = sandbox.python("-c", EXPIRED_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent), HOLD)
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
-        self.assertIn(f"kept {str(PRIVATE / 'ahead')!r}: {checkout_safety.WorktreeKeepReason.AWAITING_MAIN.value}",
-                      printed)
-        # The shared process scan keeps the busy output with no line. The copy check names the process.
+        self.assertRegex(printed, rf"(?m)^kept '{PRIVATE / 'busy'}': pid \d+ ")
         self.assertIn(f"kept {str(PRIVATE / '7')!r}: {checkout_safety.WorktreeKeepReason.IN_USE.value} (pid ", printed)
-        for name in ("ahead", "busy", "7"):
-            self.assertNotIn(f"{PRIVATE / name} (sweep, expired build folder)", printed)
+        for name in ("busy", "7"):
+            self.assertNotIn(f"would remove {PRIVATE / name}: ", printed)
             self.assertEqual((folders[name] / "debug" / "output").read_text(), CANARY, printed)
-        self.assertIn(f"{PRIVATE / 'free'} (sweep, expired build folder)", printed)
+        for name in ("ahead", "free"):
+            self.assertRegex(printed, rf"would remove {PRIVATE / name}: .*\(unused output of an open worktree\)")
+            self.assertTrue((parent / "fixture/home/removal-proof/worktrees/proof/unit" / name / ".git").is_file(), printed)
+        self.assertNotIn("(sweep, expired build folder)", printed)
         self.assertEqual(sandbox.outside.read_bytes(), outside)
         return folders, printed
 
-    def test_report_mode_keeps_folders_in_use_and_worktree_work(self) -> None:
-        _, printed = self.run_sweep("report")
+    def test_report_mode_removes_nothing(self) -> None:
+        folders, printed = self.run_sweep("report")
         self.assertNotIn("removed ", printed)
+        self.assertTrue(all(path.is_dir() for path in folders.values()), printed)
 
-    def test_remove_mode_keeps_folders_in_use_and_worktree_work(self) -> None:
+    def test_remove_mode_removes_only_unused_worktree_outputs(self) -> None:
         folders, printed = self.run_sweep("remove")
-        for name in ("ahead", "busy", "7"):
+        for name in ("busy", "7"):
             self.assertNotIn(f"removed numbered copy {str(PRIVATE / name)!r}", printed)
             self.assertTrue(folders[name].is_dir(), printed)
+        for name in ("ahead", "free"):
+            self.assertFalse(folders[name].exists(), printed)
 
 
 
