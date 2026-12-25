@@ -3231,6 +3231,23 @@ class FeatureLogTests(unittest.TestCase):
             self.proposal_arguments("../C3", claude), "review row must match"
         )
 
+    def test_list_change_names_open_land_and_drop_a_proposal(self) -> None:
+        claude = self.add_arguments(project="claude", title="List Change", crates=(), link=sha_two)
+        name = "change/fd19a738-1d19-5e43-b1dd-ea2a435f472a/L2287/e3db9d51"
+        for verb in (["add"], ["drop", "--verdict", "not works"], ["land"]):
+            self.assertEqual(self.cli([*verb, "--review", name, "--if-proposed"]),
+                             CliResult(0, f"skipped: no proposal for {name}\n", ""))
+        for row in (name, f"{name}-2"):
+            self.assertEqual(self.cli(self.proposal_arguments(row, claude)),
+                             CliResult(0, f"proposed: {row} (add list change)\n", ""))
+            self.assertEqual(self.proposal(row)["row"], row)
+        self.assertEqual(self.cli(["add", "--review", name]).status, 0)
+        self.assertEqual(self.proposal(name)["status"], "landed")
+        self.assertEqual(self.cli(["drop", "--review", f"{name}-2", "--verdict", "not works"]),
+                         CliResult(0, f"dropped: {name}-2\n", ""))
+        for row in ("change/../L1/e3db9d51", "change/owner/L1/..", "change/owner/L1", "change/owner/L1/a/b", "change/owner/1/a"):
+            self.assert_rejected(self.proposal_arguments(row, claude), "review row must match")
+
     def test_digest_groups_each_live_event_and_advances_past_backfill(self) -> None:
         cargo_add: AddEvent = {
             "at": EVENT_TIME,
