@@ -117,7 +117,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.lib.process_start", "scripts.lib.process_stop", "scripts.lib.python_startup",
     "scripts.lib.python_startup.runtime_test_proof", "scripts.lib.python_startup.sitecustomize",
     "scripts.lib.recorder_snapshot", "scripts.lib.registry_rows", "scripts.lib.removal_guard",
-    "scripts.lib.resume_message", "scripts.lib.scratch", "scripts.lib.script_envelope",
+    "scripts.lib.resume_message", "scripts.lib.run_number", "scripts.lib.scratch", "scripts.lib.script_envelope",
     "scripts.lib.script_prompts", "scripts.lib.session_folder", "scripts.lib.session_footer",
     "scripts.lib.session_paths", "scripts.lib.showrunner_state", "scripts.lib.ssh_command", "scripts.lib.ssh_text",
     "scripts.lib.terminal_cells", "scripts.lib.testing_marker", "scripts.lib.time_limit",
