@@ -778,10 +778,27 @@ When neither group shows a row, the empty result returns without a reload.
 #### Saved answers that wait
 
 A pressed answer that is not applied yet leaves the rows that wait for nate (List 6213).
-Its item goes to the end of Needs me, below the heading "Your saved answers · <n> · not yet applied".
+Its item goes to the end of Needs me, below the heading "Your answers · <n> · not yet applied".
 The row has no button. It says "You pressed <button>. Your answer is saved and waits. You do not need to do anything."
-Until the server has the answer, the text is "Your answer is not saved yet. The page tries again."
-If the server has the answer but cannot save it, the text is "Your answer is not saved yet. The server tries again."
+If the save fails, the text is "Your answer is not saved yet, because <reason>. It stays here until it is saved. You do nothing."
+For a press with words, the text is "Your words are not saved yet, because <reason>. They stay here until they are saved. You do nothing."
+Mark read, Close, Park, Unpark, **Start now**, **Schedule**, the end of a schedule and **Clear** give no answer. Without words, their text starts with "Your action is not saved yet".
+If the browser cannot store the press, a reload loses it. The last sentences are then "Keep this page open until it is saved." or "Keep this page open until they are saved."
+`save_fault.py` has one text for each reason:
+
+| Cause | Reason in the text |
+| --- | --- |
+| The browser has no network. | "because this device has no network" |
+| The server does not reply. | "because the Studio does not answer" |
+| An older save got no reply before its time limit, and the server runs. | "because an earlier save is not finished yet" |
+| The disk is full (`ENOSPC`, `EDQUOT`). | "because the disk of the Studio is full" |
+| The server cannot write (`EACCES`, `EPERM`, `EROFS`, `EIO`, `ENOENT`, `ENOTDIR`). | "because the Studio cannot write to its disk" |
+| Each other cause, and a name that the page does not know. | "because of a fault in the Studio" |
+
+After a reload, a press that is on its way shows "The Studio is saving your answer. It stays here until it is saved." The text names the words or the action in the same way.
+After a server restart, a press that failed shows "a fault in the Studio" until its next try.
+Only the tab of such a press knows it. Another tab shows nothing about it before the server has it.
+When the save ends, each tab removes the text at once.
 The text of a row follows the state of the answer without a reload.
 An open item shows the same text in the ask and hides its buttons. The item keeps its composer.
 `waiting_presses.py` joins two sources:
@@ -789,10 +806,18 @@ An open item shows the same text in the ask and hides its buttons. The item keep
 - The server lists the answers in its send hold. The list has the item, the ask and the button name, and no words of nate.
 - The browser lists the answers in its own save outbox.
 
-The page that has the press shows its usual result. After a reload, and in each other window, the item is a saved answer.
+The page that has the press shows its usual result while the save does not fail. After a reload, and in each other window, the item is a saved answer.
+If the save fails, the item is a saved answer on the page of the press also. The buttons of the press stay away until the server refuses it.
+This applies to these presses, under each filter:
+
+- Go, No, Works, Not fixed, Mark read, Close, Park and Unpark
+- Tell, Ask, the answer to a question and **Later**
+- **Start now**, **Schedule**, the end of a schedule and **Clear**
+
+A failed save of **Top**, **Clear top priority**, **Unpause**, **Work on now**, **Add to queue**, **Turn into**, a mockup choice or a tag edit shows no such text.
 A press that is only in one browser does not show on a different device before the server has it.
 If the server refuses the answer, the item goes back to its place with its buttons.
-The words of a Tell or an Ask that the server has not saved show in the box of their item, not as a saved answer.
+The words of a press in the item message show in the box of their item while the save fails. The words of a question card show with its text.
 The Needs me chip, the total line and the Studio menu count leave out the saved answers.
 `/console/for-you.json` gives the number of saved answers in `saved`. The shell subtracts the larger of `saved` and its held rows.
 Each command row shows the title, reason, machine, working directory, and command.
@@ -4020,17 +4045,13 @@ Words that the action does not send also keep the row. A row that stays keeps it
   If the page closes before that Undo time ends, the answer stays unread.
   Words in the row do not keep it in Answered. The draft stays saved.
   Only a failed save or Undo brings the row back, with its words. A failed save also shows the reason.
-  A Tell or an Ask brings its row back while the server has not saved its words, also after a reload.
-  The item then shows one of these texts above its box:
-  - The server cannot save the words: "Your words are not saved yet. The server tries again."
-  - The server does not reply: "The server does not answer. Your words are still here. The page tries again."
-  - The server replies with an error, so it does not have the words: "Your answer is not saved yet. The page tries again."
-
-  While the item is not open, the text shows above the rows, with the item number.
-  The box shows the words read-only, and Tell and Ask are off. The words are not a draft.
+  Each press of the list in "Saved answers that wait" brings its row back while its save fails, also after a reload.
+  The item then shows the text with the reason, from "Saved answers that wait", in the box of its ask or above its message box.
+  While the item is not open, the text shows above the rows, with the item number. It needs no loaded row.
+  The box shows the words read-only. Tell, Ask and the button of the press are off. The words are not a draft.
   Other presses on the item, for example a Go, do not send these words.
   A newer draft stays in the box, with the text above it.
-  A later action on the item does not remove the text above the rows. After Tell, Ask, Mark read and Works, the row also stays.
+  A later action on the item does not remove the text above the rows. The row also stays while a press is not saved.
   When the save succeeds, the text goes away and the row leaves Answered. The box is empty, or it keeps the newer draft.
   A refusal gives the words back one time, with the reason, also in a new tab after the first tab closed.
   A save that only waits for a delivery shows none of these texts, and its row stays away.
@@ -4202,9 +4223,9 @@ An accepted click does these steps in this order:
    The item becomes read only when it has no other unread change, such as an unread answer, an unread delivery or a newer update.
    When the save cannot confirm folder durability, the List reads the item again.
    If the ask holds this go id, the server keeps the record and continues.
-   When that read fails, the Go is on disk. The page shows “The Go is saved. The server sends it again until it arrives.”
+   When that read fails, the Go is on disk. The page shows that the answer is saved and waits.
    If the save fails, the server reads the item again.
-   If an ask holds this go id, the server keeps the record, and the page shows “The Go is saved. The server sends it again until it arrives.”
+   If an ask holds this go id, the server keeps the record, and the page shows that the answer is saved and waits.
    If no ask holds this go id, the server removes the ledger record, and the page shows “The Go could not be saved. Try again.”
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At startup and each minute, the server reads the item for each pending record. It removes the record when no ask holds its go id, and keeps it when the read fails.
@@ -4589,6 +4610,7 @@ The body holds the current view. The switch updates the pressed state of both bu
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
+If the first read fails, the view shows "The org chart is not here yet, because <reason>. You do nothing." The reasons are the same as for a save.
 
 - Each active producer has a column with its picture and the count of its own queue.
 - Columns go in the order of the producer tabs of the List view (`list_page.staff_order`): by the shown name.
@@ -6078,8 +6100,11 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - **Schedule** sends the pictures of the instruction. **Start now**, **Unpark** on a schedule and each other action with a repeat scope end them at the press.
 - The ended pictures return to the draft after Undo, a failed save or an action that the server did not apply.
 - After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
-- The box marks such a picture and shows "The picture is not saved yet. The page tries again."
-- After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
+- The box marks such a picture and shows "The picture is not saved yet, because <reason>. Keep this page open until it is saved."
+  The reasons are the same as for an answer.
+- After a refusal by the server, the box shows "The picture is not saved yet, because the Studio refused it. It stays here and goes with your words when you press Send."
+  The outbox then sends the picture.
+- If the browser cannot read the file, the box shows "The picture is not saved, because this device cannot read it. Delete it and paste it again."
 - A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
 - A reload keeps the saved pictures of the draft and loses a running upload.
 
@@ -6371,6 +6396,8 @@ The toast still reads the result and shows any delivery failure.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
 The reply has `save_failed` while the last try did not save the action. It has no `save_failed` while only a delivery waits.
+The reply has `save_applied` when the server applied the save and only its delivery waits. After a server start, the next try sets it again.
+The header `X-Save-Fault` of this reply, and of each JSON error reply of 500 or more, names the cause. It never has the text of the error or a path.
 It then gives the saved response, so each page shows its normal result.
 The outbox stores each request in localStorage under `console-save:<id>` before the first POST.
 All callers with the same ID share the entry and the promise of its reply.
@@ -6440,6 +6467,12 @@ Its `unsavedReason` is `save_failed` after a pending reply with `save_failed`.
 It is `server_error` after an error reply (500 or more) with a JSON body.
 It is `no_answer` after a time-out, an error from a proxy or two dropped connections in sequence. A reload drops one connection, so one drop does not count.
 A save that waits for an older save of its group gets `server_error` while the server runs, and `no_answer` while the server is down.
+Its `fault` is the name from `X-Save-Fault`, `no_answer`, `no_network` or `older_save`. Without a name, it is `other`.
+If an older save loses its connection, the newer save gets `no_answer`.
+When a pending reply says that the server applied the save, the entry gets `reached`. No later fault gives it a reason.
+If the server loses the press, the outbox removes `reached` and sends the press again.
+If the window closes before that, the entry keeps its reason.
+If the server saved a Go but cannot read it back, the result stays pending without `save_failed`.
 The next normal reply removes the reason. Each change sends `console-save-changed`, so each window of the browser shows the same state.
 The `hold` of an entry shows that the server has the press. The outbox removes it if the server lost the press.
 The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
