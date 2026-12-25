@@ -656,6 +656,10 @@ class LeasedCargoGroup(Enum):
     PROFILE_PART = "the caller holds the Cargo locks of the profile of this part"
 
 
+class OutputUsedAgain(OSError):
+    """A build used the output after the last complete check."""
+
+
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
                          lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
                          before_stage: build_folders.RemovalTreeAction | None = None,
@@ -688,7 +692,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
     except (OSError, removal_guard.Refused) as error:
         if lease is LeasedCargoGroup.MAC_OUTPUT:
             print(display_field(f"{error} (kept {checked.path})"))
-        elif not isinstance(lease, LeasedCargoGroup):
+        elif not isinstance(lease, LeasedCargoGroup) and not isinstance(error, OutputUsedAgain):
             print(f"kept {checked.path}: {removal_guard.single_line(error)}")
         fault = error
         failures = 1
@@ -1045,7 +1049,18 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
-        account = remove_checked_entry(checked, lease, before_stage=before_stage, reserved_stage=stage)
+
+        def check_late_use(tree: build_folders.CheckedRemovalTree) -> None:
+            # A Cargo call in a build scope refreshes the mark without the lock. Read the mark after the last walk.
+            if before_stage is not None:
+                before_stage(tree)
+            if reason := _use_mark_keep(row.path, unused_cutoff(time.time())):
+                raise OutputUsedAgain(reason)
+
+        account = remove_checked_entry(checked, lease, before_stage=check_late_use if idle else before_stage,
+                                       reserved_stage=stage)
+        if isinstance(account.fault, OutputUsedAgain):
+            return removal_guard.Kept(removal_guard.single_line(account.fault))
         cause: Literal["budget take", "floor take", "finished worktree", "idle worktree output"] = (
             "floor take" if row.reason == "below the free-space floor"
             else "finished worktree" if finished else "idle worktree output" if idle else "budget take")
