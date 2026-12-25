@@ -1023,6 +1023,10 @@ The command reports the staff id, account and tab.
 It updates the session label and tab title.
 When the document folder has the old name, the command moves it to the new name, updates the staff document path, and changes the full old path in the vault.
 Rename and retire refuse while the producer has a pending admission.
+The command saves its steps in `<pane record directory>/.producer-rename-<OLD>` and removes this record at the end.
+If a rename stops, the same command continues from the saved step.
+The command refuses a different new name. The message gives the saved new name.
+If the producer of the record has no staff row, `agents rename` fails and keeps the record.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
 If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
@@ -1033,14 +1037,31 @@ The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
+Before it removes the staff record, the command completes the vault lines of each stopped rename that holds the producer's staff ID. It then removes that rename record.
+- If the present document folder of the producer exists, the full old path changes to this folder. If this folder is the old folder, no line changes.
+- If the staff record still gives the old folder, and the old folder and the new folder in the rename record both exist, no line changes. The command prints one line with both folders and the files that have the old path.
+- If the present folder does not exist, the full old path changes to the new folder in the rename record.
+- If neither folder exists, no line changes. The command prints the same line.
+- If the rename moves no folder, no line changes.
+- If a search or a write fails, or a file still has the old path, the command fails. It keeps the staff record, the names and the rename record. It prints the retry command with the staff ID.
+
 It keeps the conversation files.
+The command removes the producer's own creation, cast and saved clone records, and its idle lock files.
+It does this for the current name and each former name, so another producer can use these names.
+A record belongs to the producer when it holds its staff ID or its conversation ID.
+The command keeps a record of another producer.
+A damaged record names no owner. The command removes it only if no staff row and no open creation has the name.
+A damaged rename record with an ID in the file name stays. It blocks no command that uses a name.
+It prints one line for each damaged record. If it keeps the record, the line says that the name is in use.
+If a record is damaged and the staff record is incomplete, the command fails and keeps the damaged record and the receipt.
+The command prints the retry command with the staff ID.
 A real producer keeps its document folder.
 The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
 It keeps unsafe or shared folders and prints the path and the reason.
 The command checks only the recorded local folder directly under `producer_folder_root`.
 It holds the start lock for the folder name and checks all staff rows, clones, pending starts, and the folder mount.
 It prints the path before removal.
-If a system error interrupts removal, the command keeps the receipt. Run `agents retire NAME` again to finish.
+If a system error interrupts removal, the command keeps the receipt. It prints the retry command with the staff ID.
 Producer clones and test producers skip the handoff request.
 The command can retire a test producer in one run without `handoff.md`.
 When staff removes a test producer, it records the model keys for the producer's current and former names.

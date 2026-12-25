@@ -1169,6 +1169,8 @@ A claim or removal check of a path in the test run folder or the gate module fol
 The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
 The gate keeps the folders and recovery records of earlier runs.
 The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).
+`send.py` makes the private folder of each relay socket in `claude-send` under `roots.system`, because a socket address must stay short.
+A helper process removes that folder when the sender ends or stops.
 
 The command lists each direct entry under `roots.gate`.
 The list shows `t-` and `targeted-test-` rows first.

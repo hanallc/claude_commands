@@ -175,7 +175,7 @@ from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, peer_reach, process_start, session_folder
+from scripts.lib import agent_program, conf, copy_record, file_lock, machines, operation_deadline, peer_reach, process_start, session_folder
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, AtomicPublicationFailed, prepared_replacement, sync_folder, write_bytes_atomic
 from scripts.lib.atomic_file import write_text_atomic as write_atomic
 from scripts.notify import decision_priority
@@ -7902,18 +7902,28 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
     return write.state
 
 
+# The relay sockets' own parent under roots.system. TMPDIR can make a socket address too long.
+RELAY_SOCKET_PARENT = "claude-send"
+RELAY_SOCKET_LEAF = "delivery.sock"
+
+
 @contextmanager
 def _relay_proxy_directory() -> Generator[str]:
     """Remove the proxy directory when the sender closes its pipe or dies."""
+    settings = conf.read_or_repository("build_folders", missing_keys_from_repository=True)
+    parent = Path(settings.text("roots.system")).expanduser() / RELAY_SOCKET_PARENT
+    parent.mkdir(mode=0o700, exist_ok=True)
+    if not copy_record.is_private_folder(parent):
+        raise OSError(f"{parent} must be a real folder of this user that no one else can write")
     program = """
 import sys
 from tempfile import TemporaryDirectory
 
-with TemporaryDirectory(prefix="claude-send-", dir="/tmp") as directory:
+with TemporaryDirectory(prefix="", dir=sys.argv[1]) as directory:
     print(directory, flush=True)
     sys.stdin.buffer.read()
 """
-    with subprocess.Popen([sys.executable, "-I", "-S", "-c", program], stdin=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", program, str(parent)], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, start_new_session=True) as cleanup:
         assert cleanup.stdout is not None
         directory = cast(TextIO, cleanup.stdout).readline().strip()
@@ -7988,7 +7998,7 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                   socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener):
                 private = Path(directory)
                 # The short private path keeps SendMessage.to within its 300-character limit.
-                proxy = str(private / "delivery.sock")
+                proxy = str(private / RELAY_SOCKET_LEAF)
                 target = replace(message, to=f"uds:{proxy}")
                 approved = private / "approved"
                 payload = agent_text(target, via_relay=True)

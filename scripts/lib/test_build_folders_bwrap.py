@@ -821,6 +821,123 @@ with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
 """
 
 
+# This program starts and ends run folders below one shared parent after its input gives a line.
+# The hook makes the exclusive hold at a release longer, so a few cycles are sufficient to meet it.
+CYCLE_RUN_FOLDERS = """
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+request = build_folders.TestRunFolder(build_folders.ExplicitBuildParent(Path(sys.argv[2])))
+
+
+def hold_longer(event, args):
+    if event == "os.remove" and str(args[0]).endswith(".lock"):
+        time.sleep(0.001)
+
+
+def cycle():
+    with build_folders.temporary_build_folder(request) as run:
+        (run / "output").write_text("x")
+
+
+sys.addaudithook(hold_longer)
+cycle()
+print("ready", flush=True)
+sys.stdin.readline()
+for _ in range(int(sys.argv[3])):
+    cycle()
+"""
+
+
+# This program holds one run folder until its input ends.
+HOLD_RUN_FOLDER = """
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+
+request = build_folders.TestRunFolder(build_folders.ExplicitBuildParent(Path(sys.argv[2])))
+with build_folders.temporary_build_folder(request) as run:
+    (run / "output").write_text("x")
+    print(run, flush=True)
+    sys.stdin.read()
+"""
+
+
+# This program runs two folder programs at the same time and gives their errors.
+RUN_TWO_PROGRAMS = """
+import subprocess
+import sys
+
+children = []
+for _ in range(2):
+    # The first program binds the root record before the second program starts.
+    child = subprocess.Popen([sys.executable, "-B", "-c", *sys.argv[1:]], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert child.stdout.readline() == "ready\\n", child.stderr.read()
+    children.append(child)
+for child in children:
+    child.stdin.write("start\\n")
+    child.stdin.flush()
+for child in children:
+    _, errors = child.communicate(timeout=60)
+    sys.stderr.write(errors)
+sys.exit(any(child.returncode for child in children))
+"""
+
+
+# This program tries to remove the run folder of a live program, then ends that program.
+REMOVE_LIVE_RUN_FOLDER = """
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from scripts.lib import build_folders
+
+child = subprocess.Popen([sys.executable, "-B", "-c", *sys.argv[1:]], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True)
+try:
+    run = Path(child.stdout.readline().strip())
+    print(build_folders.remove_build_folder_result(run, wait=False).name, (run / "output").read_text())
+    child.communicate(timeout=30)
+    print(child.returncode, run.exists())
+finally:
+    child.kill()
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class SharedTestRunsParentTests(ToolFolderRemovalFixture):
+    # Without the short shared wait, 5 cycles were refused in 10 runs of 10. Twice that count adds a margin.
+    CYCLES: int = 10
+
+    def shared_parent(self, sandbox: RemovalSandbox) -> Path:
+        parent = sandbox.build / "proof/unit/proof/test-runs"
+        sandbox.host_path(parent).mkdir(parents=True)
+        return parent
+
+    def test_two_programs_start_and_end_run_folders_at_the_same_time(self) -> None:
+        sandbox = self.sandbox()
+        parent = self.shared_parent(sandbox)
+        self.assert_child_ok(sandbox.python("-c", RUN_TWO_PROGRAMS, CYCLE_RUN_FOLDERS, str(LINUX_CHECKOUT), str(parent),
+                                            str(self.CYCLES)))
+        self.assertEqual([path for path in sandbox.host_path(parent).iterdir() if path.is_dir()], [])
+
+    def test_removal_keeps_the_run_folder_of_a_live_program(self) -> None:
+        sandbox = self.sandbox()
+        parent = self.shared_parent(sandbox)
+        result = sandbox.python("-c", REMOVE_LIVE_RUN_FOLDER, HOLD_RUN_FOLDER, str(LINUX_CHECKOUT), str(parent))
+        self.assert_child_ok(result)
+        # PROTECTED comes from the held publication name. The folder lease alone gives LOCK_HELD.
+        self.assertEqual(result.stdout.splitlines(), ["PROTECTED x", "0 False"], result.stderr)
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class RemoveStageTests(ToolFolderRemovalFixture):
     def live_checkout_path(self, sandbox: RemovalSandbox) -> Path:

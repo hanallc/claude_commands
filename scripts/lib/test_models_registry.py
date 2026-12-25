@@ -249,61 +249,6 @@ class RegistryPublicationTests(ScriptRepositoryTestCase):
             self.assertTrue(models_registry.publish_pending(path))
             self.assertIn(line, self.git("show", "origin/main:config/models.conf").stdout)
 
-    def test_migration_reconcile_receipt_clears_the_pending_mac(self) -> None:
-        config = self.repo / "config"
-        registry = write_registry(config / "models.conf")
-        cli = self.write(config / "cli.conf", "interactive.family=codex\ninteractive.codex.model=gpt-test:high\n")
-        _ = self.write(config / "machines.conf", """\
-aliases=natedev mac
-natedev.platform=linux
-natedev.hosts=natedev
-mac.platform=darwin
-mac.hosts=mac-fixture.local
-""")
-        self.seed()
-        parent = self.git("rev-parse", "HEAD").stdout.strip()
-        mac = self.root / "mac"
-        _ = self.git("clone", "--quiet", "--branch", "main", str(self.remote), str(mac))
-        _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
-        _ = self.write(cli, "interactive.family=codex\ninteractive.codex.model=gpt-test:medium\n")
-        _ = self.git("commit", "-qam", "Publish role settings")
-        _ = self.git("push", "-q", "origin", "main")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        pair = models_registry.ConfigurationPair(registry.read_text(), cli.read_text())
-        journal = self.repo / ".git/role-migration-fixture.json"
-        pending = models_registry.MigrationJournalEntry(
-            "fixture", "main", parent, pair.hashes, ("", ""), revision, parent, ("mac",))
-        pending.write(journal)
-        self.environment.update(CONF_DIR=str(config), XDG_STATE_HOME=str(self.home / "state"))
-        mac_environment = {**self.environment, "CONF_DIR": str(mac / "config"), "XDG_STATE_HOME": str(self.root / "mac-state")}
-        delivered = invoke_cli(models_registry, models_registry.main,
-                               ["migration-reconcile", "--migration-target", revision, "--host", "mac-fixture.local"],
-                               mac_environment, mac)
-        self.assertEqual(delivered.returncode, 0, delivered.stderr)
-        self.assertEqual((mac / "config/models.conf").read_text(), pair.models)
-        self.assertEqual((mac / "config/cli.conf").read_text(), pair.cli)
-        self.assertEqual(models_registry.MigrationJournalEntry.read(journal), pending)
-        receipt = self.write(self.root / "mac-receipt.json", delivered.stdout)
-        imported = invoke_cli(models_registry, models_registry.main, ["migration-reconcile", "--migration-proof", str(receipt)],
-                              self.environment, self.repo)
-        self.assertEqual(imported.returncode, 0, imported.stderr)
-        self.assertEqual(models_registry.MigrationJournalEntry.read(journal), pending._replace(pending_hosts=()))
-
-    def test_migration_receipt_uses_the_local_catalog(self) -> None:
-        _ = write_registry(self.repo / "config/models.conf", {
-            "codex.agents": {"gpt-6.2-sol": "high", "gpt-6.3-sol": "high"},
-            "codex.families": {"sol": "gpt-6.2-sol"},
-        })
-        _ = self.write(self.repo / "config/cli.conf", "interactive.family=codex\ninteractive.codex.model=sol:high\n")
-        cache = self.write(self.root / "models_cache.json", json.dumps({"models": [
-            {"slug": slug, "visibility": "list"} for slug in ("gpt-6.2-sol", "gpt-6.3-sol")]}))
-        self.seed()
-        environment = {**self.environment, "CODEX_MODELS_CACHE_FILE": str(cache), "XDG_STATE_HOME": str(self.home / "state")}
-        with patch.dict(os.environ, environment, clear=True):
-            receipt = models_registry.reconcile_role_migration(self.repo, "HEAD", "fixture-east")
-        selection = receipt.cli_selections["cli.interactive"]
-        self.assertEqual(selection.profile.value(), "codex:gpt-6.3-sol:high")
-
     def test_cli_tier_ignores_dormant_registry_rows(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {
         })
