@@ -28,16 +28,16 @@ Do the rows in this order on Dec 26. All times are +07.
 
 | Time | Row | Main |
 | --- | --- | --- |
-| 10:30 to 13:00 | 1A, validate the release | can change |
-| 12:30 | 0, read the facts of the two Macs | can change |
-| 13:00 | 1B, prove the release | must not change |
+| 10:30 to about 12:00 | 1A, validate the release | can change |
+| 12:30 | 0, read the facts of the two Macs, at the same time as row 1B | must not change |
+| 12:30 to about 13:45 | 1B, prove the release | must not change |
 | 14:00, or later if row 1B is not complete | 2 through 7, the stop | must not change |
 | after row 7 | 8 and 9 | can change |
 | after row 9, when nate is here and workqueue says so | 10, move the owners sleepy and cables | can change |
 
 ## 1A. Validate the release
 
-Do this on Dec 26 from 10:30 +07. All parts and the proof must end by 13:00 +07.
+Do this on Dec 26 from 10:30 +07. The five runs and the compare end at about 12:00 +07.
 Main is not held. A commit on main in this time does not stop these runs.
 This row finds faults early. Row 1B does the same runs again on the last commit.
 R1 is the commit of main at the start of this row.
@@ -79,58 +79,82 @@ printf '%s\n' "$R1" "$REPORT"
 cd "$W"
 ```
 
-First look for an assignment notice that still waits in the live List. The command only reads:
+The row has five runs: the proof of the cutover and the four parts of the validation. Each is its own detached run.
+Do not put the parts in one run. One run with all parts reached its memory limit of 8 GiB on Dec 25.
+
+Rules for the five runs, in this row and in row 1B:
+
+1. Never have more than two of the five runs at the same time.
+2. Start `flow` and the proof first. When a run ends, start the next one: `plans`, then `work`, then `base`.
+3. Before each start, read `free -g`. Start only if the `Mem` line shows 12 or more `available` and the `Swap` line shows 6 or more `free`.
+   If not, wait and tell workqueue.
+4. Read `free -g` every 5 minutes during the runs. If less than 8 GiB is `available`, stop the run that started last:
+   `scripts/lib/py scripts/agents/detached_runs.py stop --reason "Less than 8 GiB of memory is available" <run id>`.
+   Start it again when rule 3 permits it.
+5. Look for a waiting notice two times for each part: directly before its start and about 3 minutes after it.
+
+Set the two values of this row:
 
 ```sh
+STAGE=1A
+OUT="$REPORT/validation"
+```
+
+Start the proof one time. Read `free -g` first:
+
+```sh
+# Director, check this command on today's main before the stop.
+free -g
+scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "cutover proof" -- scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
+```
+
+Do steps 1 to 4 for each part, in the order of rule 2.
+
+Step 1. Set `PART` to the next part. Read the memory, and look for an assignment notice that still waits in the live List. The commands only read:
+
+```sh
+PART=flow
+free -g
 scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py
 echo "notices rc=$?"
 ```
 
 Expect `notices rc=0`. With `rc=1`, wait one minute and look again. With `rc=2`, the command found no List: stop and tell workqueue.
 
-Start the proof of the cutover and the four parts of the validation. Each is its own detached run, and all five run at the same time.
-Do not put the parts in one run. One run with all parts reached its memory limit of 8 GiB on Dec 25.
+Step 2. Start the part:
 
 ```sh
-# Director, check these commands on today's main before the stop.
-scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "cutover proof" -- scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
-for PART in base work plans flow; do
-  mkdir -p "$RUN/tmp/1A/$PART"
-  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --parent "$RUN/tmp/1A/$PART" --report "$REPORT/validation/$PART" --part "$PART"
+# Director, check this command on today's main before the stop.
+mkdir -p "$RUN/tmp/$STAGE/$PART"
+scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --parent "$RUN/tmp/$STAGE/$PART" --report "$OUT/$PART" --part "$PART"
+```
+
+Step 3. About 3 minutes after the start, look in the copy of the part. A notice can come between the first look and the copy:
+
+```sh
+scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$RUN/tmp/$STAGE/$PART"
+echo "$PART notices rc=$?"
+grep -H . "$RUN/tmp/$STAGE/$PART"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
+for F in "$RUN/tmp/$STAGE/$PART"/list-copy-*; do
+  echo "$PART $(date -Iseconds -d "$(stat -c %w "$F")")"
 done
 ```
 
-About 3 minutes after the start, look in the copy of each part. A notice can come between the first look and the copy:
-
-```sh
-for PART in base work plans flow; do
-  scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$RUN/tmp/1A/$PART"
-  echo "$PART notices rc=$?"
-  grep -H . "$RUN/tmp/1A/$PART"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
-done
-```
-
-Expect `rc=0` four times. With `rc=2`, the copy is not there yet: look again after one minute.
-The `grep` prints the next List number of the two copies of each part. One copy stays unused during the run, so its number does not change.
-The unused copy has the lower number. If the two numbers are the same, use that number. Write the number of each part in the report.
+Expect `rc=0`. With `rc=2`, the copy is not there yet: look again after one minute.
 With `rc=1`, the copy took a waiting notice, and the compare of this part would show a false difference.
-Stop only that part and give the reason. Then start it again with its command from the loop:
+Stop only that part and give the reason. Then do steps 1 to 4 for it again:
 
 ```sh
 scripts/lib/py scripts/agents/detached_runs.py stop --reason "The copy took a waiting assignment notice" <run id of the part>
 ```
 
-Then save the copy times of `work` and `flow` in the report. The copies can be gone after the run:
+Step 4. Write two values of this part in the report now. Each part has its own values, and the copies can be gone after the run.
 
-```sh
-for PART in work flow; do
-  for F in "$RUN/tmp/1A/$PART"/list-copy-*; do
-    echo "$PART $(date -Iseconds -d "$(stat -c %w "$F")")"
-  done
-done
-```
+- The next List number. The `grep` prints the number of the two copies. One copy stays unused during the run, so its number does not change.
+  The unused copy has the lower number. If the two numbers are the same, use that number.
+- The copy time. It is the lower time that the last loop prints.
 
-The lower time of each part is its copy time. After a second start of a part, use only the folders of the new start.
+After a second start of a part, use only the folders of the new start.
 
 Each part must end with exit 0. The times and the memory of Dec 25, with a high load on natedev:
 
@@ -141,8 +165,9 @@ Each part must end with exit 0. The times and the memory of Dec 25, with a high 
 | plans | 22 min | 2.8 GiB |
 | flow | 33 min | 2.6 GiB |
 
-These times are one measurement with the four parts together, without the proof. Plan 40 minutes for all five runs.
-The five runs together have no measurement before this row. Send their times to workqueue, because row 1B does the same runs.
+These times are one measurement with the four parts together, without the proof. The proof took 22 minutes.
+With two runs at the same time, plan 65 minutes for the five runs. This order has no measurement before this row.
+Send the times to workqueue, because row 1B does the same runs.
 
 When the four parts are complete, compare each part with the approved report:
 
@@ -249,14 +274,17 @@ If the Mac does not answer during the run, the run restores the old data and exi
 
 ## 1B. Prove the release
 
-Do this on Dec 26 at 13:00 +07, after row 0. R is the commit of main at this time.
-Main must not change from 13:00 +07 until row 7 is complete, at the longest about 14:40 +07.
+Do this on Dec 26 at 12:30 +07, at the same time as row 0. Row 0 only reads. R is the commit of main at this time.
+The compare ends at about 13:45 +07.
+Main must not change from 12:30 +07 until row 7 is complete, at about 14:40 +07.
 Wait for workqueue to confirm that simone has the word of nate for a still main.
+If nate permits a still main only from 13:00 +07, start this row at 13:00 +07 and row 2 at about 14:20 +07.
+If nate says no, use the steps "Without that word" at the end of this row.
 The start of row 2 waits until each run of this row ends with exit 0. If the runs end after 14:00 +07, the start moves.
 Nobody makes a run shorter.
 
 Before the checkout, each run of row 1A must be complete, because the checkout changes the code of `W`.
-If a run of row 1A is still active at 13:00 +07, make no checkout and tell workqueue.
+If a run of row 1A is still active at the start of this row, make no checkout and tell workqueue.
 
 Put the worktree `W` on R:
 
@@ -269,41 +297,15 @@ git rev-parse HEAD
 printf '%s\n' "$R"
 ```
 
-Stop if the three commits are not the same. Look for a waiting notice with the first command of row 1A.
-With `notices rc=0`, start the proof and the four parts on R:
+Stop if the three commits are not the same. Set the two values of this row:
 
 ```sh
-scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "cutover proof" -- scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/cutover_proof.py
-for PART in base work plans flow; do
-  mkdir -p "$RUN/tmp/1B/$PART"
-  scripts/lib/py scripts/agents/detached_runs.py start --session-dir "$RUN" --label "validation $PART" -- scripts/lib/py scripts/list_copy/list_copy.py validate --parent "$RUN/tmp/1B/$PART" --report "$REPORT/validation-R/$PART" --part "$PART"
-done
+STAGE=1B
+OUT="$REPORT/validation-R"
 ```
 
-About 3 minutes after the start, look in the copy of each part. A notice can come between the first look and the copy:
-
-```sh
-for PART in base work plans flow; do
-  scripts/lib/py /session/worktree-43/workqueue-bashful-phase-7/waiting_notices.py "$RUN/tmp/1B/$PART"
-  echo "$PART notices rc=$?"
-  grep -H . "$RUN/tmp/1B/$PART"/list-copy-*/root"$HOME"/.local/state/showrunner/*/list/.next-number
-done
-```
-
-Expect `rc=0` four times. With `rc=2`, the copy is not there yet: look again after one minute.
-With `rc=1`, stop only that part and start it again, as in row 1A.
-Write the number of the unused copy of each part in the report, as in row 1A.
-Then save the copy times of `work` and `flow` in the report. The copies can be gone after the run:
-
-```sh
-for PART in work flow; do
-  for F in "$RUN/tmp/1B/$PART"/list-copy-*; do
-    echo "$PART $(date -Iseconds -d "$(stat -c %w "$F")")"
-  done
-done
-```
-
-The lower time of each part is its copy time. After a second start of a part, use only the folders of the new start.
+Do the five runs again on R, with the rules, the commands and the order of row 1A.
+Start the proof one time. Do steps 1 to 4 for each part, and write its number and its copy time in the report.
 
 While they run, find the files that changed after row 1A. The command only reads, and it takes about 3 minutes:
 
@@ -396,7 +398,9 @@ Without that word, do this immediately before row 2:
 1. Run `git ls-remote origin refs/heads/main`. If it prints R, start row 2.
 2. If it prints another commit, wait until `git -C ~/.claude rev-parse HEAD` prints that commit. Set `NEW` to it.
 3. Run `git -C "$W" checkout --detach "$NEW"`. In `W`, run `scripts/lib/py "$REPORT/changed_files.py" "$R" "$NEW"`.
-4. If a file shows `LOADED` or `READ`, do not start. Tell workqueue at once.
+4. If a file shows `LOADED` or `READ`, do not start row 2. Tell workqueue at once. The proof runs again on the new commit.
+   Set `R="$NEW"`. In `W`, start the proof with its command of row 1A and wait for exit 0.
+   Read the facts again. Both checkouts and both servers must show the new R. Then do these steps again from step 1.
 5. If each file shows `other`, set `R="$NEW"` and read the facts again. Both checkouts and both servers must show the new R. Then start row 2.
 
 ## 2. Stop the List
