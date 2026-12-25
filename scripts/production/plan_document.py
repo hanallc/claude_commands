@@ -4,7 +4,7 @@ from enum import Enum
 from pathlib import Path
 
 from scripts.production import staff, the_list
-from scripts.production.list_records import ListItem
+from scripts.production.list_records import ListItem, PlanApproved
 
 
 class NoDocument(Enum):
@@ -24,3 +24,15 @@ def document(plan: ListItem) -> Path | NoDocument:
     """Read the path with the home folder of this machine."""
     saved = plan.record_details.get("plan", {}).get("document")
     return Path(saved).expanduser() if isinstance(saved, str) else NoDocument.ABSENT
+
+
+def settled_revisions(plan: ListItem) -> tuple[str, ...]:
+    """Give the revision of the last press and the revision that the last owner move wrote."""
+    pressed = next((entry.what.revision for entry in reversed(plan.log) if isinstance(entry.what, PlanApproved)), None)
+    moved = plan.record_details.get("plan", {}).get("moved_revision")
+    return tuple(revision for revision in (pressed, moved) if isinstance(revision, str))
+
+
+def awaits_press(plan: ListItem, revision: str) -> bool:
+    """Tell if nate must press a button for this revision. An owner move settles the revision that it writes."""
+    return revision not in settled_revisions(plan)

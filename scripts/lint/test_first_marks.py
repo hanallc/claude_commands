@@ -18,11 +18,12 @@ from unittest import mock
 from scripts.buildlog import index, store
 from scripts.lib import build_folders, conf
 from scripts.lib.process_supervisor import run as managed_run
-from scripts.lib.removal_bwrap_test_support import RemovalSandbox, inventory
+from scripts.lib.removal_approval import RemovalKind
+from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox, inventory, set_removal_mode
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import first_marks, sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.lint.test_sweep_finished import set_removal_mode
+from scripts.lint.test_idle_output_bwrap import SETUP
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file
 
@@ -155,7 +156,7 @@ class FirstMarkTests(unittest.TestCase):
         folders = {name: self.folder(f"proof/{name}") for name in (
             "unit/recorded", "main", "unit/below", "unit/newer", "unit/unrecorded", "unit/elsewhere",
             "unit/marked", "unit/held", "unit/building", "unit/linked", "unit/linked-below", "unit/checkout",
-            "source/target")}
+            "source/target", f".verify/w-{'0' * 64}")}
         for name, path in folders.items():
             if name not in ("unit/unrecorded", "unit/elsewhere", "unit/below", "unit/linked", "unit/linked-below"):
                 self.record_step(path, self.recorded - DAY)
@@ -263,9 +264,46 @@ class FirstMarkTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class OpenWorktreeProofTests(unittest.TestCase):
-    """The first mark of an old folder does not let the sweep remove the output of a worktree that exists."""
+    """The first mark of an old folder does not alone let the sweep remove the output of an open worktree.
+
+    The sweep lists the old output of an open Git worktree for the kind idle-worktree-output. The output stays until
+    that kind has its approval and its proof record.
+    """
+
+    def test_an_open_git_worktree_waits_for_the_approval_of_its_kind(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="first-marks-idle-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        sandbox.withdraw(RemovalKind.IDLE_WORKTREE_OUTPUT)
+        home = sandbox.host_path(sandbox.home)
+        set_removal_mode(home / "config/build_folders.conf", "remove")
+        made = sandbox.python("-c", SETUP, str(LINUX_CHECKOUT), "open")
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.assertTrue((home / "worktrees/proof/unit/open/.git").is_file())
+        target = Path("/build/proof/unit/open")
+        folder = sandbox.host_path(target)
+        (folder / "debug").mkdir(parents=True)
+        _ = (folder / "debug/proof.d").write_text("a real build file\n")
+        used = float(int(time.time())) - 8 * DAY
+        for path in (*folder.rglob("*"), folder):
+            os.utime(path, (used - DAY, used - DAY))
+        record_step(home, target, used, "natedev")
+        before = inventory(folder)
+
+        # The first sweep makes the mark, and the second one reads it.
+        for number in (1, 2):
+            result = sandbox.script("scripts/lint/sweep.py", "--unused-folders")
+            printed = result.stdout + result.stderr
+            with self.subTest(sweep=number):
+                self.assertEqual(result.returncode, 0, printed)
+                self.assertIn("idle-worktree-output (unused build output of open worktrees) waits", printed)
+                self.assertEqual((folder / build_folders.COPY_USE_STAMP).stat().st_mtime, used)
+                after = inventory(folder)
+                del after[Path(build_folders.COPY_USE_STAMP)]
+                self.assertEqual(after, before, printed)
 
     def test_an_open_worktree_keeps_its_build_folder_at_each_age(self) -> None:
+        """These worktree folders have no .git, so the rule for idle output does not apply to them."""
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="first-marks-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
@@ -280,7 +318,7 @@ class OpenWorktreeProofTests(unittest.TestCase):
             folder = folders[name] = sandbox.host_path(target)
             unit = folder / "debug/build/proof/0123456789abcdef/out"
             unit.mkdir(parents=True)
-            for file in (unit / "output", folder / "debug/proof", folder / "debug/.cargo-lock"):
+            for file in (unit / "output", folder / "debug/proof.d", folder / "debug/.cargo-lock"):
                 _ = file.write_text("a real build file\n")
             for path in (*folder.rglob("*"), folder):
                 os.utime(path, (now - 60 * DAY, now - 60 * DAY))

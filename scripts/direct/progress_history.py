@@ -48,12 +48,13 @@ from scripts.direct.pass_record import worker_artifact as worker_artifact
 from scripts.direct.recorder_state import OPEN_PHASES_KEY as OPEN_PHASES_KEY  # noqa: E402
 from scripts.lib import conf, file_lock, git_files, session_folder, unit_runs
 if TYPE_CHECKING:
+    from scripts.direct import subagent_reviews
     from scripts.lib import models_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic  # noqa: E402
 from scripts.lib.intervals import merged_spans  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.direct.turn_wait import NoTurnWait, TurnWaitKind, declared_turn_wait, turn_wait_reason  # noqa: E402
-from scripts.lib.user_zone import user_zone  # noqa: E402
+from scripts.lib.user_zone import shown_time, user_zone  # noqa: E402
 from scripts.production import session_staff, staff, unit_config, worker_admission  # noqa: E402
 # The name events carried before the rename: every history written before it, and a run still open.
 FORMER_SKILL_NAME = "plan-delegate"
@@ -1096,6 +1097,30 @@ def _latest_dispatch(worker_id: staff.StaffId, reads: DispatchReads
                             pass_recorder.string(latest.get("instance_id")) or missing, pass_recorder.string(latest.get("status")) or missing)
 
 
+def history_lines(state: dict[str, object]) -> list[str]:
+    """Read the history ledger of one run."""
+    ledger = pass_recorder.string(state.get("history_file"))
+    if not ledger:
+        raise ValueError("the recorder state names no history ledger")
+    with Path(ledger).open(encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        return handle.read().splitlines()
+
+
+def last_started_phase(worker_id: staff.StaffId, lines: list[str]) -> str | NoDispatchRecorded:
+    """Read the phase of the newest pass that one history ledger has for a worker."""
+    # The newest line answers, so an unreadable line of other work cannot stop the read.
+    for line in reversed(lines):
+        if worker_id not in line or '"pass_started"' not in line:
+            continue
+        event = pass_recorder.json_object(line)
+        if event is None:
+            raise ValueError("a pass record of the worker in the history ledger is unreadable")
+        if event.get("event_type") == "pass_started" and event.get("worker_id") == worker_id:
+            return pass_recorder.string(event.get("phase_id"))
+    return NoDispatchRecorded()
+
+
 def _last_finished_phase(state: dict[str, object]) -> dict[str, object] | None:
     """Read the last finished phase."""
     phase = pass_recorder.object_dict(state.get("phase"))
@@ -1580,15 +1605,33 @@ def _work_folder_command(args: argparse.Namespace) -> None:
     phase_id = pass_recorder.arg_string(args, "phase_id")
     if not phase_paths.phase_directory_name(phase_id):
         raise SystemExit(f"{phase_id!r} gives no folder name")
-    if pass_recorder.open_phase_named(state, phase_id) is None:
+    open_phase = pass_recorder.open_phase_named(state, phase_id)
+    if open_phase is None:
         plan_doc = pass_recorder.optional_arg(args, "plan_doc")
         kind, item = _work_identity(args, state, phase_id, plan_doc, "")
         folder = _name_work(session_dir, state, _named_work(args, state, phase_id, plan_doc, kind, item))
+        if kind in (work_record.WorkKind.PHASE, work_record.WorkKind.STYLE):
+            # With one of these kinds, a phase start with another title would leave this folder and its files.
+            kind = work_record.WorkKind.TASK
+        started_at = pass_recorder.now_epoch()
     else:
         folder = phase_paths.phase_directory(session_dir, phase_id)
+        # A phase with no kind has no item, so its record keeps the folder until the phase ends.
+        kind = work_record.WorkKind(pass_recorder.string(open_phase.get("kind")) or work_record.WorkKind.TASK)
+        item = pass_recorder.string(open_phase.get("item"))
+        started_at = pass_recorder.number(open_phase.get("started_at"))
     if isinstance(_recorder_artifacts.get(), OrdinaryRecorderRun):
         folder.mkdir(parents=True, exist_ok=True)
+        _create_work_record(folder, work_record.WorkRecord(kind, phase_id, item, pass_recorder.iso_time(started_at)))
     print(folder)
+
+
+def _create_work_record(folder: Path, record: work_record.WorkRecord) -> None:
+    """Give the folder a record of open work, or keep its present record. A failed write keeps the folder."""
+    try:
+        _ = work_record.create(folder, record)
+    except OSError as error:
+        print(f"work record: cannot write {folder / work_record.FILE}: {error}", file=sys.stderr)
 
 
 def _work_folder(session_dir: Path, phase_id: str) -> Path | None:
@@ -8921,6 +8964,35 @@ def _review_points(session_dir: Path, instance_id: str, started: float) -> Itera
             yield raised
 
 
+def _trial_findings(kind: str, in_ledger: int,
+                    reviews: Iterable[tuple[subagent_reviews.CompletedReview | subagent_reviews.ReviewWithoutResult, str]],
+                    phase_id: str) -> str:
+    """Add the findings that reviews outside the ledger name. Each review has the options that enter its findings."""
+    from scripts.direct import subagent_reviews
+
+    readable = in_ledger
+    all_readable = True
+    for review, options in reviews:
+        started_at = datetime.fromtimestamp(review.started_at, user_zone())
+        name = f'{kind} review "{review.activity}" ({shown_time(started_at, labeled=True)})'
+        enter = f"Enter each of its findings with findings.py open --phase {phase_id} {options} ..."
+        if isinstance(review, subagent_reviews.CompletedReview):
+            named = subagent_reviews.named_findings(review.result)
+            if isinstance(named, int):
+                readable += named
+                continue
+            warning = f'the result of the {name} has no readable finding count: "{review.result}". {enter}'
+        else:
+            warning = (f"the {name} has no result, because it is not closed, was interrupted, or ended with an error. {enter}, "
+                       + f"or record the review again as completed with --phase-id {phase_id}, the same activity text, --started-at {started_at.isoformat()} and its real end.")
+        all_readable = False
+        print(f"Warning: {warning}", file=sys.stderr)
+    if all_readable:
+        return str(readable)
+    print(f"The readable part has {readable} {kind} {'finding' if readable == 1 else 'findings'}.", file=sys.stderr)
+    return "unknown"
+
+
 def _review_trial(args: argparse.Namespace) -> None:
     """Print the phase's findings and review minutes for the checkpoint notice.
 
@@ -8928,13 +9000,19 @@ def _review_trial(args: argparse.Namespace) -> None:
     An unnamed command selects the only open phase or the last closed phase.
     Only the selected instance contributes to the line.
     Its ledger supplies the findings and dispatched rounds, including routed and closed findings.
-    Review-worker minutes count finished review passes, `UX review` activities and
-    `Subagent review` activities.
+    A completed `Subagent review` activity without a ledger entry adds the findings that its result names to the code count.
+    Without a UX finding in the ledger, the one completed `UX review` activity that names findings gives the UX count.
+    If two or more name findings, they can repeat the same rows, and the UX count is `unknown`.
+    If such a result has no readable count, that count is `unknown`. Stderr names the review and the known part of the count.
+    A `Subagent review` activity that is not closed, was interrupted, or ended with an error also makes the code count
+    `unknown`, until a finding names it or a completed review replaces it. A canceled one does not.
+    Review-worker minutes count finished review passes, finished `UX review` activities and
+    completed `Subagent review` activities.
     UX check minutes count `UX review` activities.
     UX repair minutes count fix passes whose dispatched batch includes a UX finding.
     Each time rounds to the nearest whole minute.
     """
-    from scripts.direct import findings
+    from scripts.direct import findings, subagent_reviews
 
     session_dir = pass_recorder.argument_session_dir(args)
     state = _read_state(session_dir)
@@ -8969,7 +9047,7 @@ def _review_trial(args: argparse.Namespace) -> None:
         started = _past_epoch(pass_recorder.optional_arg(args, "started"), "--started", now)
     ledger = findings.read_phase_ledger(session_dir, instance_id, phase_id, now)
     ux_finding_ids: set[str] = set()
-    code_finding_ids: set[str] = set()
+    code_entries: list[dict[str, object]] = []
     for finding_id, value in (pass_recorder.object_dict(ledger.get("findings")) or {}).items():
         entry = pass_recorder.object_dict(value)
         if entry is None or pass_recorder.number(entry.get("opened_at"), started) < started:
@@ -8978,8 +9056,8 @@ def _review_trial(args: argparse.Namespace) -> None:
         if "ux" in lenses:
             ux_finding_ids.add(finding_id)
         if not lenses or lenses.difference(SEPARATE_TRIAL_LENSES):
-            code_finding_ids.add(finding_id)
-    if not code_finding_ids and not ux_finding_ids:
+            code_entries.append(entry)
+    if not code_entries and not ux_finding_ids:
         points = list(_review_points(session_dir, instance_id, started))
         if points:
             reviews = "review" if len(points) == 1 else "reviews"
@@ -9017,8 +9095,29 @@ def _review_trial(args: argparse.Namespace) -> None:
         elif (
             event_type == "activity_finished"
             and pass_recorder.string(event.get("activity_label")) == SUBAGENT_REVIEW_ACTIVITY_LABEL
+            and event.get("status") == "completed"
         ):
             review_seconds += pass_recorder.integer(event.get("activity_elapsed_seconds"))
+    code_reviews = subagent_reviews.completed_reviews(events, instance_id, SUBAGENT_REVIEW_ACTIVITY_LABEL)
+    code_findings = _trial_findings("code", len(code_entries), [
+        (review, f'--caught-by worker --detail "{review.reference}"')
+        for review in (*subagent_reviews.outside_ledger(code_reviews, code_entries),
+                       *subagent_reviews.reviews_without_result(events, instance_id, SUBAGENT_REVIEW_ACTIVITY_LABEL, code_entries))
+        if review.started_at >= started
+    ], phase_id)
+    # A UX review after a repair judges the old rows again, so one UX finding in the ledger settles all UX reviews.
+    ux_reviews = [] if ux_finding_ids else [
+        review for review in subagent_reviews.completed_reviews(events, instance_id, UX_REVIEW_ACTIVITY_LABEL)
+        if review.started_at >= started
+    ]
+    ux_options = "--caught-by worker --lens ux"
+    counts = [subagent_reviews.named_findings(review.result) for review in ux_reviews]
+    if sum(isinstance(count, int) and count > 0 for count in counts) > 1:
+        print("Warning: two or more UX reviews name findings, and they can repeat the same rows. "
+              + f"Enter each different finding one time with findings.py open --phase {phase_id} {ux_options} ...", file=sys.stderr)
+        ux_findings = "unknown"
+    else:
+        ux_findings = _trial_findings("UX", len(ux_finding_ids), [(review, ux_options) for review in ux_reviews], phase_id)
     # A fix pass carries the round the ledger dispatched (`fix_pass`), and the
     # dispatch names the findings that round covers.
     rounds = ledger.get("rounds")
@@ -9035,7 +9134,7 @@ def _review_trial(args: argparse.Namespace) -> None:
         if pass_recorder.integer(event.get("fix_pass")) in ux_rounds
     )
     print(
-        f"review trial: ux {len(ux_finding_ids)} findings, code {len(code_finding_ids)} findings, "
+        f"review trial: ux {ux_findings} findings, code {code_findings} findings, "
         + f"review-worker minutes {(review_seconds + 30) // 60}, "
         + f"ux check minutes {(ux_check_seconds + 30) // 60}, "
         + f"ux repair minutes {(ux_repair_seconds + 30) // 60}"

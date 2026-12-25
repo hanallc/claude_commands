@@ -456,7 +456,9 @@ Put `--probe` before the label: `accounts.py exec --probe claude3 -n check-idle`
 Its shutdown record has `probe: true` and `alerts: "none"`.
 Restart and move preserve the marker.
 A direct `send.py --to user` from that session sends no phone push.
-Login renewal reports the weekly credit refusal from its probe.
+The weekly credit check does not refuse a probe on a numbered account, because login renewal needs that start.
+Thus `accounts.py exec --probe claudeN` starts at 0%, also from `scripts/accounts/hello.sh`.
+It still refuses `exec --probe claude`, which uses the default home.
 
 `scripts/accounts/hello.sh <claudeN>` starts a throwaway probe session on that account, sends hello, prints the reply and exits. It needs no prompt; an allow rule covers it.
 
@@ -521,6 +523,7 @@ In this terminal:
 
 ```sh
 agents move <session-id-or-exact-name> <claudeN> [--dry-run] [--why "<text>"]
+agents move <worker> <codexN> [--dry-run] [--why "<text>"]
 agents move units|showrunners|producers <claudeN> [--dry-run] [--why "<text>"]
 agents move <Claude-role> <Claude-role> [--dry-run] [--why "<text>"]
 agents stop-move <units|showrunners|producers>
@@ -528,6 +531,8 @@ agents stop-move <units|showrunners|producers>
 
 A move stops the selected session and resumes its conversation in its herdr pane on the target account.
 The resume message explains the move and the retained workers.
+For a Codex worker, name the Codex account of the `workers` role.
+For a worker with an open change between Claude and Codex, name an account of the new program. The move finishes the change on that account.
 Worker account moves use the pane procedure below.
 Only local tabs are in scope; run the command on the other machine for its sessions.
 
@@ -763,7 +768,7 @@ Without a dispatch pass, the last transcript turn must end with the agent's fina
 Unavailable transcript evidence keeps the pane open and reports its reason.
 A later message removes that proof.
 Closing the idle pane writes no move journal row.
-The next assign resumes the conversation on the group account.
+The next assign starts the worker on the group account. It resumes the conversation only for the same run and phase.
 A busy worker or a kept worker stops at the shell before its conversation resumes on the target account in the same terminal.
 A stopped worker with a held dispatch keeps its terminal.
 A closed worker with an active dispatch resumes its conversation in a new pane.
@@ -927,7 +932,11 @@ They normally wait an hour between quiet probes for a missing or expired login t
 A weekly reset after the last attempt permits one early probe.
 A stale login leaves the last weekly reset time in `usage.json`.
 The probe has a 120 s limit.
-After a successful probe, the same pass reads and saves usage.
+After a probe that ran, the same pass reads and saves usage, also when the probe ended with an error status.
+A probe at the weekly limit ends with an error status but renews the token.
+The renewal is a success if the usage read then finds a current token.
+A good reading, a held read and a read refused with status 429 each show this.
+The pass does not read usage when the probe reports an expired login or when the `claude` program is missing.
 On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
 The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
 Test roles and dry runs skip probes.
@@ -935,6 +944,7 @@ Both callers store attempts in `~/.local/state/accounts/login_renewals.json`.
 If a probe fails and blocks a move, the usual relay sends the blocked line to the showrunners.
 
 Status asks you to start a session when the login token is missing or expired and no probe result is available.
+It does not ask this while a successful renewal is newer than the last read attempt.
 A generic probe failure shows the probe time and leaves the login state unknown.
 The unknown login state is excluded from the fault count.
 Status and the Accounts page show `Run <label> login in a terminal.` for a past login end or an explicit probe expiry.
@@ -942,9 +952,11 @@ Status retires an earlier probe expiry when it sees a later login end that is st
 A queued move refreshes the target after its usage reset under the usual rules.
 If a missing or expired token already blocks the move, the notice shows a login step only when expiry is confirmed.
 The move check uses the login end from the live sign-in check as evidence and leaves the probe record unchanged.
-The launch check refuses a probe when credit use is off and no weekly usage is left.
-It records the attempt as `refused` and logs “login probe refused”.
-Status keeps the stored reading current unless the stored login end has passed.
+Each HTTP error of the Claude usage service adds one record to `~/.local/state/agent-notes/readings.jsonl`.
+The record holds the time, the account label, the HTTP status and the wait time from `Retry-After` in seconds.
+`retry_after_seconds` is `null` when the answer gave no usable wait time.
+The label is `unknown` when no account note has the login.
+No code uses the saved wait time.
 
 The Accounts page and launch check can use a newer weekly reading from the shared account note.
 They require an exact reset time in `weekly_usage_resets_at` to tell if the weekly window is still open.
@@ -988,6 +1000,10 @@ The batch records each outcome when its resume and existing stay observation fin
 A failed resume uses the existing move failure report to tell the showrunners.
 Blocked notices use the current queue head and target at delivery.
 Each notice addresses a session once, even when its name and ID both select it.
+A blocked or unfinished group move also sends one urgent message, alert 82, to the `move-faults` duty holder. The phone gets no alert.
+A queued move that waits for its trigger sends alert 82 too, if it cannot run and its account becomes low.
+Alert 82 goes out once for each queued entry while its cause stays the same. If the cause changes and comes back after `move.alert_repeat_minutes`, alert 82 goes out again.
+It names the sessions only if the pass has read them.
 
 A queued workers move to Claude needs a known source weekly reset. The selected family stays Claude until the next operator move. Status detail shows the move with cause `by hand`. While any workers entry is queued, default, provider-refusal and credits-off moves wait. With no workers entry, weekly zero first moves workers to included Codex usage when it is available. With credits on and no included room, workers stay and spend their paid credits. With credits off, or after a refusal, workers use the Codex account with room whose weekly reset is soonest. When no Codex account has room, no-worker mode goes on: the Codex workers stop, no worker starts, and each director does the work itself.
 
@@ -1014,7 +1030,8 @@ The child keeps the program of the unit, Claude or Codex, and uses the configure
 A later pass reads the result and reports a failed resume.
 The watchdog keeps the result until a fresh observation confirms the session state.
 Live sessions receive nothing.
-The watchdog sends no showrunner notices or phone pushes.
+The watchdog sends no showrunner notices.
+A failed restart after an account move sends alert 82 to the `move-faults` duty holder. Its command names the target of the move. A failed restart without a known move sends one phone push.
 Historical jobs remain keyed by session id in `~/.local/state/accounts/unit_watchdog.json`.
 
 ## Automatic Claude moves
@@ -1025,7 +1042,7 @@ The agent-notes job’s refusal part checks local top-level sessions' last trans
 
 The board and group moves share one staff member list. Each live member uses its process account. Timer registrations do not decide membership. Absent registration targets are checked separately.
 
-A known 5-hour reset in less than 20 minutes waits once per session and reset. With a queued Claude group head, any known refusal reset waits and continues on the current account when it ends; an unknown reset waits for the head, and queued workers retain their brief reset wait. Without a pending next entry, other refusals move; no room sends one account notice until a usage reading changes. When a refusal requires a move, the watcher uses the same immediate stop-and-resume path as a manual move.
+A known 5-hour reset in less than 20 minutes waits once per session and reset. With a queued Claude group head, any known refusal reset waits and continues on the current account when it ends; an unknown reset waits for the head, and queued workers retain their brief reset wait. Without a pending next entry, other refusals move; no room sends one account notice until a usage reading changes. No room for a group also sends alert 82 once for each account, refused window and group selection; a changed use number sends no second one. When a refusal requires a move, the watcher uses the same immediate stop-and-resume path as a manual move.
 
 `scripts/accounts/refusal_watch.py --dry-run` reports decisions without changing anything. For a live proof, `--assume-refused '<session id or name>' weekly|five-hour [--reset-in <minutes>]` holds a refusal in memory for that owner and runs once. The proof changes neither the account refusal nor other sessions’ picks. The optional reset affects its wait decision, not stored account usage. Add `--proof-group <probe id>…` to move exactly those probes together, without touching real groups. The stop-and-resume API returns the resumed account and pane, or one failure reason.
 
@@ -1042,7 +1059,7 @@ A member still on its old account shows as `moving`.
 
 ## Low-quota alerts
 
-When an in-use Claude account reaches 2% weekly and a group on it has no account move entry, the phone receives one reminder per episode: set up what happens next with natedev. Only entries targeting another account cover a group, and only while its replay history is readable. If entries cover every group on it, nothing is sent. Failed phone delivery retries; successful delivery never repeats until recovery or reset opens a new episode. Claude sends no session quota alert, restoration notice or instruction to stop starting work. `/quota_ack` is removed; `/quota_refresh` still refreshes readings. Codex also gets one phone reminder per low episode above 0% and at or below 2% when no workers entry targets another account. At 0%, the default move is handled in the same pass and no reminder is sent. A reminder already delivered stays delivered across zero and subsequent readings until that weekly reset. An unreadable move journal makes coverage empty. Codex sends one relay to the unit director whose worker stopped for quota, even if the phone alert fails. The relay says that the pass stays open, names the outcome when it is known, and tells the director not to rerun the assign command. An unknown director receives none. Waiting follows keep their continuation and receive no message. Zero, forecast, five-hour warnings and other refusal details are logged without session delivery. Phone pushes and the natedev prompt notice remain.
+When an in-use Claude account reaches 2% weekly and a group on it has no account move entry, the phone receives one reminder per episode: set up what happens next with natedev. Each queued entry covers its group while its replay history is readable, also when the queued move cannot run. If entries cover every group on it, nothing is sent. Failed phone delivery retries; successful delivery never repeats until recovery or reset opens a new episode. Claude sends no session quota alert, restoration notice or instruction to stop starting work. `/quota_ack` is removed; `/quota_refresh` still refreshes readings. Codex also gets one phone reminder per low episode above 0% and at or below 2% when no workers entry targets another account. At 0%, the default move is handled in the same pass and no reminder is sent. A reminder already delivered stays delivered across zero and subsequent readings until that weekly reset. An unreadable move journal makes coverage empty. Codex sends one relay to the unit director whose worker stopped for quota, even if the phone alert fails. The relay says that the pass stays open, names the outcome when it is known, and tells the director not to rerun the assign command. An unknown director receives none. Waiting follows keep their continuation and receive no message. Zero, forecast, five-hour warnings and other refusal details are logged without session delivery. Phone pushes and the natedev prompt notice remain.
 
 Readings and refusals rank move destinations; they never replace a configured launch account. A launch with no configured group refuses without writing the group file.
 

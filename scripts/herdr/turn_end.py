@@ -642,7 +642,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             receipt = progress_history.stopped_pass_receipt(run, passed)
             recovered = _record_stopped_reply(row, parent, run, receipt, saved)
             if isinstance(recovered, worker.DispatchEvidenceUnknown):
-                raise ValueError(recovered.reason)
+                raise worker_panes.ReplyEvidenceUnknown(recovered.reason)
             if recovered == StoppedReplyRecovery.WAITING_ON_RUNS:
                 return worker.CompletionRecovery.WAITING_ON_RUNS
             # A closed or stopped pane sends no DONE, so its wait ends in every pane mode.
@@ -666,7 +666,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     event = WorkerEvent(str(row.current_session), EventKind.RUN_FINISHED)
     completion = _recover_pass(event, row, parent, run, passed, delivery, require_transcript=True)
     if isinstance(completion, worker.DispatchEvidenceUnknown):
-        raise ValueError(completion.reason)
+        raise worker_panes.ReplyEvidenceUnknown(completion.reason)
     if completion == TurnOutcome.WAITING_ON_RUNS:
         return worker.CompletionRecovery.WAITING_ON_RUNS
     if completion == TurnOutcome.WAITING_ON_REAP:
@@ -681,7 +681,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         return (worker.CompletionRecovery.NO_PENDING_NOTICE
                 if waiting is worker.CompletionRecovery.WAITING_ON_RUNS and before_done else waiting)
     if completion == TurnOutcome.IGNORED:
-        raise ValueError(f"{row.name}: the saved DONE has no accepted dispatch receipt")
+        raise worker_panes.ReplyEvidenceUnknown(f"{row.name}: the saved DONE has no accepted dispatch receipt")
     if not isinstance(completion, progress_history.HookCompletion):
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     if isinstance(pane, worker_panes.KeepCompletedPane):
@@ -758,7 +758,7 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
         "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
     ))
     result = send.send(options)
-    if result.outcome not in ("sent", "queued", "skipped"):
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
         _log_hook_event(event, f"missing worker notice failed: {result.detail}", "unknown")
 
 
@@ -783,7 +783,7 @@ def _report_hook_failure(event: WorkerEvent, error: Exception) -> None:
             "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
         ))
         result = send.send(options)
-        if result.outcome not in ("sent", "queued", "skipped"):
+        if result.outcome not in ("sent", "queued", "kept", "skipped"):
             _log_hook_event(event, f"hook failure notice failed: {result.detail}", row.name)
     except Exception as failure:  # A failed report must not hide the hook failure.
         print(f"turn_end: {text}; the report failed: {type(failure).__name__}: {failure}", file=sys.stderr)
@@ -964,7 +964,7 @@ def _finalize_stopped(row: staff.StaffRow, parent: staff.StaffRow, run: Path, in
         return worker.CompletionRecovery.PENDING_CLOSE
     recovered = _record_stopped_reply(row, parent, run, receipt, completion)
     if isinstance(recovered, worker.DispatchEvidenceUnknown):
-        raise ValueError(recovered.reason)
+        raise worker_panes.ReplyEvidenceUnknown(recovered.reason)
     if isinstance(recovered, StoppedReplyRecovery):
         recovery = _stopped_reply_wait(recovered, state, receipt, pane, ownership)
         if isinstance(recovery, worker.CompletionRecovery):

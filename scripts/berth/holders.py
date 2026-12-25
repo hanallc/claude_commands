@@ -208,11 +208,11 @@ def default_order_notice(orders: Sequence[DefaultOrder],
     short: list[ShortPart] = [prefix]
     for recorded in RecordedOrder:
         if found := [order for order in orders if order.recorded is recorded]:
-            complete += ["Another unit also holds these files.",
+            complete += ["Other work also holds these files.",
                          *(f"{', '.join(order.paths)}: {order.holders.text()}." for order in found), recorded.value]
             files = [file for root in roots
                      for file in held_files((order.paths, order.holders) for order in found if order.root == root)]
-            short += [FileSentence("Another unit also holds these files:", tuple(files)), recorded.value]
+            short += [FileSentence("Other work also holds these files:", tuple(files)), recorded.value]
     return notice_in_limit(" ".join(filter(None, [*complete, next_step])), [*short, next_step, show_holders(roots)])
 
 
@@ -298,7 +298,7 @@ def main() -> int:
         print(error, file=sys.stderr)
         return 1
     # A file name can have bytes that are not UTF-8.
-    print("\n".join(lines or ["No other unit holds these files."]).encode(errors="backslashreplace").decode())
+    print("\n".join(lines or ["No other work holds these files."]).encode(errors="backslashreplace").decode())
     return 0
 
 

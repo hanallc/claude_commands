@@ -44,7 +44,7 @@ from scripts.build_queue import (
     queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import ci_runs, kill_action, memory_trace, rustc_cpu
+from scripts.build_queue import ci_runs, kill_action, memory_trace, program_memory_feed, rustc_cpu
 from scripts.build_queue.memory_files import PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
@@ -96,6 +96,8 @@ STEVE_JOURNAL = memory_feed.steve_journal
 
 
 STEVIE = Path("/fixture/bin/stevie")
+CHART_STARTED = 10 * 86_400 - 600
+CHART_POLICY = replace(TRACE_POLICY, max_samples_per_run=512, max_bytes_per_run=65_536, points_per_phase=128)
 
 
 def set_outside_cpu(root: Path, pid: int, cpu: tuple[int, int, int, int], *, parent: int | None = None) -> None:
@@ -1000,6 +1002,23 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertIsInstance(memory_feed.token_holders("1763270011.0 natedev steve[1304]: Device closed by PID 5\n"),
                               memory_feed.TokenHoldersUnknown)
 
+    def test_a_systemd_line_inside_a_steve_dump_does_not_hide_its_holders(self) -> None:
+        steve_lines = (
+            "1763270010.000000 natedev steve[1304]: steve: currently 26 tokens available out of 31\n",
+            "1763270010.000001 natedev steve[1304]:   PID 60 (cargo build) holds 3 tokens:\n",
+            "1763270010.000003 natedev steve[1304]:   PID 61 holds 2 tokens:\n",
+        )
+        systemd_line = "1763270010.000002 natedev systemd[1]: Reloaded Share build slots among every cargo on the machine.\n"
+
+        def journalctl(command: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
+            lines = steve_lines if "--identifier=steve" in command else (*steve_lines[:2], systemd_line, *steve_lines[2:])
+            return subprocess.CompletedProcess(command, 0, "".join(lines), "")
+
+        with (mock.patch.object(subprocess, "run", side_effect=journalctl),
+              mock.patch.object(journal_files, "JOURNAL_ROOTS", ()),
+              mock.patch.object(memory_feed, "steve_journal", STEVE_JOURNAL)):
+            self.assertEqual(memory_feed.newest_token_holders(10), memory_feed.TokenHolders({60: 3, 61: 2}))
+
     def test_an_incomplete_steve_dump_gives_way_to_the_complete_one_before_it(self) -> None:
         complete = textwrap.dedent("""\
             1763270000.000000 natedev steve[1304]: steve: currently 25 tokens available out of 31
@@ -1050,32 +1069,74 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual({row["pid"]: row["tokens"] for row in rows(idle) if "tokens" in row}, {pid: 0})
         self.assertTrue(all("tokens" not in row for row in rows(known) if not local(row)))
 
-    def test_program_memory_main_publishes_a_single_reservation(self) -> None:
-        now = 10 * 86_400
-        started = now - 8
-        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", TRACE_POLICY)
-        writer = store.start(memory_trace.TraceHeader("live-trace", "a" * 64, (now - 6) * 1000, 2000, 10))
-        _ = writer.append(memory_trace.CompileSample(2000, 7, memory_trace.CargoProgress(1, 2), "hana"))
-        reservation: admission_records.Reservation = {
-            **fixture_reservation(101, 10, step="nextest"), "repo": "hana", "reservation_id": "live-trace",
-            "scoped": True, "admitted_at": datetime.fromtimestamp(started, UTC).isoformat(),
-        }
-        memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
-        step = admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
-            pid=101, run=LiveBuildRun(101, "live-trace", started), started_at=started)
-        inputs = admission_records.QueueInputs([], (step,), (reservation,),
+    def start_chart_trace(self, name: str) -> memory_trace.TraceWriter:
+        store = memory_trace.TraceStore(self.root / "buildlog" / "admission" / "memory_traces", CHART_POLICY)
+        writer = store.start(memory_trace.TraceHeader(name, "a" * 64, CHART_STARTED * 1000, 2000, 10))
+        _ = writer.append(memory_trace.CompileSample(0, 7 * admission_records.GIB, memory_trace.CargoProgress(1, 2), "hana"))
+        return writer
+
+    def publish_charts(self, *running: str) -> dict[str, Path]:
+        """Publish one reading with these runs. Return the chart file that each row names."""
+        reservations: list[admission_records.Reservation] = []
+        steps: list[admission_records.RunningStep] = []
+        for pid, name in enumerate(running, 101):
+            reservations.append({
+                **fixture_reservation(pid, 10, step="nextest"), "repo": "hana", "reservation_id": name,
+                "scoped": True, "admitted_at": datetime.fromtimestamp(CHART_STARTED, UTC).isoformat()})
+            memory = admission_records.MeasuredMemory(8, anonymous=admission_records.AnonymousRunUse(8))
+            steps.append(admission_records.RunningStep("", "fixture", "nextest", "/fixture", 10, memory,
+                pid=pid, run=LiveBuildRun(pid, name, CHART_STARTED), started_at=CHART_STARTED))
+        queue = gate.queue_read_from(admission_records.QueueInputs([], tuple(steps), tuple(reservations),
             admission_records.HostMemory(30 * admission_records.GIB, 60 * admission_records.GIB),
-            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), now)
-        queue = gate.queue_read_from(inputs, admission_policy_fixture())
-        with (mock.patch.object(memory_trace, "read_policy", return_value=TRACE_POLICY),
+            admission_records.NO_PRESSURE_HOLD, admission_records.ReadyToStart(), CHART_STARTED + 600), admission_policy_fixture())
+        with (mock.patch.object(memory_trace, "read_policy", return_value=CHART_POLICY),
               mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queue))):
             self.assertEqual(memory_feed.main(["--once"]), 0)
         page = cast(memory_feed.MemoryPage, json.loads((self.output / "memory.json").read_text()))
-        row = next(cast(memory_feed.RunRow, row) for row in page["walk"] if row["pid"] == 101)
-        view = row.get("program_memory")
-        assert view is not None
-        self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
-        self.assertEqual(view["live"]["compile"]["peak"], [2000, 7])
+        self.assertTrue(page["ok"])
+        self.assertNotIn("read_error", page)
+        charts = [self.output / row["program_memory"] for row in page["walk"] if "program_memory" in row]
+        return {path.stem: path for path in charts}
+
+    def test_each_running_row_names_its_own_chart_file(self) -> None:
+        writer = self.start_chart_trace("run-0")
+        for index in range(1, 128):
+            _ = writer.append(memory_trace.CompileSample(index * 2000, 7 * admission_records.GIB + index,
+                                                         memory_trace.CargoProgress(1, 2), "hana"))
+        _ = writer.append(memory_trace.TestStarted(256_000, 10))
+        for index in range(128):
+            _ = writer.append(memory_trace.TestSample(256_000 + index * 2000, 7 * admission_records.GIB + index))
+        names = [f"run-{index}" for index in range(12)]
+        for name in names[1:]:
+            _ = writer.path.with_stem(name).write_text(writer.path.read_text().replace("run-0", name))
+        folder = self.output / "program_memory"
+        charts = self.publish_charts(*names)
+        self.assertEqual(set(charts), set(names))
+        self.assertEqual(set(folder.iterdir()), set(charts.values()))
+        for name, path in charts.items():
+            with self.subTest(name=name):
+                view = cast(program_memory_feed.ProgramMemoryView, json.loads(path.read_text()))
+                self.assertEqual(view["compile_reserve"], {"bytes": 10, "source": "live"})
+                self.assertEqual(view["live"]["compile"]["peak"], [254_000, 7 * admission_records.GIB + 127])
+        written = charts["run-0"].stat()
+        # The other runs ended. The chart of the last run did not change, so the feed does not write it.
+        kept = self.publish_charts("run-0")["run-0"].stat()
+        self.assertEqual((kept.st_ino, kept.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
+        self.assertEqual(list(folder.iterdir()), [charts["run-0"]])
+
+    def test_a_chart_that_cannot_be_written_costs_only_its_own_row(self) -> None:
+        for name in ("damaged", "blocked"):
+            _ = self.start_chart_trace(name)
+        folder = self.output / "program_memory"
+        (folder / "blocked.json").mkdir(parents=True)
+        _ = (folder / "damaged.json").write_bytes(b"\xff")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            charts = self.publish_charts("damaged", "blocked")
+        self.assertEqual(charts, {"damaged": folder / "damaged.json"})
+        self.assertIn("live", cast(dict[str, object], json.loads((folder / "damaged.json").read_text())))
+        for action in ("write", "remove"):
+            self.assertEqual(errors.getvalue().count(f"builds: cannot {action} a program memory chart:"), 1)
 
     def test_the_feed_shows_why_token_counts_are_unknown_when_steve_refuses_a_dump(self) -> None:
         reading = reservation_reading()
@@ -1633,6 +1694,16 @@ process.stdout.write($("leftover-rows").innerHTML);
                     self.assertEqual((available.targets, available.off), ((), expected))
         self.assertEqual(machines.off_targets(), ["mac", "claude-aws", "aws"])
 
+    def test_a_mac_permission_with_no_effect_changes_only_the_reason(self) -> None:
+        # List 6427: the Mac is not in the names of the step, so it does not become a target or an off machine.
+        switches = {"natedev": limits_view.TargetSwitch("enabled", "off", True)}
+        excluded = {"natedev": "off", "mac": placement.MAC_PERMISSION_WITHOUT_PLACE}
+        off = memory_feed.WaitingMachines(switches, {}, ()).available(("natedev",), excluded)
+        self.assertEqual(off, memory_feed.RunsOn(
+            (), "natedev: the target is off · mac: " + placement.MAC_PERMISSION_WITHOUT_PLACE, ("natedev",)))
+        ready = memory_feed.WaitingMachines({}, {}, ()).available(("natedev",), {**excluded, "natedev": ""})
+        self.assertEqual((ready.targets, ready.off), (("natedev",), ()))
+
     def test_restored_candidates_count_named_and_unnamed_waits(self) -> None:
         base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
         first, = base.view.waiting
@@ -1686,8 +1757,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         ):
             with self.subTest(cause=cause, local=local, guest=guest):
                 host, mac, scaler = gate_candidates(guest)
-                hosts = tuple(replace(host, eligibility=state, destination=replace(host.destination, slot=slot))
-                              for slot, state in enumerate(local))
+                hosts = tuple(replace(host, eligibility=state) for state in local)
                 candidates = (*hosts, mac, replace(scaler, eligibility=aws))
                 row, = self.placement_wait_page("/fixture/claude_commands", candidates, reason=cause)["waiters"]
                 self.assertEqual(row.get("because"), because)
@@ -4922,6 +4992,21 @@ class BuildsMergeGroupTests(unittest.TestCase):
         })()"""), ["Search for the change that fails",
                     [["All 3 changes", "failed", "fail", False], ["main, without the changes", "passed", "pass", True],
                      ["Changes 1 to 2", "in test", "run", True]], 1, "this row", "No action is needed from you."])
+
+    def test_the_merge_tree_has_a_search_heading_only_while_a_search_runs(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const group = fixtureReading.walk.find(row => row.merge_group).merge_group;
+          const heading = (tests, hold = '') => {
+            const box = document.createElement('div');
+            box.innerHTML = tipRowsHtml(mergeGroupFields({...group, tests, hold}, fixtureReading.read_at));
+            return [box.querySelector('.merge-tree strong')?.textContent ?? null, box.querySelectorAll('.merge-node').length];
+          };
+          const root = {label: 'All 3 changes', parent: null, current: true, state: 'in test', description: ''};
+          const failed = {...root, state: 'failed', current: false};
+          return [heading([root]), heading([failed, {...root, label: 'Changes 1 to 2', parent: 0}]),
+            heading([failed, {...failed, label: 'main', parent: 0}], 'main fails its tests')];
+        })()"""), [[None, 1], ["Search for the change that fails", 2], [None, 2]])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()

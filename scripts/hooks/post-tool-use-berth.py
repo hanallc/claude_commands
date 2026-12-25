@@ -21,15 +21,15 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    nothing. A newer one answers `berth.stop` false with no message. The hook gives the new changed paths to the
    earlier check, which keeps each refusal that needs no claim (a path in no files list, a lost record, a bound role).
    An answer with a message that states `berth.foreign_held_files` gets this check too. The hook then records no new path
-   as checked, except a file that another unit protects, because cargo-berth can have claimed the path in that answer.
+   as checked, except a file that other work protects, because cargo-berth can have claimed the path in that answer.
    It reads the board, which claims no path. A path that only another worktree holds is an overlap: the worker
    continues, both changes stay in the file, and the hook records no claim and no order. Its notice names the paths and
-   the other unit, and the director decides. The next shell command checks these paths again. This is the same in each
+   the holder, and the director decides. The next shell command checks these paths again. This is the same in each
    repository. With a `default_answer` in its berth.toml, a `cargo-berth check` that meets another holder is clear and
    records that the first ready checkpoint merges first. One notice names the paths and the holders, and the worker continues.
-   `berth.foreign_held_files` names each changed file that another unit protects now. The hook checks such a file again,
-   also when an earlier command checked it. So the worker gets a notice when another unit takes the file later. A clear
-   check (the director recorded an order) ends the checks of the file until no other unit protects it.
+   `berth.foreign_held_files` names each changed file that other work protects now. The hook checks such a file again,
+   also when an earlier command checked it. So the worker gets a notice when other work takes the file later. A clear
+   check (the director recorded an order) ends the checks of the file until no other work protects it.
    When `cargo-berth check` refuses a group of paths for an overlap, its free paths get one more check without the blocked
    paths, which claims them. When that check is not clear, the notice names them and the reason.
    Two kinds of path go to `cargo-berth check`: a path that this worktree and another one hold, and a path that this
@@ -53,6 +53,9 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    When that clear fails, the hook still does the check, and a refusal stops the turn.
    The answer of cargo-berth is read before the check, so the worker gets that answer in each case, and a stop stays a stop.
    cargo-berth can then hold a claim that the run state does not record. docs/direct/phase_reservation.md states what follows.
+
+A check can also give an alert of cargo-berth, for example a worktree that it cannot read. The hook adds its text to each
+of these answers, and the alert changes no result (scripts/berth/alerts.py).
 
 The hook adds no new refusal of its own: a fail-open status allows the command.
 It sets CARGO_BERTH_NO_REMOTE_READ=1 for each cargo-berth command that it starts, so none makes a network read.
@@ -87,7 +90,7 @@ if TYPE_CHECKING:
 
 # The record of a path that needs no second check in this Codex session.
 CHECKED = 0
-# The same for a path that another unit protects, and whose check was clear.
+# The same for a path that other work protects, and whose check was clear.
 CHECKED_HELD = 1
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
@@ -261,6 +264,7 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
     """Name the paths and the holders. The worker continues, and the director decides."""
     from pathlib import Path
 
+    from scripts.berth.alerts import HOLDER_UNREAD
     from scripts.berth.holders import FileSentence, Refusal, ShortPart, held_files, notice_in_limit, show_holders
 
     def named(overlap: Overlap) -> str:
@@ -268,16 +272,20 @@ def _overlap_notice(root: str, overlaps: tuple[Overlap, ...]) -> Answer:
         free = overlap.unclaimed
         return f"{held} The check of {', '.join(free.paths)} was not clear: {free.refusal}" if free.paths else held
 
-    intro = "Another unit holds files that this worktree changed"
+    intro = "Other work holds files that this worktree changed"
     next_step = ("Continue your work. Both changes stay in the files. No claim and no order was recorded for these files. "
-                 + "Send your unit director these file names and the name of the other unit. The director decides the order. "
+                 + "Send your unit director these file names and the name of the holder. The director decides the order. "
                  + "The next shell command checks these files again.")
     short: list[ShortPart] = [
         FileSentence(f"{intro}:", held_files((overlap.paths, overlap.holders) for overlap in overlaps))]
     if unclaimed := [overlap.unclaimed for overlap in overlaps if overlap.unclaimed.paths]:
         free = dict.fromkeys(path for each in unclaimed for path in each.paths)
-        short += [FileSentence("The check of", tuple(free), " was not clear:"),
-                  Refusal(" ".join(dict.fromkeys(each.refusal for each in unclaimed)))]
+        refusals = list(dict.fromkeys(each.refusal for each in unclaimed))
+        # The refusal of an unread worktree tells what to do, so the short form keeps all of it.
+        unread = [refusal for refusal in refusals if refusal.startswith(f"{HOLDER_UNREAD}: ")]
+        short += [FileSentence("The check of", tuple(free), " was not clear:"), *unread]
+        if others := [refusal for refusal in refusals if refusal not in unread]:
+            short.append(Refusal(" ".join(others)))
     text = notice_in_limit(f"{intro}. {' '.join(map(named, overlaps))} {next_step}",
                            [*short, next_step, show_holders([Path(root)])])
     return _notice(text, text)
@@ -372,7 +380,7 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
 
     `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
     `_paths_to_check` go to cargo-berth, and every path gets the other refusals. An overlap with another holder
-    records nothing and gives a notice. `protected` has the changed files that another unit protects now, or None when
+    records nothing and gives a notice. `protected` has the changed files that other work protects now, or None when
     cargo-berth does not state them. Such a file gets a new check until one check of it is clear.
     With `reported`, cargo-berth gave a text and can have claimed a path. The record then gets no new CHECKED path, so a
     write after a release is checked.
@@ -388,7 +396,7 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False,
     rewritten = recorded.keys() - checked.keys()
     held_now = set(protected or ())
     if protected is not None:
-        # A file that no other unit protects now gets a new check when one takes it again.
+        # A file that no other work protects now gets a new check when other work takes it again.
         checked = {path: CHECKED if state == CHECKED_HELD and path not in held_now else state
                    for path, state in checked.items() if state == CHECKED_HELD or path not in held_now}
     new = sorted(changed - checked.keys())
@@ -523,7 +531,7 @@ def _overlap_answer(text: str, found: Answer | None) -> Answer:
 
     cargo-berth tells an overlap one time, so its text is in each answer.
     """
-    told = ("cargo-berth reports an overlap with another unit. The overlap stops no work, also where the report says STOP. "
+    told = ("cargo-berth reports an overlap with other work. The overlap stops no work, also where the report says STOP. "
             + f"Send the report to your unit director, who decides the order: {text}")
     return _with_check(told, told, found)
 
@@ -626,6 +634,21 @@ def _check_command(fields: dict[str, object], cwd: str, *, whole_process: bool) 
     return _with_check(summary, text, found) if stop is False and text else found
 
 
+def _with_alerts(answer: Answer | None) -> Answer | None:
+    """Add the alerts of cargo-berth that the check kept. An alert changes no result."""
+    from scripts.berth import alerts
+
+    told = " ".join(alerts.take())
+    if not told:
+        return answer
+    if answer is None:
+        return _notice(told, told)
+    if "stopReason" in answer:
+        return _stop_answer(f"{answer['stopReason']} {told}")
+    summary, text = _said(answer)
+    return _notice(f"{summary} {told}", f"{text} {told}")
+
+
 def decide(raw: str, *, whole_process: bool = False) -> int:
     """Print the answer for this command. With `whole_process`, the time limit also counts the start of the process."""
     if not berth_bound.edits_for_a_unit() or os.environ.get("DOCUMENT_JOB"):
@@ -644,7 +667,7 @@ def decide(raw: str, *, whole_process: bool = False) -> int:
     if fields.get("tool_target_is_remote") is True:
         # Codex says the command ran on another filesystem, so a local fingerprint would read the wrong files.
         return 0
-    answer = _check_command(fields, cwd, whole_process=whole_process)
+    answer = _with_alerts(_check_command(fields, cwd, whole_process=whole_process))
     if answer is not None:
         print(json.dumps(answer))
     return 0

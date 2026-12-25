@@ -66,7 +66,7 @@ class MacSweepSandboxTests(unittest.TestCase):
                 for key in ("examples", "newest", "working", "unit"):
                     self.assertEqual((parts[key] / "output").read_text(), test_removal_bwrap.CANARY)
                 self.assertEqual((fixed / "Cargo.toml").read_text(), test_removal_bwrap.CANARY)
-                self.assertEqual((kept / "debug/output").read_text(), test_removal_bwrap.CANARY)
+                self.assertEqual((kept / "debug/output.d").read_text(), test_removal_bwrap.CANARY)
                 self.assertEqual(sandbox.outside.read_bytes(), outside)
                 self.assertFalse(ssh.with_name("ssh.called").exists(), printed)
                 if claim is not None:

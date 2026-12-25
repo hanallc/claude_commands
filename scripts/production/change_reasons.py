@@ -12,6 +12,8 @@ CLOSED_WITH_NO_WORK = "the item closed with no work"
 NONE_RECORDED = "no change was recorded"
 NOT_STARTED = "the work did not start"
 NOT_FINISHED = "the work is not finished"
+# The full line of an item whose changes are all withdrawn.
+ALL_WITHDRAWN = "Each change was withdrawn."
 # Closing words of an item that closed with no work of its own.
 _NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate removed|removed by|test item)"
                       + r"|\b(duplicate of|same fault|same request|repeats list|replaced by|obsolete|withdrawn)\b",
@@ -24,8 +26,8 @@ _STARTED = frozenset({list_records.ItemState.WORKING, list_records.ItemState.ANS
 def kind(item: list_records.ListItem) -> str:
     """The item's type, or the type of its report when the item has none."""
     found = item.item_type
-    if isinstance(item.report, list_records.ListReport) and found is list_records.NoItemType.ABSENT:
-        found = list_records.TYPE_BY_REPORT[item.report.kind]
+    if found is list_records.NoItemType.ABSENT and isinstance(report := list_records.ask_report(item), list_records.ListReport):
+        found = list_records.TYPE_BY_REPORT[report.kind]
     return str(found.value)
 
 

@@ -393,6 +393,7 @@ Each Claude or Codex session in a Herdr pane starts fresh document jobs through 
 The session needs no staff row.
 `/designer` and `/reviewer` start the same jobs for one document.
 The caller can recover the result with `assign.sh --role <role> --request-id <request ID>`.
+A behavior review without a model or an effort is refused before a pane opens, and the refusal names the missing option.
 `side_pane.py` supplies pane functions for behavior reviews whose caller has no staff row.
 Its command interface retains `send` and `close`.
 Such a review starts through `assign.sh --role review --operation astra-review --target consultation-pane`.

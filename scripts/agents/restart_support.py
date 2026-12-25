@@ -69,9 +69,11 @@ def message_was_accepted(outcome: MessageSendOutcome) -> bool:
     return outcome["kind"] in {"sent", "accepted", "previously sent"}
 
 
-def _send_command() -> list[str]:
+def _send_command(*, urgent: bool = False) -> list[str]:
     override = os.environ.get("SHUTDOWN_SEND")
-    return [override] if override else session_send.send_argv(urgent=False)
+    if override:
+        return [override, "--urgent"] if urgent else [override]
+    return session_send.send_argv(urgent=urgent)
 
 
 def _deliver_message(
@@ -144,12 +146,13 @@ def send_message(
     repeat_minutes: int = 0,
     recipient_kind: staff.Kind | None = None,
     once_per_key: bool = False,
+    urgent: bool = False,
 ) -> MessageSendOutcome:
     """Send to a session and return the observed send outcome."""
     if recipient == "user":
         raise ValueError("user messages require the user delivery path")
     command = [
-        *_send_command(),
+        *_send_command(urgent=urgent),
         "--to",
         recipient,
         "--from",

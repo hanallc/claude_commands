@@ -202,7 +202,7 @@ The first match must meet all three conditions.
 
 A match sets `mapping` to `mapped`. Otherwise, the collector stores `unmapped` with NULL machine, run ID and phase instance ID.
 
-**Readings.** Each number is stored with its state: `not_reported` (key absent or null), `read` (finite, in range: `remaining` 0 to 100, `credits` 0 or more), `unreadable`; the number column is NULL unless `read`. In Python: `AmountNotReported | AmountRead | AmountUnreadable`. A live reading replaces a baseline reading with the same machine, account and time in either read order; a baseline reading never replaces a stored row.
+**Readings.** Each number is stored with its state: `not_reported` (key absent or null), `read` (finite, in range: `remaining` 0 to 100, `credits` 0 or more), `unreadable`; the number column is NULL unless `read`. In Python: `AmountNotReported | AmountRead | AmountUnreadable`. A live reading replaces a baseline reading with the same machine, account and time in either read order; a baseline reading never replaces a stored row. The import skips the usage refusal records in `readings.jsonl`.
 
 ### Role attribution
 
@@ -608,7 +608,6 @@ Decompression uses zstd and temporary disk storage rather than holding the trans
 Usage collection, context economy, and screenshot reports use it.
 Reply review uses it.
 Inventory and build-launch collection also use it.
-The folder audit uses it for transcript discovery, creation commands, and session start times.
 The screenshot report sends the same reader source to the Mac.
 The hana_shot report reads timing records rather than transcripts and needs no change.
 `usage/rollouts.py` already parses supplied streams and needs no reader change.

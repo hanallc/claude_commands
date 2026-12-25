@@ -19,20 +19,6 @@ SSH input must close before the lease ends.
 If the process check fails, the run records the reason and keeps the copy.
 Purpose and owner reach the Terminal command.
 
-The folder audit only lists registered test clones in the build root. It keeps their source and `target`.
-The audit also checks scratch clones and loose Git clones.
-For these clones, `clone_max_hours` in `hana_instances.conf` sets the idle limit.
-On the Mac, the audit removes the oldest idle clones first until free space reaches `free_floor_gib` in `mac_test.conf`.
-A clone with unsaved work keeps its source and loses only its `target`.
-Holds, busy locks, live process paths and sockets still keep a clone.
-An unavailable process scan keeps it too, including a Hana whose environment
-cannot be read. No Hana is stopped to reclaim a busy clone. The audit's arm
-and dry-run controls apply to both age and floor removal.
-Discovery resolves aliases such as `/tmp` before checking process paths and
-holds. Old standing test clones have the same age and floor rules. A pending
-removal retries after all live-use guards pass, even if deletion already
-removed part of Git's metadata.
-
 The BRP launch hook checks the Hana target's `env.HANA_TEST_PURPOSE` before
 the hold and memory checks. An empty or missing purpose denies the launch
 and names the key to add. Other targets use the existing memory gate.
@@ -78,7 +64,6 @@ The `window_frames` key sets the frame count after a window change.
 They include BRP deadlines, capture deadlines, camera waits, output limits, process waits, and worker count.
 The reader uses `CONF_DIR` for private test settings.
 `scratch.conf` controls the clone folder lifetime, hold file, and repository scan.
-The folder audit reads its other limits from `lint.conf` through the same reader.
 All moved values retain their previous defaults.
 
 `mac_run.sh` and `smoke_launch.sh` read their launch settings from `production.conf`.

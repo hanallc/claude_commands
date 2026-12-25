@@ -5,26 +5,27 @@ from scripts.berth import work_name
 from scripts.lib.process_supervisor import launch as launch_process
 
 from collections.abc import Callable, Generator
+import io
 import json
 import os
 import select
 import shlex
 import signal
 import socket
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
 from scripts.whoami.account_test_support import write_codex_auth
-from typing import ClassVar, cast
+from typing import ClassVar, TextIO, cast
 
 from scripts.accounts import worker_names
 from scripts.direct import assign_claude_test_support as support
 from scripts.lib.test_models_registry import RegistryReadProbe
 from scripts.lib import models_registry, process_group, process_start, unit_runs
 from scripts.lib.socket_test_support import shared_socket_directory
-from scripts.direct import phase_reservation, worker_state
+from scripts.direct import assign_claude, phase_reservation, worker_state
 from scripts.direct.test_phase_reservation import make_fixture_worktree
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
@@ -414,6 +415,20 @@ exec python3 -c ''' + shlex.quote(GROUP_STOP_READY) + "\n")
         self.assertEqual(len(calls.read_text().splitlines()), 1)
         self.assertEqual((session / "dispatch_events.txt").read_text().splitlines(), ["claim"])
         self.assertEqual(self.launch_records(session, "pass_started"), [])
+
+    def test_the_launcher_shows_an_alert_of_the_claim(self) -> None:
+        # List 6465: the claim writes to a log that nobody reads after a good launch.
+        log = self.root / "claim.log"
+        _ = log.write_text("cargo-berth alert: of an earlier launch\n")
+
+        def claim(_command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            _ = cast(TextIO, options["stdout"]).write("phase reservation: Active\ncargo-berth alert: a new one\n")
+            return subprocess.CompletedProcess([], 0)
+
+        with patch.object(subprocess, "run", side_effect=claim), redirect_stderr(io.StringIO()) as errors:
+            self.assertTrue(assign_claude.claim_phase(
+                self.root, "3", self.root, log, assign_claude.UnclaimedPhaseStatus.PRESERVE, "implement", {}))
+        self.assertEqual(errors.getvalue(), "cargo-berth alert: a new one\n")
 
     def test_unreadable_ledger_allows_the_worker_with_the_claim_pending(self) -> None:
         session = self.start_phase("claim-unreadable")

@@ -141,6 +141,12 @@ with lock.open("ab") as holder:
     sys.exit(subprocess.run(["/bin/sh", "-c", command], check=False).returncode)
 RECONNECT
 fi
+if [[ $remote == *'mac_queue_run.py hold-offload-folder '* && -f "$root/cut-clear-reply" &&
+      ! -f "$root/transport-resumed" && -z ${CLEAR_REPLY_FILTERED:-} ]]; then
+    CLEAR_REPLY_FILTERED=1 "$0" "$@" | grep --line-buffered -v '^build_folder_cleared$' || true
+    printf '%s\n' 'client_loop: send disconnect: Broken pipe' >&2
+    exit 255
+fi
 if [[ $remote == *dispatch_start_settled=* &&
       ( $remote == *'select_leftovers()'* || $remote == *'the saved build folder could not be cleared'* ) ]]; then
     exec /bin/sh -c "$remote"

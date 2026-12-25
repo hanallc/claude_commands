@@ -634,9 +634,11 @@ def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeU
         workers = (quota_state.no_worker_notice() if quota_state.no_worker_mode()
                    else review_hold.RESUME_WORKERS_NOTICE)
         text = f"{text} {workers}"
-    delivery = (_message(row, text, require_live=True, key=pending.key) if keep_workers
+    courier = row.mailbox_owner == staff.MailboxOwner.CARGO_COURIER
+    delivery = (_continue_with_courier(row, text) if courier
+                else _message(row, text, require_live=True, key=pending.key) if keep_workers
                 else _message(row, text, key=pending.key))
-    if restart_support.message_was_accepted(delivery):
+    if restart_support.message_was_accepted(delivery) or courier and delivery["kind"] == "kept":
         current = staff.finish_resume(row.id, pending.key)
         if isinstance(current.paused, staff.Active) and isinstance(current.exited, staff.Active):
             shutdown_record.remove_started([str(row.id)])
@@ -646,6 +648,21 @@ def _deliver_pending_resume(row: staff.StaffRow, *, started: stop_resume.ClaudeU
     if delivery["kind"] == "rejected":
         _ = staff.finish_resume(row.id, pending.key, restore_pause=True)
     return 1
+
+
+def _continue_with_courier(row: staff.StaffRow, text: str) -> restart_support.MessageSendOutcome:
+    """Send the continuation as ordinary mail, because cargo-courier has no rules for a pause message.
+
+    The pause already ended. The pending resume stays until a send is accepted, so a stop here loses no message.
+    """
+    prefix = "codex:" if isinstance(staff.backend(row), staff.CodexBackend) else "session:"
+    try:
+        result = restart_support.send_message(prefix + row.current_session, "agents lifecycle", text, urgent=True)
+    except (OSError, ValueError, RuntimeError) as error:
+        result = restart_support.MessageUnconfirmed(kind="unconfirmed", reason=str(error))
+    if result["kind"] not in ("sent", "kept"):
+        print(f"anomaly: {row.name}: continuation delivery: {result}", file=sys.stderr)
+    return result
 
 
 def _finish_tasks(row: staff.StaffRow, record: staff.StaffSnapshot) -> None:
@@ -681,8 +698,14 @@ def _resume_worker(row: staff.StaffRow, options: CommandLine) -> int:
         return _resume_on(row, machine, options)
     from scripts.production import worker
 
-    code = worker.restore(parent.id, only=frozenset({row.id}))
+    # The restore checks no-worker mode and the holds. Then it ends the pause or the exit, and starts the worker.
+    code = worker.restore(parent.id, only=frozenset({row.id}), worker_hold=worker.WorkerHold.END)
     if code == worker.ExitCode.OK:
+        current = staff.initial_snapshot().by_id(row.id)
+        if (staff.is_paused_or_exited(row) and current is not None
+                and (current.paused, current.exited) == (row.paused, row.exited)):
+            # The worker needed no start, so its pause or its exit is still there.
+            _ = staff.resume(str(row.id))
         print(f"{row.name}: restored under {parent.name}")
     return int(code)
 
@@ -1170,7 +1193,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     # A self-rename continues in a detached process, which writes its output to --log.
     _ = command.add_argument("--log", type=Path, help=argparse.SUPPRESS)
     _ = command.add_argument("--requester", default="", help=argparse.SUPPRESS)
-    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>.",
+    command = commands.add_parser("move", description="Move Claude sessions to <claudeN>, or a Codex worker to <codexN>.",
                                   epilog="Use agents move ROLE ROLE to swap the accounts of two Claude roles.")
     _ = command.add_argument("session", metavar="SESSION_OR_GROUP")
     _ = command.add_argument("target", metavar="ACCOUNT")
@@ -1471,7 +1494,7 @@ def main(argv: list[str] | None = None) -> int:
     if _director_command(arguments):
         return _run_director_command(arguments)
     if arguments == ["_retry-director-groups"]:
-        return scan_director_group_recovery()
+        return retry_waiting_mail()
     if len(arguments) in (2, 3) and arguments[0] == "_pilot-intent-active":
         try:
             _, key, *profile = arguments
@@ -3887,7 +3910,7 @@ def report_unowned_group(target: str, receipt: str, reason: str, saved: Path, re
     key = f"missing-recipient:owner:director-group:{target}:{receipt}"
     if send.once_accepted(key):
         return
-    reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+    reader = send.message_notice_holder(record)
     _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
                                  f"Check the saved group in {saved} and restore its delivery route.")
     print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)
@@ -3951,6 +3974,18 @@ def report_missing_journal(identity: staff.StaffId, record: staff.StaffSnapshot)
                              send.queue_path(target), record)
         return 1
     return pending
+
+
+def retry_waiting_mail() -> int:
+    """Do the cargo-courier work first, then scan the director groups. The time limit of the groups starts with their scan."""
+    courier_failed = False
+    try:
+        staff.check_courier_work()
+    except Exception as error:
+        # A cargo-courier fault must not stop the director groups.
+        courier_failed = True
+        print(f"cargo-courier scan: {error}", file=sys.stderr, flush=True)
+    return scan_director_group_recovery() or int(courier_failed)
 
 
 def scan_director_group_recovery() -> int:
@@ -5206,6 +5241,9 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
             if isinstance(row.worktree, staff.WorktreeUnfilled):
                 raise RenameRefused(f"{old}: no unit worktree")
             checkout = unit_move.move_checkout(record, row)
+            if pending is not None and pending.branch == to_branch and not checkout.exists():
+                # A stopped move can leave Git with the former path. The apply step repairs it and checks the branch.
+                return RenamePlan(row, name, UnitBranchMove(pending.source_branch, to_branch))
             return RenamePlan(row, name, UnitBranchMove(rename_check_branch(checkout, to_branch), to_branch))
         return RenamePlan(row, name, KeepDocBranch())
     staff.validate_name(row.kind, new)
@@ -5776,6 +5814,7 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
         replaced_pending = False
         saved = pending
         if pending is not None:
+            unit_move.repair_interrupted_move(row.id, pending.source, pending.destination)
             pending = unit_move.current_rename(row, pending)
         if pending is not None and (pending.name != request.name or isinstance(request.move, UnitBranchMove)
                                     and request.move.branch != pending.branch):

@@ -201,7 +201,7 @@ TEST_CONFIG_DEFAULTS = {
         "roots.gate=/dev/shm\n"
         "roots.copies=/tmp/claude/copies\n"
         "roots.session.natedev=/session\n"
-        "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main\n"
+        "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main /build/<repo>/.verify/w-<hash>\n"
         "removal.path_templates.nates-macbook-pro-2023=~/build/<repo>/<unit>/<short> ~/build/<repo>/<unit>/<number> ~/build/<repo>/ci/<number> ~/build/<repo>/<unit> ~/build/<repo> ~/build/<repo>/main\n"
         "patterns.named={showrunner}-{unit}/{work}-{purpose}\n"
         "patterns.temporary={repository}/{owner}-{purpose}-{suffix}\n"
@@ -580,7 +580,6 @@ TEST_CONFIG_DEFAULTS = {
         "doc=on\n"
         "fmt=on\n"
         "sweep=off\n"
-        "folder_state_dir=~/.local/state/folder-sweep\n"
         "sweep_floor_roots=~/rust ~/.local/state ~/.cache /tmp\n"
         "sweep_ci_targets=/build/hana/ci/1 /build/hana/ci/2\n"
     ),
@@ -854,10 +853,8 @@ TEST_CONFIG_DEFAULTS = {
         "account.claude6=#beffdb\n"
     ),
     "style_reader.conf": (
-        "cargo_style_commit=affdcd5a30ae4c105c9efeaad4d8a42d0c78a43e\n"
-        "reader=rust\n"
-        "selection=python\n"
-        "membership=python\n"
+        "cargo_style_commit=088ba3f3d7637af83542af43b8bc4dff80cef793\n"
+        "protocol=1\n"
         "minimum_version=0.1.0\n"
     ),
     "test_times.conf": (

@@ -430,6 +430,7 @@ class MovesBoardTests(unittest.TestCase):
             for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
                              replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
                              replace(other, writer_dead=True), replace(other, ended_at=now),
+                             replace(other, scope=moves.MoveScope.MEMBER),
                              replace(other, stopped=moves.StoppedGroupMove("claude2", other_end, True))):
                 with self.subTest(clock=clock, excluded=excluded.batch_id):
                     card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
@@ -519,18 +520,49 @@ class MovesBoardTests(unittest.TestCase):
         failed = replace(move.members[1], member=moves.MoveMember(identity, "praxis"))
         old = replace(move, members=(move.members[0], failed))
         at = AT + timedelta(seconds=80)
-        retry = replace(old, batch_id="e" * 32, started=at, members=(
-            replace(old.members[1], state=moves.MemberMoved(at, timedelta(seconds=10), target="claude1")),))
+        success = moves.MemberMoved(at, timedelta(seconds=10), target="claude1")
+        stopped = moves.MemberAlreadyOnTarget(at, timedelta(), "claude1", kept_stopped=True)
         reading = replace(sort_reading(), checked_at=at - timedelta(seconds=1),
                           live_claude_accounts=frozenset({(identity, "claude2")}))
-        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(shutdown_record, "active", return_value=False),
-              patch.object(moves, "recorded_move_routes", return_value={"": moves.LocalMoveRoute()})):
-            history, actions = accounts_page.checked_move_history((retry, old), reading)
-        board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
-        self.assertIn('aria-label="2 running"', board)
-        self.assertNotIn("mv-attention", board)
-        self.assertFalse(actions)
+        for route in (moves.LocalMoveRoute(), machines.MachineAlias("mac")):
+            for state, running, lines in ((success, 2, 0), (stopped, 1, 1)):
+                retry = replace(old, batch_id="e" * 32, started=at, members=(replace(failed, state=state),))
+                with (self.subTest(route=route, state=state),
+                      patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                      patch.object(shutdown_record, "active", return_value=False),
+                      patch.object(moves, "recorded_move_routes", return_value={"": route})):
+                    history, actions = accounts_page.checked_move_history((retry, old), reading)
+                    board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
+                    self.assertIn(f'aria-label="{running} running"', board)
+                    self.assertEqual(board.count("praxis moved."), lines)
+                    self.assertNotIn("mv-attention", board)
+                    self.assertFalse(actions)
+
+    def test_a_worker_that_stays_stopped_has_its_line_and_no_running_count(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        for running, stopped, head in ((3, 2, "5 workers"), (0, 1, "1 worker"), (1, 0, "1 worker")):
+            with self.subTest(running=running, stopped=stopped):
+                move = replace(move_progress_fixture(), group="workers", members=tuple(
+                    moves.MoveMemberProgress(moves.MoveMember(str(index), f"writer-{index}"), moves.MemberMoved(
+                        AT, timedelta(seconds=5), target="claude1", kept_stopped=index >= running), moves.MoveMemberKind.STAFF)
+                    for index in range(running + stopped)))
+                if running and stopped:
+                    record = moves.TrackedMove(move, moves.own_claim_owner(), AT)
+                    moves.finish_move_progress(record)
+                    # A record from before this fact has no field for it, and reads as running.
+                    self.assertEqual(moves.encode_move_progress(record).count('"kept_stopped"'), stopped)
+                    move, = moves.read_move_progress()
+                    self.assertEqual([row.state.kept_stopped for row in move.members if isinstance(row.state, moves.MemberMoved)],
+                                     [False] * running + [True] * stopped)
+                card = accounts_page.moves_board((move,), AT, timezone.utc)
+                self.assertIn(f"{head} · ", card)
+                self.assertEqual([f'aria-label="{running} running"' in card, 'style="width:100.000%"' in card, "mv-bar" in card],
+                                 [running > 0] * 3)
+                for page in (card, accounts_page.moves_dialog((move,), timezone.utc)):
+                    self.assertEqual(re.findall(r">(writer-\d) moved\.<", page), [f"writer-{running + index}" for index in range(stopped)])
+                    self.assertEqual(f'data-move-stage="running">{running}</b> running' in page, running > 0)
+                    self.assertNotIn("kept stopped", page)
 
     def test_a_held_member_waits_for_a_named_job_then_moves(self) -> None:
         move = move_progress_fixture()
@@ -579,6 +611,45 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(text, card)
             self.assertIn(f'aria-label="{count}"', card)
             self.assertNotIn("mv-attention", card)
+
+    @staticmethod
+    def failed_worker_move() -> moves.MoveProgress:
+        move = move_progress_fixture()
+        return replace(move, group="workers", members=(replace(move.members[1], kind=moves.MoveMemberKind.STAFF),))
+
+    def test_a_later_good_move_settles_a_failed_move_and_its_retries_on_one_card(self) -> None:
+        parent = self.failed_worker_move()
+        retries = tuple(replace(parent, batch_id=batch * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE,
+                                started=AT + timedelta(minutes=minute)) for batch, minute in (("a", 2), ("b", 3)))
+        at = AT + timedelta(minutes=4)
+        for attempts in (0, 1, 2):
+            with self.subTest(attempts=attempts):
+                for saved in (parent, *retries[:attempts]):
+                    moves.finish_move_progress(moves.TrackedMove(saved, moves.own_claim_owner(), at))
+                boards: list[str] = []
+                for _ in range(2):
+                    history, actions = accounts_page.checked_move_history(moves.read_move_progress(), sort_reading())
+                    self.assertEqual([item.batch_id for item in history], [parent.batch_id])
+                    boards.append(accounts_page.moves_board(history, at, timezone.utc, actions))
+                    # The good move goes to another account than the failed moves.
+                    moves.settle_failed_rows("member-2", "claude2")
+                self.assertEqual([board.count('class="mv-current"') for board in boards], [1, 1])
+                self.assertEqual(["mv-attention" in board for board in boards], [True, False])
+                self.assertEqual(len(moves.read_move_progress()), attempts + 1)
+                _ = moves.clear_moves(None)
+
+    def test_a_good_move_keeps_a_running_retry_in_its_first_move(self) -> None:
+        parent = self.failed_worker_move()
+        at = AT + timedelta(minutes=2)
+        retry = replace(parent, batch_id="a" * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE, started=at,
+                        members=(replace(parent.members[0], state=moves.MemberMoving(at, "claude1")),))
+        moves.finish_move_progress(moves.TrackedMove(parent, moves.own_claim_owner(), at))
+        moves.write_move_progress(moves.TrackedMove(retry, moves.own_claim_owner(), at))
+        before = moves.read_move_progress()
+        moves.settle_failed_rows("member-2", "claude2")
+        self.assertEqual(moves.read_move_progress(), before)
+        shown, = accounts_page.join_move_retries(before)
+        self.assertTrue(shown.active)
 
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
@@ -884,6 +955,9 @@ class MovesBoardTests(unittest.TestCase):
             ("Another operation held this row.", moves.MoveFailureKind.OTHER, "Another task held its row."),
             ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row."),
             ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row."),
+            ("Fixture pause.", moves.MoveFailureKind.WORKER_PAUSED, "The worker is paused."),
+            ("Fixture change.", moves.MoveFailureKind.PROGRAM_CHANGE_OPEN, "Its change between Claude and Codex did not finish."),
+            ("Fixture usage.", moves.MoveFailureKind.NO_USAGE, "The account has no usage left."),
             ("No saved session was found.", "fixture future kind", ""),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -940,17 +1014,28 @@ class MovesBoardTests(unittest.TestCase):
                                       failure_kind=moves.MoveFailureKind.ROW_HELD)
         live_id = staff.native_id("c278a59b-8f28-4b73-9e28-32dbfca17648")
         target_dir = scratch / ".claude6"
-        live_member = staff.StaffRow(live_id, "unit", "live-on-target", staff.StaffRoot(),
-                                     current_session=live_id, home=staff.SessionHome(target_dir),
-                                     unit_type=staff.UnitDetails("direct"))
+        pause = staff.Paused("now", "user", "Fixture pause.")
+        # A saved pause does not stop the count of a session that the page finds.
+        live_member = staff.StaffRow(live_id, "worker", "live-on-target", staff.StaffRoot(),
+                                     current_session=live_id, home=staff.SessionHome(target_dir), paused=pause)
+        ended_ids = [staff.native_id(f"0000000{index}-8f28-4b73-9e28-32dbfca17648") for index in range(4)]
+        ended_members = (
+            staff.StaffRow(ended_ids[0], "worker", "paused worker", staff.StaffRoot(), current_session=ended_ids[0], paused=pause),
+            staff.StaffRow(ended_ids[1], "worker", "exited worker", staff.StaffRoot(), current_session=ended_ids[1],
+                           exited=staff.Exited("now", "user", "Fixture exit.")),
+            staff.StaffRow(ended_ids[2], "worker", "other worker", staff.StaffRoot(), current_session=ended_ids[2]),
+            # A paused director holds at its prompt, so its session runs.
+            staff.StaffRow(ended_ids[3], "unit", "paused unit", staff.StaffRoot(), current_session=ended_ids[3], paused=pause))
         move = replace(move_progress_fixture(), target="claude6", members=tuple(
             moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
-            for reference in ("started-on-target", "still-elsewhere", "no-home")) + (
-                moves.MoveMemberProgress(moves.MoveMember(live_id, live_member.name), held, moves.MoveMemberKind.STAFF),))
+            for reference in ("started-on-target", "still-elsewhere", "no-home")) + tuple(
+                moves.MoveMemberProgress(moves.MoveMember(row.id, row.name), held, moves.MoveMemberKind.STAFF)
+                for row in (live_member, *ended_members)))
         moves.finish_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
         homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
         record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
-                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member])
+                      + [Mock(id="no-home", home=staff.HomeUnknown()), live_member]
+                      + [replace(row, home=staff.SessionHome(target_dir)) for row in ended_members])
         session = session_records.SessionRecord(pid=456, sessionId=live_id, procStart="generation",
                                                 name="", messagingSocketPath="", updatedAt=0, tmux="", formerNames=[])
         registry = session_records.RegistryRead((session_records.RegistryObservation(session, {}),), ())
@@ -967,11 +1052,15 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(states[1:3], [held, held])
         self.assertEqual(states[3], moved_later)
         self.assertEqual(moves.read_tracked_move(move.batch_id).progress.members[3].state, moved_later)
+        kept_stopped = replace(moved_later, kept_stopped=True)
+        self.assertEqual(states[4:], [kept_stopped, kept_stopped, moved_later, moved_later])
         board = accounts_page.moves_dialog((saved,), timezone.utc)
-        self.assertIn('data-move-stage="running">2</b> running', board)
+        self.assertIn('data-move-stage="running">4</b> running', board)
         waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
         card = accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc)
-        self.assertIn('aria-label="1 waiting, 2 running, 2 not moved"', card)
+        self.assertIn('aria-label="1 waiting, 4 running, 2 not moved"', card)
+        for page in (board, card):
+            self.assertEqual(re.findall(r'<p class="mv-line[^>]*>([^<]+) moved\.<', page), ["paused worker", "exited worker"])
         self.assertNotIn("live-on-target", card)
         self.assertNotIn("started-on-target", card)
 
@@ -5080,7 +5169,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                       stored_weekly_reset=reset, resets_at=accounts.StatusUnavailable(), fable_left_percent=45,
                       read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
-        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginProbeRefused("refused"))
+        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginRenewalFailed("refused"))
         with patch.object(accounts, "login_renewal_attempts", return_value={row.label: attempt}):
             markup = accounts_page.board(reading)
         first, second = [part.split("</tr>", 1)[0] for part in markup.split('data-account-row="claude1"')[1:]]
@@ -6621,6 +6710,20 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertEqual((wait.group, wait.target, wait.initiator), ("units", "claude2", moves.MoveInitiator.CONSOLE))
             self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
 
+    def test_a_running_workers_move_blocks_no_group_move_and_a_units_move_blocks_each(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for running, expected in (("workers", accounts_page.Saved()), ("units", accounts_page.MoveInProgress())):
+            with (self.subTest(running=running), scratch_account_home(home / running, {}, clear=True),
+                  patch.object(accounts, "claude_account_dir", return_value=home / ".claude2"),
+                  patch.object(accounts, "validate_workers_move_target"),
+                  patch.object(stop_resume, "detach", return_value=home / "move.log") as detach):
+                record = replace(move_progress_fixture(), group=running)
+                moves.write_move_progress(moves.TrackedMove(record, moves.own_claim_owner(), AT))
+                self.assertTrue(moves.read_move_progress()[0].active)
+                for group, target in (("units", "claude2"), ("workers", "codex2")):
+                    self.assertEqual(accounts_page.move_group_now(group, target), expected)
+                self.assertEqual(detach.call_count, 2 if running == "workers" else 0)
+
     def test_two_detached_group_starts_refuse_the_second_before_selection(self) -> None:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         first_log, second_log = home / "first.log", home / "second.log"
@@ -7182,6 +7285,18 @@ const queuedProfiles=[], timedSaves=new Set();
 let loseSchedule=false, refuseSchedule='', updateRoleDefault=false, previewFields={};
 let releaseMoveData, failMoveData=false;
 let moveDataGate=DELAY_MOVE_DATA ? new Promise(resolve=>{releaseMoveData=resolve;}) : null;
+let accountReplyGate=null, releaseAccountReply;
+const holdAccountReply=()=>{accountReplyGate=new Promise(resolve=>{releaseAccountReply=resolve;});};
+// The page ignores Next and Move until an account save ends. It then removes aria-busy from the move form.
+const accountSaveEnd=()=>new Promise(resolve=>{
+ const form=document.querySelector('[data-move-dialog] form');
+ if(!form.hasAttribute('aria-busy')){resolve();return;}
+ const watch=new MutationObserver(()=>{
+  if(form.hasAttribute('aria-busy')) return;
+  watch.disconnect();resolve();
+ });
+ watch.observe(form,{attributes:true,attributeFilter:['aria-busy']});
+});
 function getRows({scope,target}){
  const family=target.account?.startsWith('codex') ? 'codex' : 'claude';
  const rows=(scope.role ? members.filter(member=>(!NORMAL_PAGE || member.live) && (scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
@@ -7209,6 +7324,7 @@ window.fetch=async(path,options)=>{
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
  if(new Headers(options.headers).get('Content-Type')==='application/x-www-form-urlencoded'){
   accountPosts.push(Object.fromEntries(new URLSearchParams(options.body)));
+  await accountReplyGate;
   return Response.json({state:'saved'});
  }
  const request=JSON.parse(options.body);
@@ -7780,7 +7896,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   if(!dialog.open || dialog.hasAttribute('data-profile-mode'))
    failures.push('Next opens the account form before pilot data loads.');
   field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-  field('[data-move-submit]').click();await flush();
+  field('[data-move-submit]').click();await accountSaveEnd();await flush();
   if(dialog.open || JSON.stringify(accountPosts.at(-1))!==JSON.stringify({group:'units',move_now:'claude2'}) || requests.length)
    failures.push('Next sends the account request.');
   releaseMoveData();await flush();
@@ -7837,6 +7953,12 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
  const dialog=document.querySelector('[data-move-dialog]');
  const field=selector=>dialog.querySelector(selector);
  const next=group=>document.querySelector('[data-next-button][data-move-group='+group+']');
+ // Hold each reply past two frames, as a slow machine does.
+ const save=async()=>{
+  holdAccountReply();
+  field('[data-move-submit]').click();
+  const ended=accountSaveEnd();await flush();releaseAccountReply();await ended;
+ };
  try{
   for(const failed of [false,true]){
    for(const group of ['showrunners','workers']){
@@ -7844,7 +7966,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     check(dialog.open && !dialog.hasAttribute('data-profile-mode') &&
      field('#move-title').textContent==='Next move of '+group,'Live Next opens the account form at once.');
     field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-    field('[data-move-submit]').click();await flush();
+    await save();
     check(!dialog.open && JSON.stringify(accountPosts.at(-1))===JSON.stringify({group,move_now:'claude2'}) &&
      !requests.length,'Live Next uses the existing account request.');
    }
@@ -7855,7 +7977,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
     check(dialog.open && !error.hidden && error.textContent==='The Accounts move data could not be read.',
      'The dialog shows the pilot read error.');
     field('[name=target][value=claude2]').click();field('[name=when][value=now]').click();
-    field('[data-move-submit]').click();await flush();
+    await save();
     check(!dialog.open && accountPosts.at(-1)?.group==='units' && accountPosts.at(-1)?.move_now==='claude2' &&
      !requests.length,'The account controls still save the move.');
    }
@@ -8062,7 +8184,7 @@ window.fetch=(path,options)=>options?.body?.startsWith?.('{') && JSON.parse(opti
   check(!dialog.open && accountPosts.length===posts,'Save preserves the unchanged legacy choice.');
   workers.click();
   field('[name=target][value=codex2]').click();when('now').click();
-  submit.click();await flush();
+  submit.click();await accountSaveEnd();await flush();
   check(accountPosts.length===posts+1 && accountPosts.at(-1).group==='workers' &&
    accountPosts.at(-1).move_now==='codex2' && requests.length===profileRequests,
    'Move now sends the workers account request.');

@@ -200,8 +200,8 @@ evidence. Dispatch refuses an empty value; its event records the list. A value
 without `none:` records P5 exposure (the user, 2026-10-28).
 
 For `herdr`, dispatch repairs through `assign.sh --role fix --prompt <path> --cwd <worktree> --fix-cause "<defect>"`.
-The worker command selects the worker and keeps its native session.
-Omit `--to` only for a new worker allowed by <LongLivedWorkers/>.
+Without `--to`, the worker command first selects a free worker of this role and phase. A repair continues its native session.
+That worker can be one that did not write the code. When the repair is of the writer's work, use `--to` with the writer's name.
 Use messages only for questions; the launcher sends the assignment prompt.
 
 Use `history.py rounds` for repair counts. Relaunches of one ledger batch count as one repair round. From repair round 4 onward, do not dispatch a missing target, rule interpretation or acceptance case in this phase unless evidence establishes a phase-caused regression, broken working behavior or test/gate failure. A broad original permission to fix pilot defects does not override this check. A later explicit user or showrunner ruling may keep named work; cite it. Route every other missing criterion to a follow-up Work Order in the owning unit, with its target decision, implementation, tests and acceptance evidence. Do not dispatch a batch until every finding is either retained with evidence or assigned to that follow-up. Split mixed batches; keep their eligible defects here. Never mark an unmet pilot acceptance bar passed because its work was routed.

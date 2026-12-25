@@ -167,7 +167,7 @@ class AgentsUsageTests(unittest.TestCase):
                     self.assertEqual(shlex.split(cast(list[str], ssh.call_args.args[0])[6].partition(";")[0])[-2:],
                                      ["--", child.id])
                 else:
-                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}))
+                    restore.assert_called_once_with(parent.id, only=frozenset({child.id}), worker_hold=worker.WorkerHold.END)
                 resume.assert_not_called()
 
     def test_resume_dwight_retains_the_live_conversation_of_the_first_start(self) -> None:

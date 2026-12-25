@@ -65,6 +65,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib import process_start as process_identity
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
+from scripts.lib.run_number import RunNumber
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
@@ -92,7 +93,7 @@ from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET
 from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
 
-TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
+TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16,
                                             final_replay_bytes=131072,
                                             scope_loss_grace_seconds=5, seal_retry_count=4, shutdown_timeout_seconds=3)
 
@@ -187,7 +188,7 @@ class PlacementStatusTests(unittest.TestCase):
                 + "lanes.hana-gpu.hana=2\nlanes.hana-gpu.hana.gpu_tests=1\n")
             _ = (fixture.root / "cloud_gate.conf").write_text(
                 "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n")
-            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
 
             def submit(kind: Literal["check", "test"], command: tuple[str, ...]) -> wire.Reply:
                 fixture.allow_next_start()
@@ -224,7 +225,7 @@ class PlacementStatusTests(unittest.TestCase):
             _ = (fixture.root / "cloud_gate.conf").write_text(
                 "execution_transport=hana-gpu\n# range: 1..60\napi_timeout_s=30\n"
                 + "# whole: 1..\nhana_gpu_runs_per_region=1\n")
-            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+            destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
 
             claim_regions: tuple[tuple[str, Pinned], ...] = ()
 
@@ -5640,6 +5641,38 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_a_refusal_by_the_mac_keeps_its_own_claim_busy_until_the_claim_goes(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            key = self.open_assignment(fixture, request, claim.reference.episode, destination)
+            saved = server.assignments[key]
+            refused = placement.TerminalAttemptReport(placement.PrelaunchRefused("busy"),
+                placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(saved, state=placement.ClosedAssignment("busy"),
+                assignment=replace(saved.assignment, attempt=claim.reference.attempt),
+                provider=claim.reference, terminal_report=refused)
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.TemporaryExclusion("busy"))
+            fixture.clock.advance(1)
+            released = replace(evidence, observed_at=fixture.clock.now(), cleanup_claims=(), executions=())
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
+                             placement.AllowedHost())
+
+    def test_a_takeover_that_the_link_cut_lets_the_next_step_take_over(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            key = self.open_assignment(fixture, request, "taker", destination)
+            refused = placement.TerminalAttemptReport(placement.PrelaunchRefused("unreachable"),
+                placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(server.assignments[key], state=placement.ClosedAssignment("unreachable"),
+                provider=claim.reference, terminal_report=refused)
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.AllowedHost())
+
     def test_a_final_busy_report_lets_the_next_caller_take_over_pending_mac_cleanup(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, placement_request
         from scripts.mac_test import claim_state
@@ -10859,7 +10892,7 @@ class RoomAndSlotTests(unittest.TestCase):
                 owner = wire.Owner(request.owner.pid, request.owner.start_time)
                 lint = replace(fixture.request(owner=owner, episode="local-lint", need=9 * GIB, step=step, run=run),
                                plan=records.StepPlan(2, 2))
-                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"), 1)
+                destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu", RepositoryScope("hana"))
                 request = replace(request, run=run, plan=lint.plan, profile=lint.profile, route=PinnedTarget("hana-gpu"),
                     constraints=replace(request.constraints, selection=placement.PinnedHost("hana-gpu"),
                         command=command, command_kind="lint", candidates=(placement.PlacementCandidate(destination),)))
@@ -11400,7 +11433,7 @@ class RoomAndSlotTests(unittest.TestCase):
 
         request = placement_request(fixture)
         scope = request.constraints.candidates[0].destination.scope
-        destination = placement.PlacementDestination("ssh", "hana-gpu", "fixture-gpu", scope, 1)
+        destination = placement.PlacementDestination("ssh", "hana-gpu", "fixture-gpu", scope)
         assignment = placement.PlacementAssignment(request.episode, "attempt", destination,
             request.constraints.source_key, request.owner, request.constraints.session, request.since)
         claim = placement.assigned_claim_reference(assignment)
@@ -11420,7 +11453,7 @@ class RoomAndSlotTests(unittest.TestCase):
             "pid": holder.pid, "proc_start": holder.start_time, "what": "Hana GPU fixture",
             "since": datetime.fromtimestamp(fixture.clock.now(), UTC).isoformat(), "worktree": str(fixture.root),
             "submitting_session": claim_state.session_id(assignment.session), "repo_name": scope.name,
-            "repo_key": scope.key, "slot": destination.slot, "remote_host": destination.host,
+            "repo_key": scope.key, "remote_host": destination.host,
             "instance_generation": "fixture",
         })
         return key
@@ -11783,7 +11816,7 @@ class RoomAndSlotTests(unittest.TestCase):
             with self.subTest(kind=kind, job=recorded_job, call=call), PlacementFixture() as fixture:
                 request = placement_request(fixture)
                 destination = placement.PlacementDestination("ssh", "hana-gpu", "hana-gpu",
-                    request.constraints.candidates[0].destination.scope, 1)
+                    request.constraints.candidates[0].destination.scope)
                 route = PinnedTarget(destination.target)
                 request = replace(request, route=route,
                     constraints=replace(request.constraints, candidates=(placement.PlacementCandidate(destination),),
@@ -13465,7 +13498,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), contents)
 
     def test_socket_fixture_works_with_a_long_tmpdir(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="admit-long-", dir="/tmp") as root:
+        with tempfile.TemporaryDirectory(prefix="admit-long-") as root:
             long_tmpdir = Path(root) / ("nested-" * 24)
             long_tmpdir.mkdir()
             with mock.patch.dict(os.environ, {"TMPDIR": str(long_tmpdir)}), \
@@ -16202,6 +16235,26 @@ class VerifyRunSlotTests(unittest.TestCase):
         assert isinstance(reply, wire.LocalPlacementGranted)
         return reply
 
+    def test_a_verify_run_that_leaves_between_two_steps_gives_its_place_to_the_next_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture, unit="queue")
+            run = wire.RunIdentity(first.owner.pid, first.owner.start_time)
+            granted = self.grant(fixture, first)
+            fixture.release(granted.grant)
+            _ = fixture.server.handle_request(wire.ExecutionReport("ended", granted.assignment, placement.NoProviderClaim(),
+                execution_identity.ExecutionEvidenceUnavailable("the command ended", fixture.clock.now()),
+                placement.AttemptCompleted(0), placement.DispatchPathSettled()))
+            fixture.allow_next_start()
+            peer = self.verify_step(fixture)
+            self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
+
+            self.assertEqual(fixture.server.handle_request(wire.RunWithdrawRequest("leave", run, "queue")), [wire.Ok()])
+            self.assertFalse(fixture.server.slots)
+            self.assertIsInstance(fixture.connect(peer).replies()[0], wire.LocalPlacementGranted)
+
     def test_either_named_machine_can_take_the_verify_run(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
 
@@ -16791,7 +16844,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                         "execution_transport=hana-gpu\nspot_candidate_regions=us-east-1\n"
                         + "# range: 1..60\napi_timeout_s=30\n# whole: 1..\nhana_gpu_runs_per_region=1\n")
                     destination = placement.PlacementDestination("ssh", target, target,
-                        RepositoryScope("hana", HANA_REPOSITORY), 1)
+                        RepositoryScope("hana", HANA_REPOSITORY))
                     remote = replace(remote, route=PinnedTarget(target), constraints=replace(remote.constraints,
                         candidates=(placement.PlacementCandidate(destination),), selection=placement.PinnedHost(target)))
                     _ = publish_candidate(fixture, remote)
@@ -17635,9 +17688,10 @@ class RunPlaceTests(unittest.TestCase):
 
     def test_replacement_keeps_the_head_move_and_its_follower(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+        from scripts.build_queue.test_place_take import run_number, show_number
 
         def unit_step(fixture: PlacementFixture, routed: bool,
-                      replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.AdmitRequest | wire.PlacementRequest:
+                      replaces: tuple[RunNumber, ...] = ()) -> wire.AdmitRequest | wire.PlacementRequest:
             if routed:
                 request = placement_request(fixture)
                 return replace(request, identity=replace(request.identity, unit="unit-board", job=StepJob("test-affected"),
@@ -17655,6 +17709,8 @@ class RunPlaceTests(unittest.TestCase):
                 for request in before:
                     self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
                 old = unit_step(fixture, routed)
+                assert isinstance(old.run, wire.RunIdentity)
+                show_number(fixture, old.run, run_number(old.run))
                 wait_type = wire.PlacementWait if routed else wire.Wait
                 self.assertIsInstance(fixture.server.handle_request(old)[0], wait_type)
                 fixture.clock.advance(1)
@@ -17684,8 +17740,7 @@ class RunPlaceTests(unittest.TestCase):
                         "unit-board", "another-actor", "", fixture.clock.now(), "keep first"))
 
                 fixture.clock.advance(1)
-                assert isinstance(old.run, wire.RunIdentity)
-                new = unit_step(fixture, routed, (old.run,))
+                new = unit_step(fixture, routed, (run_number(old.run),))
                 self.assertIsInstance(fixture.server.handle_request(new)[0], wait_type)
                 self.assertEqual(fixture.queue_pids(), [new.owner.pid, follower.owner.pid,
                                                         *(request.owner.pid for request in before)])
@@ -17699,17 +17754,20 @@ class RunPlaceTests(unittest.TestCase):
                     self.assertEqual(saved.moves[old_row.row_id], note)
 
     def test_replacement_gate_saves_its_move_id_with_the_inherited_arrival(self) -> None:
+        from scripts.build_queue.test_place_take import run_number, show_number
+
         with AdmissionFixture() as fixture:
             fixture.free(0)
             fixture.hold_starts()
             old = fixture.request(run=fixture.run_owner(), step="gate")
             old = replace(old, identity=replace(old.identity, unit="queue", job=StepJob("test-affected")))
+            assert isinstance(old.run, wire.RunIdentity)
+            show_number(fixture, old.run, run_number(old.run))
             self.assertIsInstance(fixture.server.handle_request(old)[0], wire.Wait)
             fixture.clock.advance(10)
             run = fixture.run_owner()
             new = fixture.request(run=run, step="gate")
-            assert isinstance(old.run, wire.RunIdentity)
-            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job, replaces=(old.run,)))
+            new = replace(new, identity=replace(new.identity, unit=old.identity.unit, job=old.identity.job, replaces=(run_number(old.run),)))
             peer = fixture.connect(new)
             self.assertIsInstance(peer.replies()[0], wire.Wait)
             row = fixture.server.waiters[new.episode].row
@@ -20125,7 +20183,39 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             self.assertEqual(partial.read_bytes(), original)
             assert isinstance(trace.state, memory_trace.TraceEnd)
             self.assertEqual(trace.state.coverage, memory_trace.IncompleteRun(memory_trace.IncompleteReason.RESTART))
-            self.assertIsInstance(run.store.newest_whole_run(trace.header.shape_key), memory_trace.NoMatchingWholeRun)
+            file, = run.store.finished_files(trace.header.shape_key, ended_since_ms=0)
+            self.assertIsNone(run.store.read_whole_run(file, trace.header.shape_key))
+
+    def test_general_nextest_records_the_test_start_without_a_log(self) -> None:
+        for step, late in (("nextest", False), ("nextest", True), ("clippy", False)):
+            with self.subTest(step=step, late=late), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.other=99\n")
+                run = self.grant(fixture, repository="other", step=step)
+
+                def start_tests() -> None:
+                    phase = buildlog_record.test_phase_context(
+                        wire.encode_record(run.grant.sampling_context), list(run.request.argv))
+                    phase.update(test_phase_peak_bytes=3 * GIB, test_phase_started_at=fixture.clock.now())
+                    path = run.sidecar.with_suffix(".test-phase.json")
+                    _ = path.write_text(json.dumps(phase))
+                    stamp = round(fixture.clock.now() * 1_000_000_000)
+                    os.utime(path, ns=(stamp, stamp))
+
+                def release() -> None:
+                    self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                        "general-release", run.grant.reservation, 0)), [wire.Ok()])
+
+                with mock.patch.object(progress, "CaptureReader", side_effect=AssertionError("a general step opened a log")):
+                    self.drive(fixture, run, 6, ((4.5 if late else 3, start_tests), (5, release)))
+                trace = self.sealed(run)
+                tests = step == "nextest"
+                self.assertEqual(trace.test_start, memory_trace.TestStarted(
+                    4500 if late else 3000, memory_trace.TestReserveUnavailable()) if tests else memory_trace.TestNotStarted())
+                self.assertEqual([sample.elapsed_ms for sample in trace.compile_samples],
+                                 [0, 2000] if tests and not late else [0, 2000, 4000])
+                self.assertEqual([sample.elapsed_ms for sample in trace.test_samples], [4000] if tests and not late else [])
+                assert isinstance(trace.state, memory_trace.TraceEnd)
+                self.assertEqual(trace.state.coverage, memory_trace.WholeRun())
 
     def test_other_scoped_steps_record_general_traces_and_unscoped_steps_record_none(self) -> None:
         for repository, step, scoped in (("other", "nextest", True), ("hana", "check", True), ("hana", "nextest", False)):

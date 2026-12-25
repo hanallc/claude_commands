@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import inspect
+import io
 import json
 import os
 import select
@@ -16,7 +17,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
@@ -37,6 +38,7 @@ from scripts.herdr import herdr, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import idle_transcript, live_detached_run
 from scripts.lib import conf, models_registry, session_folder, unit_runs
 from scripts.lint import style_review
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
 from scripts.lib.test_models_registry import write_registry
@@ -44,7 +46,7 @@ from scripts.production import hold_registry, staff, test_holds, test_worker as 
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture, use_test_tree, fixture_member
 from scripts.message import sessions
-from scripts.agents import stop_resume
+from scripts.agents import shutdown, stop_resume
 from scripts.usage import agents_log
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.whoami import quota_state
@@ -894,6 +896,13 @@ sys.setprofile(enter)
         self.assertEqual(damaged.returncode, 2, damaged.stdout + damaged.stderr)
         self.assertEqual(len(self.fixture.agent.submitted), 1)
         write_text_atomic(relocated_diff, "verified final diff\n")
+        prepared = state_path.read_bytes()
+        _ = staff.set_hold(key.staff_id, staff.Paused("now", "user", "Fixture pause."))
+        paused = self.launch_restored(resume)
+        self.assertEqual(paused.returncode, 2, paused.stdout + paused.stderr)
+        self.assertIn(f"The worker is paused. Run `agents resume {key.staff_id}`", paused.stderr)
+        self.assertEqual((state_path.read_bytes(), len(self.fixture.agent.submitted)), (prepared, 1))
+        _ = staff.set_hold(key.staff_id, staff.Active())
         read_diff: list[bytes] = []
         original_target_check = herdr.check_target
         stage_line = pass_record.dispatch_delivery(result.record).line
@@ -1373,6 +1382,55 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.turn_starts, 1)
 
+    def test_a_retry_of_an_open_pass_starts_a_paused_worker_only_after_agents_resume(self) -> None:
+        opened = self.native.opened("impl")
+        with patch.object(progress_history, "save_dispatch_delivery", side_effect=SystemExit(worker.ExitCode.UNCERTAIN)):
+            failed = self.launch("implement", "--to", "impl")
+        self.assertEqual(failed.returncode, worker.ExitCode.UNCERTAIN, failed.stdout + failed.stderr)
+        world, row = self.native.fixture.world, opened.row
+        _ = world.stop(row, world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        passed = worker_panes.worker_pass(row, self.session_dir)
+        self.assertEqual(passed["status"], "active")
+        path = pass_record.state_path(self.session_dir)
+        before = path.read_bytes(), len(world.launches)
+        refusal = f"impl: The worker is paused. Run `agents resume {row.id}`\n"
+        for repeat in (lambda: self.launch("implement", "--to", "impl"),
+                       lambda: retry_assignment(self.session_dir, "implement", str(passed["instance_id"]))):
+            result = repeat()
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertTrue(result.stderr.endswith(refusal), result.stderr)
+            self.assertEqual((path.read_bytes(), len(world.launches), self.turn_starts), (*before, 0))
+            self.assertEqual(staff.by_id(row.id), held)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "machines.conf")
+        director = herdr.TabSession("director-pane", "unit", "workspace", str(self.native.fixture.parent.current_session))
+        with (patch.object(world, "tab_sessions", return_value=[director]),
+              patch.object(world, "prompt") as instruction):
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(output):
+                self.assertEqual(shutdown.main(["resume", str(row.id)]), 0, output.getvalue())
+            current = staff.by_id(row.id)
+            assert current is not None
+            self.assertFalse(staff.is_paused_or_exited(current))
+            message = cast(str, instruction.call_args.args[1])
+            # A restart after the resume finds no pause, and gives the same saved command.
+            _ = world.stop(current, world)
+            self.assertIs(worker.restore(self.native.fixture.parent.id, only=frozenset({row.id}),
+                                         mode=worker.RestoreMode.RESTART), worker.ExitCode.OK)
+            self.assertEqual((instruction.call_count, instruction.call_args.args[1]), (2, message))
+        command = shlex.split(message.split("Run this saved command from your session shell: ", 1)[1])
+        self.assertEqual(command[command.index("--retry-pass") + 1], passed["instance_id"])
+        resumed = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.turn_starts, 1)
+        self.assertEqual(worker_panes.worker_pass(current, self.session_dir)["instance_id"], passed["instance_id"])
+        self.assertIs(self.native.finish("impl"), turn_end.TurnOutcome.DONE)
+        _ = world.stop(current, world)
+        _ = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        launches = len(world.launches)
+        completed = invoke_assignment(command[2:], os.environ.copy())
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual((self.turn_starts, len(world.launches)), (1, launches))
+
     def test_admitted_worker_refuses_the_original_new_worker_receipt(self) -> None:
         commands = record_worker_assignments(self)
         self.native.agent.finish_after = 100
@@ -1438,6 +1496,35 @@ class AssignLauncherTests(HookAssignmentFixture):
                 with patch.object(assign, "call", side_effect=call):
                     _ = retry_assignment(self.session_dir, "implement", str(slots["impl"]["instance_id"]))
                 self.assertEqual(["--model" in command for command in commands], [keeps_model])
+
+    def test_a_named_assignment_does_not_start_a_paused_or_exited_worker(self) -> None:
+        row = self.native.opened("impl").row
+        _ = self.native.fixture.world.stop(row, self.native.fixture.world)
+        state = self.session_dir / "progress_history_state.json"
+        initial, launches = state.read_bytes(), len(self.native.fixture.world.launches)
+        files = sorted(self.session_dir.rglob("*"))
+        for hold in (staff.Paused("now", "user", "Fixture pause."), staff.Exited("now", "user", "Fixture exit.")):
+            _ = staff.set_hold(row.id, staff.Active())
+            held = staff.set_hold(row.id, hold)
+            for option in ("--to", "--new-worker"):
+                with self.subTest(hold=hold, option=option):
+                    result = self.launch("implement", option, "impl", "--model", "gpt-other-sol")
+                    self.assertEqual((result.returncode, result.stderr),
+                                     (2, f"assign.sh: impl: The worker {'is paused' if isinstance(hold, staff.Paused) else 'exited'}. "
+                                      + f"Run `agents resume {row.id}`\n"), result.stdout)
+                    self.assertEqual((state.read_bytes(), sorted(self.session_dir.rglob("*"))), (initial, files))
+                    self.assertEqual((len(self.native.fixture.world.launches), self.turn_starts), (launches, 0))
+                    self.assertEqual(staff.by_id(row.id), held)
+
+    def test_an_unnamed_assignment_leaves_a_paused_worker_stopped(self) -> None:
+        row = self.native.opened("impl").row
+        _ = self.native.fixture.world.stop(row, self.native.fixture.world)
+        held = staff.set_hold(row.id, staff.Paused("now", "user", "Fixture pause."))
+        result = invoke_assignment(["--role", "implement", "--cwd", str(self.project), "--phase", "7",
+            "--prompt", str(self.prompt), "--paths", str(self.paths), "--session-dir", str(self.session_dir)], os.environ.copy())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.native.agent.row(self.native.agent.submitted[-1][0]).name, "impl2")
+        self.assertEqual(staff.by_id(row.id), held)
 
     def test_unnamed_assignment_finishes_the_selected_workers_pass_and_artifacts(self) -> None:
         commands = record_worker_assignments(self)

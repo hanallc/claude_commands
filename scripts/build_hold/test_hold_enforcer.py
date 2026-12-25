@@ -2602,6 +2602,73 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertIn("claims readable; enforcement resumes", errors.getvalue())
         self.assertEqual([row["pid"] for row in self.rows()], [10])
 
+    def judge_passes(self, passes: int) -> tuple[list[tuple[int, int]], list[list[bool]]]:
+        """Run fixture passes. Give the signals and the judgments of each pass: True is the clear judgment."""
+        signals: list[tuple[int, int]] = []
+        judgments: list[list[bool]] = []
+
+        def end_pass(_seconds: float) -> None:
+            judgments.append([cast(bool, call.kwargs.get("drain", False)) for call in judge.call_args_list])
+            judge.reset_mock()
+            if len(judgments) == passes:
+                for path in self.holders.iterdir():
+                    path.unlink()
+
+        stopper = hold_enforcer.StopBuildsAndTests(
+            self.proc, signal_process=lambda pid, signum: signals.append((pid, signum)), clock=lambda: 0)
+        with mock.patch.object(hold_enforcer, "decide_builds", side_effect=hold_enforcer.decide_builds) as judge, \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(hold_enforcer.run(
+                self.proc, self.holders, self.root / "enforcer", uid=self.uid, enforcer_pid=999,
+                stopper=stopper, sleep=end_pass, cgroup_root=self.root / "cgroup"), 0)
+        return signals, judgments
+
+    def test_a_drain_pass_judges_the_builds_once(self) -> None:
+        _ = self.process(10, "bash", start=9_000, argv=("bash", "verify.sh", "check"))
+        _ = self.process(20, "cargo", argv=("cargo", "check"))
+        signals, judgments = self.judge_passes(2)
+        self.assertEqual(judgments, [[False], [False]])
+        self.assertEqual(signals, [(20, signal.SIGTERM)])
+
+    def test_a_clear_stops_an_old_gate_and_then_judges_the_builds_once(self) -> None:
+        _ = self.process(10, "bash", start=9_000, argv=("bash", "verify.sh", "check"))
+        _ = self.process(20, "bash", start=11_000, argv=("bash", "verify.sh", "check"))
+        holder = build_hold.read_holder(self.holders / "holder")
+        with mock.patch.object(time, "clock_gettime_ns", return_value=100_000_000_000), \
+             mock.patch.object(os, "sysconf", return_value=100):
+            hold_enforcer.record_clear_cutoff(build_hold.HolderIdentity(holder.key, holder.name), holder.since)
+        # A later drain has the cutoff 0. It must not hide the cutoff of the clear.
+        _ = (self.holders / "drain").write_text(json.dumps({
+            "holder": "drainer", "since": datetime.fromtimestamp(200, timezone.utc).isoformat(),
+            "for": "timed drain", "release_eta": "unknown", "keep": [],
+        }))
+        signals, judgments = self.judge_passes(2)
+        self.assertEqual(judgments, [[True, False], [False]])
+        self.assertEqual(signals, [(10, signal.SIGTERM)])
+
+    def test_the_parent_search_runs_only_for_matching_processes_in_the_same_order(self) -> None:
+        _ = self.process(50, "bash", argv=("bash", "verify.sh", "check"))
+        _ = self.process(30, "cargo", parent=50, argv=("cargo", "check"))
+        _ = self.process(20, "rustc", parent=30)
+        _ = self.process(40, "cargo", argv=("cargo", "test"), session="holder")
+        _ = self.process(60, "cargo", argv=("cargo", "build"))
+        _ = self.process(10, "sleep", parent=50)
+        _ = self.process(70, "cargo", argv=("cargo", "build"))
+        table = self.table()
+        table[70] = replace(table[70], uid=self.uid + 1)
+        holders = build_hold.home_holds(self.holders).in_force
+        for name, pids in (("low PID first", sorted(table)), ("high PID first", sorted(table, reverse=True))):
+            with self.subTest(name), \
+                 mock.patch.object(build_hold, "audit_ancestors", side_effect=build_hold.audit_ancestors) as search:
+                decisions = hold_enforcer.decide_builds(
+                    {pid: table[pid] for pid in pids}, holders, self.uid, 999, frozenset())
+                self.assertEqual([(item.process.identity.pid, type(item)) for item in decisions], [
+                    (40, hold_enforcer.AllowedBuild), (50, hold_enforcer.AllowedBuild),
+                    (60, hold_enforcer.WouldStopBuild), (30, hold_enforcer.WouldStopBuild),
+                    (20, hold_enforcer.WouldStopBuild)])
+                searched = {cast(build_hold.AuditProcess, call.args[0]).identity.pid for call in search.call_args_list}
+                self.assertEqual(searched, {20, 30, 40, 50, 60})
+
     def test_clear_cutoff_requires_the_same_hold_and_boot(self) -> None:
         holder = build_hold.read_holder(self.holders / "holder")
         self.assertEqual(hold_enforcer.read_clear_cutoff(holder), 0)

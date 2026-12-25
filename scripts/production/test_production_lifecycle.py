@@ -715,11 +715,12 @@ class LifecycleTests(LifecycleFixture):
     def test_legacy_open_and_wrap_submit_sweeps_after_main_pushes(self) -> None:
         submitted: list[str] = []
 
-        def record_submission(source: Path) -> None:
+        def record_submission(source: Path, merged: output_sweep_request.MergedCommits | output_sweep_request.UnknownMerge) -> None:
             self.assertEqual(source, self.checkout)
+            del merged
             submitted.append(self.git("rev-parse", "refs/heads/main", cwd=self.origin))
 
-        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep", side_effect=record_submission):
+        with mock.patch.object(output_sweep_request, "submit_merged_worktree_sweep", side_effect=record_submission):
             with self.subTest(action="open"):
                 self.write(self.doc, self.doc.read_text().replace("`production`", "`main`"))
                 _ = self.git("commit", "-am", "Use main for the fixture production")

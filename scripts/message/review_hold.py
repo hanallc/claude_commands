@@ -39,6 +39,7 @@ from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_byt
 from scripts.lib.python_startup.message_paths import MessagePaths, pause_directory
 from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
+from scripts.message.batch_key import DIRECTOR_BATCH_PREFIX as DIRECTOR_BATCH_PREFIX
 
 if TYPE_CHECKING:
     from scripts.production.staff import Kind, StaffId, StaffRow, StaffSnapshot
@@ -85,7 +86,6 @@ def read_and_format_review(path: Path) -> Generator[None]:
 
 
 URGENT_PREFIX = "URGENT:"
-DIRECTOR_BATCH_PREFIX = "director:"
 MIGRATED_BATCH_PREFIX = "migrated-batch:"
 RELEASED_AT = "Released at "
 PAUSE_NOTICE = "Finish your current turn. Hold at the prompt. Do not start new work. Wait for agents resume."
@@ -805,13 +805,19 @@ def remember_legacy_hold_owner(identity: StaffId, session: str) -> bool:
     return True
 
 
-def staff_legacy_review_keys(identity: str, *sessions: str) -> tuple[LegacyReviewHoldKey, ...]:
+def staff_legacy_review_keys(identity: str, *sessions: str, require_readable: bool = False) -> tuple[LegacyReviewHoldKey, ...]:
+    """Find the old review holds of a member. An unreadable folder gives one line, or the error with `require_readable`."""
     directory = _legacy_hold_owner_directory(identity)
     try:
+        if require_readable and _legacy_hold_directory().exists():
+            # The search for the migrated groups does not report an unreadable folder.
+            _ = os.listdir(_legacy_hold_directory())
         retained = sorted(path.name for path in directory.iterdir() if not path.name.startswith("."))
     except FileNotFoundError:
         retained = []
     except OSError as error:
+        if require_readable:
+            raise
         print(f"saved review messages: {directory}: {error}", file=sys.stderr)
         retained = []
     pattern = f"{MIGRATED_BATCH_PREFIX}{quote(identity, safe='')}:*.json"
@@ -2074,10 +2080,20 @@ def _has_release_timer(state: RecipientBatchState) -> bool:
 
 
 def renew_release_timer(key: BatchRecipientKey, unit: str = "") -> None:
-    """Replace the service that owns the worker or restore a missing timer."""
+    """Replace the service that owns the worker or restore a missing timer.
+
+    A mailbox that send.py does not own gets no new timer.
+    """
+    from scripts.message import mailbox_guard
+
     with try_director_release_locks(), _locked(key.state_path):
         state = _read_state(key.state_path)
         if not (state.messages or state.reservations or _pause_transfer_needs_recovery(key, state)):
+            return
+        owner = state.director_owner
+        try:
+            mailbox_guard.require_old_mailbox(key.value, "" if isinstance(owner, NoDirectorBatchOwner) else owner)
+        except mailbox_guard.MailboxNotOwned:
             return
         if not unit:
             scheduled = _schedule_pending(key, state, time())
@@ -2692,8 +2708,12 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation: DirectorBatchGeneration | NoDirectorBatchGeneration = NoDirectorBatchGeneration.UNPROVED,
                           director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED,
                           ) -> AlreadyKeptForReview | ProducerReleaseTime:
+    # The guard imports this module.
+    from scripts.message import mailbox_guard
+
     path = key.state_path
     with _locked(path):
+        mailbox_guard.require_old_mailbox(key.value, "" if isinstance(director_owner, NoDirectorBatchOwner) else director_owner)
         state = _read_state(path)
         if (wait is BatchWait.DIRECTOR and state.saved
                 and (state.generation != generation or (

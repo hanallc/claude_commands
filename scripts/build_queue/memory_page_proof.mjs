@@ -12,6 +12,7 @@
 // Add --macroute as the fourth argument for the Mac route and width images.
 // Use --step-call as the third argument for the Step cell command tooltip proof.
 // Use --headcount to compare the Running and Queued headers.
+// Use <output-folder> --free-band to check the Waiting band and capture its wide and narrow Free bar.
 // Use --build-tools as the third argument for the Build tools proof.
 // Use --ci-services with a private memory.json copy for the CI service proof.
 // Use --outside-queue after the output folder to check the outside command table.
@@ -48,7 +49,7 @@
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
 import {accessSync, constants, statSync, writeSync} from 'node:fs';
-import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
+import {copyFile, cp, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -100,6 +101,7 @@ const focusProof = previousPage === '--focus-controls';
 const newItemProof = focusProof || previousPage === '--new-item-focus';
 const swapFocusProof = focusProof || previousPage === '--swap-focus';
 const capMotionProof = previousPage === '--cap-motion';
+const freeBandProof = previousPage === '--free-band';
 const parentSpaceProof = focusProof || previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
@@ -127,7 +129,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || runningCardShots || standingProof || handlerTipProof
   || runningHeaderShot || outsideQueueProof || killProof || newItemProof || swapFocusProof
-  || parentSpaceProof || capMotionProof || stepCountShot || waitingReasonsProof || machineFilterProof;
+  || parentSpaceProof || capMotionProof || freeBandProof || stepCountShot || waitingReasonsProof || machineFilterProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -398,6 +400,62 @@ function waitForMoveHandle(evaluate, rowId) {
   })`);
 }
 
+// List 5826: each memory bar starts directly after the unit names, so no waiting note sets the width of the name column.
+// Each note uses the free space on its row, also on a cloud row. A note that does not fit ends in an ellipsis,
+// and the row hover gives its full text.
+async function checkWaitingNotes(evaluate, width) {
+  const orderNote = 'Took the place of its waiting run.';
+  const longNote = Array(12).fill(orderNote).join(' ');
+  const shown = await evaluate(`(() => {
+    const served = latest;
+    const sample = served.waiters.find(row => row.key === 'gate-proof-caller');
+    const noted = [
+      {...sample, key:'note-order', order_note:${JSON.stringify(orderNote)}},
+      {...sample, key:'note-cloud', kind:'cloud', chart_status:'AWS slot', order_note:${JSON.stringify(orderNote)}},
+      {...sample, key:'note-long', order_note:${JSON.stringify(longNote)}},
+    ];
+    latest = {...served, waiters:[...served.waiters, ...noted]};
+    showWalk(latest);
+    const walk = document.querySelector('#walk');
+    const barStart = () => walk.querySelector('.wrow .track').getBoundingClientRect().left;
+    const textBoxes = element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return [...range.getClientRects()];
+    };
+    const tableLeft = walk.querySelector('.walk-table').getBoundingClientRect().left;
+    const notes = noted.map(({key, order_note}) => {
+      const row = walk.querySelector('.wrow[data-tip="wait:' + key + '"]');
+      const note = [...row.querySelectorAll('.wait-note')].find(line => line.textContent === order_note);
+      const box = note.getBoundingClientRect();
+      const marks = [...row.querySelectorAll('.track > *, .bar-amount')].map(mark => mark.getBoundingClientRect())
+        .concat([...row.querySelectorAll('.cloud-status .amounts')].flatMap(textBoxes));
+      return {key, cut:note.scrollWidth > note.clientWidth, ellipsis:getComputedStyle(note).textOverflow === 'ellipsis',
+        pastNames:box.right > row.querySelector('.row-label').getBoundingClientRect().right, beforeTable:box.right <= tableLeft,
+        // Two lines of text can share one pixel at their edges.
+        coversMark:marks.some(mark => mark.width > 0 && mark.left < box.right && mark.right > box.left
+          && mark.top < box.bottom - 1 && mark.bottom > box.top + 1),
+        hoverHasText:tipText('wait:' + key, latest).join('\\n').includes(order_note)};
+    });
+    const withNotes = barStart();
+    for (const note of walk.querySelectorAll('.row-label .wait-note')) note.remove();
+    fitLabels();
+    const withoutNotes = barStart();
+    latest = served;
+    showWalk(served);
+    return {withNotes, withoutNotes, notes};
+  })()`);
+  const details = JSON.stringify(shown);
+  assert.equal(shown.withNotes, shown.withoutNotes, `A waiting note moves the memory bars at ${width} px: ${details}`);
+  assert.deepEqual(shown.notes.map(note => [note.key, note.cut]),
+    [['note-order', false], ['note-cloud', false], ['note-long', true]], `A waiting note has the wrong room at ${width} px: ${details}`);
+  for (const note of shown.notes) {
+    assert.ok(note.pastNames, `${note.key} does not use the free space on its row at ${width} px: ${details}`);
+    assert.ok(note.beforeTable && !note.coversMark, `${note.key} covers other text or a bar at ${width} px: ${details}`);
+    assert.ok(note.ellipsis && note.hoverHasText, `${note.key} does not give its full text at ${width} px: ${details}`);
+  }
+}
+
 // nate's standing orders for the Builds page (docs/plans/builds-page-standing-orders.md), checked at 1440 px and 900 px
 // on the served reading, which has rows in the shape of the live feed. The path names the page to check.
 // With a shot folder, save the Running and Queued card and a crop of the four-icon row.
@@ -431,7 +489,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         const name = chart.querySelector('.name');
         const unit = name.querySelector('[data-color-text="role.unit-director"]');
         const title = center(firstLine(name));
-        const grip = chart.querySelector('.queue-grip');
+        const grip = table.querySelector('.queue-grip');
         return {key, kind, unit:data?.title?.unit || '', machine:data?.machine || '', targets:data?.targets || [],
           runner:data?.runner || '', why:data?.why || '', nameLeft:name.getBoundingClientRect().left,
           nameRole:name.querySelector('[data-color-text]')?.dataset.colorText || '',
@@ -439,7 +497,13 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           smallLines:[...chart.querySelectorAll('.row-label :is(.owner, .wait-note)')].filter(line => line.textContent.trim())
             .map(line => line.className),
           movable:kind === 'wait' && data?.move?.movable !== false, title:name.textContent,
-          grip:!!grip, gripOverlap:grip ? grip.getBoundingClientRect().right > name.getBoundingClientRect().left : false,
+          grip:!!grip, gripBox:grip ? (() => {
+            const press = grip.getBoundingClientRect(), own = table.getBoundingClientRect();
+            const icon = grip.querySelector('svg').getBoundingClientRect();
+            return {above:own.top - press.top, below:press.bottom - own.bottom, height:press.height,
+              iconOffset:center(icon) - center(firstLine(grip.parentElement))};
+          })() : null,
+          gripOverlap:grip ? grip.getBoundingClientRect().right > firstLine(grip.parentElement).left : false,
           owner:chart.querySelector('.owner')?.textContent || '',
           unitName:unit?.textContent || '', unitColor:unit ? getComputedStyle(unit).color : '', rowColor:getComputedStyle(chart).color,
           // A Machine icon has no text, so its box stands for its first line.
@@ -562,8 +626,9 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
     const word = name => new RegExp('(^|[^a-z-])' + name.toLowerCase() + '([^a-z-]|$)');
     assert.ok(shown.rows.some(row => row.smallLines.includes('wait-note')),
       `The real-shape rows show no waiting note at ${width} px.`);
-    const waitLefts = new Set(shown.rows.filter(row => row.kind === 'wait').map(row => Math.round(row.nameLeft)));
-    assert.equal(waitLefts.size, 1, `Order 9: the waiting row titles do not line up at ${width} px: ${[...waitLefts]}`);
+    // List 5826: the handle is in the table, so the Running and Waiting titles share one left edge.
+    const titleLefts = new Set(shown.rows.filter(row => ['row', 'wait'].includes(row.kind)).map(row => Math.round(row.nameLeft)));
+    assert.equal(titleLefts.size, 1, `Order 9: the row titles do not line up at ${width} px: ${[...titleLefts]}`);
     for (const row of shown.rows) {
       const where = `${row.key} at ${width} px`;
       if (row.unit) {
@@ -579,7 +644,14 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       // Form with a reason: a Mac-only waiting step has no memory box, because the chart shows natedev memory.
       if (row.why === 'target') assert.equal(row.memoryBox, false, `Form: ${where}, a Mac-only step, has a memory box.`);
       assert.equal(row.grip, row.movable, `Order 9: ${where} has the wrong reorder handle state.`);
-      assert.equal(row.gripOverlap, false, `Order 9: the reorder handle of ${where} covers its title.`);
+      assert.equal(row.gripOverlap, false, `Order 9: the reorder handle of ${where} covers its place number.`);
+      if (row.gripBox) {
+        // A press in one row must not lift the row under it.
+        const {above, below, height, iconOffset} = row.gripBox, box = JSON.stringify(row.gripBox);
+        assert.ok(above < 0.1 && below < 0.1, `Order 9: the press area of the handle of ${where} leaves its row: ${box}`);
+        assert.ok(height >= 28, `Order 9: the press area of the handle of ${where} is less than 28 px high: ${box}`);
+        assert.ok(Math.abs(iconOffset) <= 2, `Order 9: the handle of ${where} is not in line with its place number: ${box}`);
+      }
       assert.deepEqual(row.offsets.filter(([, offset]) => Math.abs(offset) > 2), [],
         `Order 8: a table cell of ${where} is not in line with the first line of the row title.`);
       if (row.kind === 'tools') continue;
@@ -589,6 +661,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       for (const machine of machines)
         assert.match(row.hover, word(machine), `Orders 3 and 5: the hover of ${where} does not name ${machine}.`);
     }
+    if (path === 'memory_live.html') await checkWaitingNotes(evaluate, width);
   }
 }
 
@@ -750,7 +823,8 @@ function capProofTools() {
   fitLabels();
   const b = {...a, cap:a.cap + 8, read_at:a.read_at + 1, room:a.room + 8,
     ram:{...a.ram, cap_bytes:a.ram.cap_bytes + 8*gib, room_bytes:a.ram.room_bytes + 8*gib},
-    waiters:[{...a.waiters[0], order_note:'Waiting for the next step'}, ...a.waiters.slice(1)]};
+    // The longer unit name widens the name column, so the tracks move with the cap. A note does not widen it (List 5826).
+    waiters:[{...a.waiters[0], unit:'release-validation', order_note:'Waiting for the next step'}, ...a.waiters.slice(1)]};
   const pauseMove = async (first = a, second = b) => {
     render(first);
     await finish();
@@ -903,8 +977,74 @@ function capProofTools() {
     await finish(waitMoves);
     const waitFinal = box(newWait);
 
+    // The Free amount follows its drawn bar: dark inside the bar, or normal beside it.
+    const small = {...a, cap:a.cap - a.room + 1, room:1,
+      ram:{...a.ram, cap_bytes:a.ram.cap_bytes - a.ram.room_bytes + gib, room_bytes:gib}};
+    render(small);
+    await finish();
+    render(b);
+    const freeMoves = document.getAnimations();
+    const freeFrames = [];
+    for (const time of [0, 100, 200, 300, 450, 599]) {
+      frame(freeMoves, time);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const label = document.querySelector('.free-amount'), text = label.getBoundingClientRect();
+      const drawn = document.querySelector('.queue-head .roomb').getBoundingClientRect();
+      const inside = label.classList.contains('in-bar');
+      const normal = getComputedStyle(label).color === getComputedStyle(label.parentElement).color;
+      freeFrames.push({inside, right:inside ? !normal && text.left >= drawn.left && text.right <= drawn.right
+        : normal && (Math.abs(drawn.left - text.right - 6) <= 1 || Math.abs(text.left - drawn.right - 6) <= 1)});
+    }
+    await finish(freeMoves);
+
+    // The bar and its amount do not cover the title: a second line stays until the motion ends.
+    const bandReading = (cap, used) => ({...a, cap, room:cap - used, taken:used, ram:{...a.ram, cap_bytes:cap * gib,
+      room_bytes:(cap - used) * gib, build_covered_bytes:used * gib, build_target_bytes:used * gib,
+      queued_builds_bytes:0, build_tools_bytes:0, ci_bytes:0}});
+    const bandState = () => {
+      const band = document.querySelector('.walk-chart .queue-head');
+      const title = band.querySelector('.queue-title').getBoundingClientRect();
+      return {height:band.getBoundingClientRect().height, covered:['.roomb', '.free-amount'].some(part => {
+        const box = band.querySelector(part).getBoundingClientRect();
+        return box.left < title.right && title.left < box.right && box.top < title.bottom && title.top < box.bottom;
+      })};
+    };
+    const nextFrames = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bandMotion = async (first, second, interrupt) => {
+      render(first);
+      await finish();
+      await nextFrames();
+      const states = [bandState()];
+      render(second);
+      for (const time of [0, 60, 180, 300, 599]) {
+        frame(document.getAnimations(), time);
+        await nextFrames();
+        states.push(bandState());
+        if (time === 180 && interrupt) render(interrupt);
+      }
+      await finish();
+      await nextFrames();
+      const last = bandState(), lines = lineParts();
+      fitLabels();
+      return {heights:states.map(state => state.height), covered:states.some(state => state.covered) || last.covered,
+        last:last.height, settled:equalParts(lines, lineParts())};
+    };
+    const wideCap = bandReading(28, 16), idleCap = bandReading(24, 0);
+    const bandMotions = {
+      bar:await bandMotion(idleCap, wideCap), amount:await bandMotion(bandReading(6, 5), bandReading(17, 16)),
+      open:await bandMotion(wideCap, idleCap),
+      refreshed:await bandMotion(idleCap, wideCap, {...wideCap, read_at:wideCap.read_at + 1}),
+      returned:await bandMotion(idleCap, wideCap, idleCap),
+    };
+    const bandLast = {bar:44, amount:44, open:60, refreshed:44, returned:60};
+
     const moving = moves.length > 0;
     const checks = {
+      'free-amount-follows-bar': freeMoves.length > 0 && freeFrames.every(part => part.right) &&
+        !freeFrames[0].inside && freeFrames.at(-1).inside,
+      'second-line-until-motion-end': Object.entries(bandMotions).every(([name, {heights, covered, last, settled}]) =>
+        !covered && settled && last === bandLast[name] && heights[0] === (name === 'open' ? 44 : 60) &&
+        heights.slice(1).every(height => height === 60)),
       'cap-and-table-midpoint': fixed.every(key => properties(key, ['transform']) &&
         near(start[key].left, old[key].left) && between(middle[key].left, old[key].left, final[key].left)),
       'bars-midpoint': bars.some(key => expectedStart[key].width > 0) && bars.every(key =>
@@ -929,7 +1069,7 @@ function capProofTools() {
         waitFinal.width > 2 && waitMoves.length > 0 && !waitMoves.some(animation => animation.effect.target === newWait) &&
         allMatch({wait:waitStart}, {wait:waitFinal}),
     };
-    return {checks, gaps:{oldParts, movingParts, finalParts, noteY, noteLeft:note.left, noteRight:note.right,
+    return {checks, freeFrames, bandMotions, gaps:{oldParts, movingParts, finalParts, noteY, noteLeft:note.left, noteRight:note.right,
       oldCap:old['walk cap'].left, finalCap:final['walk cap'].left},
       track:{from:[from.left, from.right], to:[trackBounds.left, trackBounds.right], start:[now.left, now.right],
         final:railFinal.width, firstStep, contained:samples.map(parts => parts.every(part => part.contained))},
@@ -1018,8 +1158,9 @@ try {
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
   const sharedFixture = liveAwsCostSource || runningCardShots ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
-    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
+    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
+    await cp(join(sharedFixture, 'program_memory'), join(folder, 'program_memory'), {recursive:true});
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
   const runningFixtures = runningCardShots
@@ -1262,7 +1403,17 @@ try {
     if (unnamedPlace >= 0) members.splice(unnamedPlace, 0, unnamed);
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
+  // The chart file of a run: from the fixture folder, or from chartFiles when a check gives its own. chartHold delays the reply.
+  let chartReads = 0, chartHold;
+  const chartFiles = new Map();
   const server = createServer(async (req, res) => {
+    if (req.url.startsWith('/program_memory/')) {
+      chartReads++;
+      await chartHold;
+      const chart = chartFiles.get(req.url) ?? await readFile(join(folder, req.url), 'utf8').catch(() => null);
+      res.writeHead(chart === null ? 404 : 200, {'Content-Type':'application/json'}).end(chart ?? '{}');
+      return;
+    }
     if (req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/confirm')) {
       // The page confirms each final reply. This request is not a Kill result.
       res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
@@ -1641,6 +1792,69 @@ try {
             console.log(JSON.stringify({pass:true,proof:'Cap motion',checks}));
             break browserProof;
           }
+        }
+        if (freeBandProof) {
+          // List 1165: the Running title and the Waiting row have one band look. Free is in its bar, or left of a narrow bar.
+          // Near the title, the bar and its amount are on a second line.
+          const gib = 1024 ** 3, wideFree = Math.round(19.2 * gib);
+          const {queued_builds_bytes, build_covered_bytes, build_tools_bytes, ci_bytes = 0} = base.ram;
+          const cap_bytes = queued_builds_bytes + build_covered_bytes + build_tools_bytes + ci_bytes + wideFree;
+          const shots = [], trackLeft = {};
+          for (const [name, width, room_bytes, lines] of [['wide', 1440, wideFree, 1], ['narrow', 1440, gib, 1],
+            ['idle', 1440, cap_bytes, 2], ['phone', 390, wideFree, 2]]) {
+            await call('Emulation.setDeviceMetricsOverride', {width,height:1100,deviceScaleFactor:1,mobile:false});
+            const idle = room_bytes === cap_bytes;
+            const reserve = idle ? 0 : build_covered_bytes + wideFree - room_bytes;
+            servedReading = {...base, walk:base.walk.slice(0, 1), move_revision:base.move_revision || 'free-band',
+              cap:cap_bytes / gib, room:room_bytes / gib, taken:(cap_bytes - room_bytes) / gib,
+              ram:{...base.ram, cap_bytes, room_bytes, build_covered_bytes:reserve, build_target_bytes:reserve,
+                ...(idle && {queued_builds_bytes:0, build_tools_bytes:0, ci_bytes:0})}};
+            await navigate('memory_live.html', false);
+            const shown = await evaluate(`(() => {
+              document.querySelector('.legend-box').open = false;
+              const walk = document.querySelector('#walk');
+              const box = element => element.getBoundingClientRect();
+              const head = document.querySelector('.walk-head'), band = walk.querySelector('.walk-chart .queue-head');
+              const title = band.querySelector('.queue-title'), bar = band.querySelector('.roomb');
+              const free = band.querySelector('.free-amount'), column = walk.querySelector('.walk-table tr.queue-head .step');
+              const middle = element => (box(element).top + box(element).bottom) / 2;
+              const card = box(walk.closest('.card')), top = box(head).top - 12;
+              const bottom = Math.max(...[...walk.querySelectorAll('.wait-first')].map(row => box(row).bottom)) + 4;
+              const [words, count] = title.children, memory = band.querySelector('.track');
+              return {text:free.textContent, title:title.textContent, labels:band.querySelectorAll('.free-amount').length,
+                titleFits:words.scrollWidth <= words.clientWidth,
+                offsets:[(middle(title) + middle(memory)) / 2, middle(column)].map(center => center - middle(band)),
+                lines:box(memory).top >= box(title).bottom ? 2 : 1, amountOffset:middle(free) - middle(bar),
+                countCut:box(count).width < count.scrollWidth - 1 || box(count).right > box(title).right + 1 || box(title).right > box(column.parentElement).left,
+                trackLeft:box(memory).left, height:box(band).height,
+                inside:free.classList.contains('in-bar'), left:box(free).left - box(bar).left, right:box(bar).right - box(free).right,
+                barGap:box(bar).left - box(free).right,
+                titleGap:Math.min(box(free).left, box(bar).left) - box(title).right,
+                bands:[getComputedStyle(head).backgroundColor, getComputedStyle(band, '::before').backgroundColor],
+                clip:{x:card.left + scrollX, y:top + scrollY, width:card.width, height:bottom - top, scale:1}};
+            })()`);
+            const detail = JSON.stringify(shown);
+            assert.equal(shown.text, `Free ${(room_bytes / gib).toFixed(1)} GiB`);
+            assert.ok(shown.title.startsWith('Waiting, in queue order') && !shown.countCut, detail);
+            // On a phone the title words end in an ellipsis before the table. The count is never cut.
+            assert.equal(shown.titleFits, width === 1440, detail);
+            assert.ok(shown.lines === lines && (lines === 2 || shown.titleGap >= 6), detail);
+            assert.ok(shown.labels === 1 && shown.height === (lines === 2 ? 60 : 44), detail);
+            assert.ok([...shown.offsets, shown.amountOffset].every(offset => Math.abs(offset) <= 1), detail);
+            assert.equal(shown.bands[0], shown.bands[1]);
+            // The memory use does not move the tracks.
+            trackLeft[name] = shown.trackLeft;
+            if (name === 'idle') assert.equal(shown.trackLeft, trackLeft.wide, detail);
+            if (shown.inside) assert.ok(Math.abs(shown.left - shown.right) <= 1 && shown.left >= 6, detail);
+            else assert.ok(Math.abs(shown.barGap - 6) <= 1, detail);
+            assert.equal(shown.inside, name === 'wide' || name === 'idle', detail);
+            const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
+            const path = join(folder, `${name}.png`);
+            await writeFile(path, Buffer.from(shot.data,'base64'));
+            shots.push(path);
+          }
+          console.log(JSON.stringify({pass:true,proof:'Waiting band',shots}));
+          break browserProof;
         }
         if (stepCountShot) {
           servedReading = readings.step_count;
@@ -3321,8 +3535,9 @@ try {
               const keys = [...latest.walk.map(row => 'row:' + row.key), 'wait:' + latest.waiters[0].key];
               const box = walk.closest('.card').getBoundingClientRect();
               const keptDeadline = table('held:proof-kept')?.querySelector('.duration');
-              const waitingName = chart(keys[4]).querySelector('.name');
-              const handle = chart(keys[4]).querySelector('.queue-grip');
+              const handle = table(keys[4]).querySelector('.queue-grip');
+              const placeNumber = document.createRange();
+              if (handle) placeNumber.selectNodeContents(handle.nextSibling);
               const iconDetails = icon => [icon?.getAttribute('aria-label'), icon?.dataset.machine,
                 icon?.querySelector('svg use')?.getAttribute('href'),
                 icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
@@ -3353,7 +3568,7 @@ try {
                 colors:[chart(keys[0]),chart(keys[2]),chart(keys[4])].map(row => [
                   row.querySelector('.name [data-color-text]')?.dataset.colorText,
                   row.querySelector('.owner [data-color-text]')?.dataset.colorText]),
-                handleFits:handle?.getBoundingClientRect().right <= waitingName.getBoundingClientRect().left,
+                handleFits:handle?.getBoundingClientRect().right <= placeNumber.getBoundingClientRect().left,
                 machineColors:[...walk.querySelectorAll('tbody td.machine .machine')].map(icon => [icon.dataset.machine,
                   getComputedStyle(icon).color, getComputedStyle(icon.closest('tr')).color]),
                 clip:{x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1}};
@@ -3384,7 +3599,7 @@ try {
               // The failed job is the Step cell, so the note does not repeat it (List 2696).
               assert.match(rows.keptNote, /its last run failed$/);
               assert.doesNotMatch(rows.keptNote, /\bgate\b/);
-              if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
+              if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the place number at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
               assert.deepEqual(rows.machineColors.filter(([, color, row]) => color === row).map(([name]) => name), [],
                 'A Machine icon has no machine color.');
@@ -3502,7 +3717,7 @@ try {
                 style.textContent = 'html { overflow-y: scroll; } html::-webkit-scrollbar { width: 15px; }';
                 document.head.append(style);
                 const walk = latest.walk.map(row => row.key === 'shot-guest'
-                  ? {...row, about:'This text checks the height of the tooltip. '.repeat(12), about_parts:undefined}
+                  ? {...row, about:'This text checks the height of the tooltip. '.repeat(12), about_parts:undefined, changes:undefined}
                   : row);
                 latest = {...latest, walk};
                 const icon = document.querySelector('tr[data-tip="row:shot-guest"] .machine-icon');
@@ -3650,8 +3865,10 @@ try {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');
             const scroll = document.querySelector('.walk-scroll');
-            const left = scroll.getBoundingClientRect().left + scroll.clientLeft;
-            const right = left + scroll.clientWidth;
+            const {paddingLeft, paddingRight} = getComputedStyle(scroll);
+            const box = scroll.getBoundingClientRect();
+            const left = box.left + parseFloat(paddingLeft);
+            const right = box.left + scroll.clientWidth - parseFloat(paddingRight);
             const gap = parseFloat(getComputedStyle(document.querySelector('.walk-head')).columnGap);
             const machineCenter = machine.left + machine.width / 2;
             const center = Math.max(title.right + gap + group.width / 2, Math.min(machineCenter, right - group.width / 2));
@@ -4029,7 +4246,7 @@ try {
         await waitForMoveHandle(evaluate, 'typesafe');
         const snapshot = () => evaluate(`({
           handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
-          lifted:document.querySelector('.wrow.queue-lift .queue-grip')?.dataset.moveId,
+          lifted:document.querySelector('tr.queue-lift .queue-grip')?.dataset.moveId,
           places:[...document.querySelectorAll('tr.wait td.place')].map(cell => cell.textContent),
           line:document.querySelector('#queue-status').textContent,
           action:document.querySelector('#queue-feedback button')?.textContent ?? '',
@@ -4702,7 +4919,7 @@ try {
         const source = base.walk.find(row => row.queued && !row.ci);
         assert.ok(source);
         const key = 'row:running-tip';
-        const programMemory = JSON.parse(await readFile(join(folder, 'program_memory.json'), 'utf8'));
+        const programMemoryPath = 'program_memory/running-tip.json';
         const run = {...source, key:'running-tip', name:'research nextest hana', unit:'research', showrunner:'hana',
           title:{unit:'research',step:'nextest hana'}, caller:'research', runner:'', detail:'',
           about:'Runs the selected tests', machine:'natedev', started_at:fixtureTime-600, used:2.1, reserved:9.6,
@@ -4712,13 +4929,55 @@ try {
           progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
           run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
             path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
-          program_memory:programMemory, cpu:{seconds:1412.4}};
+          program_memory:programMemoryPath, cpu:{seconds:1412.4}};
         servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+        // One chart of each height that the parts of a run can give, a chart that is missing, and last the chart of the run.
+        const chart = JSON.parse(await readFile(join(folder, programMemoryPath), 'utf8'));
+        const withoutTests = {...chart, test_reserve:null, live:{...chart.live, test:null},
+          past:{...chart.past, test:null, hana_crate_bands:[], hana_compile_ms:0}};
+        const chartCases = {'no-past':{...chart, past:null, peak_run:null, test_reserve:null}, 'no-tests':withoutTests,
+          'two-crate-parts':{...chart, past:{...chart.past, hana_crate_bands:[[1000,4000],[8000,12000]], hana_compile_ms:7000}}};
+        for (const [name, value] of Object.entries(chartCases)) chartFiles.set(`/program_memory/${name}.json`, JSON.stringify(value));
+        const chartPaths = [...Object.keys(chartCases), 'missing'].map(name => `program_memory/${name}.json`).concat(programMemoryPath);
+        async function checkChartArrival(width) {
+          assert.equal(chartReads, 0, 'The page must read no chart file while no tooltip is open.');
+          for (const path of chartPaths) {
+            let release;
+            chartHold = new Promise(resolve => { release = resolve; });
+            const box = `(() => { const {left, top, width, height} = document.querySelector('#tip').getBoundingClientRect();
+              return {box:[left, top, width, height].map(size => Math.round(size * 100) / 100), svg:document.querySelector('#tip .program-phase svg').getBoundingClientRect().top,
+                empty:!!document.querySelector('#tip .program-phase.empty'), words:document.querySelector('#tip .program-phase svg').textContent.trim()}; })()`;
+            const before = await evaluate(`(() => { hideTip(); latest.walk[0].program_memory = '${path}';
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8); return ${box}; })()`);
+            const read = chartReads;
+            release();
+            const after = await evaluate(`(async () => { while (programChart.reading) await new Promise(resolve => setTimeout(resolve, 5));
+              return ${box}; })()`);
+            const missing = path.includes('missing');
+            assert.deepEqual([before.empty, before.words, after.empty], [true, '', missing], `${width} px, ${path}: ` + JSON.stringify({before, after, read}));
+            if (missing) assert.equal(after.words, 'Chart not available.');
+            assert.deepEqual([after.box, after.svg], [before.box, before.svg],
+              `The tooltip must keep its size and place when the chart arrives (${width} px, ${path}).`);
+          }
+          chartHold = undefined;
+          // The next reading reads the chart file of the open tooltip one time, and reads none when no tooltip is open.
+          const reads = [];
+          for (const open of [true, false]) {
+            chartReads = 0;
+            // navigate() stops the drawing of new readings, so this draws one itself.
+            await evaluate(`(async () => { ${open ? '' : 'hideTip();'} renderReading(structuredClone(proofData)); await programChart.reading; })()`);
+            reads.push(chartReads);
+          }
+          assert.deepEqual(reads, [1, 0], 'Only an open tooltip reads its chart file with a new reading.');
+        }
         try {
           for (const width of [1440, 390]) {
             const capture = runningTipProof && width === 1440;
             await call('Emulation.setDeviceMetricsOverride',{width,height:capture ? 1600 : 1400,deviceScaleFactor:1,mobile:false});
+            chartReads = 0;
             await navigate('memory_live.html');
+            await checkChartArrival(width);
             const layout = await evaluate(`(() => {
               const bounds = element => element.getBoundingClientRect();
               const row = document.querySelector('tr[data-tip="${key}"]');
@@ -4769,6 +5028,14 @@ try {
                   tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
                   fitsValue('dd.folder'),
                 charts:card.querySelectorAll('.program-memory svg').length,
+                chartParts:[...card.querySelectorAll('.program-phase-name')].map(name => name.textContent),
+                // Each peak label and the Now label is inside the chart and over no other text.
+                badLabels:[...card.querySelectorAll('.program-peak text, .program-current-label')].filter(label => {
+                  const box = bounds(label), frame = bounds(label.ownerSVGElement);
+                  return box.left < frame.left || box.right > frame.right || box.top < frame.top - 1 || box.bottom > frame.bottom ||
+                    [...label.ownerSVGElement.querySelectorAll('text')].some(other => { const taken = bounds(other); return other !== label &&
+                      box.left < taken.right && box.right > taken.left && box.top + 2 < taken.bottom && box.bottom - 2 > taken.top; });
+                }).map(label => label.textContent),
                 fields:labels.map(label => [label.textContent, label.nextElementSibling?.textContent ?? '']),
                 // nate, 12-01 (List 1086): the tooltip is as wide as its longest text line; the charts add no width.
                 textWidth:(() => {
@@ -4793,8 +5060,10 @@ try {
             })()`);
             if (runningTipProof) console.log(JSON.stringify(layout));
             assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
-            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
+            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,1,[]],
               'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
+            assert.deepEqual([layout.chartParts,layout.badLabels], [['Compile','Test'],[]],
+              'The memory chart must show both parts, and each label must have free space.');
             // nate, 12-01 (List 1086): the row memory bar shows Uses, Build reserved and In queue cap, and the Step cell shows the call.
             const shownLabels = layout.fields.map(([label]) => label);
             for (const gone of ['Uses','+ Build reserved','= In queue cap','Call','Program memory','Done'])
@@ -4808,7 +5077,7 @@ try {
               assert.ok(Math.abs(layout.textWidth[0] - Math.min(576, layout.longest)) <= 1,
                 'The desktop tooltip must be as wide as its longest line. ' + JSON.stringify({card:layout.textWidth,
                   tip:layout.tooltip[0], longest:layout.longest, tracks:layout.tracks, lines:layout.lineWidths, other:layout.otherWidths}));
-              assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
+              assert.deepEqual(layout.chartScale, [1], 'The desktop chart must draw at its own width, so text keeps its size.');
             }
             if (capture) {
               assert.ok(layout.belowRow, 'The tooltip covers the running row in the screenshot.');
@@ -4879,7 +5148,7 @@ try {
               'The run tooltip must stay inside the window and wrap long values in full. ' + JSON.stringify(placed));
           }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
-          // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
+          // The tooltip is taller than a 540 px window.
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:540,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
           const short = await evaluate(`(() => {
@@ -4892,6 +5161,47 @@ try {
           })()`);
           assert.deepEqual(short, {cardClipped:false, tipScrolls:true, fits:true},
             'In a short window the running tooltip must scroll, never clip its charts. ' + JSON.stringify(short));
+          // The New item dialog opens at the press. It gets only chart values that this opening of the tooltip read;
+          // values that are not here yet come later. test_new_item_dialog.py checks the dialog with late evidence.
+          await navigate('memory_live.html');
+          await evaluate(`(() => {
+            const evidenceLimits = window.reviewNewItem?.evidenceLimits ?? {tipEntries:64, label:200, title:200, text:400};
+            const hasChart = ({evidence, tipPreview}) => ['Compile · Reserved', 'Test · Now'].map(label =>
+              evidence.tip.some(entry => entry.label === label) && tipPreview.textContent.includes(label));
+            window.reviewNewItem = {evidenceLimits, open:options => {
+              window.opened.push({now:hasChart(options), later:options.laterEvidence?.then(added => added && hasChart(added))});
+              return null;
+            }};
+            window.pressNewItem = () => {
+              window.opened = [];
+              document.querySelector('tr[data-tip="${key}"] .row-add').click();
+              return {opened:window.opened.length, now:window.opened[0]?.now, waits:!!window.opened[0]?.later, tip:tips.key() ?? ''};
+            };
+            window.openChart = async () => {
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8);
+              await programChart.reading;
+            };
+          })()`);
+          const noChart = [false, false], withChart = [true, true];
+          const checkHeldPress = async (step, expected) => {
+            let release;
+            chartReads = 0;
+            chartHold = new Promise(resolve => { release = resolve; });
+            assert.deepEqual(await evaluate('pressNewItem()'), {opened:1, now:noChart, waits:true, tip:''},
+              step + ': the dialog must open before the chart reply, without chart values.');
+            release();
+            chartHold = undefined;
+            assert.deepEqual(await evaluate('(async () => ({later:await opened[0].later, opened:opened.length, tip:tips.key() ?? ""}))()'),
+              {later:expected, opened:1, tip:''}, step + ': the chart reply must only give the later evidence.');
+            assert.equal(chartReads, 1, step + ': the press must read the chart file one time.');
+          };
+          await checkHeldPress('No open tooltip', withChart);
+          assert.deepEqual(await evaluate('(async () => { await openChart(); return pressNewItem(); })()'),
+            {opened:1, now:withChart, waits:false, tip:''}, 'The chart of the open tooltip must go in at once.');
+          await checkHeldPress('Chart of an earlier opening', withChart);
+          await evaluate("latest.walk[0].program_memory = 'program_memory/missing.json'");
+          await checkHeldPress('Failed read', null);
         } finally {
           servedReading = base;
           await call('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
@@ -7274,35 +7584,12 @@ try {
           assert.ok(beforePage, 'The queued comparison needs the previous page.');
           const reading = readings.queued_none;
           const title = 'Queued, in order of submission';
-          const queuedTextOffsets = `(() => {
-            const walk=document.querySelector('#walk');
-            const textBottom=element=>{
-              const range=document.createRange();
-              range.selectNodeContents(element);
-              return range.getBoundingClientRect().bottom;
-            };
-            const title=walk.querySelector('.walk-chart .queue-title > :first-child');
-            const titleBottom=textBottom(title);
-            const free=walk.querySelector('.walk-chart .queue-head .free-amount');
-            const column=walk.querySelector('.walk-table tr.queue-head th');
-            const columnStyle=getComputedStyle(column);
-            // With bottom alignment, the shorter line box has a lower center.
-            const lineOffset=!free && columnStyle.verticalAlign === 'bottom'
-              ? (parseFloat(getComputedStyle(title).lineHeight)-parseFloat(columnStyle.lineHeight))/2 : 0;
-            const header=title.closest('.queue-head');
-            const border=getComputedStyle(header,'::before');
-            return {title:title.textContent, border:[border.borderTopWidth,border.borderTopStyle,border.borderTopColor],
-              free:free ? textBottom(free)-titleBottom : null,
-              column:textBottom(column)-titleBottom-lineOffset};
-          })()`;
-          let baselineMissingHeaderFree = false;
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const width of [1400,900,390]) {
               await call('Emulation.setDeviceMetricsOverride', {width,height:1200,deviceScaleFactor:1,mobile:false});
               await navigate('before.html');
               await show(reading);
-              const beforeText=await evaluate(queuedTextOffsets);
               if (width===1400) await capture(`before-${theme}-queued`,'#walk');
               await navigate('memory_live.html');
               await show(reading);
@@ -7312,18 +7599,16 @@ try {
                 const header=heading.parentElement;
                 const columns=walk.querySelector('.walk-table tr.queue-head');
                 const rows=[...walk.querySelectorAll('.walk-table tr[data-tip]')];
-                const border=getComputedStyle(header,'::before');
-                const memory=header.querySelector('.row-memory').getBoundingClientRect();
-                const bar=header.querySelector('.roomb').getBoundingClientRect();
-                const free=header.querySelector('.free-amount').getBoundingClientRect();
-                const below=header.classList.contains('free-below-title');
+                const middle=element=>{const box=element.getBoundingClientRect(); return (box.top+box.bottom)/2;};
                 const running=getComputedStyle(document.querySelector('#walk-title'));
-                return {title:heading.textContent,font:getComputedStyle(heading).font,
-                  border:[border.borderTopWidth,border.borderTopStyle,border.borderTopColor],
-                  line:getComputedStyle(walk.closest('.card')).borderTopColor,
-                  below, titleTop:heading.getBoundingClientRect().top-header.getBoundingClientRect().top,
-                  barTop:bar.top-memory.top, freeTop:free.top-bar.bottom,
-                  memoryTop:memory.top-header.getBoundingClientRect().top,
+                const free=header.querySelector('.free-amount'),bar=header.querySelector('.roomb').getBoundingClientRect();
+                const amount=free.getBoundingClientRect();
+                return {title:heading.textContent,
+                  amountOffset:free.classList.contains('in-bar') ? [(amount.left+amount.right-bar.left-bar.right)/2,
+                    (amount.top+amount.bottom-bar.top-bar.bottom)/2] : null,font:getComputedStyle(heading).font,
+                  lines:walk.classList.contains('free-below-title') ? 2 : 1,
+                  centers:[(middle(heading)+middle(header.querySelector('.track')))/2,middle(columns.querySelector('.step'))]
+                    .map(center=>center-middle(header)),
                   hover:tipText(heading.dataset.tip,latest).join('\\n'),
                   headers:[...columns.querySelectorAll('th:not(.row-action, .kill)')].map(${headerName}),
                   free:header.querySelector('.free-amount')?.textContent,
@@ -7346,40 +7631,21 @@ try {
               assert.match(state.free,/^Free .*GiB$/);
               assert.ok(state.freeBarWidth>0,'The Waiting header has no Free bar.');
               assert.deepEqual(state.font,state.runningFont);
-              assert.equal(state.headerHeight,state.below ? 60 : 44);
+              // nate, List 1165: the title and the Free bar, on one or two lines, and the column names are centered in the band.
+              assert.equal(state.headerHeight,state.lines===2 ? 60 : 44);
               assert.equal(state.headerHeight,state.columnsHeight);
-              assert.equal(state.titleTop,3);
-              assert.equal(state.memoryTop,state.below ? 23 : 3);
-              assert.equal(state.barTop,1);
-              assert.equal(state.freeTop,2);
-              assert.deepEqual(state.border,['1px','solid',state.line]);
-              assert.deepEqual(state.border,beforeText.border);
-              assert.equal(beforeText.title,title);
+              assert.ok(state.centers.every(offset=>Math.abs(offset)<=1),JSON.stringify(state.centers));
+              if (state.amountOffset) assert.ok(state.amountOffset.every(offset=>Math.abs(offset)<=1),JSON.stringify(state.amountOffset));
               assert.equal(state.nextGap,0);
               assert.equal(state.extraRow,false);
-              const afterText=await evaluate(queuedTextOffsets);
-              assert.notEqual(afterText.free,null,'The current page has no Free label in the Waiting header.');
-              if (beforeText.free === null) {
-                baselineMissingHeaderFree = true;
-              } else {
-                const freeShift=beforeText.free-afterText.free;
-                assert.ok(Math.abs(freeShift)<=1,
-                  `The Waiting title text moved ${freeShift}px relative to Free at ${width}px in ${theme} mode.`);
-              }
-              const columnShift=beforeText.column-afterText.column;
-              assert.ok(Math.abs(columnShift)<=1,
-                `The Waiting title text moved ${columnShift}px relative to the first column at ${width}px in ${theme} mode.`);
               if(state.beside) {
-                // The narrow table uses 0.78rem text. The title stays at 1rem.
-                assert.equal(afterText.column,width <= 560 ? -3 : -2);
                 assert.equal(state.aligned,true);
                 assert.ok(Math.abs(state.headerOffset)<=1,'The title and columns use different rows.');
               }
-              if (comparisonImages) comparisons.push({theme,width,name:'queued_none',...state,beforeText,afterText});
+              if (comparisonImages) comparisons.push({theme,width,name:'queued_none',...state});
               if (width===1400) await capture(`after-${theme}-queued`,'#walk');
             }
           }
-          if (baselineMissingHeaderFree) console.log('The baseline has no Free label in the Waiting header.');
         }
         if (blocksComparison) {
           assert.ok(beforePage, 'The block comparison needs the previous page.');
@@ -8070,7 +8336,7 @@ try {
           if (comparisonImages) comparisons.push({swapShare:version,rows});
         }
 
-        // A gate job's tooltip says what the job does and what it changes, below its title (#109).
+        // A gate job's tooltip says what the job changes, below its title (#109).
         await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
         await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1100,deviceScaleFactor:1,mobile:false});
         const gateReading=structuredClone(base);
@@ -8088,7 +8354,7 @@ try {
         await evaluate(`showTip(proofTip('row', ${gateIndex}),700,420)`);
         const gateTip=await evaluate("[...document.querySelectorAll('#tip dt, #tip dd')].map(cell=>cell.textContent)");
         assert.ok(gateTip[0].startsWith('natemerge · integrate'),'The gate tooltip title: '+gateTip[0]);
-        assert.ok(gateTip.includes(gateAbout),'The gate tooltip omits its description.');
+        assert.ok(!gateTip.includes('Work') && !gateTip.includes(gateAbout),'The gate tooltip still shows its work (List 557).');
         assert.equal(gateTip[gateTip.indexOf('Changes')+1],'sdlc branch');
         // List 1086: the row memory bar shows the use, so the tooltip has no Uses line.
         assert.ok(!gateTip.includes('Uses'),'The gate tooltip still shows Uses.');
@@ -8174,7 +8440,7 @@ try {
           assert.deepEqual({...dialog,evidence:undefined},
             {open:true,recipient:'fixture-avery',reason:rowRecipientReason,kind:'question',
               sameTip:true,fits:true,evidence:undefined});
-          assert.ok(dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
+          assert.ok(!dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
         };
         const submitRowAsk = async row => {
           submittedItem = undefined;
@@ -8202,7 +8468,7 @@ try {
           assert.ok(evidence.cells.every(cell => cell.label), 'Evidence includes the action column.');
           assert.ok(evidence.memory.segments.some(segment => segment.label === 'Queued builds' && segment.gib > 0));
           assert.ok(evidence.tip.some(entry => entry.label === 'Changes' && entry.value === 'sdlc branch'));
-          assert.ok(evidence.tip.some(entry => entry.kind === 'detail' && entry.text === gateAbout));
+          assert.ok(!evidence.tip.some(entry => entry.text === gateAbout));
         };
         checkRowAsk(await openRowAsk());
         if (rowAskComparison) await capture('after-dialog-dark','#review-new-item');
