@@ -5939,7 +5939,26 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
 - The × button removes the picture. Undo or a refusal restores the submitted pictures.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
-- The browser does not upload a picture that nate removes before Send.
+- A paste starts an upload to `/console/pasted-image`. The saved path goes into the draft as an `Image:` line.
+- The value of `data-paste-image` is the draft key. All boxes of one draft have the same key.
+- `pasted_image.py` keeps one record for the unsaved pictures of each draft key. One box on the page shows them.
+- If that box leaves the page, the upload continues. The next box with the same key takes the pictures.
+- Other boxes of the draft show only its saved pictures. A paste in one of them moves all unsaved pictures to that box.
+- A send from any box of the draft takes all its unsaved pictures.
+- If a question leaves an open item, its words go to the item message. Its unsaved pictures go with them and upload again.
+- If the upload ends while no box is on the page, the path goes to the old box. Its form saves the draft, and the next box shows the picture.
+- A refusal can return words to the draft while no box is on the page. The old form reads the draft before it saves the path.
+- Returned words do not add the `Image:` marker of a picture alone to other words.
+- A refused file without a box on the page does not hold a page reload.
+- An upload stops when nate removes the picture, sends it, clears the words or leaves the page. A late answer does not put the picture back.
+- **Close item** sends the unsaved pictures of the item message with its words, also from the dialog and with a repeat scope.
+- **Schedule** sends the pictures of the instruction. **Start now**, **Unpark** on a schedule and each other action with a repeat scope end them at the press.
+- The ended pictures return to the draft after Undo, a failed save or an action that the server did not apply.
+- After a server fault, the browser tries again each 5 seconds. Without a box on the page, the next try waits until the same box or a new box is there.
+- The box marks such a picture and shows "The picture is not saved yet. The page tries again."
+- After a refusal by the server, the box shows "The picture is not saved. Send tries again." The outbox then sends the picture.
+- A box without a draft key keeps its own pictures. Their uploads stop when the box leaves the page.
+- A reload keeps the saved pictures of the draft and loses a running upload.
 
 Saved words keep the line `Image: <path>`, so the recipient gets the path. The pages show the picture in its place.
 - `pasted_image.render_words` shows saved words on each page. It removes each image line and puts a small preview below the words.
@@ -6106,12 +6125,10 @@ Review and Studio keep a card with unsent words visible through refreshes, searc
 If another session closes the item, its row stays until the user sends or deletes the words.
 An open row then says who closed the item and when. **Tell** can send the words. **Ask question** is disabled.
 If the page cannot show the closed card yet, the old card stays and says only "This item is closed."
-The old card also stays while it has a picture that is not saved.
-An open card does not stay if its closed item has an unread reply and the row order is the same. The page then stops the upload.
+The closed card shows at once and takes each picture that is not saved.
 An open card of an open item shows a new detail at once and keeps the words, the caret and each picture in its message box that is not saved.
-A new row for a collapsed open item keeps the old detail while a picture is not saved.
-When the user opens the card, the page reads the current detail. It replaces the old detail after the picture is saved, sent or removed.
-A card and its dialog show the same draft. The dialog shows only the saved pictures of the card.
+A collapsed card also shows its new detail at once. The upload continues, and the card takes the picture when it has a message box again.
+A card and its dialog show the same draft. The dialog shows only the saved pictures of the card. **Tell** in the dialog also takes the pictures that the card uploads.
 The user can collapse the row and open it again to edit the words.
 After a reload, the form follows the original request ID until the outbox receives the result.
 A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.

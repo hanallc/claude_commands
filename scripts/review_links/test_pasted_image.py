@@ -297,8 +297,7 @@ Image: __PATH__
  const revoked=[],revoke=URL.revokeObjectURL;
  URL.revokeObjectURL=url=>{revoked.push(url);revoke(url);};
  const blob=previews.querySelector('img').src;
- const failedTile=previews.querySelector('[data-upload]');
- failedTile.remove();
+ previews.querySelector('[data-upload] .paste-image-remove').click();
  await new Promise(requestAnimationFrame);
  check(revoked.includes(blob),'removing the local preview releases the object URL');
  URL.revokeObjectURL=revoke;
@@ -345,6 +344,12 @@ Image: __PATH__
  check(early === 'Keep this.' && late.pictures[0] === png && words.value === early,
        'A selected picture stays with its send when the upload ends first.');
  words.value = '';
+ schedule.value = '';
+ title.setAttribute('data-paste-image', 'title');
+ paste(title, new File(['x'], 'wrong.bmp', {type:'image/bmp'}));
+ check(document.hasUnresolvedImagePaste(), 'A refused file with its box holds the page.');
+ title.remove();
+ check(!document.hasUnresolvedImagePaste(), 'A refused file without a box on the page holds a page reload.');
  await fetch('/accounts', {method: 'POST', body: JSON.stringify(failures)});
 })();</script>"""
         url = pasted_image.PATH + "?name=" + "a" * 20 + ".png"

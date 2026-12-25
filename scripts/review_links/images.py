@@ -607,7 +607,7 @@ def _answer_form(identity: str, token: str, round_id: str, feedback_rows: int, *
             + f'<input type="hidden" name="feedback_round" value="{round_id}">'
             + f'<label for="feedback-{identity}">Feedback</label>'
             + f'<textarea id="feedback-{identity}" name="feedback" rows="{feedback_rows}" autocomplete="off" '
-            + f'{pasted_image.ATTRIBUTE}></textarea>'
+            + f'{pasted_image.ATTRIBUTE}="feedback-{identity}"></textarea>'
             + page_frame.review_action_groups(closing_buttons, returning_buttons)
             + routes + '<span role="status" data-image-status hidden></span></form>')
 
@@ -1957,7 +1957,7 @@ background:none;cursor:pointer;opacity:.6}
 
 SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
           + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
-          + page_frame.SENT_WORDS_SCRIPT) + r"""(() => {
+          + pasted_image.WORDS_SCRIPT + page_frame.SENT_WORDS_SCRIPT) + r"""(() => {
 const answerPending = """ + json.dumps(ANSWER_PENDING) + r""";
 const waitWords = """ + json.dumps(dict(WAIT_WORDS)) + r""";
 const empty = document.querySelector('[data-empty]');
@@ -2250,7 +2250,7 @@ function clearDraft(state, form) {
 function returnDraft(image, sent, message) {
   const state = pictureState(image), latest = state.draft?.words ? state.draft : null;
   const {words, token, round, title, ownerReference, questionRequest} = sent;
-  state.draft = latest ? {...latest, words: latest.words + '\n\n' + words, questionRequest: undefined}
+  state.draft = latest ? {...latest, words: appendWords(latest.words, words), questionRequest: undefined}
     : {words, token, round, title, ownerReference, questionRequest};
   state.draftError = message;
   state.revision++;
@@ -2492,12 +2492,12 @@ function replaceImages(fresh) {
   }
   list.remove();
 }
-function bind(root, previous) {
+function bind(root) {
   for (const player of root.querySelectorAll('.mockup-video')) {
     if (!player.ontoggle) bindVideo(player);
   }
   showSequences(root);
-  document.restorePastedImagePreviews?.(root, previous);
+  document.restorePastedImagePreviews?.(root);
   for (const form of forms(root)) {
     const state = pictureState(imageId(form));
     syncAnswerRoutes(form, state.draft);
@@ -2726,10 +2726,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const previousTarget = linkedScrollTarget()?.id;
     const restoreFocus = restoreFocusAfterRefresh();
     motion.finish();
-    const replaced = list;
     replaceImages(fresh);
     list = fresh;
-    bind(list, replaced);
+    bind(list);
     apply();
     restoreFocus();
     if (previousRate !== refreshSeconds()) pageRefresh.restart();
