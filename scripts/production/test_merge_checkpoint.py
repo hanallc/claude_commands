@@ -1316,7 +1316,14 @@ class MergeCheckpointTests(CheckpointMergeFixture):
             self.assertNotEqual(child.checkout, production.checkout)
 
             gate = merge_checkpoint.open_gate_checkout(production)
-            child_gate = merge_checkpoint.open_gate_checkout(child)
+            path = worktree_records.record_file(gate.checkout)
+            saved = path.read_bytes()
+            record = worktree_records.read_record(path)
+            self.assertEqual((record.repo, record.owner), (str(self.checkout), merge_unit.name))
+            with redirect_stdout(io.StringIO()) as printed:
+                child_gate = merge_checkpoint.open_gate_checkout(child)
+            self.assertNotIn("does not match", printed.getvalue())
+            self.assertEqual(path.read_bytes(), saved)
 
             expected = self.root / "workspaces" / build_folders.repo_word(self.checkout) / merge_unit.name / "gate"
             self.assertEqual(gate.checkout, expected)
@@ -1410,6 +1417,17 @@ class MergeCheckpointTests(CheckpointMergeFixture):
             self.assertTrue(gate.checkout.is_dir())
             self.assertTrue(gate.output.is_dir())
             self.assertEqual(worktree_records.record_file(gate.checkout).read_bytes(), record)
+
+    def test_a_failed_write_of_the_gate_record_does_not_stop_the_open_step(self) -> None:
+        production = production_doc.read_production("example")
+        with (mock.patch.object(worktrees, "write_record", side_effect=OSError("disk full")) as write,
+              redirect_stdout(io.StringIO()) as printed):
+            gate = merge_checkpoint.open_gate_checkout(production)
+        write.assert_called_once()
+        self.assertEqual(printed.getvalue().count("kept"), 1, printed.getvalue())
+        self.assertIn("worktree record: disk full", printed.getvalue())
+        self.assertTrue(gate.checkout.is_dir())
+        self.assertFalse(worktree_records.record_file(gate.checkout).exists())
 
     def test_a_gate_record_with_other_values_stays_and_an_unreadable_one_is_written_again(self) -> None:
         with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": ""}):
@@ -1582,8 +1600,9 @@ done
                     trees["absent-work"] = absent
                 remaining = [cast(dict[str, object], json.loads(path.read_text()))
                              for path in (records / "made").glob("*.json")]
+                gate = Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / "example"
                 self.assertEqual({(row["path"], row["branch"]) for row in remaining},
-                                 {(str(tree), branch) for branch, tree in trees.items()})
+                                 {(str(gate), ""), *((str(tree), branch) for branch, tree in trees.items())})
                 self.assertEqual((trees["dirty-work"] / "src/alpha.txt").read_text(), "uncommitted work\n")
 
     def test_merge_uses_the_staff_name_with_a_different_document_name(self) -> None:

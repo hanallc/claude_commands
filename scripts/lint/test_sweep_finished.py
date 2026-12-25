@@ -1470,6 +1470,15 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertEqual(finished_worktrees.finish_command(landed), 0, output_text.getvalue())
         self.assertEqual(self.parts(), (False, False, False, False), output_text.getvalue())
 
+    def test_finish_does_not_adopt_another_branch_that_has_only_equal_changes(self) -> None:
+        landed = self.pick_landed()
+        self.git(landed, "switch", "-q", "-c", "other")
+        kept = finished_worktrees.finish(landed, accept_equal_changes=False)
+        assert isinstance(kept, worktrees.Kept)
+        self.assertIn("HEAD is refs/heads/other, not the recorded branch landed: other: work has not reached main",
+                      kept.reason)
+        self.assertEqual(self.parts(), (True, False, True, True))
+
     def test_a_worktree_with_its_changes_on_main_in_other_commits_ends_and_its_line_says_so(self) -> None:
         landed = self.pick_landed()
         printed = self.sweep("remove")
