@@ -217,7 +217,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
                     saved = list_records.load(row.keeper, identity)
                     self.assertEqual(change_review.current_verdict(item_changes.cells(saved, key)).words,
                                      outcome + (": " + words if words else ""))
-        proposal = json.loads((feature_log.state_dir() / "proposals" / f"{proposed}.json").read_text(encoding="utf-8"))
+        proposal = cast(dict[str, object], json.loads(
+            (feature_log.state_dir() / "proposals" / f"{proposed}.json").read_text(encoding="utf-8")))
         self.assertEqual((proposal["status"], proposal["note"]), ("landed", "keep the title"))
         self.assertTrue((feature_log.vault_dir() / "feature-log/claude/keep the title.md").is_file())
 
