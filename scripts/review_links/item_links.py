@@ -45,7 +45,7 @@ _TAG_REFERENCE = re.compile(r"(?<![\w#&])#(?P<tag>[^\W\d_][\w-]*)")
 _INLINE_FORMAT = r"</?(?:b|em|i|mark|s|small|span|strong|u)(?=[\s>])" + _TAG_END
 _FORMATTED_SPACE = r"(?:[ \t*_~]++|" + _INLINE_FORMAT + r")++"
 _NON_ITEM_HASH = re.compile(
-    r"(?<![\w#&])(?:color|pr|attempt|bug|step|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
+    r"(?<![\w#&])(?:color|pr|attempt|bug|step|runs?|issues|tickets?|pull" + _FORMATTED_SPACE + r"requests?"
     + r"|(?:github|[\w.-]+/[\w.-]+)" + _FORMATTED_SPACE + r"issue)"
     + _FORMATTED_SPACE + r"(?P<hash>\#[0-9]+)(?!\w)",
     re.IGNORECASE,
@@ -72,20 +72,30 @@ _CSS_DECLARATION = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _CSS_HASH = re.compile(r"#[0-9]+(?!\w)")
+# The first alternatives match numbers that name no item. They have no group, so they give no link.
 _REFERENCE = re.compile(
     r"""
     ^[ \t]*item[ \t]+(?P<heading>[0-9]+):
     | (?<![\w#&])(?:
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
+        | item[ \t]+[0-9]{1,2}[ \t]+of[ \t]+(?:the[ \t]+)?plan\b
+        | (?:review|adhoc|queue)[ \t]+item[ \t]+[0-9]{1,2}(?!\w)
+        | (?:review|adhoc|queue)[ \t]+items[ \t]+[0-9]{1,2}(?!\w)
+            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{1,2}(?!\w))*+
+            (?!(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]{3})
+        | (?-i:list)[ \t]+[0-9]{1,2}(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
+        | lines?[ \t]+l[0-9]+(?:(?:[ \t]*[-–][ \t]*|[ \t]+to[ \t]+)l?[0-9]+(?!\w)
+            |(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)l?[0-9]{1,3}(?!\w))*(?!\w)
+        | l[0-9]{1,3}[-–]l?[0-9]{1,3}(?!\w)
         | issue[ \t]+\#[0-9]+(?!\w)(?=[ \t]+and[ \t]+(?:pr|pull[ \t]+request)[ \t]+\#)
         | [\w:-]+[ \t]*=[ \t]*(?:["']|&(?:quot|apos|\#39|\#x27);)\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
-        | l[0-9]+[ \t]+cache\b
+        | l[0-9]+[ \t]+caches?\b
         | items[ \t]+(?P<sequence>[0-9]+(?!\w)
-            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+(?!\w))+)
-        | (?P<label>[#l][0-9]+)(?!\w)
-        | (?:item|list)[ \t]+(?P<number>[0-9]+)(?!\w)
+            (?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)[0-9]+(?!\w|\.[0-9]))+)
+        | (?P<label>[#l][0-9]{2,})(?!\w|\.[0-9])
+        | (?:item|list)[ \t]+(?P<number>[0-9]+)(?!\w|\.[0-9])
     )
     """,
     re.IGNORECASE | re.MULTILINE | re.VERBOSE,
@@ -125,9 +135,12 @@ class ItemLinkTarget:
         return studio_dialog_link(href, label, title=self.title, style=style, review_overlay=True)
 
 
+def item_target(keeper: staff.StaffId, item: list_records.ListItem | list_records.ListSummary) -> ItemLinkTarget:
+    return ItemLinkTarget(keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
+
+
 def row_target(row: list_records.ScannedListRow) -> ItemLinkTarget:
-    item = row.item
-    return ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
+    return item_target(row.keeper, row.item)
 
 
 def change_link(key: str) -> str:
@@ -236,7 +249,7 @@ def old_item_targets(rows: Iterable[list_records.ScannedListRow],
     return result
 
 
-def item_link_targets(rows: Iterable[list_records.ScannedListRow], members: staff.StaffSnapshot, *,
+def item_link_targets(found: Iterable[ItemLinkTarget], members: staff.StaffSnapshot, *,
                       folder_aliases: Mapping[Path, Sequence[staff.StaffId]]) -> dict[int, ItemLinkTarget]:
     """Prefer the main List. Link a number from another folder only when it is unique."""
     keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
@@ -250,15 +263,13 @@ def item_link_targets(rows: Iterable[list_records.ScannedListRow], members: staf
     main: dict[int, ItemLinkTarget] = {}
     other: dict[int, ItemLinkTarget] = {}
     ambiguous: set[int] = set()
-    for row in rows:
-        item = row.item
-        target = ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
-        if row.keeper in main_keepers:
-            main[item.number] = target
-        elif item.number in other:
-            ambiguous.add(item.number)
+    for target in found:
+        if target.keeper in main_keepers:
+            main[target.number] = target
+        elif target.number in other:
+            ambiguous.add(target.number)
         else:
-            other[item.number] = target
+            other[target.number] = target
     return {**{number: target for number, target in other.items() if number not in ambiguous}, **main}
 
 

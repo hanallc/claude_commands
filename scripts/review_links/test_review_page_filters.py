@@ -2301,7 +2301,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(report_item.reviews, ())
         review_records = {item.key: item for item in review_items.read(self.root)}
         result_html = '<h3>Validation result</h3><p>' + words + '</p>'
-        links = list_page.AnswerLinks(keeper.id, list_page.NO_LINKS)
+        links = list_page.AnswerLinks(keeper.id, list_page.NO_LINKS, 0)
         details = list_page.review_links(report_item, review_records, the_list.now(), links)
         self.assertIn(result_html, details)
         self.assertNotIn('data-list-review-card', details)

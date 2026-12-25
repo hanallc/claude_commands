@@ -1626,7 +1626,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     return PublishedListRecords(saved_item_links(publication.rows, numbered_reviews), published,
                                 frozenset(inputs.before_read.keys() - inputs.entries.keys()),
                                 item_links.LinkTargets(
-                                    item_links.item_link_targets(publication.rows, members, folder_aliases=publication.aliases),
+                                    item_links.item_link_targets(map(item_links.row_target, publication.rows), members,
+                                                                 folder_aliases=publication.aliases),
                                     frozenset(tag.text for row in publication.rows for tag in row.item.tags)))
 
 

@@ -375,7 +375,7 @@ class ForYouStudioTests(ListPageFixture):
             (plain, (*("Check the totals.",) * 3, "The key is ` here. Press ` then see #3184 and #gpuhana or press ` again."), 1, 1, 1),
         ):
             with (self.subTest(title=title, reasons=reasons), patch.object(the_list, "known_tags", wraps=the_list.known_tags) as read_tags,
-                  patch.object(the_list, "display_list_records", wraps=the_list.display_list_records) as read_items):
+                  patch.object(the_list, "display_list_references", wraps=the_list.display_list_references) as read_items):
                 rows = tuple(replace(action, key=f"action/{index}", title=title, waits=waits, reason=reason, item=NoActionListItem.ABSENT)
                              for index, reason in enumerate(reasons[:3]))
                 markup = for_you_page.render(snapshot=for_you.ForYouSnapshot(rows, (), members=names.members),
@@ -384,6 +384,12 @@ class ForYouStudioTests(ListPageFixture):
                 # The Item field of the Go row has one more link.
                 self.assertEqual(markup.count(">#3184</a>"), numbers + 1)
                 self.assertEqual(markup.count("#gpuhana</a>"), tags)
+        with self.subTest(check="a second page read"):
+            _ = the_list.refresh_list_projections()
+            with patch.object(the_list, "_load", side_effect=AssertionError("read an unchanged record")):
+                for _ in range(2):
+                    markup = for_you_page.render(snapshot=for_you.ForYouSnapshot((action,), (), members=names.members), go_rows=()).decode()
+                    self.assertIn(">#3184</a>", markup)
         with self.subTest(kind="Go controls"):
             def go_card() -> str:
                 return for_you_page.card(go, names=names, requesters=requesters, targets=links,

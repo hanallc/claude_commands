@@ -2553,7 +2553,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     def shown() -> str:
                         entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
                         return list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
-                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS))
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0))
 
                     with (patch.object(change_page, "send_to_staff", side_effect=send),
                           patch.object(change_page, "alert_delivery_failures", return_value=True)):
@@ -2588,7 +2588,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed())
             entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
             self.assertIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(gone),
-                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS)))
+                                                   list_page.AnswerLinks(MORTY.id, list_page.NO_LINKS, 0)))
 
     def saved_go(self, root: Path, kind: list_records.AskKind = list_records.AskKind.GO) -> tuple[list_records.ListItem, str, Path]:
         """Save one Go for OWNER. The result has the item, the Go id and the alert file."""
@@ -4776,7 +4776,8 @@ window.fetch=async(url,options)=>{
                         self.assertIn("Feedback for morty", without_role_colors(log))
                         self.assertIn(html.escape(words.splitlines()[0]), re.sub(r"</?a\b[^>]*>", "", log))
                         if action == "park":
-                            self.assertRegex(log, rf'parked item <a [^>]*href="#item={MORTY.id}%2FL106"[^>]*>106</a> until 2026-12-03\.')
+                            # An item has no link to itself.
+                            self.assertIn("parked item 106 until 2026-12-03.", log)
                         self.assertNotIn(fields["request"], log)
                     list_page.deliver(delivery)
                     self.assertEqual(send.call_args.args[0], MORTY.id)

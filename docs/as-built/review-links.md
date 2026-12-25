@@ -3500,13 +3500,17 @@ A newer unread update leaves previously read answers in the log.
 The command refuses an unknown ID, a second answer, and empty text.
 
 These texts of an item link existing item numbers and `#tag` words: the status, the next step, the done text, the closing words, the Description, questions, answers and log rows.
-The answer of a linked review and the Question and Answer of an old closed import link them too.
+The What, Why and Then of an ask, the sentence for nate, a report and its evidence link them too.
+The answer and the waiting reason of a linked review and the Question and Answer of an old closed import link them too.
 These texts stay plain: the State note, the condition of a blocker, and the old proposal or change text of a closed import.
 Review change text links them too.
 The next step links them in the row, the open item and the top band. A number in the top band goes to the item and opens no dialog. Code, commands and URLs get no item link and no tag link.
 A `#tag` word is a link only if an item has that tag. The word starts with a letter, thus `#1` and `#90fe42` name no tag.
 A press on a tag link shows the List filtered for that tag and removes the other filters. It opens no row. An open row stays open if its item has the tag.
-The forms of an item number are `item N`, `#N`, `List N`, and `LN`.
+The forms of an item number are `item N`, `items N, N and N`, `List N`, and `#N` and `LN` with two digits or more.
+These numbers name no item: a run number (`run #812`), a line range (`lines L10-L20`), `list 5 reasons`, `L2 caches`, `item 3 of the plan`, `queue item 7` and `item 7.9`.
+An item has no link to itself.
+An open item reads each named item one time.
 The links use the Sequence number style and show the item title on hover.
 In Studio, an item link opens the item dialog and reads a closed item on demand.
 In the Console, an item link inside a Studio Review card replaces that card in the same dialog.

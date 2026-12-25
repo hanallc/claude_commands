@@ -105,12 +105,12 @@ def _item_targets(rows: tuple[ForYouRow, ...],
     numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem) and row.question_target is None}
     numbers.update(number for text in texts for number in item_links.reference_numbers(text))
     tags = the_list.known_tags() if any(True for text in texts for _ in item_links.reference_tags(text)) else frozenset[str]()
-    identities = frozenset(f"L{number}" for number in numbers)
-    if not identities and not tags:
+    if not numbers and not tags:
         return item_links.NO_ITEM_TARGETS
     aliases: dict[Path, list[staff.StaffId]] = {}
-    items = the_list.display_list_records(include_closed=True, only_items=identities, aliases=aliases)
-    return item_links.LinkTargets(item_links.item_link_targets(items, members, folder_aliases=aliases), tags)
+    items = the_list.display_list_references(numbers, aliases=aliases)
+    found = (item_links.item_target(keeper, item) for keeper, item in items)
+    return item_links.LinkTargets(item_links.item_link_targets(found, members, folder_aliases=aliases), tags)
 
 
 def question_link(row: ForYouRow, *, label: str = '', control: Literal['', 'ask', 'later'] = '') -> str:
@@ -276,7 +276,7 @@ def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_na
 def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
              waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False,
              action_facts: str = "", targets: item_links.LinkTargets = item_links.NO_ITEM_TARGETS) -> str:
-    """Place the controls beside the facts. The reason, controls, number, requester, waits and action facts contain HTML."""
+    """Place the controls beside the facts. The title, stops and outcome label are plain text. The other texts contain HTML."""
     heading = item_links.link_html(html.escape(title), targets, item_links.ItemLinkLocation.REVIEW_DIALOG)
     if title_button:
         heading = f'<button type="button" data-wait-title>{heading}</button>'
@@ -286,7 +286,7 @@ def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: 
             + f'<h2>{heading}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
             + reason + controls + '</div><dl class="stop-facts">'
             + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
-            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd>'
+            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{outcome}</dd>'
             + action_facts + '</dl>')
 
 
@@ -413,7 +413,7 @@ def card(row: ForYouRow, *,
         style += f' data-list-key="{html.escape(f"{question.keeper}/L{question.number}", quote=True)}"'
     content = stop_row(title=row.title, kind=kind, reason=reason, controls=controls, number=_number(row, targets),
                        requester=requester.fact, waits=wait_value(moment, today), stops=row.waits,
-                       outcome_label=outcome_label, outcome=outcome, action_facts=action_facts, targets=targets)
+                       outcome_label=outcome_label, outcome=html.escape(outcome), action_facts=action_facts, targets=targets)
     revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
     attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
                   + f' data-card-revision="{revision}"')

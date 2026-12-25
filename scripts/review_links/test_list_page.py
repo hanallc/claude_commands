@@ -5822,17 +5822,31 @@ addEventListener('load',async()=>{
         self.assertIn(62, numbers)
         self.assertEqual(tags, ["gpuhana", "other"])
         import_detail = self.render_sequence_detail(imported)
-        links = list_page.AnswerLinks(MORTY.id, list_page.ListLinks.loaded(MORTY.id))
+        links = list_page.AnswerLinks(MORTY.id, list_page.ListLinks.loaded(MORTY.id), 85)
         reviewed = list_records.with_report(self.add("Read a review", number=85), list_records.ListReport(
             list_records.ReportKind.BUG, "proposal/sdlc/P1", "The page is slow."))
         reviews = {"proposal/sdlc/P1": review_items.ReviewItem(
             "proposal/sdlc/P1", "sdlc/P1", review_items.ReviewType.PROPOSAL, OWNER.id, OWNER.id, "A proposal",
             review_items.ReviewState.OPEN, review_items.ReviewTimes(NOW, NOW),
             (review_items.ReviewLog(NOW, "sdlc", f"Answer: The review answer {words}"),), (), review_items.ProposalLedgerSource(self.root / "proposals.md"))}
-        self.assertEqual(list_page.review_answer_targets(list_page.ListRecord(MORTY.id, reviewed), reviews, links.links, frozenset()),
+        self.assertEqual(list_page.review_answer_targets(list_page.ListRecord(MORTY.id, reviewed), reviews, links, frozenset()),
                          (links.target(62), "gpuhana"))
         review = list_page.review_links(reviewed, reviews, NOW, links)
-        command = self.add("Run a command", number=86)
+        waiting = {key: replace(found, state=review_items.ReviewState.WAITING, waiting_why=f"The reason {words}", log=())
+                   for key, found in reviews.items()}
+        self.assertEqual(list_page.review_answer_targets(list_page.ListRecord(MORTY.id, reviewed), waiting, links, frozenset()),
+                         (links.target(62), "gpuhana"))
+        reason = list_page.review_links(reviewed, waiting, NOW, links)
+        reported = list_records.with_report(self.add("Read a report", number=87), list_records.ListReport(
+            list_records.ReportKind.BUG, investigation.investigation_record_key(old_study), f"The report {words}"))
+        asks = self.add("Ask nate", number=88)
+        _ = the_list.add_ask(MORTY.id, asks.id, kind=list_records.AskKind.CHOICE, target=OWNER.id, what=f"The what {words}",
+                             why=f"The why {words}", config=False, requester=OWNER.id, source=OWNER.name,
+                             details=list_records.ChoiceDetails(("Keep", "Undo"), f"The result {words}"))
+        needed = self.add("Decide", number=89)
+        _ = the_list.update(MORTY.id, needed.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                            "needs_me_sentence": f"The sentence {words}"}, source=OTHER.name)
+        command = self.add("Run a command", number=90)
         command = the_list.update(MORTY.id, command.id, {"next_step": "Run this command: `check item 62 #gpuhana`"}, source="morty")
         step = list_page.item_progress(command, staff_names.read(), list_records.NoSchedule.UNSET).next_step_cell(command, lambda: links)
         self.assertIn("check item 62 #gpuhana", step)
@@ -5844,6 +5858,12 @@ addEventListener('load',async()=>{
         band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(),
                                        links=lambda: list_page.ListLinks.loaded(MORTY.id), definition=workflow.FIXED)
         moved_detail = self.render_sequence_detail(list_records.load(MORTY.id, moved.id))
+        reported_detail = self.render_sequence_detail(reported)
+        asks_detail = self.render_sequence_detail(list_records.load(MORTY.id, asks.id))
+
+        def waiting_row(number: int) -> str:
+            return body.split(f'data-key="{MORTY.id}/L{number}"', 1)[1].split(' data-wait-cell>', 1)[1].split('</td>', 1)[0]
+
         for place, markup in (
             ("The status", detail), ("The done text", detail), ("The question", detail), ("The answer", detail),
             ("The log row", detail), ("The description", detail), ("The next step", cell),
@@ -5851,15 +5871,84 @@ addEventListener('load',async()=>{
             ("The closing words", self.render_sequence_detail(closed)),
             ("The moved question", moved_detail), ("The moved answer", moved_detail),
             ("The old question", import_detail), ("The old answer", import_detail), ("The review answer", review),
+            ("The report", reported_detail), ("The old answer", reported_detail),
+            ("The what", asks_detail), ("The why", asks_detail), ("The what", waiting_row(88)), ("The why", waiting_row(88)),
+            ("The result", waiting_row(88)), ("The sentence", waiting_row(89)),
         ):
             with self.subTest(place=place):
                 self.assertRegex(markup, place + linked)
                 shown = re.sub(r'="[^"]*"', "", re.sub(r"<textarea.*?</textarea>", "", markup, flags=re.DOTALL))
                 self.assertNotIn(f"{place} reads item 62", shown)
+        # A waiting reason shows a URL as plain text.
+        self.assertRegex(reason, "The reason" + linked.partition(" <a (class")[0])
         # A number in the band goes to the item. It opens no dialog.
         self.assertRegex(band, "The next step" + linked.replace(' data-list-linked-card aria-haspopup="dialog"', ""))
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved.get("next_step_html"), cell)
+
+    def test_an_agent_question_links_an_item(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        target, item = self.add("The named item", number=62), self.add("Check the view", number=71)
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Does item 62 end item 71?", waits=True, request="view")
+        box = self.render_sequence_detail(list_records.load(MORTY.id, item.id)).split("Question to you", 1)[1].split("</dl>", 1)[0]
+        self.assertRegex(box, rf'Does item <a [^>]*href="#item={MORTY.id}%2F{target.id}"[^>]*>62</a> end item 71\?')
+
+    def test_an_item_has_no_link_to_itself(self) -> None:
+        _ = self.add("The named item", number=62)
+        item = self.add("Name this item", number=71)
+        words = "waits: item 71, #71, L71 and item 62."
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": f"The log row {words}"}, source="morty")
+        item = the_list.update(MORTY.id, item.id, {"latest_status": f"The status {words}", "next_step": f"The next step {words}"},
+                               source="morty")
+        markup = self.render_sequence_detail(item) + (list_page.saved_action_state(MORTY.id, item.id).get("next_step_html") or "")
+        for place in ("The log row", "The status", "The next step"):
+            with self.subTest(place=place):
+                self.assertRegex(markup, place + " waits: item 71, #71, L71 and item <a [^>]*>62</a>")
+
+    def test_an_open_reads_a_named_item_and_the_config_one_time(self) -> None:
+        """List 2268: a save of a different item removes the published links. The next open reads each item one time."""
+        named = [self.add(f"Item {number}", number=number) for number in (62, 63)]
+        item, other = self.add("Name items", number=71), self.add("Change an item", number=72)
+        _ = self.enterContext(patch.object(form_nonce, "take", return_value="a" * 32))
+        read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
+        read_config = cast(Callable[..., object], getattr(conf, "_read_now"))
+
+        def reads(open_item: Callable[[list_records.ListItem], object]) -> tuple[list[str], int]:
+            _ = the_list.update(MORTY.id, other.id, {"latest_status": f"Change {next(changes)}"}, source="morty")
+            _ = the_list.refresh_list_projections()
+            _ = the_list.folder_tags(MORTY.id)
+            saved = list_records.load(MORTY.id, item.id)
+            with (patch.object(the_list, "_read_list_projection", side_effect=read) as rows,
+                  patch.object(conf, "_read_now", side_effect=read_config) as configs):
+                _ = open_item(saved)
+            identities = [cast(Path, call.args[1]).stem for call in rows.call_args_list]
+            files = [cast(str | Path, call.args[0]) for call in configs.call_args_list]
+            return [identity for identity in identities if identity in {row.id for row in named}], files.count("the_list")
+
+        def reply(saved: list_records.ListItem) -> object:
+            return list_page.action_state(MORTY.id, saved, include_detail=True)
+
+        changes = iter(range(9))
+        for name, open_item in (("open", self.render_sequence_detail),
+                                ("save reply", reply)):
+            with self.subTest(name=name):
+                for _ in range(3):
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": "Wait for item 62, item 63 and item 62."}, source="morty")
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": "Then item 63 and item 62."}, source="morty")
+                found, config_reads = reads(open_item)
+                self.assertEqual(sorted(found), [row.id for row in named])
+                self.assertEqual(config_reads, 1)
+
+    def test_an_open_shows_the_message_of_a_damaged_investigation(self) -> None:
+        study = investigation.write_record(OWNER.id, "Old study", "The old question", waiting_why="Wait.")
+        imported = the_list.close(MORTY.id, self.add("Import an item", number=84).id, "Done.", source="morty")
+        imported = replace(imported, reviews=(investigation.investigation_record_key(study),),
+                           log=(replace(imported.log[0], source=the_list.CLOSED_IMPORT_SOURCE), *imported.log[1:]))
+        entry = list_page.ListRecord(MORTY.id, imported)
+        with patch.object(investigation, "list_evidence_record", side_effect=ValueError("The record is damaged.")):
+            self.assertTrue(list(list_page.field_markups(entry, list_page.facts_log(entry))))
+            with self.assertRaisesRegex(ValueError, "The record is damaged."):
+                _ = self.render_sequence_detail(imported)
 
     def test_a_card_changes_when_an_item_or_a_tag_that_its_status_names_changes(self) -> None:
         target = self.add("The named item", number=62)
@@ -5874,19 +5963,25 @@ addEventListener('load',async()=>{
                 r'data-key="[^"]+/(L\d+)"[^>]* data-list-card-version="([^"]+)"', page)}
 
         tagged, tag = self.add("Use the GPU", number=73), list_records.Tag("gpuhana")
+        choice = self.add("Choose", number=74)
+        _ = the_list.add_ask(MORTY.id, choice.id, kind=list_records.AskKind.CHOICE, target=OWNER.id, what="Which one?", why="Two fit.",
+                             config=False, requester=OWNER.id, source=OWNER.name,
+                             details=list_records.ChoiceDetails(("Keep", "Undo"), "Start item 62 and #gpuhana."))
         before = versions()
         for change in (lambda: the_list.close(MORTY.id, target.id, "Done.", source="morty"),
                        lambda: the_list.add_tag(MORTY.id, tagged.id, tag, source="morty"),
                        lambda: the_list.remove_tag(MORTY.id, tagged.id, tag, source="morty")):
             _ = change()
             after = versions()
-            self.assertNotEqual(before[source.id], after[source.id])
+            for named in (source, choice):
+                self.assertNotEqual(before[named.id], after[named.id])
             self.assertEqual(before[other.id], after[other.id])
             before = after
 
     def test_item_links_in_the_rows_add_no_store_read(self) -> None:
+        target = self.add("The named item", number=62)
         items = [self.add(f"Item {number}", number=number) for number in (71, 72, 73)]
-        _ = the_list.add_tag(MORTY.id, items[0].id, list_records.Tag("gpuhana"), source="morty")
+        _ = the_list.add_tag(MORTY.id, target.id, list_records.Tag("gpuhana"), source="morty")
         read = cast(Callable[..., object], getattr(the_list, "_read_list_projection"))
 
         def reads() -> tuple[int, int]:
@@ -5903,13 +5998,14 @@ addEventListener('load',async()=>{
         named = 0
         plain = reads()
         for item in items:
-            _ = the_list.update(MORTY.id, item.id, {"next_step": "After item 71 and #gpuhana."}, source="morty")
+            _ = the_list.update(MORTY.id, item.id, {"next_step": "After item 62 and #gpuhana."}, source="morty")
         named = len(items)
         self.assertEqual(reads(), plain)
 
     def test_a_save_reply_reads_the_links_one_time(self) -> None:
         """List 2268: only a text that names an item or a tag needs the links."""
         root = self.root / "reviews"
+        _ = self.add("The named item", number=62)
         item = self.add("Name an item", number=71)
         item = the_list.add_tag(MORTY.id, item.id, list_records.Tag("gpuhana"), source="morty")
         loaded, model = list_page.ListLinks.loaded, list_settings.read_model
@@ -5929,9 +6025,9 @@ addEventListener('load',async()=>{
             with self.subTest(include_detail=include_detail):
                 plain = reads("Read the page.", include_detail)
                 self.assertEqual(plain[0], plain_reads)
-                for next_step in ("After item 71.", "See #gpuhana."):
+                for next_step in ("After item 62.", "See #gpuhana."):
                     self.assertEqual(reads(next_step, include_detail), (1, plain[1]))
-        words = json.dumps([the_list.item_description(item), "Read item 71."])
+        words = json.dumps([the_list.item_description(item), "Read item 62."])
         with patch.object(list_page.ListLinks, "loaded", side_effect=loaded) as links:
             _, state = list_page.save_action(root, urlencode(self.fields(item, "edit-description", words=words)), include_detail=True)
         assert state is not None
