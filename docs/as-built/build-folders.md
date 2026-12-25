@@ -831,18 +831,24 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 
 ### nate's approval of each kind
 
-A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
+A proof record alone does not start a kind. Each kind also needs its own approval (`scripts/lib/removal_approval.py`, List 2828 and List 6245).
+A root record or a yes record approves a kind. A stop file switches off each approval that is older than the stop.
 The kinds are `build-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
-The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
+The root record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.
-An agent has no sudo, so an agent cannot write a record. The check reads only the record, so a sudo command or a session record of nate's word can write it.
-Without a valid record, remove mode keeps each row of the kind and prints `<kind> (<words>) waits for nate's approval: <path> is missing or not valid`.
+The root record is a lock that no agent can open: an agent has no sudo, so an agent cannot write it.
+Without a valid approval, remove mode keeps each row of the kind and prints `<kind> (<words>) waits for nate's approval: <path> is missing or not valid`.
+The path is the root record. For a yes record that does not count, the text also gives the path of the yes record and the reason.
+The sweep reads the approval again before each row.
 The worktree, session and Mac sweeps print `... sweep: report only. <that text>.` and remove nothing of the kind.
-Inside a user namespace root cannot be checked. There the record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
-The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
+Inside a user namespace root cannot be checked. There the root record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
+The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and does not read them.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
-The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
+The digest is the SHA-256 of the list lines of those rows. The command removes nothing.
+Then it prints the approve command with the kind and the list path, and two lines to show nate:
+`A yes also covers later rows of this kind.` and `<kind words>: <n> rows, <x.xx> GiB (<kind> <first 12 characters of the digest>)`.
+The text in brackets is the list mark. `outside` has no report yet.
 For `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`, `first-run` reads the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`).
 The approval words for `ended-work-folder` are `folders of ended work`.
 This kind covers the whole folder of one piece of work: a List item, a plan phase, a style ticket, a merge order or a task.
@@ -884,12 +890,49 @@ Use three clean tmp sweep lists for `sweep.py prove scratch`.
 Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
 The sweep checks the folder and permission again under the locks. It records the size and cause `ended session scratch` in the build log.
 The sweep only lists other temporary entries and `dataclass-code` rows. The latter have no proof record.
-nate writes a record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal.
+A kind gets no new class of row after nate approves it. `sweep.row_kind` maps a fixed set of reasons to each kind.
+A row of another reason has no kind and stays: `kept <path>: the reason '<reason>' is in no approved kind`.
+
+#### nate's typed yes
+
+1. The producer runs `sweep.py first-run <kind>` and shows nate the last two lines in its tab.
+2. nate types yes in that tab.
+3. The producer runs `sweep.py approve --words "<nate's exact words>" <kind>=<list> [<kind>=<list> ...]` without sudo.
+
+One yes approves each kind that the command names. If one kind fails, the command records no kind and prints the reason.
+If a save fails, the command also removes the older yes record of each kind up to the kind that failed. It gives no notice for this.
+Each `<list>` is a file in `~/.local/state/removal-lists`, and each kind needs its proof record and at least one row.
+The session is the caller. `--session <id>` names another session.
+The command writes `~/.local/state/removal-yes/<kind>.json` (`scripts/production/removal_yes.py`).
+The yes record holds `kind`, `words`, `time`, `session`, `producer`, `transcript_bytes`, `report`, `first_run_sha256` and the list `rows`.
+The record alone approves nothing. The command and each later removal check make the same check:
+
+1. The digest of the rows equals `first_run_sha256`.
+2. The transcript is in the project folder of a producer's worktree. The transcript of a unit, a showrunner or a subagent does not count.
+3. The whole prompt equals the recorded words at the recorded time, and the prompt record holds it as typed by nate. A peer message, a hook text, a pasted block, a script line and a tool result do not count.
+4. The words are a plain yes. The first word is `yes`, `ok`, `okay`, `approve` or `approved`. Each other word is in `removal_yes.OTHER_WORDS`: `for`, `sure`, `to`, `all`, `that's`, `thats`, `it's`, `fine`, `good`, `please`, `delete`, `remove`, `them`, `it`, `go`, `ahead`, `recommended`, `thanks`. Case, dots, commas and brackets do not count. All other text is no yes, also `yes?`, an emoji or the name of a kind. The command prints the words that are not permitted, and the producer asks nate again for a plain yes.
+5. The producer's text between nate's turn before the yes and the yes shows the list mark of each kind. A command, a pasted block and a prompt with no line in the prompt record are also turns.
+
+A process checks each record one time. It reads only the `transcript_bytes` part, and the whole transcript only if that part does not prove the yes.
+The yes record stops a fault and a wrong record. A program that types into the producer's terminal can forge a yes. Only the root record stops that.
+If the check of a yes record fails, the kind stays off. The sweep prints the kind and the reason and sends the producer one notice for each new fault.
+The file `~/.local/state/removal-yes/<kind>.told` holds the reason of the last notice. The sweep removes it when the fault ends, so a fault that comes back gives a new notice.
+If the sweep cannot read the producer from the record, the holder of the `build-folder-sweep-alerts` duty gets the notice.
+
+`sweep.py stop <kind> [<kind> ...]` switches off kinds. It writes the time to `~/.local/state/removal-yes/<kind>.stop`.
+Run it on the machine of the kind: the Mac for `mac`, natedev for each other kind. `outside` is permitted on both.
+If one kind is of the other machine, the command names that machine and writes no file.
+A running sweep reads the stop file before each row. A root record with no `approved_at` time is older than each stop.
+A newer yes or a newer sudo approval starts the kind again. An unreadable stop file keeps the kind off.
+A stopped kind gives no notice. A yes record that is damaged after the stop gives one.
+The kind `mac` accepts only the root record, so only the sudo command starts it again.
+
+#### The root record
+
+nate writes a root record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal, or at a Mac terminal for `mac`.
 It refuses without root, without `SUDO_USER`, or without a terminal. It reads the removal lists and proof records of `SUDO_USER`.
 It shows the rule, the proof record and the first-run list with totals. A kind with a missing proof record cannot be approved.
 nate types `yes` and then his words. The record holds them, the digest, the report path and the time.
-A kind gets no new class of row after nate approves it. `sweep.row_kind` maps a fixed set of reasons to each kind.
-A row of another reason has no kind and stays: `kept <path>: the reason '<reason>' is in no approved kind`.
 
 ## Cleanup of places outside the model
 
