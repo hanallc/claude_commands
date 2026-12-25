@@ -7143,7 +7143,7 @@ def with_close_verdicts(item: list_records.ListItem, closer: str) -> list_record
 
 
 @item_changes.session
-def finish_close_verdicts(before: list_records.ListItem, item: list_records.ListItem) -> None:
+def finish_close_verdicts(keeper: staff.StaffId, before: list_records.ListItem, item: list_records.ListItem) -> None:
     """End the check and the scratch folders of each change that got its verdict from this close."""
     # The caller can hold an index from before the close.
     item_changes.drop_index()
@@ -7156,14 +7156,22 @@ def finish_close_verdicts(before: list_records.ListItem, item: list_records.List
                 continue
             path, number = item_changes.listing(item, key), item_changes.cells(item, key)["#"]
             check = item_changes.pending_validation(earlier)
+            attempt = check.get("attempt", "") if check else ""
             root = change_routing.review_root()
             root.mkdir(parents=True, exist_ok=True)
-            cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict["words"],
-                              work=VerdictWork.SCRATCH)
+            cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict["words"])
+            # With a target, a recovery also clears the check. Other changes have only scratch folders.
+            cleanup = (replace(cleanup, list_target=LinkedVerdictTarget(keeper, item.id, attempt, attempt)) if attempt
+                       else replace(cleanup, work=VerdictWork.SCRATCH))
             with review_delivery_lock(root):
+                held = item_changes.holder(key)
+                # The change can be open again, or on a different item.
+                if (isinstance(held, item_changes.NoChangeHolder) or held.item.id != item.id
+                        or cast(new_records.ChangeDetails, held.item.record_details[key]).get("verdict") != verdict):
+                    continue
                 cleanup.save()
-                if check:
-                    _clear_closed_check(root, path, number, check.get("attempt", ""), verdict["words"])
+                if attempt:
+                    _clear_closed_check(root, path, number, attempt, verdict["words"])
             for warning in cleanup.finish(lambda _: None):
                 _print_warning(warning)
         except (ChangeReviewError, KeyError, OSError, ValueError) as error:

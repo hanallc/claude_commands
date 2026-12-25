@@ -6122,7 +6122,7 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
             and result.item.state is ItemState.CLOSED and result.item.reviews):
         from scripts.production import change_review, item_changes
         if item_changes.moved():
-            change_review.finish_close_verdicts(result.before, result.item)
+            change_review.finish_close_verdicts(keeper, result.before, result.item)
         else:
             change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews,
                                                 closer or list_records.shown_source(result.item.closed_by))

@@ -1071,10 +1071,10 @@ class ItemWrites(ListPageFixture):
               patch.object(review, "end_row_scratch", return_value=[])):
             _ = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
 
-    def open_check(self, key: str) -> Path:
+    def open_check(self, key: str, attempt: str = SLOT) -> Path:
         """Start a check of this change that waits for its result. Give its delivery file."""
         _ = review.mark_row(self.path, key, MOMENT, self.root)
-        validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
+        validation = {"attempt": attempt, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
         delivery = change_routing.delivery_path(self.root / "reviews", self.path, key)
         _ = delivery.write_text(json.dumps({"validation": validation}))
         item = self.saved()
@@ -1114,6 +1114,51 @@ class ItemWrites(ListPageFixture):
         self.assertIs(saved.state, records.ItemState.CLOSED)
         self.assertIn(f"Could not save Works for {KEY}: The row is damaged.", output.getvalue())
         self.assertEqual([item_changes.cells(saved, key).get("Verdict") for key in (KEY, native)], [None, "works"])
+
+    def test_a_close_keeps_a_withdrawn_change_and_a_fault(self) -> None:
+        native = self.native()
+        self.assertTrue(review.withdraw_row(self.path, "C1", "Wrong switch.", MOMENT, self.root))
+        fault = "not works: The light stays off."
+        cleanup = replace(review.PendingVerdictCleanup.for_row(self.root / "reviews", self.path, native),
+                          list_target=review.LinkedVerdictTarget(MORTY.id, self.identity, SLOT), verdict=fault)
+        _ = review.save_verdict(self.path, native, fault, self.root, cleanup=cleanup)
+        before = self.saved()
+        self.close_item()
+        saved = self.saved()
+        self.assertIs(saved.state, records.ItemState.CLOSED)
+        for key in (KEY, native):
+            self.assertEqual(item_changes.cells(saved, key), item_changes.cells(before, key))
+
+    def test_a_close_leaves_the_check_of_a_change_that_is_open_again(self) -> None:
+        native, finish = self.native(), review.finish_close_verdicts
+        delivery = self.open_check(native)
+        later = datetime.fromisoformat("2099-01-01T00:00:00-05:00")
+
+        def finish_after_a_new_check(keeper: staff.StaffId, before: records.ListItem, item: records.ListItem) -> None:
+            self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
+            review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
+            _ = self.open_check(native, "f" * 24)
+            review_later.save(native, later)
+            finish(keeper, before, item)
+
+        with (patch.object(review, "finish_close_verdicts", finish_after_a_new_check),
+              patch.object(review, "end_row_scratch", return_value=[]) as ended):
+            _ = the_list.close(MORTY.id, self.identity, "Done.", source=records.PAGE_SOURCE)
+        self.assertNotIn(native, [cast(str, call.args[1]) for call in ended.call_args_list])
+        self.assertIn("f" * 24, delivery.read_text())
+        self.assertIn(native, review_later.times())
+
+    def test_a_restart_clears_the_check_after_a_stop_in_the_cleanup(self) -> None:
+        native = self.native()
+        delivery = self.open_check(native)
+        review_later.save(native, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        with patch.object(review, "_clear_closed_check", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.close_item()
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            change_page.recover_pending(change_page.DeliveryStatus(self.root / "reviews"))
+        self.assertNotIn(native, review_later.times())
+        self.assertNotIn('"state": "sent"', delivery.read_text() if delivery.exists() else "")
+        self.assertFalse(list((self.root / "reviews").glob(review.VERDICT_CLEANUP_PREFIX + "*")))
 
     def test_close(self) -> None:
         native = self.native()
@@ -1218,12 +1263,12 @@ class ItemWrites(ListPageFixture):
             return review.append_rows(self.path, [change], MOMENT.date(), "", self.root, producers=[MORTY.id],
                                       record=staff.snapshot(), bind_items=True)
 
-        def finish_after_the_add_waits(before: records.ListItem, item: records.ListItem) -> None:
+        def finish_after_the_add_waits(keeper: staff.StaffId, before: records.ListItem, item: records.ListItem) -> None:
             # The close holds the destination lock here.
             added.append(worker.submit(add))
             added[0].add_done_callback(lambda _: adding.set())
             self.assertTrue(adding.wait(TEST_HANG_GUARD_SECS))
-            finish_verdicts(before, item)
+            finish_verdicts(keeper, before, item)
 
         # The limit ends the wait for the image lock when the new Change holds it and waits for the destination lock.
         with (patch.object(review, "image_reference_lock", images),
