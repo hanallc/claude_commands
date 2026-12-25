@@ -7,7 +7,7 @@ LABEL="com.natemccoy.claude-to-codex-sync"
 PLIST_NAME="${LABEL}.plist"
 PLIST_SRC="$SCRIPT_DIR/$PLIST_NAME"
 PLIST_DST="$HOME/Library/LaunchAgents/$PLIST_NAME"
-LOG_DIR="/tmp/claude-to-codex-sync"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-to-codex-sync"
 
 changes=0
 
