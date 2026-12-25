@@ -2301,11 +2301,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(report_item.reviews, ())
         review_records = {item.key: item for item in review_items.read(self.root)}
         result_html = '<h3>Validation result</h3><p>' + words + '</p>'
-        details = list_page.review_links(report_item, review_records, the_list.now())
+        links = list_page.AnswerLinks(keeper.id, list_page.NO_LINKS)
+        details = list_page.review_links(report_item, review_records, the_list.now(), links)
         self.assertIn(result_html, details)
         self.assertNotIn('data-list-review-card', details)
         self.assertNotIn(result_html, list_page.review_links(
-            list_records.load(keeper.id, other.id), review_records, the_list.now()))
+            list_records.load(keeper.id, other.id), review_records, the_list.now(), links))
         self.assertEqual(sum(self.studio_item_detail(keeper.id, item).count(result_html)
                              for item in the_list.records(keeper.id)), 1)
 

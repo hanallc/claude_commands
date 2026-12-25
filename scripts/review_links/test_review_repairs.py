@@ -361,7 +361,8 @@ class ReviewRepairsTests(unittest.TestCase):
                     owner = members.by_id(record.owner) if record is not None and not isinstance(
                         record.owner, list_records.UnassignedOwner) else None
                     now = the_list.now()
-                    detail = list_page.review_links(record, reviews, now) if record is not None else ''
+                    detail = list_page.review_links(record, reviews, now, list_page.AnswerLinks(
+                        records[0].keeper, list_page.NO_LINKS)) if record is not None else ''
                     started = list_page.report_state_time(record, now) if record is not None else ''
                     verdict = next((item.get('Verdict', '') for item in change_review.review_rows(case.fixture.review_list)
                                     if item['#'] == fields['row'][0]), '')

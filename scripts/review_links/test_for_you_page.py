@@ -372,6 +372,7 @@ class ForYouStudioTests(ListPageFixture):
             (plain, ("Open fence ``` text", words, "Other ``` text", "Check the totals."), 1, 1, 1),
             (("Open fence ``` text", words), (*("Other ``` text",) * 3, "Check the totals."), 1, 3, 3),
             (plain, ("The key is ` here.\n\nSee #3184 and #gpuhana.\n\nPress ` again.", *("Check the totals.",) * 3), 1, 1, 1),
+            (plain, (*("Check the totals.",) * 3, "The key is ` here. Press ` then see #3184 and #gpuhana or press ` again."), 1, 1, 1),
         ):
             with (self.subTest(title=title, reasons=reasons), patch.object(the_list, "known_tags", wraps=the_list.known_tags) as read_tags,
                   patch.object(the_list, "display_list_records", wraps=the_list.display_list_records) as read_items):

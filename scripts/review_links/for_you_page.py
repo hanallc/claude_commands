@@ -90,10 +90,10 @@ def _linked_texts(row: ForYouRow) -> Iterator[str]:
         texts.extend((decision.approves, decision.after_go, decision.if_nothing))
     if row.refusal is not None:
         texts.extend((row.refusal.context, *(answer.effect for answer in row.refusal.answers)))
-    elif row.is_question_card:
-        yield _refusal_body(row.reason).reason
     else:
-        yield change_browser.question_paragraphs(row.reason)
+        # A Go row and a rebuild row show the reason in one paragraph. A question and an action row split it.
+        texts.append(row.reason)
+        yield _refusal_body(row.reason).reason if row.is_question_card else change_browser.question_paragraphs(row.reason)
     yield from (f'<p>{html.escape(text)}</p>' for text in texts)
 
 
