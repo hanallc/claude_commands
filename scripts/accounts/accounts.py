@@ -5397,7 +5397,7 @@ def refused_move_state(refused: SessionMoveRefused, target: str, started: dateti
     return moves.MemberMoveFailed(ended, elapsed, reason, destination, stopped=refused.stopped, failure_kind=kind)
 
 
-def retry_without_start_state(outcome: SessionMoveOutcome, target: str,
+def retry_without_start_state(outcome: stop_results.WorkerKeptStopped | SessionIdlePaneClosed | SessionMoveRefused, target: str,
                               started: datetime) -> moves.MemberAlreadyOnTarget | moves.MemberMoveFailed:
     """Give the state of a retry that started nothing. It replaces the failed row of the first move."""
     ended = datetime.now(timezone.utc)
@@ -5406,8 +5406,9 @@ def retry_without_start_state(outcome: SessionMoveOutcome, target: str,
         case (stop_results.WorkerKeptStopped(saved_account=stop_results.NoAccountSaved(), reason=reason)
               | SessionMoveRefused(stopped=True, reason=reason)):
             return moves.MemberMoveFailed(ended, elapsed, moves.move_failure_reason(reason), moves.move_destination(target))
-        case _:
-            # No session of the worker runs. Its next resume or assign starts it, so the failed row needs no more attention.
+        case stop_results.WorkerKeptStopped() | SessionIdlePaneClosed() | SessionMoveRefused():
+            # The worker is paused or exited, or it has no work. Its next resume or assign starts it, so the failed row
+            # needs no more attention.
             return moves.MemberAlreadyOnTarget(ended, elapsed, target, kept_stopped=True)
 
 
@@ -5480,7 +5481,8 @@ class _WorkerMoveProgress:
         if member is not None:
             started = member.state.started if isinstance(member.state, moves.MemberMoving) else self._tracked.progress.started
             state = _worker_move_state(row, outcome, target, started)
-            if state is None and self._tracked.progress.retry_of:
+            if (state is None and self._tracked.progress.retry_of
+                    and isinstance(outcome, (stop_results.WorkerKeptStopped, SessionIdlePaneClosed, SessionMoveRefused))):
                 # The move closed an idle pane, kept the worker stopped, or found a worker without work.
                 state = retry_without_start_state(outcome, target, started)
             self._set(row, state, moves.move_destination(target))

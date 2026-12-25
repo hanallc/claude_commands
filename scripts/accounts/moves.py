@@ -1686,7 +1686,7 @@ class MemberMoved:
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
     # The staff record shows a later start on the target.
     later: bool = False
-    # The move started nothing, and no session of the worker runs. The worker is paused or exited, or it has no work.
+    # The worker is paused or exited, or it has no work, and the move did not start it.
     kept_stopped: bool = False
 
 
@@ -1695,7 +1695,7 @@ class MemberAlreadyOnTarget:
     ended: datetime
     elapsed: timedelta
     target: str
-    # The move started nothing, and no session of the worker runs. The worker is paused or exited, or it has no work.
+    # The worker is paused or exited, or it has no work, and the move did not start it.
     kept_stopped: bool = False
 
 

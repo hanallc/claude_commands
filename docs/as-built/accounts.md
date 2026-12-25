@@ -1088,7 +1088,15 @@ A session move, also a detached one, stops nothing for such a worker. It release
 The worker move then writes no progress record. The row of the worker in the record of the session move shows its progress and its failure.
 If the worker resumed before the worker move and has no work, the move starts nothing and exits 0. The line then gives only the reason, for example `not started: nothing to move`.
 After a move that started nothing, the progress record does not show the worker. A record without members is removed.
-A retry with its own record keeps the row and saves the worker as already on the target. If the retry started nothing and no session of the worker runs, the worker is also saved as kept stopped (`MemberAlreadyOnTarget.kept_stopped`). This applies to a paused or exited worker with a saved account, and to a worker without work: the move closed its idle pane, found nothing to move, or found it stopped on the target. A worker whose session runs on the target is not kept stopped. A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
+A retry with its own record keeps the row and saves the worker as already on the target. If the retry did not start the worker, it is also saved as kept stopped (`MemberAlreadyOnTarget.kept_stopped`) in these cases:
+
+- The worker is paused or exited, and the move saved its account.
+- The worker has no work, and the move closed its idle pane.
+- The worker has no work, and the move found nothing to move.
+- The worker has no work, and the move found its stopped pane on the target.
+
+If the retry finds the session of the worker on the target, the worker is not saved as kept stopped.
+A Retry from the Moves window always has its own record. This result replaces the failed row of the first move. A retry that continues the first record removes the row.
 Such a move can follow a failed move of the same worker. `moves.settle_failed_rows` then saves the older failed row as moved and kept stopped, with the account of the later move. It does this only when the move saved that account.
 The row keeps its time. No other row changes, and the record stays until nate clears it.
 For a move that has retries, only the newest attempt changes, because the Moves window shows only that attempt.
