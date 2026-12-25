@@ -5,8 +5,8 @@ import json
 from datetime import timedelta
 
 from scripts.list_copy.validation_actions import (
-    KEEPER, PRODUCER, AnswerQuestion, Click, FailedSend, FileQuestion, Operation, Part, Press, RestoreFile, Together,
-    Tool, WriteFile, add, after, deliver, start, update,
+    KEEPER, PRODUCER, AnswerQuestion, FailedSend, FileQuestion, Operation, Part, Press, Refusal, RestoreFile,
+    Together, Tool, WriteFile, add, after, deliver, start, turn_into, update,
 )
 from scripts.production import queue_order, staff
 from scripts.production.list_records import ItemType
@@ -18,6 +18,8 @@ FIRE = Tool(KEEPER, ("fire-scheduled", "--interval-seconds", "60"))
 EAST_ORDER = str(queue_order.path(staff.StaffId("{role:work-east}")))
 PLAN_DOCUMENT = "{file:work-plan}.md"
 NO_DELAY = timedelta(0)
+# The item is Working after the first take. The tool then ends with 0 and does nothing.
+TAKEN = Refusal(EAST, ("take", "work.ready"), "not taken: Working continue")
 
 
 def queue(row: str, item: str, owner: str) -> Operation:
@@ -44,13 +46,6 @@ def fire(row: str, *items: str, later: timedelta = NO_DELAY) -> Operation:
 def page_button(row: str, item: str, value: str, choice: str = "") -> Operation:
     selector = f'button[name="action"][value="{value}"]'
     return Operation(row, (item,), Press(selector + (f'[data-choice="{choice}"]' if choice else "")))
-
-
-def turn_into(row: str, item: str, target: ItemType) -> Operation:
-    return Operation(row, (item,), Press(
-        f'button[name="action"][value="turn-into"][data-target="{target.value}"]',
-        before=(Click("button[data-work-item-toggle]"),),
-    ))
 
 
 def saved_record(row: str, item: str, owner: str, blocked_by: str) -> Operation:
@@ -136,7 +131,7 @@ RESULTS = (
 
     add("result.11.empty", ItemType.ENHANCEMENT, EAST, item="work.next"),
     queue("result.7", "work.next", EAST),
-    take("result.7.second", "work.next", EAST),
+    Operation("result.7.second", ("work.next",), Refusal(EAST, ("take", "work.next"), "not taken: Queued nothing")),
     Operation("result.7.order", ("work.ready", "work.next"), WriteFile(EAST_ORDER, "This is not a queue order.\n")),
     Operation("result.7.order.restore", ("work.ready", "work.next"), RestoreFile(EAST_ORDER)),
     after("result.8", "work.next", "work.before"),
@@ -164,13 +159,14 @@ RESULTS = (
 )
 
 TAKES = (
-    Operation("take.1", ("work.ready",), Together(Tool(EAST, ("take", "work.ready")))),
-    take("take.3", "work.ready", EAST),
+    Operation("take.1", ("work.ready",), Together(TAKEN)),
+    Operation("take.3", ("work.ready",), TAKEN),
 
     page_button("take.2.needed", "work.design", "choose-mockup", "first"),
-    Operation("take.2", ("work.design",), Together(Tool(EAST, (
-        "design-take", "--id", "work.design", "--run", "{run}",
-    )))),
+    Operation("take.2", ("work.design",), Together(Refusal(
+        EAST, ("design-take", "--id", "work.design", "--run", "{run}"),
+        "the_list: {item:work.design} design is started {run} at {at:+0h}.",
+    ))),
 
     page_button("take.5", "work.next", "work-on-now"),
     queue("take.5.queue", "work.next", EAST),

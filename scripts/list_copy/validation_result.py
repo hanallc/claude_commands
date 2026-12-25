@@ -48,19 +48,9 @@ _HASH = re.compile(r"(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{48}|[0-9a-f]{32}|[0-9
 # The writer adds its process number and a random word to a temporary file name.
 _TEMPORARY = re.compile(r"\.\d+\.[^.\s'\"]+\.tmp\b")
 _RANDOM_LABEL = re.compile(_HASH.pattern + r"|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b")
-
-
-def _stable_order(fields: Mapping[str, object]) -> list[tuple[str, object]]:
-    """Put each label that holds a hash or a role ID last, by its content. Such a label gives another order in each run."""
-    random = [entry for entry in fields.items() if _RANDOM_LABEL.search(entry[0])]
-    if len(random) < 2:
-        return list(fields.items())
-
-    def content(entry: tuple[str, object]) -> str:
-        text = json.dumps(entry, default=str, ensure_ascii=False)
-        return re.sub(r"[0-9a-f]", "0", _HASH.sub("", text))
-
-    return [entry for entry in fields.items() if not _RANDOM_LABEL.search(entry[0])] + sorted(random, key=content)
+# An item number has another value in each run. So does each hexadecimal character of a time or an ID.
+_RUN_VALUE = re.compile(
+    r'(?P<before>\b(?:L|[Ii]tem |[Pp]lan )|"(?:' + "|".join(sorted(_ITEM_FIELDS)) + r')\\*": \\*"?)(?P<number>\d+)\b|[0-9a-f]')
 
 
 @dataclass
@@ -189,6 +179,21 @@ class Names:
         """Use stable names in record paths, fields, outbox messages and work rows."""
         return self._value(value, "")
 
+    def _stable_order(self, fields: Mapping[str, object]) -> list[tuple[str, object]]:
+        """Put each label that holds a hash or a role ID last, by its content. Such a label gives another order in each run."""
+        random = [entry for entry in fields.items() if _RANDOM_LABEL.search(entry[0])]
+        if len(random) < 2:
+            return list(fields.items())
+
+        def stable(match: re.Match[str]) -> str:
+            return match["before"] + self.items.get(int(match["number"]), "0") if match["number"] else "0"
+
+        def content(entry: tuple[str, object]) -> str:
+            text = json.dumps(entry, default=str, ensure_ascii=False)
+            return _RUN_VALUE.sub(stable, _HASH.sub("", text))
+
+        return [entry for entry in fields.items() if not _RANDOM_LABEL.search(entry[0])] + sorted(random, key=content)
+
     def _outbox_line(self, fields: dict[str, object]) -> dict[str, object]:
         """Use the operation clock even when the program runs with isolated Python."""
         arguments = iter(cast(list[str], fields["arguments"]))
@@ -220,7 +225,7 @@ class Names:
             if "program" in fields and "arguments" in fields and "time" in fields:
                 fields = self._outbox_line(fields)
             result: dict[str, object] = {}
-            for label, part in _stable_order(fields):
+            for label, part in self._stable_order(fields):
                 child = key if label in ("before", "after") else label
                 if label == "text" and key == "record-ids/question.water":
                     child = "question_counter"

@@ -5,8 +5,8 @@ from base64 import b64decode
 from dataclasses import dataclass, replace
 
 from scripts.list_copy.validation_actions import (
-    PRODUCER, BrokenWrite, Click, Operation, Part, Press, Together, Tool, Type, WriteFile,
-    add, close, deliver, start, update,
+    PRODUCER, BrokenWrite, Operation, Part, Press, Refusal, Together, Tool, Type, WriteFile,
+    add, close, deliver, start, turn_into, update,
 )
 from scripts.production.list_records import ItemType
 from scripts.production.plan_press import ApprovalButton
@@ -83,12 +83,6 @@ def with_count(operation: Operation) -> Operation:
     return replace(operation, items=(*operation.items, COUNTED))
 
 
-def turn_into(row: str, item: str, target: ItemType) -> Operation:
-    """Open the menu of the item and press the type."""
-    return Operation(row, (item,), Press(f'button[name="action"][value="turn-into"][data-target="{target.value}"]',
-                                         before=(Click("button[data-work-item-toggle]"),)))
-
-
 def design_take(item: str, owner: str) -> Tool:
     return Tool(owner, ("design-take", "--id", item, "--run", "{run}"))
 
@@ -97,7 +91,10 @@ PLAN_DESIGN = (
     # The add command does not offer the type Plan. The turn gives the Plan to its producer.
     add("design.1.add", ItemType.ENHANCEMENT, EAST, item=COUNTED),
     turn_into("design.1", COUNTED, ItemType.PLAN),
-    Operation("design.3", (COUNTED,), Together(design_take(COUNTED, PRODUCER))),
+    Operation("design.3", (COUNTED,), Together(Refusal(
+        PRODUCER, ("design-take", "--id", COUNTED, "--run", "{run}"),
+        "the_list: {item:plans.counted} design is started {run} at {at:+0h}.",
+    ))),
     Operation("design.4", (COUNTED,), Tool(PRODUCER, (
         "design-restart", "--id", COUNTED, "--ended", "{run:design.3}", "--run", "{run}",
     ))),
