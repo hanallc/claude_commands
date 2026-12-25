@@ -610,11 +610,14 @@ class RefusalWatchTests(unittest.TestCase):
         path = self.groups()
         self.next_entries(self.low_rule())
         self.expired_login()
+        stale = agent_accounts.Report("Claude", email="main@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 7, "private", "private")) as probe,
-              patch.object(agent_accounts, "claude_live", side_effect=AssertionError("failed probe read usage"))):
+              patch.object(agent_accounts, "claude_live", return_value=stale) as read):
             first = refusal_watch.run(NOW)
             later = refusal_watch.run(NOW + timedelta(minutes=59))
         probe.assert_called_once()
+        read.assert_called_once()
         self.assertIn("claude2 login renewal failed: probe exited with status 7", first)
         blocked = ("units 1 → claude2 due, claude2's login state is unknown. "
                    "A probe session failed (probe exited with status 7).")
@@ -657,22 +660,7 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertTrue(any("move from claude1 to claude2" in line for line in lines), lines)
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
-    def test_a_probe_refused_by_the_credit_check_does_not_ask_for_a_login(self) -> None:
-        _ = self.groups()
-        self.next_entries(self.low_rule())
-        self.reading("main@example.invalid", 80, at=NOW - timedelta(hours=3, minutes=55))
-        self.expired_login()
-        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
-                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
-        with patch.object(accounts, "renew_login", return_value=accounts.LoginProbeRefused(detail)) as probe:
-            lines = refusal_watch.run(NOW)
-        probe.assert_called_once_with("claude2", account_config=ANY)
-        self.assertIn(f"claude2 login probe refused: {detail}", lines)
-        self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 04:05", lines)
-        self.assertNotIn("by hand", "\n".join(lines))
-        self.assertEqual(accounts.login_renewal_attempts()["claude2"].result, accounts.LoginProbeRefused(detail))
-
-    def test_weekly_reset_allows_one_early_login_probe_after_a_refusal(self) -> None:
+    def test_weekly_reset_allows_one_early_login_probe_after_a_failure(self) -> None:
         refused = NOW - timedelta(minutes=50)
         self.reading("main@example.invalid", 0, at=refused, reset=NOW)
         usage_store.save([agent_accounts.Report("Claude", email="main@example.invalid",
@@ -680,7 +668,7 @@ class RefusalWatchTests(unittest.TestCase):
         held = usage_store.load()["main@example.invalid"]
         assert "weekly" in held
         self.assertEqual(held["weekly"]["resets"], NOW.isoformat())
-        result = accounts.LoginProbeRefused("no weekly usage left")
+        result = accounts.LoginRenewalFailed("probe exited with status 1")
         accounts.save_login_renewal_attempt("claude2", accounts.LoginRenewalAttempt(refused, result))
         with patch.object(accounts, "renew_login", return_value=result) as probe:
             for minutes, count in ((-1, 0), (1, 1), (2, 1), (60, 1), (61, 2)):
@@ -698,25 +686,25 @@ class RefusalWatchTests(unittest.TestCase):
         self.reading(login, 0, at=refused, reset=NOW)
         usage_store.save([agent_accounts.Report("Claude", email=login,
             usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], refused)
-        detail = (b"accounts: claude2 has credit use off and no weekly usage left. "
-                  b"Weekly usage resets at 2026-10-14 12:00 +0000.")
+        stale = agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         report = agent_accounts.Report("Claude", email=login, usage_read_outcome=agent_accounts.UsageReadOutcome.OK,
             quotas=[agent_accounts.Quota("Weekly", 0, NOW + timedelta(days=7))])
         with (patch.object(subprocess, "run", side_effect=[
-                subprocess.CompletedProcess([], 2, b"", detail), subprocess.CompletedProcess([], 0, b"", b"")]) as probe,
-              patch.object(agent_accounts, "claude_live", return_value=report) as read):
+                subprocess.CompletedProcess([], 1, b"", b""), subprocess.CompletedProcess([], 0, b"", b"")]) as probe,
+              patch.object(agent_accounts, "claude_live", side_effect=[stale, report]) as read):
             WatchTime.at = refused
             self.assertEqual(refusal_watch.renew_expired_logins(refused, False),
-                             [f"claude2 login probe refused: {detail.decode('ascii')}"])
+                             ["claude2 login renewal failed: probe exited with status 1"])
             probe.assert_called_once()
             WatchTime.at = NOW - timedelta(minutes=1)
             self.assertEqual(refusal_watch.renew_expired_logins(WatchTime.at, False), [])
             probe.assert_called_once()
-            read.assert_not_called()
+            read.assert_called_once()
             WatchTime.at = NOW + timedelta(minutes=1)
             self.assertEqual(refusal_watch.renew_expired_logins(WatchTime.at, False), ["claude2 login renewed"])
             self.assertEqual(probe.call_count, 2)
-            read.assert_called_once()
+            self.assertEqual(read.call_count, 2)
         saved = usage_store.load()[login]
         assert "weekly" in saved
         self.assertEqual(saved["weekly"]["left"], 100)
@@ -5796,7 +5784,10 @@ class RefusalWatchTests(unittest.TestCase):
 
     def test_login_renewal_uses_one_accounts_read_for_the_interval_and_probe(self) -> None:
         self.expired_login()
+        stale = agent_accounts.Report("Claude", email="main@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
         with (patch.object(conf, "read", wraps=conf.read) as read,
+              patch.object(agent_accounts, "claude_live", return_value=stale),
               patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 7, "", ""))):
             lines = refusal_watch.renew_expired_logins(NOW, False)
         self.assertEqual(lines, ["claude2 login renewal failed: probe exited with status 7"])
