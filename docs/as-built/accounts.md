@@ -618,7 +618,8 @@ A `move` or `resume` command in a refusal names a worker by its staff ID (`staff
 Without a saved request, the refusal names no command in these cases, and gives the reason that the switch cannot be read:
 
 - The worker is a test worker.
-- The journal is damaged or missing.
+- The journal is damaged, or only the journal is missing.
+- The launch settings of the worker cannot be read.
 - The switch needs its work file, and that file is damaged or missing.
 
 `agents move <worker> <account>` uses the same worker move for a Codex target or an open switch (`accounts._move_pane_worker`).

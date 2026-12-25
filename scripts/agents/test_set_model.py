@@ -2928,7 +2928,7 @@ unit.director=flex
             with self.assertRaisesRegex(ValueError, "still open. The switch cannot be read: the request of the switch is not saved"):
                 _ = stop_resume.settle_worker_switch(row, snapshot, hold, "codex2")
             # A restore of a test worker ignores this switch.
-            self.assertIs(stop_resume.worker_change_start(row, hold), stop_resume.NoOpenProfileMove.CURRENT)
+            self.assertIs(stop_resume.prepare_worker_change(row, hold, close_finished=True), stop_resume.NoOpenProfileMove.CURRENT)
             self.assertIs(stop_resume.resume_worker_program(row, snapshot, hold), stop_resume.NoOpenProfileMove.CURRENT)
         self.assertEqual(staff.authority_snapshot().by_id(row.id), row)
         self.assertEqual(moves.read_member_move_claims(row.id).admitted, claim)

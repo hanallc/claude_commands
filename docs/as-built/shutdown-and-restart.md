@@ -881,13 +881,20 @@ This order applies to each worker, with or without a task or a program change. I
 If one of these checks refuses the start, the pause or the exit stays, and the command prints the reason and exits 2.
 A change that starts and then fails can leave the pause ended.
 
-If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript.
+If a change stopped before its end, `worker.restore` finishes it from the switch journal before it reads a transcript. The cases below are exceptions.
 It does this for an open pane also, because the new session can wait there for its task.
 The command prints the new session, its program, its account and its pane.
-It also finishes a switch that has no saved request, from the claim, the journal and the model row, as the account move does (`accounts.md`).
-The restore holds the worker lock, which proves that no other process runs this switch.
-If the model row names the old program again, the old session returns on its old account.
+It can also finish a switch that has no saved request, from the claim, the journal and the model row, as the account move does (`accounts.md`).
+The restore holds the worker lock, which proves that no other process runs this switch. The open task of the worker stays.
+A restore that is not `agents resume <worker>` does not stop the old session of an active worker for a switch without a saved request.
+If the switch did not stop that session, and it runs or its state is unknown, the switch stays open. The restore continues as for a worker with no open change.
+If the switch already fenced this worker, the restore cannot read its transcript. It then exits 8 and prints `worker transcript backend is unavailable`.
+`agents move <staff ID> <account>` or `agents resume <staff ID>` then finishes the switch.
+If the model row names the old program again before the switch finishes, the old session returns on its old account.
 If the switch also did not change the worker, the restore clears the switch and continues as for a worker with no open change.
+If the switch already finished and the worker has no open pane, the restore closes the switch. It then checks the holds and starts the session of the worker, as for a worker with no open change.
+After a finished way back, this is the old session.
+A finished switch does not return to the old program. If the model row names the other program, the start refuses, exits 2 and starts nothing. Correct the row with `agents set-model`, then resume the worker.
 The checks use the program and the account that the change starts, because the model row can still name the old program.
 On the way back, this is the old program and its account.
 The same checks apply to a change that is scheduled and has not started.

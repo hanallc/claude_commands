@@ -1760,10 +1760,11 @@ def profile_switch_is_terminal(row: StaffRow, operation: str) -> bool:
     return ProfileSwitchJournal.read(_profile_switch_path(operation, row.id), row).terminal
 
 
-def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
-    """Name the open move and the command that ends it.
+def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest, *, failure: str = "") -> str:
+    """Name the open move and the command that ends it. An account move adds the `failure` that stopped it.
 
-    When no command can end an open switch, the refusal gives the reason."""
+    When no command can end an open switch, the refusal gives the reason. An equal `failure` is not repeated."""
+    could_not_finish = f" The account move could not finish it: {failure}" if failure else ""
     worker = base_kind(row.kind) == "worker"
     is_open = f"{row.name}: the move to {request.account} is still open"
     held_worker = worker and staff.is_paused_or_exited(row)
@@ -1799,15 +1800,16 @@ def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
                 command.append("--remove-override")
     if not can_finish:
         if not switch:
-            return f"{is_open}."
+            return f"{is_open}.{could_not_finish}"
         # The command ends the switch from its claim, its journal and the model row.
         try:
             _ = _open_worker_switch(row, request, ProfileSwitchJournal.read(_profile_switch_path(request.operation, row.id), row))
             if not held_worker:
                 command = ["move", reference, member_launch.configured_launch(row.id).account.label]
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
-            return f"{is_open}. The switch cannot be read: {' '.join(str(error).splitlines())}."
-    return f"{is_open}. To finish it, run `agents {shlex.join(command)}`."
+            reason = " ".join(str(error).splitlines())
+            return f"{is_open}. The switch cannot be read: {reason}.{could_not_finish if failure != reason else ''}"
+    return f"{is_open}. To finish it, run `agents {shlex.join(command)}`.{could_not_finish}"
 
 
 def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:
@@ -4071,7 +4073,7 @@ def _open_profile_move(row: StaffRow, entry: pane_record.PaneLaunch | None) -> O
     return NoOpenProfileMove.CURRENT
 
 
-def _read_worker_switch(row: StaffRow, hold: worker_panes.WorkerLockHold) -> OpenProfileMove | NoOpenProfileMove:
+def _read_worker_change(row: StaffRow, hold: worker_panes.WorkerLockHold) -> OpenProfileMove | NoOpenProfileMove:
     """Read the program change of a worker from its saved request, or from its open switch when no request matches.
 
     Without a request, only the worker lock proves that no other process runs the switch.
@@ -4085,45 +4087,70 @@ def _read_worker_switch(row: StaffRow, hold: worker_panes.WorkerLockHold) -> Ope
     return _open_worker_switch(row, request, ProfileSwitchJournal.read(_profile_switch_path(request.operation, row.id), row))
 
 
-def _clear_worker_switch(row: StaffRow) -> None:
-    """End a switch that did not change the worker."""
-    claim = moves.read_member_move_claims(row.id).admitted
+def _clear_worker_switch(row: StaffRow, claim: moves.MemberMoveClaim | moves.NoAdmittedMemberMove) -> None:
+    """End a switch that did not change the worker. The caller read the claim before it read the switch."""
+    if not isinstance(claim, moves.MemberMoveClaim) or moves.read_member_move_claims(row.id).admitted != claim:
+        raise ValueError("the claim of the switch changed")
     _ = staff.end_live_switch(row)
-    if not isinstance(claim, moves.MemberMoveClaim) or not moves.finish_member_move(row.id, claim):
+    if not moves.finish_member_move(row.id, claim):
         raise ValueError("the claim of the switch changed")
 
 
-def worker_change_start(row: StaffRow, hold: worker_panes.WorkerLockHold
-                        ) -> ProgramChangeStart | ResumeFailed | NoOpenProfileMove:
-    """Read what a resume of the program change starts. The model row can still name the old program.
+def _close_worker_change(row: StaffRow, move: OpenProfileMove, hold: worker_panes.WorkerLockHold) -> None:
+    """Close the claim and the saved request of a finished switch. This starts no session."""
+    from scripts.agents import worker_switch
 
-    When the row names the old program and the switch did not change the worker, clear the switch."""
+    with worker_switch.use_task_lock(hold):
+        result = _resume_profile_switch(row, staff.authority_snapshot(), move, to="", began=monotonic())
+    if isinstance(_open_switch_request(row), moves.MemberMoveRequest):
+        raise ValueError(result.reason if isinstance(result, ResumeFailed) else "the claim of the switch is still open")
+
+
+def _worker_change_start(move: OpenProfileMove, journal: ProfileSwitchJournal) -> ProgramChangeStart:
+    """Choose the program and the account that the change starts. A change on its way back starts the old session."""
+    if (not isinstance(move.settings, SourceProgram)
+            and journal.step not in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK)):
+        return ProgramChangeStart(move.settings.kind, move.request.account)
+    home = journal.source.home
+    if not isinstance(home, staff.SessionHome):
+        raise ValueError("the journal of the switch does not name the old account")
+    return ProgramChangeStart(move.original.kind, _account_label(move.original.kind, home.path))
+
+
+def prepare_worker_change(row: StaffRow, hold: worker_panes.WorkerLockHold, *, close_finished: bool,
+                          by_name: bool = False) -> ProgramChangeStart | ResumeFailed | NoOpenProfileMove:
+    """Clear or close a switch that has no session to start, or read what a resume of the change starts.
+
+    A switch that did not change the worker is cleared when the model row names the old program.
+    With `close_finished`, a finished switch is closed. The normal restore then starts the session of the worker.
+    The model row can still name the old program.
+    Without a saved request, only a resume `by_name` stops the old session of an active worker. Another restore ignores the switch."""
     session = str(row.current_session)
     try:
-        move = _read_worker_switch(row, hold)
+        claim = moves.read_member_move_claims(row.id).admitted
+        move = _read_worker_change(row, hold)
         if isinstance(move, NoOpenProfileMove):
             return move
         journal = ProfileSwitchJournal.read(_profile_switch_path(move.request.operation, row.id), row)
         if (isinstance(move.settings, SourceProgram) and journal.step is ProfileSwitchStep.ADMITTED
                 and not _source_is_fenced(row)):
-            _clear_worker_switch(row)
+            _clear_worker_switch(row, claim)
             return NoOpenProfileMove.CURRENT
+        if isinstance(move.submission, moves.ProfileSubmission) and moves.profile_submission_is_running(move.submission):
+            # A group move keeps the claim of a finished worker until the group ends.
+            return NoOpenProfileMove.CURRENT if journal.terminal else ResumeFailed(
+                session, "the profile move request is in progress. "
+                + f"Run `agents resume {staff.command_reference(row)}` after it ends")
+        if (not by_name and not staff.is_paused_or_exited(row) and not isinstance(move.submission, moves.ProfileSubmission)
+                and journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED)
+                and not isinstance(herdr.read_conversation(row.current_session, move.original.kind), herdr.StoppedConversation)):
+            return NoOpenProfileMove.CURRENT
+        if journal.terminal and close_finished:
+            _close_worker_change(row, move, hold)
+            return NoOpenProfileMove.CURRENT
+        return _worker_change_start(move, journal)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
         return ResumeFailed(session, " ".join(str(error).splitlines()))
-    if isinstance(move.submission, moves.ProfileSubmission) and moves.profile_submission_is_running(move.submission):
-        # A group move keeps the claim of a finished worker until the group ends.
-        return NoOpenProfileMove.CURRENT if journal.terminal else ResumeFailed(
-            session, "the profile move request is in progress. "
-            + f"Run `agents resume {staff.command_reference(row)}` after it ends")
-    home = journal.source.home
-    settings = move.settings
-    if (isinstance(settings, SourceProgram)
-            or journal.step in (ProfileSwitchStep.ROLLBACK_RESERVED, ProfileSwitchStep.ROLLED_BACK)):
-        if isinstance(home, staff.SessionHome):
-            return ProgramChangeStart(move.original.kind, _account_label(move.original.kind, home.path))
-        if isinstance(settings, SourceProgram):
-            return ResumeFailed(session, "the journal of the switch does not name the old account")
-    return ProgramChangeStart(settings.kind, move.request.account)
 
 
 def resume_worker_program(row: StaffRow, record: StaffSnapshot,
@@ -4131,7 +4158,7 @@ def resume_worker_program(row: StaffRow, record: StaffSnapshot,
     """Start or finish the program change of a worker."""
     from scripts.agents import worker_switch
 
-    move = _read_worker_switch(row, hold)
+    move = _read_worker_change(row, hold)
     if isinstance(move, NoOpenProfileMove):
         return move
     with worker_switch.use_task_lock(hold):
@@ -4234,7 +4261,7 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
         with (moves.claim_profile_submission(saved.request_id, saved.inputs, saved.preview_id, saved.preview)
               if isinstance(saved, moves.ProfileSubmission) and not saved.result else nullcontext()):
             if journal.step is ProfileSwitchStep.ADMITTED and not _source_is_fenced(row) and keeps_program:
-                _clear_worker_switch(row)
+                _clear_worker_switch(row, claim)
                 return WorkerSwitchCleared.CURRENT
             if journal.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED, ProfileSwitchStep.STOPPED,
                                 ProfileSwitchStep.EXPORTED):
@@ -4252,9 +4279,7 @@ def settle_worker_switch(row: StaffRow, record: StaffSnapshot, hold: worker_pane
             return result
         reason = result.reason if isinstance(result, ResumeFailed) else "the worker session was not found"
     request = _open_switch_request(row)
-    refusal = open_move_refusal(row, claim.request if isinstance(request, NoOpenProfileMove) else request)
-    raise ValueError(refusal if refusal.endswith(f" cannot be read: {reason}.")
-                     else f"{refusal} The account move could not finish it: {reason}")
+    raise ValueError(open_move_refusal(row, claim.request if isinstance(request, NoOpenProfileMove) else request, failure=reason))
 
 
 def _open_producer_switch(row: StaffRow) -> moves.MemberMoveRequest | NoOpenProfileMove:

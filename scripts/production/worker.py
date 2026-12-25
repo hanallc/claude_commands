@@ -1476,8 +1476,8 @@ def _completion_notices() -> CompletionNotices:
 
 
 class ProgramSwitch(Protocol):
-    def worker_change_start(self, row: staff.StaffRow, hold: worker_panes.WorkerLockHold
-                            ) -> stop_results.ProgramChangeStart | stop_results.ResumeFailed | Enum: ...
+    def prepare_worker_change(self, row: staff.StaffRow, hold: worker_panes.WorkerLockHold, *, close_finished: bool,
+                              by_name: bool = False) -> stop_results.ProgramChangeStart | stop_results.ResumeFailed | Enum: ...
 
     def resume_worker_program(self, row: staff.StaffRow, record: staff.StaffSnapshot,
                               hold: worker_panes.WorkerLockHold) -> stop_results.ResumeResult | Enum: ...
@@ -3842,7 +3842,7 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
     if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
         return state.reason if state is not None else "the pane scan omitted the worker"
     row = state.row
-    start = _program_switch().worker_change_start(row, hold)
+    start = _program_switch().prepare_worker_change(row, hold, close_finished=not staff.is_paused_or_exited(row))
     if isinstance(start, stop_results.ResumeFailed):
         return start.reason
     if not isinstance(start, Enum):
@@ -4063,19 +4063,23 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
         report_restored(row)
         return True
 
-    def finish_change(row: staff.StaffRow, hold: worker_panes.WorkerLockHold) -> bool:
-        """Start or finish a saved change between Claude and Codex. Return false for a worker that has no step left."""
+    def finish_change(state: worker_panes.OpenWorker | worker_panes.StoppedWorker | worker_panes.ClosedWorker,
+                      hold: worker_panes.WorkerLockHold) -> bool:
+        """Start or finish a change between Claude and Codex. Return false for a worker that has no step left."""
         nonlocal changed
-        start = _program_switch().worker_change_start(row, hold)
+        row = state.row
+        kept_stopped = worker_hold is WorkerHold.KEEP and staff.is_paused_or_exited(row)
+        start = _program_switch().prepare_worker_change(
+            row, hold, close_finished=not kept_stopped and not isinstance(state, worker_panes.OpenWorker),
+            by_name=worker_hold is WorkerHold.END)
         if isinstance(start, stop_results.ResumeFailed):
             failed(row, start.reason)
             return True
         if not isinstance(start, stop_results.ProgramChangeStart):
             return False
         family, account = start.family, worker_panes.DestinationWorkerAccount(start.account)
-        paused = isinstance(row.paused, staff.Paused)
-        if worker_hold is WorkerHold.KEEP and (paused or isinstance(row.exited, staff.Exited)):
-            failed(row, f"The worker {'is paused' if paused else 'exited'}. "
+        if kept_stopped:
+            failed(row, f"The worker {'is paused' if isinstance(row.paused, staff.Paused) else 'exited'}. "
                    + f"Run `agents resume {staff.command_reference(row)}`", ExitCode.REFUSED)
             return True
         if workers_held and family == "codex":
@@ -4151,7 +4155,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed_scan(state)
                         continue
-                    if moves.has_open_family_switch(current.id) and finish_change(state.row, hold):
+                    if moves.has_open_family_switch(current.id) and finish_change(state, hold):
                         continue
                     plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
@@ -4201,7 +4205,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             continue
                         state = fresh
                     if recovery is not CompletionRecovery.PENDING_CLOSE and parked:
-                        if not isinstance(state, worker_panes.OpenWorker) and finish_change(state.row, hold):
+                        if not isinstance(state, worker_panes.OpenWorker) and finish_change(state, hold):
                             continue
                         delivery = pass_recorder.dispatch_delivery(passed)
                         park = worker_panes.ParkWaitingPass(run, str(passed["instance_id"]), delivery.completion_id)
@@ -4305,7 +4309,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         if isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "The worker has no active dispatch"
                         continue
-                    if not isinstance(state, worker_panes.OpenWorker) and finish_change(state.row, hold):
+                    if not isinstance(state, worker_panes.OpenWorker) and finish_change(state, hold):
                         continue
                     if (workers_held and not isinstance(state, worker_panes.OpenWorker)
                             and isinstance(staff.backend(state.row), staff.CodexBackend)):
