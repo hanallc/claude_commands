@@ -20,7 +20,7 @@ from scripts.list_copy.validation_result import NotBuilt, OperationResult, compa
 from scripts.list_copy.validation_words import NAMED, operation_sentence, readable_name
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
-READY = "Ready for your Go: 0 failures, 0 missing results."
+READY = '<p class="verdict good">Ready for your Go.</p>'
 NO_COMPARE = "The compare of the List operations with the approved report"
 BUILT = [operation.name for operation in NAMED.values() if not isinstance(operation.action, NotBuilt)]
 REFUSED = "after.cycle"
@@ -71,7 +71,9 @@ class ReportPageTests(unittest.TestCase):
         return write_page(self.folder).read_text(encoding="utf-8")
 
     def section(self, page: str, title: str) -> str:
-        return page.partition(f"<h2>{title}</h2>")[2].partition("</section>")[0]
+        """Give the content of a part of the first screen or of a group of the details."""
+        level = "h2" if f"<h2>{title}</h2>" in page else "h3"
+        return page.partition(f"<{level}>{title}</{level}>")[2].partition("</section>")[0]
 
     def test_page_needs_only_the_report_folder(self) -> None:
         page = self.page(full_run())
@@ -86,7 +88,7 @@ class ReportPageTests(unittest.TestCase):
         page = self.page(full_run(), differences=None)
         self.assertIn("Not ready for Go: 0 failures, 1 missing result.", page)
         self.assertNotIn("Ready for your Go", page)
-        self.assertIn(f"<li>{NO_COMPARE}</li>", self.section(page, "Failures"))
+        self.assertIn(f"<li>{NO_COMPARE}</li>", self.section(page, "Missing results"))
         page = self.page(full_run())
         self.assertIn(READY, page)
         self.assertNotIn(NO_COMPARE, page)
@@ -110,7 +112,7 @@ class ReportPageTests(unittest.TestCase):
                    OperationResult(OTHERS[0], {}, [], {}, {}, ("the page failed",)), *map(passed, OTHERS[1:])]
         page = self.page(full, results)
         self.assertIn("Not ready for Go: 2 failures, 0 missing results.", page)
-        self.assertLess(page.index("<h2>Failures</h2>"), page.index("<h2>Go or No</h2>"))
+        self.assertLess(page.index("<h2>Failures</h2>"), page.index("<h2>If you say Go</h2>"))
         self.assertLess(page.index("the page failed"), page.index("The queue has no owner."))
         self.assertLess(page.index("The queue has no owner."), page.index("the exact refusal"))
         self.assertIn(REFUSED, self.section(page, "Expected refusals"))
@@ -191,13 +193,13 @@ class ReportPageTests(unittest.TestCase):
                 page = self.page(full)
                 self.assertNotIn(READY, page)
                 self.assertIn("Not ready for Go: 0 failures, 1 missing result.", page)
-                self.assertIn(f"<li>{missing}</li>", self.section(page, "Failures"))
+                self.assertIn(f"<li>{missing}</li>", self.section(page, "Missing results"))
 
     def test_part_that_is_not_built_prevents_all_is_good(self) -> None:
         results = [OperationResult(BUILT[0], {}, [], {}, {"task": {"step": NotBuilt("21")}}), *map(passed, BUILT[1:])]
         page = self.page(full_run(), results)
         self.assertNotIn(READY, page)
-        self.assertIn("1 result of the List operations.", self.section(page, "Failures"))
+        self.assertIn("1 result of the List operations.", self.section(page, "Missing results"))
         row = self.section(page, "The six parts").partition("The List operations")[2].partition("</tr>")[0]
         self.assertIn("Not complete", row)
 
@@ -205,7 +207,7 @@ class ReportPageTests(unittest.TestCase):
         line = json.dumps({"program": "send", "arguments": [], "text": "Agent words", "answer": ""})
         _ = (self.folder / "outbox.jsonl").write_text(line + '\n{"time": 1, "progr', encoding="utf-8")
         page = self.page(full_run())
-        self.assertIn("A part of the outbox of parts 2 to 6.", self.section(page, "Failures"))
+        self.assertIn("A part of the outbox of parts 2 to 6.", self.section(page, "Missing results"))
         self.assertIn("Agent words", self.section(page, "The outbox"))
 
     def test_watched_items_and_owner_moves_show_each_value(self) -> None:
@@ -229,8 +231,8 @@ class ReportPageTests(unittest.TestCase):
         changes = self.section(page, "What the move to the new work queue changes")
         self.assertIn("<td>Items that get their first step</td><td>12</td>", changes)
         self.assertIn("<td>NEW_REASON</td><td>4</td>", changes)
-        self.assertLess(page.index("<h2>What the move to the new work queue changes</h2>"),
-                        page.index("<h2>Items that lose Blocked</h2>"))
+        self.assertLess(page.index("<h3>What the move to the new work queue changes</h3>"),
+                        page.index("<h3>Items that lose Blocked</h3>"))
 
     def test_parts_of_the_list_run_give_the_time_and_their_failures(self) -> None:
         def show(results: list[OperationResult], *failures: dict[str, str], count: int = 69) -> str:
@@ -267,7 +269,7 @@ class ReportPageTests(unittest.TestCase):
         _ = (self.folder / "full.json").write_text(json.dumps(full_run()), encoding="utf-8")
         page = write_page(self.folder).read_text(encoding="utf-8")
         self.assertIn("Not ready for Go: 1 failure, 1 missing result.", page)
-        self.assertIn(f"<li>{NO_COMPARE}</li>", self.section(page, "Failures"))
+        self.assertIn(f"<li>{NO_COMPARE}</li>", self.section(page, "Missing results"))
         self.assertIn("Run the List operations. This failed.", self.section(page, "Failures"))
         row = self.section(page, "The six parts").partition("The List operations")[2].partition("</tr>")[0]
         self.assertIn("Failed", row)
@@ -325,7 +327,7 @@ class ReportPageTests(unittest.TestCase):
                     _ = (self.folder / name).write_text(content, encoding="utf-8")
                     page = write_page(self.folder).read_text(encoding="utf-8")
                     self.assertIn("Not ready for Go", page)
-                    self.assertIn(f"<li>The file {name} is damaged. {words}</li>", self.section(page, "Failures"))
+                    self.assertIn(f"<li>The file {name} is damaged. {words}</li>", self.section(page, "Missing results"))
 
     def test_items_that_lose_blocked_show_number_and_next_step(self) -> None:
         full = full_run()
@@ -341,33 +343,73 @@ class ReportPageTests(unittest.TestCase):
         full = full_run()
         numbers = '<p class="number">(.*?)</p>'
         self.assertEqual(re.findall(numbers, self.page(full)), ["1 min", "1 min 35 s"])
-        self.assertIn("The List stops for about 1 min.", self.page(full))
         missing = '<span class="warn">Missing</span>'
         full["stop"][3]["measured_seconds"] = None
         page = self.page(full)
         self.assertEqual(re.findall(numbers, page), [missing, "1 min 35 s"])
-        self.assertIn("The time in this run of step 4, Stage 5", self.section(page, "Go or No"))
-        self.assertNotIn("56 s", self.section(page, "Go or No"))
+        self.assertIn("The time in this run of step 4, Stage 5", self.section(page, "Missing results"))
+        self.assertNotIn("56 s", self.section(page, "If you say Go"))
         full["stop"][3]["measured_seconds"] = 4
         full["restore_seconds"] = None
         page = self.page(full)
         self.assertEqual(re.findall(numbers, page), ["1 min", missing])
-        self.assertIn("The time to put the old List back", self.section(page, "Go or No"))
+        self.assertIn("The time to put the old List back", self.section(page, "Missing results"))
 
     def test_step_without_a_fixed_limit_uses_its_time(self) -> None:
-        steps = self.section(self.page(full_run()), "Go or No").partition("The steps of the stop")[2]
+        steps = self.section(self.page(full_run()), "The steps of the stop")
         self.assertIn("<td>Stage 2</td><td>40 s</td><td>4 s</td>", steps)
         self.assertIn("<td>Stage 3</td><td></td><td>4 s</td>", steps)
 
-    def test_faults_that_stay_come_after_go_or_no(self) -> None:
-        title = "Faults that stay after Go"
-        empty = self.section(self.page({**full_run(), "stays": []}), title)
+    def test_faults_that_stay_show_the_title_and_the_planned_repair(self) -> None:
+        empty = self.section(self.page({**full_run(), "stays": []}), "Faults that stay after Go")
         self.assertIn("The run got no list of these faults.", empty)
-        page = self.page(full_run())
-        faults = self.section(page, title)
+        faults = self.section(self.page(full_run()), "Faults that stay after Go")
         self.assertIn("<th>Planned repair</th>", faults)
         self.assertIn("<td>6316</td><td>A fault</td><td>Dec 28 18:00 +07</td>", faults)
-        self.assertEqual(re.findall("<h2>(.*?)</h2>", page)[1:3], ["Go or No", title])
+
+    def test_first_screen_has_only_the_decision(self) -> None:
+        heading = "<h2>Details of the run</h2>"
+        first, found, _ = self.page(full_run()).partition("<main>")[2].partition(heading)
+        self.assertEqual(found, heading)
+        self.assertEqual([words for words in re.sub("<[^>]*>", "\n", first).splitlines() if words], [
+            "Move the List to the new work queue?",
+            "With the new work queue, each item shows the step of its work, and the new buttons work.",
+            "Ready for your Go.",
+            "If you say Go", "The List stops for about", "1 min", "Then it starts again with the new work queue.",
+            "Faults that stay after Go", "Item", "Title", "Planned repair", "6316", "A fault", "Dec 28 18:00 +07",
+            "Your answer", "Tell simone Go or No in the simone tab.",
+            "If you say No, nothing changes. The List continues as it is now.",
+        ])
+        full = full_run()
+        full["parts"][0] = PartResult(key="cutover", state="failed", seconds=3, failures=["The scan failed."])
+        first = self.page(full, differences=None).partition("<main>")[2].partition(heading)[0]
+        self.assertEqual(re.findall("<h2>(.*?)</h2>", first), [
+            "Failures", "Missing results", "If you say Go", "Faults that stay after Go", "Your answer"])
+        self.assertIn("The scan failed.", first)
+        self.assertIn(NO_COMPARE, first)
+        self.assertNotIn("<details", first)
+
+    def test_only_a_group_with_a_failure_is_open(self) -> None:
+        def groups(page: str) -> list[tuple[str, str]]:
+            details = page.partition("<h2>Details of the run</h2>")[2]
+            return cast(list[tuple[str, str]], re.findall(
+                '<section class="group"><details( open)?><summary><h3>(.*?)</h3></summary>', details))
+
+        cutover = {"The steps of the stop", "What the move to the new work queue changes", "Items that lose Blocked", "Watched items"}
+        titles = ["The steps of the stop", "The time to put the old List back", "The six parts", "Expected refusals",
+                  "What the move to the new work queue changes", "Items that lose Blocked", "Watched items", "Owner moves",
+                  "The List operations", "Pictures and recording", "The outbox", "Old Review fault alerts", "The test run"]
+        self.assertEqual(groups(self.page(full_run())), [("", title) for title in titles])
+        for key, opened in (("cutover", cutover), ("recovery", {"The time to put the old List back"}),
+                            ("owner_move", {"Owner moves"}), ("role", set[str]())):
+            with self.subTest(key=key):
+                full = full_run()
+                full["parts"][list(PARTS).index(key)] = PartResult(key=key, state="failed", seconds=3, failures=["It failed."])
+                self.assertEqual({title for state, title in groups(self.page(full)) if state}, opened | {"The six parts"})
+        with self.subTest("a List operation"):
+            results = [OperationResult(BUILT[0], {}, [], {}, {}, ("The page failed.",)), *map(passed, BUILT[1:])]
+            self.assertEqual({title for state, title in groups(self.page(full_run(), results)) if state},
+                             {"The six parts", "The List operations"})
 
     def test_tool_part_is_not_in_the_main_line(self) -> None:
         tool = "the_list.py update ended with 1: stderr: the_list: "
@@ -401,7 +443,7 @@ class ReportPageTests(unittest.TestCase):
         results = [OperationResult(BUILT[0], {}, [alert], {}, {}), *map(passed, BUILT[1:])]
         page = self.page(full_run(), results)
         self.assertIn(READY, page)
-        self.assertNotIn("An old fault", self.section(page, "Failures"))
+        self.assertNotIn("<h2>Failures</h2>", page)
         self.assertNotIn("An old fault", self.section(page, "The outbox"))
         self.assertIn("An old fault", self.section(page, "Old Review fault alerts"))
 
