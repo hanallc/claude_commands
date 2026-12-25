@@ -79,6 +79,40 @@ class HoldsTests(unittest.TestCase):
         self.assertIs(holds.undo(hold_id), UndoResult.MISSING)
         self.assertEqual(replays.sent, [])
 
+    def test_a_picture_result_and_its_alert_keep_each_other(self) -> None:
+        def receipt(count: str, saved: send_hold.PendingFile, _response: HeldResponse) -> send_hold.PictureBatch:
+            target = send_hold.UnknownDestination(kind="unknown", path=saved["path"])
+            return send_hold.PictureBatch(count=int(count), target=target, results={})
+
+        holds = Holds(self.folder, Replays(), picture_receipt=receipt)
+
+        def apply(count: str) -> str:
+            key = send_hold.new_hold_id()
+            with holds.direct("/review", {send_hold.PICTURES_HEADER: count}, b"words", key) as save:
+                assert isinstance(save, send_hold.DirectSave)
+                save.result = OK
+            return key
+
+        # A count that the server cannot read is stored as zero.
+        _ = apply("0")
+        self.assertEqual(holds.picture_waits(), {})
+        key = apply("2")
+        applied = holds.picture_waits()
+        self.assertEqual(list(applied), [key])
+        holds.confirm(key)
+        self.assertEqual(holds.picture_waits(), applied)
+        holds.record_picture(key, "1", {"result": "stored"})
+        alert: send_hold.PictureAlert = {"since": 5.0, "route": {"key": "alert", "recipient": "owner"}}
+        self.assertTrue(holds.update_picture_alert(key, alert))
+        self.assertEqual(holds.picture_waits(), {key: 5.0})
+        holds.record_picture(key, "2", {"result": "stored"})
+        self.assertEqual(holds.picture_waits(), {})
+        self.assertFalse(holds.update_picture_alert(key, {**alert, "sent": "alert"}))
+        self.assertIsNone(holds.waiting_pictures(key))
+        saved = holds.pictures(key)
+        self.assertEqual(saved["results"], {"1": {"result": "stored"}, "2": {"result": "stored"}})
+        self.assertEqual(saved.get("alert"), {**alert, "sent": "alert"})
+
     def test_expiry_ignores_a_temporary_file_that_goes_away_during_the_check(self) -> None:
         holds = Holds(self.folder, Replays())
         self.folder.mkdir(parents=True, exist_ok=True)

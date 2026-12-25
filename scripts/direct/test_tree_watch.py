@@ -331,7 +331,10 @@ fi
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
     def test_shell_waiter_memory_stays_below_the_limit(self) -> None:
-        _ = self.shell_watcher(os.getpid(), check_memory=True)
+        # The fixture clears the environment. The limit comes from the settings of this checkout.
+        settings = {"CONF_DIR": str(Path(__file__).resolve().parents[2] / "config")}
+        with mock.patch.dict(os.environ, settings):
+            _ = self.shell_watcher(os.getpid(), check_memory=True)
 
     def assert_shell_waiter_memory(self, process: subprocess.Popen[str]) -> None:
         pid = process.pid

@@ -2967,6 +2967,11 @@ def may_remove_folder_tree(*paths: Path) -> bool:
         return False
 
 
+def in_source_checkout(output: Path) -> bool:
+    """Tell whether the folder or its parent is a Git checkout. A lock or a mark there would change the checkout."""
+    return os.path.lexists(output / ".git") or os.path.lexists(output.parent / ".git")
+
+
 def mark_folder_use(path: Path) -> None:
     """Update the use stamp while the caller holds the folder lock."""
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -5671,7 +5676,8 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
             return _removal_lease_refusal(refusal)
         if not os.path.samestat(current, allocated):
             return FolderRemovalResult.CLEANUP_KEPT
-        stage = _hold_free_lease(hidden, directory, leases, wait=False, create=True, check_parent=False, mark=True,
+        # A probe can hold the new lock for a moment. A refusal then keeps the folder and leaves an empty stage lock.
+        stage = _hold_free_lease(hidden, directory, leases, wait=True, create=True, check_parent=False, mark=True,
                                  authorized=parent)
         if not isinstance(stage, HeldFolderRemovalLease):
             return _removal_lease_refusal(stage)
@@ -6018,7 +6024,13 @@ def _hold_free_lease(path: Path, directory: int, stack: ExitStack, *, wait: bool
             timing = layout.rules.lock_timing if wait else build_folder_lock.NO_WAIT
             acquired = build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing)
         if acquired and (mark or created):
-            build_folder_lock.mark_lock(descriptor)
+            try:
+                build_folder_lock.mark_lock(descriptor)
+            except OSError:
+                # An empty lock is no record, and recovery refuses it. The held lock permits its removal.
+                if os.fstat(descriptor).st_size == 0:
+                    _unlink_transient_lock(HeldFolderRemovalLease(path, directory, descriptor))
+                raise
         if create and check_parent:
             parent_check = allocation_parent_current if mark else build_folder_lock.parent_current
             if not parent_check(path, directory):

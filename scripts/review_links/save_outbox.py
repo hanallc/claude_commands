@@ -74,6 +74,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(!files.has(row.id)) return;
   await draftTransaction('readwrite',store=>store.put({file:ready},row.id));
  }
+ // The server gives the time with its confirmation. After it, the picture stays here and gets no new try.
+ function triesEnded(entry){return Date.now()-entry.pressedAt>entry.keepSeconds*1000;}
  // The server makes the image from the saved copy of the page. A failed image gets one more try.
  async function captureImage(entry,{path,page,key},file){
   if(!file.size) return new Blob();
@@ -81,13 +83,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const page_capture=await new Response(file).json();
   const request=(query,options)=>window.fetch(path+(query ? '?'+new URLSearchParams(query) : ''),
    {cache:'no-store',...options,signal:AbortSignal.timeout(entry.timeout)});
-  for(let attempt=0,failures=0;;attempt++){
+  for(let attempt=0,failures=0;!triesEnded(entry);attempt++){
    try{
     const {token}=await (await request({page},{headers:{'X-New-Item-Route':'producer'}})).json();
     const started=token && await request(null,{method:'POST',headers:{'Content-Type':'application/json'},
      body:JSON.stringify({token,page_capture,capture_key:key})});
     if(started && started.status>=400 && started.status<500 && started.status!==403) return new Blob();
-    while(started?.ok){
+    while(started?.ok && !triesEnded(entry)){
      const image=await request({capture_key:key},{headers:{'X-Review-Token':token}});
      if(image.status===200) return await image.blob();
      if(image.status===404 && ++failures>1) return new Blob();
@@ -109,6 +111,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   else{
    let file;
    for(let attempt=0;;attempt++){
+    if(triesEnded(entry)) return;
     let absent=false;
     try{file=await pictureFile(row);absent=!file;}catch{}
     // A page that closed before it stored the file cannot store it later.
@@ -117,11 +120,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
     await retryAfter(delays[Math.min(attempt,delays.length-1)]);
    }
    try{
-    if(row.capture) file=await captureImage(entry,row.capture,file);
+    // The tries can end before the server makes the image.
+    if(row.capture && !(file=await captureImage(entry,row.capture,file))) return;
     body=await file.arrayBuffer();
    }catch{} // Zero bytes name a picture that nobody can read.
   }
-  await exchange(entry,url,{method:'POST',headers,body},'picture');
+  if(!await exchange(entry,url,{method:'POST',headers,body},'picture')) return;
   entry.pictures=entry.pictures.filter(other=>other.id!==row.id);
   if(entry.pictures.length) update(entry);
   else remove(entry);
@@ -143,12 +147,17 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  function lastPress(){
   // Only the open page keeps a press that the browser cannot store.
-  return [...active.values()].filter(entry=>!entry.stored && !entry.confirmed && !entry.final && entry.pressedAt)
-   .concat(waiting()).sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
+  // The words of a confirmed press arrived. Only its pictures can still wait.
+  return [...active.values()].filter(entry=>!entry.stored && !entry.final && entry.pressedAt)
+   .concat(waiting()).filter(entry=>!entry.confirmed)
+   .sort((a,b)=>b.pressedAt-a.pressedAt || b.order-a.order)[0];
  }
+ // Only the open page that made the press can take its pictures back.
  function returnPictures(entry){
-  returns.get(entry)?.();
+  const restore=returns.get(entry);
   returns.delete(entry);
+  restore?.();
+  return Boolean(restore);
  }
  function write(entry){
   try{localStorage.setItem(entry.key,JSON.stringify(entry));return true;}
@@ -161,7 +170,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(!entry.stored) return;
   const saved=read(entry.key);
   if(saved && saved!==unavailable && !saved.final) write(entry);
-  else if(saved?.final && entry.final && entry.confirmed) write(entry);
+  else if(saved?.final && entry.final && (entry.confirmed || entry.refused)) write(entry);
  }
  function remove(entry){
   if(!entry.key) return;
@@ -192,6 +201,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const closedFrame=options.keepalive && left && new Promise((_,reject)=>left.addEventListener('abort',()=>reject(left.reason),{once:true}));
   if(closedFrame) closedFrame.catch(()=>{});
   for(let attempt=0;;attempt++){
+   if(stage==='picture' && triesEnded(entry)) return;
    let code,signal,closed=false;
    const frame=frameSignals.get(entry);
    const keepalive=!attempt && Boolean(options.keepalive);
@@ -205,7 +215,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
     const outcome=response.headers.get('X-Send-Hold-Outcome');
     if(stage==='confirm'){
      if(response.status===404 && ['missing','undone','confirmed'].includes(outcome) ||
-        response.ok && response.status!==202 && state!=='pending') return response;
+        response.ok && response.status!==202 && state!=='pending'){
+      if(entry.pictures?.length) entry.keepSeconds=JSON.parse(await response.clone().text()).keep_seconds;
+      return response;
+     }
      if(state==='pending'){
       await retryAfter(delays[Math.min(attempt,delays.length-1)]);
       continue;
@@ -265,7 +278,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,keepRefusal,hasWords){
   const key=prefix+id;
   const existing=active.get(key) ?? read(key);
-  if(existing && existing!==unavailable){staged.delete(id);return existing;}
+  if(existing && existing!==unavailable && !existing.refused){staged.delete(id);return existing;}
   const path=new URL(url,location.href);
   const batch=staged.get(id) ?? pasted;
   staged.delete(id);
@@ -277,7 +290,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
 
   if(batch){
    entry.pictures=batch.rows;
-   if(batch.restore) returns.set(entry,batch.restore);
+   // New item gives no restore function, because its open dialog keeps the files.
+   returns.set(entry,batch.restore ?? (()=>{}));
    for(const row of batch.rows) writes.set(row,keepPicture(row,batch.pictures[row.number-1]).catch(()=>{}));
   }
   entry.stored=existing!==unavailable && write(entry);
@@ -302,12 +316,20 @@ SCRIPT = r'''window.saveOutbox || (() => {
   }
   return response;
  }
- async function confirm(entry){
+ async function confirm(entry,returned){
   await exchange(entry,base+(entry.hold || entry.id)+'/confirm',{method:'POST',
    headers:{[requestHeader]:entry.id,'X-Save-Pressed-Ms':String(entry.pressedAt),
             'X-Save-Delay-Ms':String(entry.delay)}},'confirm');
-  if(!entry.accepted || !entry.pictures?.length){remove(entry);return;}
-  sendPictures(entry);
+  settlePictures(entry,returned);
+ }
+ function settlePictures(entry,returned){
+  if(returned || !entry.pictures?.length) remove(entry);
+  else if(entry.accepted) sendPictures(entry);
+  else{
+   // No page can take these pictures back, and no item can get them. The browser keeps them.
+   entry.refused=true;
+   update(entry);
+  }
  }
  function remember(key,reply){
   replies.set(key,reply);
@@ -344,17 +366,20 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
-  if(outcome==='undone'){returnPictures(entry);remove(entry);return response;}
   if(outcome==='confirmed'){
    const reply=saved(entry);
-   entry.accepted=true;
-   if(entry.pictures?.length) sendPictures(entry);
-   else remove(entry);
+   if(!entry.pictures?.length) remove(entry);
+   else{
+    entry.accepted=true;
+    entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
+    void confirm(entry);
+   }
    return reply;
   }
   entry.accepted=response.ok;
-  if(entry.pictures && !response.ok){
-   returnPictures(entry);
+  const returned=!response.ok && returnPictures(entry);
+  if(outcome==='undone' && (returned || !entry.pictures?.length)){remove(entry);return response;}
+  if(returned){
    const result=await response.clone().json().catch(()=>null);
    if(['draft_pending','stale_token','screenshot_expired'].includes(result?.code)) delete entry.pictures;
   }
@@ -368,7 +393,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   remember(entry.key,entry.final);
   if(entry.keepRefusal && !response.ok) storeRefusal(entry);
   update(entry);
-  void confirm(entry);
+  void confirm(entry,returned);
   return response;
  }
  async function result(entry,onPending){
@@ -383,8 +408,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(entry.final || stored?.final || replies.has(entry.key) ||
        entry.pressedAt && Date.now()-entry.pressedAt>keep*1000){
      const reply=saved(entry);
-     if(entry.pictures?.length && reply.ok) sendPictures(entry);
-     else remove(entry);
+     entry.final??=stored?.final ?? replies.get(entry.key);
+     entry.accepted=reply.ok;
+     entry.keepSeconds=keep;
+     settlePictures(entry,!reply.ok && returnPictures(entry));
      return reply;
     }
     if(entry.body===undefined){remove(entry);return response;}
@@ -402,7 +429,16 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  async function deliver(entry,options,onHeld,onPending){
   if(entry.replaced) return Response.json({replaced:true});
-  if(entry.confirmed){sendPictures(entry);return saved(entry);}
+  if(entry.refused) return saved(entry);
+  if(entry.confirmed){
+   if(entry.keepSeconds) sendPictures(entry);
+   else{
+    // An entry from an older page has no time limit. The confirmation gives it.
+    entry.accepted=true;
+    void confirm(entry);
+   }
+   return saved(entry);
+  }
   if(entry.delay!==undefined){void confirm(entry);return saved(entry);}
   if(!entry.hold){
    const first=await post(entry,options);
@@ -433,7 +469,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
     // Its requests never settle either, so stop them. The next attempt uses this window.
     const closing=new AbortController();
     frameSignals.set(entry,closing.signal);
-    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);closing.abort();done();},{once:true}));
+    const closed=new Promise(done=>view.addEventListener('pagehide',()=>{senders.delete(entry);returns.delete(entry);closing.abort();done();},{once:true}));
     const heldView=onHeld,pendingView=onPending;
     onHeld=heldView && (reply=>Promise.race([heldView(reply),closed]));
     onPending=pendingView && (reply=>Promise.race([pendingView(reply),closed.then(()=>true)]));

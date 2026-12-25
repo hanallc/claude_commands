@@ -628,6 +628,110 @@ print(result.stderr, end="")
 """
 
 
+# This program waits for a held record lock, then holds the current lock until its input ends.
+WAIT_FOR_RECORD_LOCK = """
+import fcntl
+from pathlib import Path
+import sys
+import time
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folder_lock
+
+path, create = Path(sys.argv[2]), sys.argv[3] == "create"
+sleep = time.sleep
+said = []
+
+
+class Changed(Exception):
+    pass
+
+
+def report_wait(seconds):
+    if not said:
+        said.append("waits")
+        print("waits", flush=True)
+    sleep(seconds)
+
+
+def hold():
+    with build_folder_lock.hold_named_lock(
+            path, path.parent, mode=fcntl.LOCK_EX, create=create, busy=BlockingIOError("busy"), changed=Changed(),
+            timing=build_folder_lock.ProbeTiming(30, 0.01)) as descriptor:
+        print("absent" if descriptor is None else "held", flush=True)
+        _ = sys.stdin.read()
+
+
+with mock.patch.object(time, "sleep", report_wait):
+    try:
+        hold()
+    except Changed:
+        print("changed", flush=True)
+        hold()
+"""
+
+
+# This program removes one folder or its records while the waiter waits for the record lock.
+REMOVE_WITH_WAITER = """
+from contextlib import ExitStack
+import fcntl
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folder_lock, build_folders
+
+path, case, waiter = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+waiters = []
+
+
+def take(target):
+    return build_folder_lock.hold_named_lock(target, target.parent, mode=fcntl.LOCK_EX, create=True,
+                                             busy=BlockingIOError("busy"), changed=ValueError("changed"))
+
+
+def start_waiter(target):
+    child = subprocess.Popen([sys.executable, "-B", "-c", waiter, sys.argv[1], str(target),
+                              "create" if case == "worktree" else "open"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    waiters.append((child, target))
+    assert child.stdout.readline() == "waits\\n"
+
+
+def delete_stage(tree):
+    start_waiter(tree.path)
+    tree.remove(repair_access=True)
+
+
+path.parent.mkdir(parents=True, exist_ok=True)
+with ExitStack() as children:
+    if case == "worktree":
+        with take(path) as descriptor:
+            build_folder_lock.mark_lock(descriptor)
+        build_folders.lease_path(path).write_text('{"released": true}')
+        with build_folders.authorized_removal_parent(path) as parent:
+            print(build_folders.release_removed_folder(path, parent=parent, before_release=start_waiter).name)
+    else:
+        path.mkdir()
+        print(build_folders.remove_build_folder(path, delete=delete_stage))
+    (child, target), = waiters
+    children.callback(child.kill)
+    print(child.stdout.readline(), child.stdout.readline(), sep="", end="")
+    lock = target.with_name(target.name + ".lock")
+    if case == "worktree":
+        try:
+            with take(target):
+                print("two programs hold the lock")
+        except BlockingIOError:
+            print("busy")
+    print(lock.exists(), build_folders.lease_path(target).exists())
+    child.communicate(timeout=30)
+    assert child.returncode == 0, child.returncode
+"""
+
+
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class RemoveStageTests(ToolFolderRemovalFixture):
     def live_checkout_path(self, sandbox: RemovalSandbox) -> Path:
@@ -814,6 +918,20 @@ class RemoveStageTests(ToolFolderRemovalFixture):
             self.assert_child_ok(result)
             self.assertFalse(local.exists())
             self.assert_canary(keep)
+
+    def test_a_waiter_never_holds_a_deleted_record_lock(self) -> None:
+        sandbox = self.sandbox()
+        # A waiter that makes the lock gets the new file. A waiter that only opens it finds no lock.
+        for case, path, lines in (
+            ("worktree", sandbox.home / "worktrees/proof/unit/landed",
+             ["RELEASED", "changed", "held", "busy", "True False"]),
+            ("stage", sandbox.build / "proof/unit/landed", ["True", "changed", "absent", "False False"]),
+        ):
+            with self.subTest(case=case):
+                result = sandbox.python("-c", REMOVE_WITH_WAITER, str(LINUX_CHECKOUT), str(path), case,
+                                        WAIT_FOR_RECORD_LOCK)
+                self.assert_child_ok(result)
+                self.assertEqual(result.stdout.splitlines(), lines, result.stderr)
 
     def test_remove_stage_removes_only_the_matching_stage(self) -> None:
         sandbox = self.sandbox()
