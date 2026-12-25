@@ -234,8 +234,8 @@ class MergeGateTypesTests(GateSuitesFixture):
                             self.assertEqual(gate.main(["nightly-check"]), 0)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     first, second = deliver.call_args_list
-                    self.assertEqual(first.args[0], f"session:{expected_author.current_session}")
-                    self.assertEqual(second.args[0], f"session:{fast_author.current_session}")
+                    self.assertEqual(first.args[0], f"staff:{expected_author.id}")
+                    self.assertEqual(second.args[0], f"staff:{fast_author.id}")
                     first_text = cast(str, first.args[2])
                     second_text = cast(str, second.args[2])
                     notice.assert_called_once()
@@ -1041,7 +1041,7 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(self.type_check(branch=branch), 1)
                 author.assert_called_once()
                 address, _, notice = cast(tuple[str, str, str], author.call_args.args)
-                self.assertEqual(address, f"session:{self.fixer.current_session}")
+                self.assertEqual(address, f"staff:{self.fixer.id}")
                 self.assertIn(diagnostic, notice)
                 sent.assert_not_called()
                 if branch != TYPE_CHECK_BRANCH:

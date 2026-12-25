@@ -654,6 +654,9 @@ Supply the staff ID or unique name of an active unit, showrunner, or producer. A
 Use `agents retire NAME --duty-to STAFF` to retire a holder.
 Without `--duty-to`, retirement names the duties, lists eligible staff, and gives the command to run.
 Retirement moves all duties to `STAFF` before it continues. A retry after all moves can omit `--duty-to`.
+Use `--duty-to DUTY=STAFF` for one duty, and give the option again for each other duty. `DUTY=STAFF` wins over `STAFF`.
+Retirement checks each recipient before the first move. If one recipient is refused, no duty moves.
+If no member can hold all duties, the text lists the eligible staff for each duty.
 For producer retirement, `--to PRODUCER` selects the recipient of open List items.
 
 Retirement reads process facts on the worktree host.
@@ -1612,6 +1615,7 @@ The record holds only rows that a restart starts:
 - `code_mode.role_mode()` gives the mode of a unit or showrunner: Code Mode, unless `[code_mode]` in `config/models.conf` has `false` for its role. The `code_mode` mark of a staff row gives Code Mode also with `false`.
 - An ordinary conversation of such a row changes to Code Mode at its next `agents restart`, `agents resume` or account move. The row needs no mark. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally, also when the role has `false`.
   The change costs one full read of the old transcript and the takeover opening of the new conversation. The read of a conversation in Code Mode stops at its last mode entry, near the end of the file.
+  Claude writes `left` in the mode entry when a Code Mode conversation starts one time without Code Mode. That conversation stays ordinary, so `transcript_mode()` reads it as ordinary and its next restart starts a new Code Mode session.
   An unavailable transcript keeps the conversation and prints one anomaly line. The start continues.
   The `accounts.py exec` command and terminal relaunch use plain resume.
   A director on Codex needs no takeover and keeps its conversation.

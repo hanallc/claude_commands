@@ -298,12 +298,14 @@ class DenyRuleReachTests(TestCase):
     def test_console_and_agent_routes_use_python_delivery(self) -> None:
         console_sender = (
             ("review_links/change_page.py", "console_words_outcome", "unrouted_alert.message_outcome"),
-            ("production/unrouted_alert.py", "message_outcome", "session_send.send_argv"),
-            ("production/unrouted_alert.py", "message_outcome", "subprocess.run"),
+            ("production/unrouted_alert.py", "message_outcome", "session_send.send_words"),
+            ("message/session_send.py", "send_words", "send_argv"),
+            ("message/session_send.py", "send_words", "subprocess.run"),
         )
         routes = {
             "Console Go": (
-                (SERVE, "go_post", "list_page.deliver_go"),
+                (SERVE, "go_post", "self.save_and_send_go"),
+                (SERVE, "save_and_send_go", "list_page.deliver_go"),
                 ("review_links/list_page.py", "_deliver_go", "send_to_recipients"),
                 ("review_links/list_page.py", "send_to_recipients", "change_page.send_once"),
                 *console_sender,

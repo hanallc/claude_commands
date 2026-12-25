@@ -5848,6 +5848,59 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(len({first, second, returned.member.current_session}), 3)
                 self.assertEqual([launch.settings.kind for launch in world.launches], ["codex", "claude"])
 
+    def test_a_program_change_of_a_delivery_holder_is_refused_before_the_stop(self) -> None:
+        text = ("l6211-holder delivers mail for Claude. Choose a Claude model, "
+                + "or move the duty first: agents duty move claude-delivery --to STAFF.")
+        world = LiveSwitchWorld(self, "unit", "claude", name="l6211-holder")
+        other = LiveSwitchWorld(self, "unit", "claude", name="l6211-other").member
+        duty, session = staff.Duty.CLAUDE_DELIVERY, world.member.current_session
+        real_fence = staff.fence_switch_owner
+
+        def take_duty_before_fence(expected: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
+            _ = staff.move_duty(duty, world.member.id)
+            return real_fence(expected, new_family=new_family)
+
+        def take_duty_after_fence(expected: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
+            fenced = real_fence(expected, new_family=new_family)
+            with self.assertRaisesRegex(staff.StaffRefused, "^l6211-holder changes its program now"):
+                _ = staff.move_duty(duty, world.member.id)
+            return fenced
+
+        with world.connected():
+            _ = staff.move_duty(duty, world.member.id)
+            self.assertEqual(world.switch("codex", "holder"), stop_resume.ProfileSwitchPending(text))
+            world.assert_settled(session, "claude")
+            _ = staff.move_duty(duty, other.id)
+            with patch.object(staff, "fence_switch_owner", side_effect=take_duty_before_fence):
+                self.assertEqual(world.switch("codex", "race"), stop_resume.ProfileSwitchPending(text))
+            self.assertEqual((world.running, world.stopped, world.launches), ({session: "claude"}, [], []))
+            # The refused change sets no fence, so the holder gets its mail and keeps its duty.
+            ownership = world.row.ownership
+            self.assertFalse(isinstance(ownership, staff.RecordedOwnership) and ownership.fenced)
+            _ = staff.move_duty(duty, other.id)
+            with patch.object(staff, "fence_switch_owner", side_effect=take_duty_after_fence):
+                result = world.switch("codex", "race")
+            assert isinstance(result, stop_resume.ProfileSwitchConfirmed), result
+            world.assert_settled(result.member.current_session, "codex")
+
+    def test_a_resume_of_a_delivery_holder_starts_no_saved_program_change(self) -> None:
+        world = LiveSwitchWorld(self, "unit", "claude", name="l6211-saved")
+        self.write_live_profiles(unit="claude:opus:high")
+        world.end_session()
+        _ = staff.pause(str(world.member.id), "fixture", keep_workers=True)
+        ready = accounts.PickReason("codex1", accounts.NoWindow(), accounts.NoWindow(), "ready")
+        find = cast(Callable[[staff.StaffRow, None], object], getattr(stop_resume, "_open_profile_move"))
+        saved = models_registry.LaunchSettings("claude", "opus", "high", "")
+        with (world.connected(), redirect_stdout(io.StringIO()), patch.object(set_model, "_refuse_codex_production"),
+              patch.object(member_launch, "saved_launch_settings", return_value=saved),
+              patch.object(accounts, "profile_account_capacity",
+                           return_value=accounts.ProfileAccountCapacity("codex1", (ready,)))):
+            self.assertEqual(set_model.run("units", "gpt-test", "high", member=world.member.id, account="codex1"), 0)
+            self.assertIsInstance(find(world.row, None), stop_resume.OpenProfileMove)
+            _ = staff.move_duty(staff.Duty.CLAUDE_DELIVERY, world.member.id)
+            self.assertIs(find(world.row, None), stop_resume.NoOpenProfileMove.CURRENT)
+        self.assertEqual((world.stopped, world.launches), ([], []))
+
     def test_a_live_switch_continues_after_a_stop_at_each_end_step(self) -> None:
         points = ((staff, "record_switch_source"), (staff, "fence_switch_owner"), (stop_resume, "stop"),
                   (staff, "publish_switch_owner"), (staff, "end_live_switch"), (moves, "finish_member_move"))
@@ -6898,8 +6951,8 @@ class StopResumeTests(unittest.TestCase):
                 return herdr.LiveConversation("codex", (124,))
             return herdr.StoppedConversation()
 
-        def fence(row: staff.StaffRow) -> staff.StaffRow:
-            fenced = real_fence(row)
+        def fence(row: staff.StaffRow, *, new_family: str = "") -> staff.StaffRow:
+            fenced = real_fence(row, new_family=new_family)
             if failure == "rollback-fence" and row.current_session == failed_destination and not fence_exits:
                 fence_exits.append(row.id)
                 raise SystemExit("Fixture exit after the rollback fence.")

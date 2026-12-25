@@ -2,6 +2,7 @@
 from __future__ import annotations
 from scripts.production import list_records, delivery_state, record_store, staff, the_list
 from scripts.lint.memory_test_support import write_config_fixture
+import html
 import json
 import os
 import re
@@ -10,18 +11,20 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPConnection
+from functools import partial
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 from typing import IO, cast
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 from uuid import uuid4
 from scripts.list_stop import admission as list_admission
 from scripts.message import send_result
@@ -31,7 +34,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     list_question_delivery, go_check, go_ledger, studio_cache, change_page, images, list_page, send_hold, serve,
-    notice_alerts, studio_page,
+    notice_alerts, studio_page, for_you,
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -69,14 +72,23 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIn(f"{go_ledger.CHECK_COMMAND} {go_id}", message)
         saved = list_records.load(morty.id, item.id)
         closed, = saved.asks
+        self.assertIn("\nIf no part of the action ran, return the Go: ~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
+                      + f' go-result {item.id} A1 --state not-started --result "<reason>"', message)
+        approval = replace(closed, kind=list_records.AskKind.APPROVAL, details=list_records.NoGoDetails.APPROVAL)
+        approved = go_ledger.message(saved, approval, record, unit.name)
+        self.assertIn(f"{go_ledger.CHECK_COMMAND} {go_id}", approved)
+        self.assertNotIn("go-result", approved)
         self.assertEqual((closed.is_open, closed.go_id), (False, go_id))
         self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)
         self.assertEqual(the_list.answerable_asks(saved, staff.snapshot()), ())
-        note = self.post_kept(go_ledger.GO_PATH, body, "Go", "")
-        self.assertEqual((note.keeper, note.identity, note.producer), (morty.id, item.id, saved.producer))
+        # A second press of the same Go gets the reply of the first Go.
+        with patch.object(staff, "snapshot", return_value=members):
+            code, again, delivery = self.post_go(body)
+        self.assertEqual((code, cast(dict[str, str], json.loads(again))["state"]), (200, "sent"), again)
+        delivery.assert_not_called()
         self.assertEqual(list_records.load(morty.id, item.id).asks, saved.asks)
-        self.assertEqual(len(self.go_ledger_records()), 1)
+        self.assertEqual(self.go_ledger_records(), [entry])
 
     def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
         morty, unit, _, _, body = self.go_fixture()
@@ -166,6 +178,260 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(saved.log[0].source, "fixture author")
         self.assertIs(saved.requested_by, list_records.RequestedBy.NATE)
 
+    def retry_saved_words(self, path: str, body: str) -> str:
+        """Press Retry and return the delivery key of its answer."""
+        code, reply = self.post(path, body)
+        self.assertEqual(code, 200, reply)
+        fields = cast(dict[str, str], json.loads(reply))
+        check = fields.pop("delivery")
+        self.assertEqual(fields, serve.SEND_CONTINUES)
+        return check
+
+    def list_send_status(self, path: str, body: str, check: str) -> dict[str, object]:
+        """Ask for the result of a Go or No, as the page does."""
+        code, reply = self.post(path, body + "&" + urlencode({"delivery-mode": "status", "delivery": check}))
+        self.assertEqual(code, 200, reply)
+        return cast(dict[str, object], json.loads(reply))
+
+    def list_send_result(self, path: str, body: str, check: str) -> dict[str, object]:
+        """Ask until the send ends, as the page does."""
+        while (result := self.list_send_status(path, body, check)) == serve.SEND_CONTINUES:
+            pass
+        return result
+
+    def list_answer_forms(self) -> tuple[staff.StaffRow, staff.StaffRow, list_records.ListItem, dict[str, tuple[str, str]]]:
+        """Open two Go requests and one choice; return the path and the signed form of each answer."""
+        morty, unit, item, _ask, go = self.go_fixture()
+        _ = the_list.add_ask(morty.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Check the page.",
+                             why="It needs an answer.", config=False, requester=morty.id, source="morty")
+        _ = the_list.add_ask(morty.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id, what="Which view?",
+                             why="The page has two views.", config=False, requester=morty.id, source="morty",
+                             details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page."))
+        forms = {"Go": (go_ledger.GO_PATH, go)}
+        _go, no, choice = list_records.load(morty.id, item.id).asks
+        for name, path, ask, answer in (("No", go_ledger.GO_NO_PATH, no, {}), ("Undo", go_ledger.GO_PATH, choice, {"answer": "Undo"})):
+            token = list_page.signed_token(list_page.form_secret(self.root), morty.id, item.id, go_ledger.token_prefix(ask.ask_id))
+            forms[name] = (path, urlencode({"keeper": morty.id, "id": item.id, "ask": ask.ask_id, "token": token,
+                                            "page": list_page.PAGE_PATH, **answer}))
+        return morty, unit, list_records.load(morty.id, item.id), forms
+
+    def test_list_answers_arrive_before_their_send_ends(self) -> None:
+        morty, _unit, item, forms = self.list_answer_forms()
+        started, release = threading.Event(), threading.Event()
+
+        def slow(*_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            started.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The answer did not arrive before the send ended.")
+            return change_page.DeliveryConfirmed()
+
+        def offered(ask_id: str) -> bool:
+            forms = "".join(row.fields for row in list_page.go_rows(self.root))
+            return f'name="ask" value="{ask_id}"' in forms + self.studio_detail(morty.id, item).body.decode()
+
+        for name, (path, body) in forms.items():
+            ask_id = parse_qs(body)["ask"][0]
+            with self.subTest(name), patch.object(change_page, "send_to_staff", side_effect=slow) as sent:
+                started.clear()
+                release.clear()
+                self.assertTrue(offered(ask_id))
+                try:
+                    code, reply = self.post(path, body)
+                    self.assertEqual(code, 200, reply)
+                    saved = cast(dict[str, str], json.loads(reply))
+                    self.assertNotIn("send_failure", saved)
+                    self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                    # A page that loads during the send shows the saved answer and does not offer it again.
+                    self.assertFalse(offered(ask_id))
+                    ask, = (ask for ask in list_records.load(morty.id, item.id).asks if ask.ask_id == ask_id)
+                    self.assertFalse(ask.is_open)
+                    with patch.object(send_hold, "result_wait", return_value=0):
+                        self.assertEqual(self.list_send_status(path, body, saved["delivery"]), serve.SEND_CONTINUES)
+                finally:
+                    release.set()
+                self.assertEqual(self.list_send_result(path, body, saved["delivery"]),
+                                 {"words_receipt": True, "words_delivery": "delivered"})
+                self.assertEqual(len({call.args[0] for call in sent.call_args_list}), sent.call_count)
+
+    def test_list_answer_that_fails_after_the_page_closes_gives_an_alert(self) -> None:
+        morty, unit, _item, forms = self.list_answer_forms()
+        for name, (path, body) in forms.items():
+            with (self.subTest(name), patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
+                  patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+                code, reply = self.post(path, body)
+                self.assertEqual(code, 200, reply)
+                saved = cast(dict[str, str], json.loads(reply))
+                self.assertNotIn("send_failure", saved)
+                result = self.list_send_result(path, body, saved["delivery"])
+                self.assertEqual(result["words_delivery"], "failed", result)
+                self.assertTrue(result["send_failure"])
+                alert.assert_called()
+        page = html.unescape(self.request(studio_page.PAGE_PATH).body.decode())
+        for what in ("Merge needsme to main.", "Which view?"):
+            self.assertTrue(f"{what} Not sent to {unit.name}, {morty.name}." in page, what)
+        self.assertTrue(f">Not sent to {unit.name}.</small>" in page, "No")
+
+    def test_list_answer_shows_no_failure_during_its_send(self) -> None:
+        _morty, _unit, _item, forms = self.list_answer_forms()
+        started, release = threading.Event(), threading.Event()
+        unconfirmed = html.escape(json.dumps(list_page.NO_DELIVERY_UNCONFIRMED), quote=True)
+
+        def slow(*_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            started.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The page did not load before the send ended.")
+            return change_page.DeliveryUnconfirmed()
+
+        def page_shows_failure() -> bool:
+            page = self.request(studio_page.PAGE_PATH)
+            self.assertEqual(page.status, 200)
+            return unconfirmed in page.body.decode()
+
+        retry = {"Retry": (go_ledger.GO_PATH, forms["Go"][1] + "&delivery-mode=retry")}
+        for name, (path, body) in ({"Go": forms.pop("Go")} | retry | forms).items():
+            with self.subTest(name), patch.object(change_page, "send_to_staff", side_effect=slow):
+                started.clear()
+                release.clear()
+                try:
+                    code, reply = self.post(path, body)
+                    self.assertEqual(code, 200, reply)
+                    check = cast(dict[str, str], json.loads(reply))["delivery"]
+                    self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                    self.assertEqual([page_shows_failure() for _ in range(2)], [False, False])
+                finally:
+                    release.set()
+                result = self.list_send_result(path, body.removesuffix("&delivery-mode=retry"), check)
+                self.assertEqual((result["words_delivery"], result["send_failure"]),
+                                 ("unconfirmed", list_page.NO_DELIVERY_UNCONFIRMED))
+                # The record of the Go did not change. The kept page must still show the end of the send.
+                if name != "No":
+                    self.assertTrue(page_shows_failure())
+                if name == "Go":
+                    shown: list[bool] = []
+                    answer = serve.ReviewLinksHandler.json_response
+
+                    def show_before_reply(handler: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object],
+                                          **hold: send_hold.HoldHeader) -> None:
+                        shown.append(page_shows_failure())
+                        answer(handler, status, fields, hold=hold.get("hold"))
+
+                    def load_page(*_args: object, **_options: object) -> bool:
+                        for entry in self.go_ledger_records():
+                            entry.touch()
+                        shown.append(page_shows_failure())
+                        return True
+
+                    # A press that sends nothing also ends with the text on the page, before its reply arrives.
+                    # The server repeats a press with a 503 reply on its own, so this test uses no such refusal.
+                    for error, status in ((ValueError("The Go has other words."), 400),
+                                          (the_list.ActionChanged("The ask is closed."), 200)):
+                        def refuse(*_args: object, error: Exception = error, **_options: object) -> None:
+                            _ = load_page()
+                            raise error
+
+                        shown.clear()
+                        with (self.subTest(type(error).__name__), patch.object(list_page, "save_go", side_effect=refuse),
+                              patch.object(serve.ReviewLinksHandler, "json_response", show_before_reply)):
+                            self.assertEqual((self.post(path, body)[0], shown), (status, [False, True]))
+                    shown.clear()
+                    with (patch.object(list_page, "lost_go_words", side_effect=load_page),
+                          patch.object(serve.ReviewLinksHandler, "json_response", show_before_reply)):
+                        self.assertEqual(self.post(*retry["Retry"])[0], 200)
+                    self.assertEqual(shown, [False, True])
+                    continue  # Retry needs a Go without a confirmation.
+                for entry in self.go_ledger_records():
+                    go_ledger.mark_sent(self.root, entry.stem, map(staff.StaffId, go_ledger.read(self.root, entry.stem)["sent"]), set())
+                self.assertFalse(page_shows_failure())
+
+    def test_a_send_result_of_a_closed_page_does_not_stay(self) -> None:
+        old, new = change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed()
+        self.server.keep_send_result("closed page", old)
+        self.server.keep_send_result("open page", new)
+        self.assertIs(self.server.take_send_result({"delivery": ["open page"]}), new)
+        later = time.monotonic() + 3600
+        with patch.object(serve, "time", Mock(wraps=time, monotonic=Mock(return_value=later))):
+            self.server.keep_send_result("open page", new)
+        self.assertIsNone(self.server.take_send_result({"delivery": ["closed page"]}))
+        self.assertIs(self.server.take_send_result({"delivery": ["open page"]}), new)
+
+    def test_list_answer_waits_for_a_send_that_the_timer_started(self) -> None:
+        morty, _unit, item, forms = self.list_answer_forms()
+        started, release = threading.Event(), threading.Event()
+        save_go = list_page.save_go
+        request = uuid4().hex
+        card: dict[str, list[str]] = {"keeper": [morty.id], "id": [item.id], "request": [request],
+                "token": [list_page.request_token(self.root, morty.id, item.id, request)]}
+
+        def slow(*_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            started.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The page did not load before the send ended.")
+            return change_page.DeliveryConfirmed()
+
+        with ThreadPoolExecutor(1) as timer, patch.object(list_page, "NOTICE_LOCK_SECONDS", 0):
+            def save_before_the_timer(root: Path, ledger: Path, body: str, client: str, *, go_id: str, token_checked: bool,
+                                      review_records: list_page.ImmediateReviewRecords) -> object:
+                saved = save_go(root, ledger, body, client, go_id=go_id, token_checked=token_checked,
+                                review_records=review_records)
+                _ = timer.submit(list_page.recover_goes, self.root)
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                return saved
+
+            for name, words in (("Go", ""), ("Undo", "Keep the notes.")):
+                path, body = forms[name]
+                body += "&" + urlencode({"words": words})
+                with (self.subTest(name), patch.object(list_page, "save_go", side_effect=save_before_the_timer),
+                      patch.object(change_page, "send_to_staff", side_effect=slow) as sent):
+                    started.clear()
+                    release.clear()
+                    try:
+                        code, reply = self.post(path, body)
+                        self.assertEqual(code, 200, reply)
+                        check = cast(dict[str, str], json.loads(reply))["delivery"]
+                        with patch.object(send_hold, "result_wait", return_value=0.2):
+                            self.assertEqual(self.list_send_status(path, body, check), serve.SEND_CONTINUES)
+                        # The card offers no Retry while the first send runs.
+                        during = list_page.saved_words_retries(self.root, self.root, card)
+                        self.assertEqual((during.retries, during.complete), ([], False))
+                        # The browser keeps the words, and no page calls the send unconfirmed.
+                        states = list_page.go_words_states(self.root, self.root, [body])
+                        self.assertEqual(states, ["stored"])
+                    finally:
+                        release.set()
+                    self.assertEqual(self.list_send_result(path, body, check)["words_delivery"], "delivered")
+                    self.assertEqual(len({call.args[0] for call in sent.call_args_list}), sent.call_count)
+
+    def test_list_answer_keeps_the_text_of_a_failed_send(self) -> None:
+        _morty, _unit, _item, forms = self.list_answer_forms()
+        labels = {"Go": "the Go", "No": "No", "Undo": "the answer"}
+        for name, (path, body) in forms.items():
+            sender = "deliver_go_no" if name == "No" else "deliver_go"
+            with self.subTest(name), patch.object(list_page, sender, side_effect=OSError("disk")):
+                code, reply = self.post(path, body)
+                self.assertEqual(code, 200, reply)
+                result = self.list_send_result(path, body, cast(dict[str, str], json.loads(reply))["delivery"])
+                self.assertEqual((result["words_delivery"], result["send_failure"]),
+                                 ("unconfirmed", f"The server saved {labels[name]} but could not confirm delivery."))
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            retry = self.retry_saved_words(go_ledger.GO_PATH, forms["Go"][1] + "&delivery-mode=retry")
+            result = self.list_send_result(go_ledger.GO_PATH, forms["Go"][1], retry)
+        self.assertEqual((result["words_delivery"], result["send_failure"]), ("failed", "Delivery failed: offline"))
+
+    def test_list_answer_goes_after_a_stop_between_the_answer_and_the_send(self) -> None:
+        _morty, unit, _item, forms = self.list_answer_forms()
+        for name, (path, body) in forms.items():
+            sender = "deliver_go_no" if name == "No" else "deliver_go"
+            with self.subTest(name):
+                with patch.object(list_page, sender, side_effect=OSError("The server stopped.")) as stopped:
+                    code, reply = self.post(path, body)
+                    self.assertEqual(code, 200, reply)
+                    check = cast(dict[str, str], json.loads(reply))["delivery"]
+                    self.assertEqual(self.list_send_result(path, body, check)["words_delivery"], "unconfirmed")
+                    stopped.assert_called_once()
+                self.assertEqual([person for person, _ in self.restart_and_recover_all()].count(unit.id), 1)
+                self.assertEqual(self.restart_and_recover_all(), [])
+
     def test_list_words_http_retries_the_saved_delivery_once_without_parking(self) -> None:
         morty, item = self.list_keeper_item("Park with words")
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
@@ -207,7 +473,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
         started.clear()
         release.clear()
-        responses: list[tuple[int, bytes]] = []
         retry = urlencode({**fields, "action": "retry-words"})
 
         retry_options: list[tuple[str, ...]] = []
@@ -216,25 +481,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             retry_options.append(change_page.review_send_options("review:park", _owner))
             started.set()
             if not release.wait(TEST_HANG_GUARD_SECS):
-                raise AssertionError("Concurrent retry did not return.")
+                raise AssertionError("The answer to the retry did not arrive first.")
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_saved) as send,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated"))):
-            worker = threading.Thread(target=lambda: responses.append(self.post(list_page.PAGE_PATH, retry)))
-            worker.start()
             try:
+                first = self.retry_saved_words(list_page.PAGE_PATH, retry)
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
-                code, payload = self.post(list_page.PAGE_PATH, retry)
-                self.assertEqual(code, 200, payload)
-                # The saved failure stays until a send proves delivery, also while the retry runs.
-                self.assertEqual(json.loads(payload)["words_delivery"], "failed")
+                second = self.retry_saved_words(list_page.PAGE_PATH, retry)
+                with patch.object(send_hold, "result_wait", return_value=0):
+                    self.assertEqual(json.loads(self.request(path + "&delivery=" + first).body), serve.SEND_CONTINUES)
             finally:
                 release.set()
-                worker.join(TEST_HANG_GUARD_SECS)
-            code, payload = responses[0]
-            self.assertEqual(code, 200, payload)
-            self.assertEqual(json.loads(payload)["words_delivery"], "delivered")
-            self.assertEqual(self.post(list_page.PAGE_PATH, retry), (code, payload))
+            for check in (first, second, self.retry_saved_words(list_page.PAGE_PATH, retry)):
+                self.assertEqual(json.loads(self.request(path + "&delivery=" + check).body)["words_delivery"], "delivered")
         self.assertEqual(send.call_args_list, first_send.call_args_list)
         self.assertIn("--retry-words", retry_options[0])
         self.assertIs(list_records.load(morty.id, item.id).parked_until, list_records.NoTimestamp.UNSET)
@@ -299,6 +559,59 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual((notice().state, go_ledger.read(self.root, go_id)["sent"]), ("sent", {unit.id: True, morty.id: True}))
         self.assertEqual(self.restart_and_recover_all(), [])
 
+    def test_list_go_words_go_to_the_producer_when_the_target_left_the_staff(self) -> None:
+        morty, unit, _item, _ask, body = self.go_fixture(waiting=True)
+        body += "&" + urlencode({"words": "Keep the notes."})
+        waits = change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt.")
+        with (patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
+              patch.object(the_list, "log_go_not_delivered", wraps=the_list.log_go_not_delivered) as log):
+            code, output, _ = self.post_go(body, send_error=lambda *_args, **_options: waits)
+            self.assertEqual(code, 200, output)
+            go_id = self.go_ledger_records()[0].stem
+            _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))))
+            with patch.object(change_page, "send_to_staff", return_value=waits):
+                self.assertIsInstance(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.FailedDelivery)
+            self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: False, morty.id: False})
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry:
+                self.assertEqual(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+            self.assertEqual(set(self.sent_messages(retry)), {morty.id})
+            copy, left = self.sent_messages(retry)[morty.id]
+            self.assertNotIn("could use this Go", copy)
+            self.assertIn(f"Only {unit.name} could use this Go. Open a new ask", left)
+            self.assertTrue(all("Nate's words:\nKeep the notes." in text for text in (copy, left)))
+            self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
+            self.assertEqual(self.restart_and_recover_all(), [])
+            self.assertEqual([call.args[3] for call in log.call_args_list].count(unit.id), 1)
+            alert.assert_not_called()
+            page = list_page.render(self.root).decode()
+            self.assertNotIn(f"Go sent to {unit.name}", re.sub("<[^>]+>", "", page))
+
+    def test_list_go_words_of_a_copy_reader_who_left_go_to_the_producer(self) -> None:
+        producer = fixture_member("producer", name="dwight")
+        morty, unit, _item, _ask, body = self.go_fixture(producer=producer)
+        body += "&" + urlencode({"words": "Keep the notes."})
+
+        def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            if recipient == unit.id:
+                return change_page.DeliveryConfirmed()
+            return change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt.")
+
+        with patch.object(change_page, "alert_delivery_failures", return_value=True):
+            code, output, _ = self.post_go(body, send_error=send)
+        self.assertEqual(code, 200, output)
+        go_id = self.go_ledger_records()[0].stem
+        entry = go_ledger.read(self.root, go_id)
+        self.assertEqual(entry["sent"], {unit.id: True, morty.id: False})
+        left = staff.StaffSnapshot((unit, producer))
+        self.assertIn(morty.name, list_page.go_words_preview(entry, left)["recipients"][0])
+        with (patch.object(staff, "snapshot", return_value=left),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry):
+            self.assertEqual(list_page.deliver_go(self.root, go_id, retry_words=True), change_page.DeliveryConfirmed())
+        text, = self.sent_messages(retry)[producer.id]
+        self.assertIn("Keep the notes.", text)
+        self.assertIn(f"Left the staff: {morty.name}.", text)
+        self.assertNotIn("could use this Go", text, "The target is on the staff and has the Go.")
+
     def test_list_go_keeps_unconfirmed_staff_delivery_pending_for_recovery(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         showrunner = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
@@ -358,10 +671,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "unconfirmed"))
                 retry.assert_not_called()
                 for _ in range(2):
-                    code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=retry")
-                    self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "delivered"))
-                code, reply = self.post(go_ledger.GO_PATH, body + "&delivery-mode=status")
-                self.assertEqual((code, json.loads(reply)["words_delivery"]), (200, "delivered"))
+                    check = self.retry_saved_words(go_ledger.GO_PATH, body + "&delivery-mode=retry")
+                    self.assertEqual(self.list_send_result(go_ledger.GO_PATH, body, check)["words_delivery"], "delivered")
             self.assertEqual(retry.call_args_list, [initial.call_args])
             self.assertEqual(list_records.load(morty.id, item.id), saved)
         alert.assert_not_called()
@@ -380,7 +691,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         wire = Mock(side_effect=[stopped, sent, stopped, stopped, stopped, sent])
         with (patch.object(staff, "snapshot", return_value=members),
               patch("scripts.message.send.review_copies", return_value=0),
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+              patch("scripts.message.session_send.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
             for count in range(1, 5):
                 self.server.resend_list_words()
@@ -405,7 +716,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(len(recovered), 1)
             self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
             list_page.recover_notices(self.root, startup=True)
-            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * 5 + [None])
+            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * 6)
             self.assertEqual(wire.call_args_list[-1].args, wire.call_args_list[0].args)
             alert.assert_called_once()
             for item in (first, second):
@@ -434,7 +745,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(staff, "authority_snapshot", return_value=members),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
-              patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+              patch("scripts.message.session_send.subprocess", Mock(run=wire))):
             for step in range(5):
                 self.server.resend_list_words()
                 notice = the_list.feedback_requests(list_records.load(morty.id, item.id))[request]
@@ -502,26 +813,29 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(send, "read_key_states", wraps=send.read_key_states) as reads,
               patch.object(send, "relay_body_received", wraps=send.relay_body_received) as scans,
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alerts,
-              patch.object(change_page, "send_to_staff") as transport):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as transport):
             send.STATE.mkdir(exist_ok=True)
             send.write_key_states(keys)
             for _ in range(0 if early else 2):
                 self.server.resend_list_words()
                 self.assertEqual((reads.call_count, scans.call_count), (1, 3))
-                self.assertEqual(alerts.call_count, 3)
-                self.assertTrue(all(path.exists() for path in files))
+                # The start notice holds no words of nate, so it alone waits for the former owner.
+                self.assertEqual(alerts.call_count, 1)
+                self.assertEqual([path.exists() for path in files], [False, False, True])
                 self.assertIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
-                self.assertFalse(go_ledger.read(self.root, go)["sent"][unit.id])
+                # The Tell words and the Go words go to the producer once.
+                self.assertEqual([call.args[0] for call in transport.call_args_list], [morty.id, morty.id])
+                self.assertTrue(go_ledger.read(self.root, go)["sent"][unit.id])
             _ = history.write_text("".join(lines))
             self.server.resend_list_words()
-            self.assertEqual(alerts.call_count, 0 if early else 3)
+            self.assertEqual(alerts.call_count, 0 if early else 1)
             self.assertFalse(any(path.exists() for path in files))
             self.assertNotIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
             self.assertTrue(go_ledger.read(self.root, go)["sent"][unit.id])
             notices = the_list.feedback_requests(list_records.load(morty.id, item.id))
             self.assertEqual(notices[request].state, "sent")
             self.assertNotIn(start, notices)
-            transport.assert_not_called()
+            self.assertEqual(transport.call_count, 0 if early else 2)
 
     def test_twenty_saved_notices_share_one_transcript_read_before_list_admission(self) -> None:
         from scripts.production import worker_admission
@@ -593,7 +907,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             send.write_key_states(keys)
             held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting", "")
             wire = Mock(return_value=held)
-            with (patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire)),
+            with (patch("scripts.message.session_send.subprocess", Mock(run=wire)),
                   patch.object(worker_admission, "transcript_record", wraps=worker_admission.transcript_record) as decode):
                 # The first round learns the keys. Each later start replaces the key file.
                 self.server.resend_list_words()
@@ -650,7 +964,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 return scan(source, receipts, previous, matches, checkpoint)
 
             with (patch.object(waiting_notice, "scan", side_effect=hold), ThreadPoolExecutor(1) as pool,
-                  patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+                  patch("scripts.message.session_send.subprocess", Mock(run=wire))):
                 timer = pool.submit(self.server.resend_list_words)
                 try:
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
@@ -1024,6 +1338,67 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 reply = self.request(go_ledger.GO_CHECK_PATH + query)
                 self.assertEqual((reply.status, json.loads(reply.body)), (400, {"ok": False, "text": "give one go id and one caller."}))
         self.assertIs(go_ledger.read(self.root, go_id)["used"], True)
+
+    def test_go_commands_ask_the_console_host_from_each_machine(self) -> None:
+        console = for_you.ConsoleAddress("192.0.2.9", 8765)
+        with patch.object(for_you, "console_address", return_value=console):
+            self.assertEqual(go_check.server_address(), ("192.0.2.9", 8765))
+        failed = subprocess.TimeoutExpired("tailscale", 2)
+        with patch.object(for_you, "console_address", side_effect=failed), self.assertRaisesRegex(OSError, "console server address"):
+            _ = go_check.server_address()
+
+    def run_go_command(self, command: Callable[[list[str]], int], *args: str, session: str) -> tuple[int, str]:
+        output = StringIO()
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": session}),
+              redirect_stdout(output), redirect_stderr(output)):
+            result = command(list(args))
+        return result, output.getvalue()
+
+    def test_go_commands_ask_for_a_repeat_when_the_server_stops_during_its_answer(self) -> None:
+        _morty, unit, item, ask, body = self.go_fixture()
+        self.assertEqual(self.post_go(body)[0], 200)
+        entry, = self.go_ledger_records()
+        _ = self.enterContext(patch.object(go_check, "server_address", return_value=("127.0.0.1", self.port)))
+        _ = self.enterContext(patch.object(serve.ReviewLinksHandler, "log_message"))  # Its lines go to the same stderr.
+        run = partial(self.run_go_command, session=unit.current_session)
+        give_back = ("go-result", item.id, ask.ask_id, "--state", "not-started", "--result", "The answer was lost.")
+        with patch.object(HTTPResponse, "read", side_effect=IncompleteRead(b"{", 9)):
+            answers = (run(go_check.main, entry.stem), run(the_list.main, *give_back))
+        reason = "the server is not available (the answer is not complete: IncompleteRead(1 bytes read, 9 more expected)). "
+        self.assertEqual(answers, ((1, f"go refused: {reason}Run the same command again.\n"),
+                                   (1, f"the_list: {reason}Run the same command again\n")))
+        self.assertEqual(run(the_list.main, *give_back), (0, f"{item.id} {ask.ask_id} given\n"))
+
+    def test_go_result_not_started_frees_the_go_through_the_server(self) -> None:
+        morty, unit, item, ask, body = self.go_fixture()
+        self.assertEqual(self.post_go(body)[0], 200)
+        entry, = self.go_ledger_records()
+        address = self.enterContext(patch.object(go_check, "server_address", return_value=("127.0.0.1", self.port)))
+        _ = self.enterContext(patch.object(serve.ReviewLinksHandler, "log_message"))  # Its lines go to the same stderr.
+        run = partial(self.run_go_command, session=unit.current_session)
+        give_back = ("go-result", item.id, ask.ask_id, "--state", "not-started", "--result", "The session stopped & lost 1 + 1.")
+        accepted = (0, "go ok: Merge needsme to main.\n")
+        self.assertEqual(run(go_check.main, entry.stem), accepted)
+        self.assertEqual(run(the_list.main, *give_back, session=morty.current_session),
+                         (1, f"the_list: only {unit.name}, the target of this Go, can return it\n"))
+        address.return_value = ("127.0.0.1", 1)
+        result, output = run(the_list.main, *give_back)
+        self.assertEqual(result, 1)
+        self.assertRegex(output, r"^the_list: the server is not available \(.+\)\. Run the same command again\n$")
+        self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
+        address.return_value = ("127.0.0.1", self.port)
+        with patch.object(go_ledger, "give_back", side_effect=OSError("disk")):
+            self.assertEqual(run(the_list.main, *give_back),
+                             (1, "review-links browser answer: disk\nthe_list: The go ledger is not available. Run the same command again.\n"))
+        self.assertEqual(run(the_list.main, *give_back), (0, f"{item.id} {ask.ask_id} given\n"))
+        saved = list_records.load(morty.id, item.id)
+        self.assertEqual(saved.log[-1].what, list_records.GoReturned(saved.asks[0], "The session stopped & lost 1 + 1."))
+        self.assertEqual(run(go_check.main, entry.stem), accepted)
+        for query in ("", f"?item={item.id}&ask={ask.ask_id}&caller={unit.id}"):
+            reply = self.request(go_ledger.GO_RETURN_PATH + query)
+            self.assertEqual((reply.status, json.loads(reply.body)),
+                             (400, {"ok": False, "text": "give one item, one ask, one result and one caller."}))
+        self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
 
     def test_studio_unlinks_and_restores_the_saved_related_item(self) -> None:
         keeper, item = self.list_keeper_item("Check the links")

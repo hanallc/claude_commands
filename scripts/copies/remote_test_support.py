@@ -55,8 +55,11 @@ class ClaimServer:
                 if command[0] == "ssh":
                     os.environ["MAC_TEST_STATE_DIR"] = os.environ["REMOTE_CLAIM_STATE"]
                     arguments = shlex.split(command[-1])
-                    exec(arguments[-1], {"__name__": "__main__"})
+                    source = arguments.index("-c") + 1
+                    sys.argv = ["-c", *arguments[source + 1:]]
+                    exec(arguments[source], {"__name__": "__main__"})
                 else:
+                    sys.argv = command[1:]
                     _ = runpy.run_path(command[1], run_name="__main__")
                 status = 0
             except SystemExit as result:
@@ -173,7 +176,7 @@ def local_remote_transport(root: Path) -> Generator[None]:
     repository = Path(__file__).resolve().parents[2]
     tools = root / "remote-tools"
     tools.mkdir(exist_ok=True)
-    _ = copy_helpers(root, *COPY_HELPERS, "config/build_folders.conf")
+    _ = copy_helpers(root, *COPY_HELPERS, "config/build_folders.conf", "config/build_targets.conf")
     ssh = tools / "ssh"
     _ = ssh.write_text(f"#!{sys.executable}\n" + '''from getopt import getopt
 import os

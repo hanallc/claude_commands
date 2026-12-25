@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, TypedDict, final
 
 from scripts.build_queue.admission_records import PackageNotRecorded, RunningStep, WaitingStep
 from scripts.build_targets import build_targets, targets
-from scripts.build_targets.target_config import ConfigError, ExcludedTarget, SshTarget, Target, StepRoute, LocalRequired, PinnedTarget, MacOnly
+from scripts.build_targets.target_config import ConfigError, ExcludedTarget, SshTarget, Target, StepRoute, LocalRequired, PinnedTarget, MacOnly, main_macos_name
 from scripts.direct import step_record
 from scripts.lib import conf
 from scripts.message import unit_labels
@@ -166,14 +166,19 @@ def mac_reason(fit: TargetFit | NoMacTarget) -> str:
     return "Mac: no, no Mac target is configured"
 
 
+def macos_snapshot(snapshots: Sequence[targets.TargetSnapshot]) -> targets.TargetSnapshot | NoMacTarget:
+    """The reading of the Mac that takes the steps that need macOS (target_config.macos_target)."""
+    macs = {snapshot.target.name: snapshot for snapshot in snapshots if snapshot.target.platform == "macos"}
+    return macs.get(main_macos_name(tuple(macs)), NoMacTarget())
+
+
 @final
 class MacRoutes:
     """Say, for each natedev step, whether it may run on the Mac, and why not."""
 
     def __init__(self, snapshots: Snapshots, labels: Mapping[str, unit_labels.UnitLabels], zone: tzinfo) -> None:
         self.mac: targets.TargetSnapshot | NoMacTarget | SnapshotsUnreadable = (
-            snapshots if isinstance(snapshots, SnapshotsUnreadable)
-            else next((snapshot for snapshot in snapshots if snapshot.target.platform == "macos"), NoMacTarget()))
+            snapshots if isinstance(snapshots, SnapshotsUnreadable) else macos_snapshot(snapshots))
         self.labels: Mapping[str, unit_labels.UnitLabels] = labels
         self.zone: tzinfo = zone
         self.policies: dict[tuple[str, str | PackageNotRecorded, str], TargetFit | None] = {}
@@ -336,4 +341,5 @@ def mac_claims(snapshots: Snapshots) -> Sequence[mac_test.HeldClaim]:
     """The Mac claims from the same reading, for the Mac rows' owner labels."""
     if isinstance(snapshots, SnapshotsUnreadable):
         return ()
-    return next((snapshot.claims for snapshot in snapshots if snapshot.target.platform == "macos"), ())
+    snapshot = macos_snapshot(snapshots)
+    return () if isinstance(snapshot, NoMacTarget) else snapshot.claims

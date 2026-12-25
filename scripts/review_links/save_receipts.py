@@ -21,7 +21,7 @@ from scripts.production import (
 )
 from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger,
-    image_store, images, list_page, list_question_delivery, moved_saves, new_item, new_item_dialog, org_chart, pause_actions, question_record,
+    image_store, images, list_page, list_question_delivery, machines_page, moved_saves, new_item, new_item_dialog, org_chart, pause_actions, question_record,
     review_actions, review_events, review_items, review_link, review_page, review_save_bug, review_submissions, send_hold, serve,
     settings_page, settings_zone, studio_page, unapplied_saves,
 )
@@ -108,6 +108,13 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
         return browser_receipt(root, fields, due, attempt)
     if route.path in serve.LIST_ACTION_PATHS:
         return _list_action(root, fields, send_hold.action_id(request_id))
+    if route.path == go_ledger.GO_PATH and fields.get("delivery-mode") in ("lost", "unsent"):
+        find_note = list_page.lost_go_note if fields["delivery-mode"] == "lost" else list_page.unsent_go_note
+        kept = find_note(root, root, body.decode())
+        # The List timer repeats the message after the item has it.
+        saved = isinstance(kept, unapplied_saves.Note) and kept.request in the_list.feedback_requests(
+            list_records.load(kept.keeper, kept.identity))
+        return Done(kept.reply(), kept=True) if isinstance(kept, unapplied_saves.Note) and saved else NotDone()
     if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
         return _go(root, fields, route.path == go_ledger.GO_NO_PATH, request_id)
     if route.path == for_you_page.CLEAR_PATH:
@@ -545,13 +552,16 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
     ask = next((row for row in item.asks if row.ask_id == fields["ask"]), None)
     if ask is None:
         return NotDone()
+    delivery = serve.words_delivery_result(change_page.DeliveryConfirmed())
+    reads_delivery = fields.get("delivery-mode") in ("retry", "status")
     if no:
         if not isinstance(ask.status, list_records.GoClosedNo):
             return NotDone()
         team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
         source = list_records.folder(keeper) / f"{item.id}.md"
         key = change_page.review_delivery_key(source, item.id, ask.ask_id + "-no")
-        return Done({"state": "closed"}) if staff.delivery_recorded(team, key) else Partly("owner-message")
+        return (Done(delivery if reads_delivery else {"state": "closed"}) if staff.delivery_recorded(team, key)
+                else Partly("owner-message"))
     if (send_hold.valid_hold_id(request_id) and not fields.get("delivery-mode") and not fields.get("words", "").strip()
             and ask.go_id != send_hold.action_id(request_id)):
         return NotDone()
@@ -560,6 +570,13 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
     if "answer" in fields and (not isinstance(ask.status, list_records.ChoiceAnswered)
                                or ask.status.answer != fields["answer"]):
         return NotDone()
+    if list_page.go_lost(root, ask):
+        # A wait cannot bring the record back. The page reads this answer and sends its words again.
+        if fields.get("delivery-mode") in ("retry", "status"):
+            return Done(dict(serve.LOST_GO_WORDS))
+        return Done({"state": "sent", "detail_unavailable": True,
+                     **({"saved_answer": fields["answer"]} if "answer" in fields else {}),
+                     **(serve.LOST_GO_WORDS if fields.get("words", "").strip() else {})})
     entry = go_ledger.read(root, ask.go_id)
     if entry["ask"] != ask.ask_id or entry["item"] != f"{keeper}/{item.id}":
         return NotDone()
@@ -570,13 +587,12 @@ def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receip
         return Partly("owner-message")
     if not all(entry["sent"].values()) or entry.get("words_unconfirmed"):
         return Partly("owner-message")
+    if reads_delivery:
+        return Done(delivery)
     reply: dict[str, object] = {"state": "sent", "detail_unavailable": True}
     if "answer" in fields:
         reply["saved_answer"] = fields["answer"]
     if entry.get("feedback"):
-        delivery = serve.words_delivery_result(change_page.DeliveryConfirmed())
-        if fields.get("delivery-mode") in ("retry", "status"):
-            return Done(delivery)
         reply.update(delivery)
     return Done(reply)
 
@@ -723,8 +739,14 @@ def _clear(card: str) -> Receipt:
 
 def _setting(fields: dict[str, str]) -> Receipt:
     page, key, value = fields["page"], fields["key"], fields["value"]
-    if page == console_tune.BUILDS_PAGE:
-        live = console_tune.build_setting_value(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), key)
+    if page == machines_page.PAGE and not key.startswith(("lanes.", "switch.")):
+        applied = machines_page.save_applied(key, value, machines_page.state_directory())
+        return Done({"state": "saved", "live_value": None}) if applied else NotDone()
+    if page == machines_page.PAGE:
+        registry = conf.read(limits_view.LANE_SETTINGS_DOCUMENT)
+        if key.startswith("switch."):
+            key = f"enabled.{machines_page.switch_targets(registry)[key.removeprefix('switch.')]}"
+        live = console_tune.build_setting_value(registry, key)
         expected = console_tune.build_value_reader(key)(value)
     else:
         setting = console_tune.SETTINGS.get((page, key))
@@ -809,6 +831,9 @@ def _account(root: Path, fields: dict[str, str]) -> Receipt:
         window = windows.windows.get(role, 0)
         if fields["context_tokens"] == (str(window - accounts_page.CONTEXT_RESERVE) if window else autocompact.AUTO):
             return Done({"state": "saved", "window": window, "notice": accounts_page.context_notice(role, window)})
+    elif accounts_page.runs_once({name: [value] for name, value in fields.items()}):
+        # No record tells if the action ran, so the server does not run it again.
+        return Done({"reason": accounts_page.UNFINISHED_ACTION, "fault": True}, status=409)
     return NotDone()
 
 

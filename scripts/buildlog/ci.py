@@ -90,6 +90,7 @@ class GhJob(TypedDict):
     started_at: str | None
     completed_at: str | None
     runner_name: str | None
+    runner_group_name: NotRequired[str | None]
     labels: list[str]
     steps: NotRequired[list[GhStep]]
 
@@ -490,6 +491,11 @@ def _request_rerun(repo: str, run_id: int, timeout: float) -> subprocess.Complet
 def attempt_run(repo: str, run_id: int, attempt: int) -> GhRun:
     """Read one attempt of a run. A later attempt does not change this answer."""
     return cast(GhRun, gh_get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}", {}))
+
+
+def running_runs(repo: str) -> list[GhRun]:
+    data = cast(GhRuns, gh_get(f"repos/{repo}/actions/runs", {"status": "in_progress", "per_page": str(PER_PAGE)}))
+    return data["workflow_runs"]
 
 
 def running_jobs(repo: str, run_id: int, attempt: int) -> list[GhJob]:

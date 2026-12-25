@@ -21,6 +21,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
+from scripts.lib import code_pin
+
+RUNS_GROUP = __name__ == "__main__" and sys.argv[1:2] == ["run-group"]
+if RUNS_GROUP:
+    code_pin.record_run_start("land_queue")
+
 from scripts.production.list_destination import ListDestination
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.build_queue import placement
@@ -2033,8 +2039,8 @@ def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> bool:
     from scripts.message import session_send
 
     try:
-        command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
-                   "--key", key or f"merge-line-{member}"]
+        command = session_send.session_send_argv(member, "--key", key or f"merge-line-{member}",
+                                                 urgent=True, sender="land_queue")
         result = subprocess.run(command, input=text, capture_output=True, text=True, check=False,
                                 env=session_send.notice_environment())
     except OSError as error:
@@ -2671,7 +2677,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["run-group"]:
+    if RUNS_GROUP:
         from scripts.production import gate
 
         gate.pin_checkout_code()

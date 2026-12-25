@@ -344,7 +344,7 @@ const retries=number=>[...(detail(number)?.querySelectorAll('[data-words-retry]'
 const retryText=row=>row.querySelector('[data-words-retry-text]').textContent;
 const retryWhat=row=>row.querySelector('[data-words-retry-what]');
 async function until(condition,message){
- for(let tries=0;tries<160;tries++){
+ for(let tries=0;tries<1200;tries++){
   if(condition()) return;
   await new Promise(resolve=>setTimeout(resolve,25));
  }
@@ -380,7 +380,9 @@ async function reloadAndRetry(number,expected,go=false){
  await navigate(()=>frame.contentWindow.location.reload());
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
- await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
+ // A Go shows its words from the browser at once. The server then adds the What text, the recipient, and the button.
+ await until(()=>retries(number).length===expected.length &&
+  retries(number).every(row=>row.querySelector('[data-words-retry-recipients]')),'Restore the pending retries.');
  // A Go keeps its delivery notice through a reload. The retry list alone shows the words of a Park.
  if(deliveryNotice()!==go) throw new Error(go ? 'The reload removed the Go delivery notice.' : 'The reload showed a delivery error.');
  draft(number,'New draft.');

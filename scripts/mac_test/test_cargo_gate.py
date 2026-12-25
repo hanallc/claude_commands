@@ -57,6 +57,8 @@ else:
         "closed": ("closed", "mac", "placement episode/attempt closed", 1),
         "unknown": ("unknown", "mac", "placement not found", 1),
         "linux": ("closed", "linux", "target is linux", 1),
+        "second": ("current", "second", "", 0),
+        "guest": ("current", "guest", "", 0),
     }.get(mode, ("current", "mac", "", 0))
     print("\\t".join((state, target, "fixture", "fixture", "claim", reason)))
     raise SystemExit(status)
@@ -90,6 +92,7 @@ class CargoGateTests(unittest.TestCase):
         _ = write_config_fixture(root / "config/mac_gate.conf",
             "placement_check_command=" + shlex.join([sys.executable, str(check)])
             + "\nplacement_check_timeout_seconds=1\nplacement_recheck_seconds=15\nrefusal_exit_code=125\n")
+        _ = (root / "config/build_targets.conf").write_text("platform.second=macos\nplatform.guest=linux\n")
         ssh = fake / "ssh"
         _ = ssh.write_text(f"#!{sys.executable}\n" + "import json, os, sys\nfrom pathlib import Path\n"
             + "root = Path(os.environ['GATE_TEST_ROOT'])\n"
@@ -205,6 +208,16 @@ class CargoGateTests(unittest.TestCase):
                 if reason == "no placement":
                     self.assertFalse((root / "checks").exists())
                 self.assertEqual(list((root / ".local/state/mac-gate").glob("answer-*")), [])
+
+    def test_a_second_mac_starts_the_program_and_a_linux_target_does_not(self) -> None:
+        for mode, status in (("second", 0), ("guest", 125)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                environment = {**self.fixture(root), "SSH_CONNECTION": "1", "MAC_PLACEMENT": "episode/attempt",
+                               "CHECK_MODE": mode}
+                result = self.run_gate(environment)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual((root / "runs").exists(), status == 0)
 
     def test_cached_calls_start_no_parser_and_expired_calls_check_again(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

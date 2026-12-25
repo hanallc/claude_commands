@@ -128,6 +128,8 @@ The command skips completed steps.
    The `## Source` section contains the local date, time, time zone, and the user's words.
 3. Record the brief or the switch to a plan with `production(<showrunner name>): add unit <unit> (<mode>)`.
    The switch to a plan uses an empty commit.
+   The unit must be stopped. The new session takes its staff row, and the brief conversation stays saved.
+   `add-unit-replaced-briefs/<unit>.session` in the Git directory names that conversation until the new session starts, for a retry.
    On a separate merge branch, the next merge pushes the local commit.
    On `main`, the command builds the commit on `origin/main` with only the requested paths.
    It pushes under the main push lock before it advances the live checkout.
@@ -260,9 +262,24 @@ A unit rename skips the map and the old queue of that owner.
 
 With a map, these programs read the List.
 
-1. `session-start-pane-record.py` calls `session_work.py` at start, resume and compaction. It shows the rows from `owner_work.read`.
-2. `stop-direct-continue.py` checks `owner_work.read` for an action other than `nothing`. It skips rows in Merging or Proving.
+1. `session-start-pane-record.py` calls `session_work.text` at start, resume and compaction. It shows the rows from `owner_work.read`.
+2. `stop-direct-continue.py` calls `session_work.queue`. It finds an action other than `nothing` and skips rows in Merging or Proving.
 3. `unit_phases.py` calls `owner_work.read_many` for the units table.
+
+The queues, the maps and the List are on natedev, so the Mac cannot see which owner has a map.
+On the Mac, these reads run on natedev and carry the caller's session ID.
+
+1. `session_work.py text <staff id>` gives the session start text. `session_work.py queue <staff id>` gives the queue result to the stop hook.
+2. `unit_phases.py` makes the full units table on natedev. The Mac sends its pane width with `--columns`.
+3. `plan_tool.py format` gives the plan format of the caller.
+4. `style_plan.next_phase` sends the ticket count before it returns a repair phase. natedev finds if the owner has a map.
+
+Without an answer, the session start text and the stop hook show nothing. Reads 2 and 3 say `natedev does not answer` with the cause.
+They never use the old queue or the plan of the Mac.
+`ssh_command.read` sends them through `peer_reach.run`. A failed connection ends after `peer.connect_seconds`.
+Its record answers the next reads at once for `peer.not_reached_seconds`.
+`natedev_forward_seconds` limits an answer after the connection.
+The stop hook then permits the stop. It reports no anomaly.
 
 The take sets the first step. `scripts/direct/item_steps.py` links each tool event to the Working item.
 It uses the event ID and start time for `the_list.record_step` on each retry.
@@ -535,7 +552,10 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
-     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884). A fast track and its check process do the same, also when the call does not push (List 6098).
+     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884). A fast track and its check process do the same (List 6098). So does a cleanup run (`sweep.py --unused-folders`). Each fast-track check is a new process, so it uses the code that is installed when it starts.
+     These commands read HEAD before their first import (`code_pin.record_run_start`) and compare it with HEAD under the code lock (`code_pin.pin_run`). A code reload does not read HEAD first, because it inherits the code lock.
+     When a merge moved the checkout between the two reads, the command starts again with the same process id, arguments, standard input and descriptors. An error before the pin ends, such as an import from two commits, makes the same comparison first.
+     After `NEW_START_LIMIT` new starts the command stops before any work. This stop, a failure to take the lock, an error in the lock modules and an error with no move give exit 2 for a fast track, and exit 1 for a group run or a cleanup run.
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
      A `mac` entry in the Promote line is read and ignored.
@@ -870,7 +890,8 @@ An empty optional time removes that time.
 6. Restore a Closed item as New with `reopen --id L<n> --source <source>`.
 7. Clear its unread time with `mark-read --id L<n> --source <source>`.
 8. Print the table with `list`.
-9. Ask nate for a Go with `ask L<n> --kind go|approval --target <staff id> --what <text> --why <text> [--config]`.
+9. Ask nate for a Go or an approval with `ask L<n> --kind go|approval --target <staff id> --what <text> --why <text> [--config]`.
+   Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
 10. Withdraw an open ask with `withdraw-ask L<n> --ask A<k> --reason "<text>"`.
     `withdraw-ask` works on a closed item and keeps the item closed.
 11. Show your top priority item with `top-priority`.
@@ -901,6 +922,7 @@ An ask whose target has no staff row shows no box.
 When a Go or Mark read clears Needs me, the notice gives the current state and requests the next step.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
+The target runs the check directly before the action. When no part of the action ran, only the target can send `go-result --state not-started`. The same Go is then valid again.
 
 Add or update a Scheduled item with `--state Scheduled --start <time> --do <words>`.
 Use an ISO time with an offset or an IANA zone in brackets.
@@ -925,7 +947,8 @@ Supply a new start if the pending start is in the past.
 Use scoped `update --state Working --eta <date>`, `park`, or `close` to remove a repeat schedule.
 A manual state change, including reopening, settles all runs awaiting confirmation in one save.
 The same save clears their deadlines.
-Runs awaiting the owner instruction keep their delivery state.
+Runs awaiting the owner instruction keep their delivery state. A close also settles a run whose instruction the List sends at that time.
+A close does not stop the instruction of a saved run whose send did not start. The next check sends it, and the run then awaits its confirmation.
 The next run stays scheduled.
 The record keeps its earlier log entries when the schedule changes or ends.
 A producer can change its own schedules. The List producer can change all schedules.
@@ -957,13 +980,17 @@ If a file cannot open, the notice stays ready for the next check.
 The List calls the sender after it saves the notice as sending.
 If the deadline prevents the sender from starting, the List restores the notice to ready.
 If the List cannot confirm acceptance, it records one uncertainty entry.
+If another process has the List when the result is due, the next check finds the notice as sending.
+That check saves an owner instruction as held if the sender's records say that the copy waits or are unreadable. Otherwise it records the uncertainty.
 The List calls `send.py` at most once per notice, except for a held instruction.
 The sender can hold an instruction, for example while its owner is paused or offline.
 The List then saves the notice as held. The sender keeps one copy.
 At each check, the List reads the sender's delivery records. While they show that the copy still waits, the List starts no `send.py`.
-When the copy no longer waits, or the record is gone, the List starts `send.py` once with the same key.
+When the copy no longer waits, or the record is gone, the List starts `send.py` with the same key.
 If the sender answers that it holds the instruction again, the notice stays held and the same rule applies.
-If that call fails, the List marks the delivery uncertain.
+If that call fails and the records on natedev name only a direct send to the owner, the List marks the delivery uncertain.
+If they name none, or the copy entered the queue to the Mac, the notice stays held and the next check calls again.
+The other notices of the item go before such a call.
 If the List cannot read the sender's records, each held instruction stays held and the check prints one line.
 An arrival, a confirmation with the run key, a closed item or a change by hand ends the hold.
 With 10 held instructions, one check reads the records once: 0.23 s of CPU on natedev, plus about 0.45 s to load `send.py`.
@@ -971,7 +998,7 @@ The sender on natedev has no record of a copy that waits on the Mac, so such an 
 A List version from before this rule cannot read an item with the word "held" in its `run_deliveries` field.
 Before you go back to such a version, confirm each such run with `the_list.py confirm --id L<n> --run <run ID>`, or wait until its confirmation time ends.
 A finished run leaves that field.
-If the instruction is still held after `confirm_wait_minutes`, the producer gets one message that says so.
+If the instruction is still held after `confirm_wait_minutes`, the producer gets one message that says so. A producer who is the owner gets none.
 The List starts runs due within two upkeep intervals in order of their saved start times.
 It keeps the latest due run even after an outage.
 The same save records the other runs older than two intervals as missed.
@@ -982,7 +1009,7 @@ The owner saved for that run or the List producer can confirm.
 On the Mac, the command forwards the confirmation to natedev.
 The confirmation time starts when the sender delivers the owner's instruction or the List marks its delivery uncertain.
 For a held instruction, it starts at the first check after the arrival.
-A confirmation with the run key of a held instruction is accepted, because only the instruction gives the key.
+A confirmation with the run key is accepted while the instruction is held or the sender still runs, because only the instruction gives the key.
 If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
 It sends no phone text to nate.
 A run saved before this change can still hold a phone notice; the List never sends it.
@@ -1086,7 +1113,12 @@ The `.list-handoffs.json` index in the showrunner state folder names each List r
 Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
 Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
 The `.list-handoffs.stamps` file holds the stamp of each List folder at the last index update.
-A changed stamp means a write the index did not record (old code, a crash), and the next read rebuilds the index from all List rows.
+A changed stamp means a write that the index did not record (old code, a crash).
+The next status line read or Review build then rebuilds the index from all List rows under `.list-handoffs-rebuild.lock`.
+A List save does not wait for the scan of a rebuild. The rebuild keeps each row that a List save records during the scan.
+A page request reads the saved index without a check of the stamps, and it reads the opened List item from its own file.
+It starts no rebuild and waits for no index lock. An open item gets the new handoffs at the refresh after the next Review build.
+If a rebuild fails, the server log gives the reason, and the next Review build tries again.
 A reader does not create a missing index: it scans all List rows, and the next List save writes the index.
 The sequence is per machine, and the List's machine is the one source.
 The List for Go pushes is on natedev.
@@ -1857,6 +1889,8 @@ It checks the screen for a permission prompt and uses the same notice delay and 
 For a child showrunner, it sends the prompt notice to the parent and assigns the RCA case to the parent production.
 For a top-level showrunner, it skips the parent notice and opens the RCA case for its own production after the phone alert.
 The phone alert names the blocked showrunner.
+A prompt notice shows the waiting command up to its first secret value.
+For a `REPL` or `Poll` call, the command comes from the screen. If the screen shows none, the notice shows the script description.
 Showrunner RCA cases group by staff ID and commands.
 New prompt alerts use a key that includes the staff ID and host name.
 The watcher sends and retires an older prompt's alert under its saved key.
@@ -2084,6 +2118,8 @@ Copied pane marks do not select rows.
   The [configuration lifetime](agent-registry.md#configuration-lifetimes) keeps settings consistent across helper processes.
   Tests use private `MODELS_CONFIG_FILE`, `CODEX_CONFIG_FILE`, `CODEX_MODELS_CACHE_FILE`, and `CODEX_CATALOG_SYNC_STATE_FILE` paths.
 
+- A new start of a stopped Claude or Codex unit that keeps its conversation refuses before it changes a record or opens a session.
+  The refusal reads "UNIT is stopped and keeps its conversation. Run agents resume UNIT."
 - A re-run of `add_unit.py` must name its original mode; the mode comes from the commit subject, then the configured plan, then the stub.
 
 - `merge_checkpoint.py` accepts a Merge tests command only with status zero.

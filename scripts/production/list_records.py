@@ -43,6 +43,7 @@ class ActionChanged(ListError, question_record.AnswerRefused):
 
 
 AFTER_CONDITION = "Delivered"
+REQUEST_USED_REFUSAL = "this request already has a different action or words"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -472,6 +473,11 @@ class PageFeedback:
     @property
     def has_user_words(self) -> bool:
         return self.typed_words or self.carries_action_words
+
+    @property
+    def goes_to_producer(self) -> bool:
+        """Tell if the message holds words of nate that the producer gets when a recipient left the staff."""
+        return self.has_user_words or self.action in ("tell", "not-applied", "moved-form", "scheduled-assignee")
 
     @property
     def retry_after_alert(self) -> bool:
@@ -969,7 +975,7 @@ class RunDelivery:
     notices: tuple[ScheduledNotice, ...]
 
     def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
-        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        """Settle the instruction and drop a held message that the producer did not get yet."""
         return replace(self, notices=tuple(
             replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
             if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
@@ -1159,6 +1165,10 @@ class ListItem:
     proofs: tuple[ListProof, ...] = ()
     agent_questions: tuple[AgentQuestion, ...] = ()
     display_only: bool = data_field(default=False, compare=False, repr=False)
+    # A display row has no messages. It names the questions of nate that wait in its conversation here.
+    waiting_question_ids: tuple[str, ...] = data_field(default=(), compare=False, repr=False)
+    # A published row has no log, so it carries the result of the_list.nate_waits_for_team.
+    published_team_turn: bool | None = data_field(default=None, compare=False, repr=False)
     unknown_fields: tuple[tuple[str, str], ...] = ()
     unknown_sections: tuple[tuple[str, str], ...] = ()
 
@@ -1447,6 +1457,14 @@ class GoStateChanged:
 
 
 @dataclass(frozen=True)
+class GoReturned:
+    """Keep why the action of a checked Go did not start. The Go is valid again."""
+
+    ask: Ask
+    reason: str
+
+
+@dataclass(frozen=True)
 class GoNotDelivered:
     """Show nate that the Go message did not reach one recipient."""
 
@@ -1462,7 +1480,7 @@ PageActivity = PageFeedback | PageReceipt
 
 ListEvent = (AgentQuestionAsked | AgentQuestionAnswered | AgentQuestionWithdrawn | FormatEvent | FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | QuestionClosed | MarkedRead | Reopened
              | Unparked | ReviewLinksChanged | EvidenceCopyRemoved | AskOpened
-             | AskWithdrawn | GoGiven | GoStateChanged | GoNotDelivered | PageActivity)
+             | AskWithdrawn | GoGiven | GoStateChanged | GoReturned | GoNotDelivered | PageActivity)
 
 
 LogContent = str | ListEvent
@@ -2856,7 +2874,7 @@ _ACTION_KEYS = {
     "Unparked": {"delivered_change", "delivered_item"}, "Linked reviews": {"keys"}, "Unlinked reviews": {"keys"},
     "Removed Evidence copy": {"copy"}, "Ask opened": {"ask"}, "Ask withdrawn": {"ask", "reason"},
     "Choice answered": {"ask"}, "Answer not delivered": {"ask", "recipient"},
-    "Go given": {"ask"}, "Go state changed": {"ask"}, "Go not delivered": {"ask", "recipient"},
+    "Go given": {"ask"}, "Go state changed": {"ask"}, "Go returned": {"ask", "reason"}, "Go not delivered": {"ask", "recipient"},
     "Step started": {"event_id", "working_count", "tool", "worker", "step", "started"},
     "Not before passed": {"not_before"}, "Queue done": {"row"}, "Plan approved": {"revision", "button"},
 }
@@ -2982,6 +3000,12 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
                     raise ListError("invalid Go state change")
                 content = GoStateChanged(ask)
+            case {"action": "Go returned", "ask": value, "reason": str(reason)} if len(fields) == 3:
+                ask = _read_ask(value)
+                if ask.kind is not AskKind.GO or ask.state is not GoState.GIVEN:
+                    raise ListError("a returned Go needs a given Go request")
+                validate_one_line(reason, "Go result")
+                content = GoReturned(ask, reason)
             case {"action": "Go not delivered" | "Answer not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")

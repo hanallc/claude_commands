@@ -249,6 +249,7 @@ A row without a run produces no health check.
 - **Run folders and staff.** A unit has one run folder, `/session/<name>/unit/`, and one folder beside it for each piece of work
   (user, 2026-12-20, List 5699). The recorder state in that folder holds the run id of the current start.
   A new start moves the state of the ended run to `unit/ended_runs/<run id>.json`.
+  A search for a run id also finds the unit folder that holds its ended state.
   Without the director's session folder, `prepare_session.sh` exits 2 and starts no run.
   An older open run stays in `/session/<name>/run/<run id>/` until it ends.
   `scripts/lib/unit_runs.py` reads all run roots at each call, the former `delegate` root included.
@@ -383,3 +384,12 @@ Entries outside Claude projects do not affect the refusal count or the exit stat
 A session with no working folder in any transcript has no destination.
 Both modes keep its folder and report it, but it does not affect the refusal count or the exit status.
 The command refuses an existing destination unless the journal identifies it as the result of the pending move.
+
+## Console watch
+
+After the tick releases its lock, it checks `for_you.host` in `console.conf`.
+Only that machine starts `console-watch` through `launch_job`.
+The tick returns without waiting for the health check.
+The fixed unit name prevents two checks from running at the same time.
+A connected read can span several ticks. The watch allows `console_down.no_answer_seconds` (60 seconds) for the answer.
+A tick with `NOTIFIER_STATE_DIR` set to a test folder skips the watch.

@@ -12,6 +12,34 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The Mac runs List, question, investigation, proposal, change, efficiency, picture and unit queue record commands on natedev.
+Each command carries the caller’s session ID and starts in the folder `/`, so a relative path finds no file.
+natedev cannot read a file of the Mac. Copy the file to natedev first and give its path there.
+A process with its own `STAFF_FILE` runs these commands locally on either machine.
+The Mac keeps `fire-scheduled`, `plan_tool.py save` without `--item`, the reply to a New item that the Mac sent, local Git and document checks, pane checks, and the registration, timer, log and question migration commands.
+`plan_tool.py save` without `--item` takes its numbers from the List of the Mac, so natedev can give the same number to a different item.
+A production with its document on the Mac cannot ask a question, because natedev reads the document path on its own disk.
+natedev also cannot demote a showrunner with its document, checkout and pane on the Mac.
+An open press on the Mac sends no alert, because the alert writes records. The Mac sends the press again, and its log shows the first failure.
+The console of the Mac shows the Studio, the questions, the pictures and Settings of natedev, and saves there.
+The Mac also keeps a copy of the theme and the Undo time for its own pages, for example Accounts and Builds.
+If natedev does not answer, the command prints the error and exits with a nonzero code.
+If the Mac cannot connect to natedev, the command ends after the short connect limit and says that nothing was sent.
+For one minute after that, each command gives the same answer at once (`peer.not_reached_seconds`).
+After the time limit, or when the connection breaks, the result is not known. Read the record before you repeat the command.
+It leaves local records unchanged.
+The session start text, the stop hook, the units table and `plan_tool.py format` ask natedev for the work of an owner.
+When natedev is off, the session start text and the stop hook show nothing and use the short connect limit.
+A rename on the Mac changes the unit names in the List and the queues, and the name of the change list, on natedev.
+The Mac keeps the old name in its rename notice until natedev has the new name. The next rename run finishes the work.
+A wrap on the Mac first moves the open filings on natedev. Then it removes the local state.
+A fast track on the Mac saves its delivery and its changes on natedev before main moves. natedev gets the commit from the Mac copy.
+The style tools of the Mac send each decision write to natedev.
+A decision that natedev makes comes to the Mac with the notes. Until then the finding stays held, and the next run adds it.
+See [Unit work queue](showrunner-automation.md#unit-work-queue).
+`item_steps.py` sends each step of a Mac unit to natedev. `style_item.py` sends the ticket count from the Mac ledger.
+If this send fails, the unit tool prints the error and continues.
+
 ## The cull report and the New list
 
 Run these commands from the repository root. Keep the reports outside the List store.
@@ -114,9 +142,11 @@ That refusal names the findings of all sent fields. Each finding starts with its
 Its end names the length limit of each text field and each fixed rule, so the corrected call can keep them. A limit that cannot be read is left out.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
-Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
-So the refusal of one new item does not spend or clear the refusal of another.
-A successful `add` clears all refusals of its draft.
+Each new item of a caller has its own `add` draft, and the title identifies it.
+An `add` with another title can be an edit or a different item. It gets no model review when it shares one text of a refused draft, or its owner, unit, type, requester and related items.
+That `add` takes the shared texts and all settings from the draft. The refusal of the first item stays with the texts that remain.
+The corrected `add` of the first item passes when it keeps its title or another remaining text. If it keeps none of them, the model can refuse it again.
+A successful `add` clears all refusals of the draft with its title.
 The List checks character limits and fixed text rules on every call.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
@@ -216,6 +246,8 @@ A page waits a maximum of 0.5 seconds for a new check, then it shows the last kn
 A question on a linked work card uses the same conversation as a question on the List item.
 The List saves the words and the recipient before delivery.
 The recipient uses `the_list.py answer` with the item, keeper and question ID.
+The same command takes the ID of a waiting question on a change that the item holds.
+The same command answers a question from New item with the ID that Studio shows. It needs no reply code. Without an active List producer, the question has no List item, and its message has a reply code. Each agent on the route of the question can answer it. An agent that had the question can also answer it after the route changes. The command refuses each other agent. The route is the agent that nate asked, its producer, and the holder of the duty `missing-agent-questions`. The List producer takes the last place when no one holds the duty. The first saved answer stays. A second agent gets a refusal that names the agent that answered. A question on the item can have the same ID as a question from New item. The answer goes to the question that is open. When both are open, an agent that can answer the question from New item answers it first. A repeat of that answer saves nothing more. When two questions have the same ID, the output of the command names the question that got the answer.
 The conversation gives the recipient the turn until the reply arrives.
 An open question on another card can keep the turn with its recipient.
 
@@ -224,20 +256,26 @@ It uses the producer when available and the List producer otherwise.
 Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List producer.
 Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
-The saved recipient can answer from the List command.
+The saved recipient, the List producer and each agent that can get an order for the question can answer from the List command. The command refuses each other agent.
 
-A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and to a question on an open change.
+A question of Nate with no answer sends two urgent orders. This applies to a question on a List item and a question on an open change. A question from New item goes along its route.
 
 - The owner gets the first order after `question_answer.owner_minutes`.
 - The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
 - For a change, the owner is the unit in the Producer cell. If that unit is retired or exited, its showrunner gets the order.
 - For a change with no owner at work, the producer gets the only order, at the time of the first order. If the producer is not at work, the List producer gets it.
 - The wait on a change starts at the hand-over time of the question. Each new question has this time. If the time is absent or bad, the question is old: the first order goes at once and its text shows no time.
-- An answered question gets no order. A question on a List item gets no order when the item is closed or parked.
+- For a question from New item, the agent that nate asked gets one order after `question_answer.owner_minutes`. After `question_answer.producer_minutes` more with no answer, the question goes on to the next agent of the route. Each later agent also has `question_answer.producer_minutes`. The last agent keeps the question.
+- A question from New item goes on at once when its present agent is not available: the agent has no place on the route, or two checks find its session stopped. A session that natedev cannot check counts as live. An agent that left the staff has no place on the route.
+- When a question from New item goes on, the next agent gets one order. The order says why the question went on, and it has the full question and the answer command. The question never goes back to an agent that had it. If the present agent has no place on the route, the first agent of the route that did not have the question gets it.
+- The job tries a failed order for a question from New item again at each run, until the order is delivered or the question goes on. A pending result counts as a failed send. When the wait of an agent ends, the question goes on, also when its order was not delivered. The last agent has no next agent, so the job tries its order until it is delivered or the question has an answer. When the delivery of one order stays unconfirmed, `send.py` sends no more copies after `delivery_tries` attempts (`config/review_links.conf`). Each later try then gives a failed result.
+- After the second order, the item shows Late until the question has an answer. A question from New item shows Late when it goes on because of no answer, or when the wait of its present agent ends after an earlier agent was not available. It also shows Late when nate asked the only agent of the route and the wait after its order ends. The wait of an agent starts at the first try of its order, and it starts again when the order is delivered. So the item also shows Late when each send fails. A row on the List page reads the waiting question IDs from `waiting_question_ids` in its saved projection.
+- An answered or withdrawn question gets no order. A question on a List item gets no order when the item is closed or parked.
 - A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
-- A fault in the change read does not stop the orders for List items.
-- `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.
+- A fault in the change read does not stop the orders for List items. A damaged conversation stops only the orders of its own item.
+- `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order for a question on a List item or a change. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.
+- `.question-reminders/<item>-<question id>-route` records a question from New item: the time when the wait of its present agent started, `late` or `waiting`, and the agents of the question in order. While the order to the present agent is not delivered, a second line has the reason for the order. If this file is absent, the job makes it from the owner, producer and next-agent receipts of the question. If the job cannot read this file, or its time is in the future, the job does the same. With no such receipts, the question starts its route again. The key of an order names the question and the agent, so `send.py` drops a second copy of an order that it delivered. If the job cannot write a file of the question, it reports the fault and sends the order that is due. The question cannot go further along its route, and the item cannot start to show Late, until the job can write the file.
 - When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. The job then reads each open question on a change from that conversation. An answer, a cancel or a verdict ends its orders. A parked item gets none. A close of the item gives each of its open changes a verdict, and that ends their questions. A question that still waits on a change of a Closed item keeps its orders. The job copies the receipts also when the change has no owner at work. If a change had no item in its table, its receipts have the change key. The job copies them to the name of the item, so no second order comes.
 
 The producer starts work in Working.
@@ -844,6 +882,12 @@ An empty rule gives one run.
 **Edit schedule** uses the same controls.
 The type filter shows the clock icon. **Start now** remains available.
 The scheduled job starts the work and sends the owner a message.
+If the message cannot arrive yet, the sender holds a copy. The run stays held until the copy arrives or the owner confirms with the run key.
+If the copy does not arrive in the confirmation time, the producer gets one message. A producer who is the owner gets none.
+When the item closes, a run ends if its instruction was sent, is held or is in the send.
+The close does not withdraw the copy, so a held copy can arrive after the item is closed.
+If a check saved the run but its send did not start before the close, the next check still sends the instruction, and the run waits for confirmation.
+The producer can still get the start message of that run. A run that no check saved does not start.
 Confirmation keeps the item Working. Delivery needs proof.
 Each delivery saves the proof and status. A repeat returns to Scheduled until the next run.
 The last delivery sets Delivered. Then nate can close the item.
@@ -1428,6 +1472,8 @@ Only `done` and `refused` store `result` and `result_at`.
   For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
+  Use `--kind go` only when work stops until the answer. Otherwise use `--kind approval`.
+  The Studio shows an open Go request that waits for nate now under "Stops work now".
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.
@@ -1441,6 +1487,15 @@ Only `done` and `refused` store `result` and `result_at`.
   Older ledger entries keep their existing one-use check.
 - `the_list.py go-result <item> <ask> --state done|refused --result <line>` saves a running request's result.
   The team or the target can save the result. The List records the time in `result_at`.
+- Run `go_check.py` directly before the action.
+- `the_list.py go-result <item> <ask> --state not-started --result <reason>` returns a Go when no part of its action ran.
+  If a part ran, send `done` or `refused`.
+  Only the target can return it, because the target ran the check. The request goes from `running` to `given` with the same go id.
+  The next `go_check.py` of that id prints `go ok` again. The item log keeps the reason.
+  An older Go without team details stays `given`. Its ledger record decides whether it was used.
+  The command asks the server, so it works from the Mac and from a session that cannot write the ledger.
+  Repeat the command when it reports that the server is not available.
+  A repeat after a later `go ok` of the target is a false report, because it frees the new start.
 - `the_list.py go-close-in-tab <item> <ask>` records the Go that nate gave in the team tab.
   The team or the target can close an open request.
 - `close_go_no` records a No on an open request.

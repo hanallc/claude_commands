@@ -38,7 +38,9 @@ def _object(value: object) -> dict[str, object]:
 
 
 def transcript_mode(path: Path) -> staff.CodeMode | staff.NoCodeMode | TranscriptUnavailable:
-    """Read the last mode entry or use Claude's last tool. Start at the end, because the last entry decides."""
+    """Read the last mode entry or use Claude's last tool. Start at the end, because the last entry decides.
+
+    A conversation that left Code Mode keeps replMode true and adds left. Claude never puts it back in Code Mode."""
     last_tool = ""
     try:
         for line in transcript_lines_from_end(path):
@@ -49,7 +51,7 @@ def transcript_mode(path: Path) -> staff.CodeMode | staff.NoCodeMode | Transcrip
             except (ValueError, RecursionError):
                 continue
             if entry.get("type") == "repl-mode" and isinstance(enabled := entry.get("replMode"), bool):
-                return staff.CodeMode() if enabled else staff.NoCodeMode()
+                return staff.CodeMode() if enabled and entry.get("left") is not True else staff.NoCodeMode()
             if not last_tool and entry.get("type") == "assistant":
                 content = _object(entry.get("message")).get("content")
                 if isinstance(content, list):
@@ -60,6 +62,20 @@ def transcript_mode(path: Path) -> staff.CodeMode | staff.NoCodeMode | Transcrip
     except (OSError, subprocess.SubprocessError) as error:
         return TranscriptUnavailable(str(error))
     return staff.CodeMode() if last_tool == "REPL" else staff.NoCodeMode()
+
+
+def _left_code_mode(path: Path) -> bool:
+    """Only the last mode entry tells that Claude keeps this conversation on the ordinary tools."""
+    for line in transcript_lines_from_end(path):
+        if _MODE_MARKS[0] not in line:
+            continue
+        try:
+            entry = _object(cast(object, json.loads(line)))
+        except (ValueError, RecursionError):
+            continue
+        if entry.get("type") == "repl-mode":
+            return entry.get("left") is True
+    return False
 
 
 @dataclass(frozen=True)
@@ -205,21 +221,26 @@ def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, st
                 ) -> staff.CodeMode | staff.NoCodeMode:
     """Give the mode of this conversation: the staff mark, the saved environment, or the transcript.
 
-    A resume never changes the mode of a conversation. switch_for() finds a conversation that must change."""
-    if (row is not None and isinstance(row.code_mode, staff.CodeMode)) or CODE_MODE_ENV in saved:
-        return live_mode(row, saved)
+    A resume never changes the mode of a conversation. switch_for() finds a conversation that must change.
+    A conversation that left Code Mode starts without it, so the environment of its process gives its real mode."""
+    known = (row is not None and isinstance(row.code_mode, staff.CodeMode)) or CODE_MODE_ENV in saved
+    mode = live_mode(row, saved)
+    if known and isinstance(mode, staff.NoCodeMode):
+        return mode
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()
     try:
         path = _saved_transcript(session, (*staff_home, *homes))
+        if path is not None and known:
+            return staff.NoCodeMode() if _left_code_mode(path) else mode
         if path is not None:
-            mode = transcript_mode(path)
-            if not isinstance(mode, TranscriptUnavailable):
-                return mode
-            print(f"anomaly: {session}: Code Mode transcript {path}: {' '.join(mode.reason.splitlines())}",
+            found = transcript_mode(path)
+            if not isinstance(found, TranscriptUnavailable):
+                return found
+            print(f"anomaly: {session}: Code Mode transcript {path}: {' '.join(found.reason.splitlines())}",
                   file=sys.stderr)
-    except OSError as error:
+    except (OSError, subprocess.SubprocessError) as error:
         print(f"anomaly: {session}: Code Mode transcript: {' '.join(str(error).splitlines())}", file=sys.stderr)
-    return staff.NoCodeMode()
+    return mode
 
 
 def launch_environment(mode: staff.CodeMode | staff.NoCodeMode, environment: Mapping[str, str]) -> dict[str, str]:

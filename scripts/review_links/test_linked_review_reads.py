@@ -23,8 +23,8 @@ class HeldReads:
         self.count: int = 0
         self.saved_at: float = -math.inf
         self.errors: dict[int, Exception] = {}
-        self.reads: linked_review_reads.LinkedReviewReads = linked_review_reads.LinkedReviewReads(
-            self.build, saved_at=lambda: self.saved_at)
+        self.reads: linked_review_reads.LinkedReviewReads[linked_review_reads.LinkedReviewAnswer] = (
+            linked_review_reads.LinkedReviewReads(self.build, saved_at=lambda: self.saved_at))
 
     def build(self, query: str) -> linked_review_reads.LinkedReviewAnswer:
         self.count += 1
@@ -104,6 +104,21 @@ class LinkedReviewReadsTests(unittest.TestCase):
         self.addCleanup(record_store.show_lists_from(lambda: record_store.ListView(backup=Path("/backup"))))
         case.release.release()
         self.assertEqual(case.body(header), b"links 2")
+
+    def test_the_kept_answer_stays_after_a_change_and_the_oldest_one_goes_away(self) -> None:
+        case = self.fixture()
+        case.release.release(3)
+        self.assertIsNone(case.reads.kept("links"))
+        self.assertEqual(case.body(), b"links 1")
+        case.saved_at = time.monotonic()
+        kept = case.reads.kept("links")
+        assert kept is not None
+        self.assertEqual(kept.answer.body, b"links 1")
+        self.assertLess(kept.started, case.saved_at)
+        with patch.object(linked_review_reads, "KEPT_ANSWERS", 1):
+            _ = case.reads.read("other", time.monotonic())
+        self.assertIsNone(case.reads.kept("links"))
+        self.assertIsNotNone(case.reads.kept("other"))
 
     def test_close_starts_no_more_reads(self) -> None:
         case = self.fixture()

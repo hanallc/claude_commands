@@ -91,10 +91,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.fake_run))
         _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=30.0))
-        _ = self.enterContext(mock.patch.object(hana_placement, "gpu_setup", side_effect=self.gpu_setup))
+        _ = self.enterContext(mock.patch.object(hana_placement, "open_setup", side_effect=self.open_setup))
         _ = self.enterContext(mock.patch.object(targets, "ssh_target_state", side_effect=self.read_ssh_state))
 
-    def gpu_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
+    def open_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
         return self.gpu
 
     def read_ssh_state(self, _target: object) -> targets.TargetState:
@@ -755,6 +755,22 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.option("--key"), f"machine-watch-mac-{int(free)}")
         self.mac_pass(free + notice + 120)
         self.assertEqual(self.receivers(), ["nate", OUTAGE_ADDRESS, "nate"])
+
+    def test_a_second_mac_that_is_away_sends_nothing(self) -> None:
+        """List 2782: another Mac leaves and returns at any time. Waiting steps count only while it answers."""
+        second = target_config.SshTarget("second", "macos", self.root / "config/mac_test.conf")
+        settings = conf.read("build_targets")
+        notice = machine_watch.notice_seconds("second", settings)
+        self.write_alert(START, "unreachable", "", 2)
+        self.ssh_state = targets.Unreachable("failed probe")
+        self.step("waiting", step_record.StepState.WAITING_MAC, ("second",))
+        for now in (START, START + notice, START + 2 * notice):
+            machine_watch.watch_machine(second, self.paths, now, settings)
+        self.assertEqual(self.commands, [])
+        self.ssh_state = targets.Free()
+        for now in (START + 3 * notice, START + 4 * notice):
+            machine_watch.watch_machine(second, self.paths, now, settings)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
 
     def test_a_disk_exclusion_with_waiting_steps_is_one_outage(self) -> None:
         """A free, disk and free Mac with waiting steps is one outage and sends one message."""

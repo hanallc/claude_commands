@@ -49,6 +49,10 @@ import uuid
 
 if __name__ == "__main__":
     sys.modules["scripts.lint.sweep"] = sys.modules[__name__]
+    if sys.argv[1:2] == ["--unused-folders"]:
+        from scripts.lib import code_pin
+
+        code_pin.record_run_start("lint sweep")
 
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
@@ -2235,7 +2239,10 @@ PART_REASONS = frozenset(kind.value for kind in target_leftovers.Kind)
 
 def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                        ) -> removal_guard.Removed | removal_guard.Kept:
-    """Remove one listed target folder part under the lease and Cargo locks of its output. Kind 3 has its own locks."""
+    """Remove one listed target folder part under the lease and Cargo locks of its output. Kind 3 has its own locks.
+
+    The rule reads the output before the locks, so a slow disk does not hold a build (List 2901).
+    """
     if row.reason not in PART_REASONS or not target_leftovers.names_part(row.path):
         return removal_guard.Kept("the row names no target folder part")
     if row.reason == target_leftovers.Kind.OLD_UNIT.value:
@@ -2243,20 +2250,44 @@ def remove_listed_part(row: removal_guard.ListedEntry, guard: removal_guard.Remo
     with ExitStack() as locks:
         checked = locks.enter_context(guard.check_part(row.anchor, row.path))
         # A per-repository folder has one lease, the one its builds hold.
-        fixed = checked.form is removal_guard.Form.FIXED
-        lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=not fixed))
-        checked.recheck()
+        children = checked.form is not removal_guard.Form.FIXED
+        # An output in use gets no reads.
+        with finished_output.form_folder_locks(row.anchor, children=children) as free:
+            if isinstance(free, str):
+                return removal_guard.Kept(free)
+        times = part_times(row, checked)
+        if isinstance(times, removal_guard.Kept):
+            return times
+        lease = locks.enter_context(finished_output.form_folder_locks(row.anchor, children=children))
+        held = time.monotonic()
         if isinstance(lease, str):
             return removal_guard.Kept(lease)
         if reason := finished_output.form_folder_use(row.anchor, guard):
             return removal_guard.Kept(reason)
-        # The rule runs again under the locks, so no build changes the newest unit or session meanwhile.
-        # One walk checks the row and gives the rule its newest time (List 2901).
-        walked = row.surveyed(checked)
-        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
-        if isinstance(part, str):
-            return removal_guard.Kept(part)
-        return remove_checked_part(row, checked, finished_output.LeasedCargoGroup.OUTPUT_PART)
+        return remove_unchanged_part(row, checked, times, finished_output.LeasedCargoGroup.OUTPUT_PART, held)
+
+
+def part_times(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> str | removal_guard.Kept:
+    """Run the rule of one listed part without a lock and give the change times that it read, or why the part stays."""
+    times = target_leftovers.member_times(row.path)
+    # One walk checks the row and gives the rule its newest time (List 2901).
+    walked = row.surveyed(checked)
+    part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
+    return removal_guard.Kept(part) if isinstance(part, str) else times
+
+
+def remove_unchanged_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry, times: str,
+                          locks: finished_output.LeasedCargoGroup, held: float,
+                          ) -> removal_guard.Removed | removal_guard.Kept:
+    """Remove one part under the locks that the caller took at held, when nothing changed since part_times read it."""
+    checked.recheck()
+    if target_leftovers.member_times(row.path) != times:
+        return removal_guard.Kept("a build changed the part, a sibling or a Cargo record after the check")
+    result = remove_checked_part(row, checked, locks)
+    if isinstance(result, removal_guard.Removed) and not result.detail:
+        seconds = time.monotonic() - held
+        return removal_guard.Removed(f"Cargo lock held {seconds:.2f} s", seconds)
+    return result
 
 
 type ProfileUses = dict[Path, tmp_sweep.ProcessUsesKnown | str]
@@ -2296,25 +2327,15 @@ def remove_old_unit(row: removal_guard.ListedEntry, guard: removal_guard.Removal
         checked = locks.enter_context(guard.check_part(row.anchor, row.path))
         if busy := target_leftovers.busy_lock(profile):
             return removal_guard.Kept(busy)
-        times = target_leftovers.member_times(row.path)
-        # One walk checks the row and gives the rule its newest time (List 2901).
-        walked = row.surveyed(checked)
-        part = target_leftovers.locked_leftover(row.path, unused_cutoff(time.time()), walked)
-        if isinstance(part, str):
-            return removal_guard.Kept(part)
+        times = part_times(row, checked)
+        if isinstance(times, removal_guard.Kept):
+            return times
         cargo = finished_output.lock_trees([str(profile)])
         if isinstance(cargo, finished_output.TargetLockBusy):
             return removal_guard.Kept(f"the Cargo lock is busy: {cargo.path}")
         _ = locks.callback(finished_output.release, cargo.held)
         held = time.monotonic()
-        checked.recheck()
-        if target_leftovers.member_times(row.path) != times:
-            return removal_guard.Kept("a build changed the part, a sibling or a Cargo record after the check")
-        result = remove_checked_part(row, checked, finished_output.LeasedCargoGroup.PROFILE_PART)
-    if isinstance(result, removal_guard.Removed) and not result.detail:
-        seconds = time.monotonic() - held
-        return removal_guard.Removed(f"Cargo lock held {seconds:.2f} s", seconds)
-    return result
+        return remove_unchanged_part(row, checked, times, finished_output.LeasedCargoGroup.PROFILE_PART, held)
 
 
 def remove_checked_part(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry,
@@ -3591,7 +3612,7 @@ def send_holder_message(session: str, message: str, *,
     """Send a session message and distinguish delivery, queuing, and failure."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    command = session_send_argv(session, lint_settings=lint_settings, urgent=False) + crossing_send_argv(repeat)
+    command = session_send_argv(session, *crossing_send_argv(repeat), lint_settings=lint_settings, urgent=False)
     return run_send(command, f"message to {session}", input=message,
                     timeout=send_budget.seconds(lint_settings.number("sweep_sender_timeout_seconds")))
 
@@ -3980,6 +4001,11 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
         if unit.name == "main":
             outputs.append(MacBuildOutput(unit, repo.name, MacOutputLocation.BUILD, build))
             continue
+        if build_folders.has_mac_mirror_mark(unit):
+            # A fixed checkout holds source. Only its target folder is build output.
+            # A checkout with no target folder still keeps its repository.
+            outputs.append(MacBuildOutput(unit / "target", repo.name, MacOutputLocation.FIXED_CHECKOUT, build))
+            continue
         for folder in mac_child_directories(unit):
             form = build_folders.parse_resolved_form(folder, build)
             if isinstance(form, build_folders.WorktreeOutput):
@@ -3989,6 +4015,10 @@ def mac_repository_build_outputs(repo: Path, build: Path) -> list[MacBuildOutput
                 if removal_guard.is_real_directory(target) and is_cargo_target(str(target)):
                     outputs.append(MacBuildOutput(target, repo.name, MacOutputLocation.NUMBERED_COPY, build))
     return outputs
+
+
+def has_fixed_checkout(outputs: Iterable[MacBuildOutput]) -> bool:
+    return any(output.location is MacOutputLocation.FIXED_CHECKOUT for output in outputs)
 
 
 class MacOutputDirectories:
@@ -4840,10 +4870,13 @@ def cull_mac_floor(policy: MacFloor, settings: MacCullSettings, floor: int, free
             break
         last_use, repository = heappop(idle)
         outputs = by_repository[repository]
-        if dry_run:
+        # nate has not approved the removal of a fixed checkout's output. The floor only lists its repository.
+        waits = has_fixed_checkout(outputs)
+        if dry_run or waits:
             for output in outputs:
                 if output.location is not MacOutputLocation.NUMBERED_COPY:
-                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}")
+                    print(f"lint sweep: the floor lists {output.path}, last used {when(last_use)}"
+                          + (", waits for nate's approval" if waits else ""))
             continue
         try:
             result = cull_mac_repository(repository, outputs, names(repository), policy, settings,
@@ -4945,7 +4978,8 @@ def cull_mac_repository(
                 repo = build / name
                 if repo.parent == build and removal_guard.is_real_directory(repo):
                     current.extend(mac_repository_build_outputs(repo, build))
-        return current
+        # A checkout that a run made after the first scan keeps its whole repository.
+        return [] if has_fixed_checkout(current) else current
 
     recent: dict[MacBuildOutput, MacOutputObservation] = {}
     for output in removable:
@@ -7403,6 +7437,28 @@ def assess_and_report(args: SweepArguments) -> int:
         BUILD_LIST.reset(token)
 
 
+def this_mac_deletes_build_output(mac_settings: conf.ConfigRead) -> bool:
+    """Read the delete_build_output switch of this Mac. A Mac with an unknown name obeys the switch of every Mac."""
+    from scripts.build_targets import target_config
+    from scripts.buildlog.store import host_name
+    from scripts.mac_test import eligibility
+
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    hosts = floor_claims.mac_target_hosts(registry)
+    values = registry.values()
+    for name in floor_claims.own_mac_targets(hosts, host_name()) or tuple(hosts):
+        file = values.get(f"settings.{name}")
+        if name == target_config.MAC_TARGET:
+            settings = mac_settings
+        elif file:
+            settings = conf.read(Path(file).stem)
+        else:
+            continue
+        if not eligibility.deletes_build_output(settings.values()):
+            return False
+    return True
+
+
 def assess(args: SweepArguments) -> int:
     from scripts.lint import tmp_sweep
 
@@ -7416,6 +7472,9 @@ def assess(args: SweepArguments) -> int:
                 mac_floor, mac_roots = mac_floor_settings(mac_settings, mirror_root=mirror_root)
                 lint_settings = conf.read("lint")
                 timeout = mac_settings.number("probe_timeout_s")
+                if not dry_run and not this_mac_deletes_build_output(mac_settings):
+                    print("lint sweep: delete_build_output is off for this Mac. The floor only lists.")
+                    dry_run = True
             with ExitStack() as resources:
                 floor_lock = (resources.enter_context(wait_for_mac_floor_lock(floor_record_path().with_suffix(".lock")))
                               if not dry_run and isinstance(MAC_FLOOR_SESSION.get(), MacFloorSession)
