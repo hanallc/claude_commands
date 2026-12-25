@@ -3608,6 +3608,18 @@ nate's words, 2026-12-08: "the first thing that can go in the list goes in the l
 
 **Files:** scripts/build_queue/memory_feed.py, scripts/build_queue/memory_live.html, scripts/build_queue/test_memory_feed.py, docs/as-built (Builds page waits).
 
+### Phase waitlimits — One plan sets the limit of each wait  · status: todo (List 277)
+
+nate approved the settings file on Nov 24. No wait or interval gets a new key before this plan is on main.
+The plan must answer these two facts. They come from the branch `queue-claimkeep`.
+
+1. The time limit of an AWS gate starts before its preparation. A slow preparation uses the time of the tests.
+   Decide where the limit starts, and give the preparation its own limit.
+2. A caller that is alive but hangs in its preparation keeps its AWS place with no limit.
+   Decide the limit for this place, and what the log says when the place goes back.
+
+**Source:** branch `queue-claimkeep` at `51e4298168`; its uncommitted work is in `refs/rescue` as `56e5a250f6`.
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
