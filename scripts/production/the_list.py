@@ -1813,6 +1813,9 @@ class _SavedListProjection(TypedDict):
 
 
 _LIST_PROJECTION_VERSION = 16
+# Later versions add only targets that refresh a card, so a page can show each row from this version on.
+# The first page after a new version then does not wait for the new index.
+_SHOWN_PROJECTION_VERSION = 14
 # These words can name an item in a saved record. A rendered log row also names each dependency and each found item.
 # A closed card shows the words of a linked investigation, which are not in the record.
 _ITEM_WORDS = re.compile(rb'(?i)items\b|"blocked_by"|investigation/|agent_questions: "\[\{|(?:#|l|item(?:\s|\\t)+|list(?:\s|\\t)+)0*([1-9][0-9]*)')
@@ -1868,7 +1871,8 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             index_stamp = record_store.file_stamp(entry)
             saved = _kept_projection(store, path, index_stamp, limit)
         if (saved is None or saved.stamp != stamp or saved.zone != zone
-                or saved.allowance_stamp not in (record_store.MISSING_STAMP, allowance_stamp)):
+                or saved.allowance_stamp not in (record_store.MISSING_STAMP, allowance_stamp)
+                or repair and saved.publication is ProjectionPublication.OLDER):
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
@@ -1879,7 +1883,10 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
             older = data["version"] != _LIST_PROJECTION_VERSION
             turn_known = _TEAM_TURN in data["studio_fields"] or not _question_of_nate_waits(data["studio_fields"])
-            if not allowed or older or not turn_known or tuple(data["stamp"]) != stamp:
+            unchanged = allowed and turn_known and tuple(data["stamp"]) == stamp
+            if unchanged and older and not repair and data["version"] >= _SHOWN_PROJECTION_VERSION:
+                publication = ProjectionPublication.OLDER
+            elif older or not unchanged:
                 content = path.read_bytes()
                 if record_store.file_stamp(path) != stamp:
                     return UnindexedListRevision.MISSING, True
@@ -1970,6 +1977,7 @@ def _compatible_delivery_fields(content: bytes) -> bool:
 
 class ProjectionPublication(Enum):
     CURRENT = "the disk entry matches the record stamp"
+    OLDER = "the disk entry has an older version, and the next repair makes it again"
 
 
 @dataclass(frozen=True)
@@ -9071,7 +9079,8 @@ def _saved_folder_row(path: Path, stamp: record_store.FileStamp, allowance: reco
     """Read only the links, change keys and Plan facts of a current index entry. The complete row costs several times as much."""
     try:
         data = cast(_SavedListProjection, json.loads(zlib.decompress(_projection_path(path.parent, path.stem).read_bytes())))
-        if (data["version"] != _LIST_PROJECTION_VERSION or data["zone"] != zone or tuple(data["stamp"]) != stamp
+        if (data["version"] not in range(_SHOWN_PROJECTION_VERSION, _LIST_PROJECTION_VERSION + 1)
+                or data["zone"] != zone or tuple(data["stamp"]) != stamp
                 or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance)):
             return None
         fields = data["fields"]

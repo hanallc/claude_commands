@@ -279,9 +279,16 @@ class RestartedServerTests(ReviewLinksServerFixture):
             self.assertFalse(server.snapshot_sweep.is_alive())
             sweep.assert_not_called()
 
-    def test_no_job_waits_without_a_passed_page(self) -> None:
-        with self.restarted(passed_page=False):
-            self.assertEqual({self.turns.next() for _ in StartJob}, {(job, True) for job in StartJob})
+    def test_only_the_first_page_does_not_wait_without_a_passed_page(self) -> None:
+        with self.restarted(passed_page=False) as server:
+            self.assertEqual({self.turns.next(), self.turns.next()}, {(StartJob.REVIEW, True), (StartJob.STUDIO, True)})
+            self.assertEqual(self.request(studio_page.PAGE_PATH).status, 200)
+            self.wait_for_all_jobs()
+            start_order.QUIET_SECONDS = 0.0
+            with server.studio_cache.readers.start_order.item_read():
+                pass
+            self.assertEqual([self.turns.next() for _ in range(3)],
+                             [(StartJob.INDEX, True), (StartJob.SWEEP, True), (StartJob.REPLY_PROOFS, True)])
 
     def test_a_server_stop_ends_each_wait(self) -> None:
         with self.restarted():
