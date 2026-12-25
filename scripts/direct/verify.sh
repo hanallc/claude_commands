@@ -452,7 +452,17 @@ parse_routing_arguments() {
             printf 'verify.sh: --fetch %s: not a plain relative folder.\n' "$MAC_FETCH" >&2
             exit 2
         fi
-        if ! git -C "$(git rev-parse --show-toplevel)" check-ignore -q -- "$MAC_FETCH/"; then
+        # Git refuses a path below a symbolic link, so ask it about the outermost link.
+        # The runner puts the files in its own state folder and never writes through the link.
+        local fetch_root ignored_path fetch_parent
+        fetch_root=$(git rev-parse --show-toplevel) || exit $?
+        ignored_path=$MAC_FETCH/ fetch_parent=$MAC_FETCH
+        while :; do
+            if [[ -L "$fetch_root/$fetch_parent" ]]; then ignored_path=$fetch_parent; fi
+            [[ "$fetch_parent" == */* ]] || break
+            fetch_parent=${fetch_parent%/*}
+        done
+        if ! git -C "$fetch_root" check-ignore -q -- "$ignored_path"; then
             printf 'verify.sh: --fetch %s: git does not ignore it; name a folder the tests write, such as one under target/.\n' "$MAC_FETCH" >&2
             exit 2
         fi
