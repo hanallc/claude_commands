@@ -23,7 +23,8 @@ from scripts.lib import build_folder_lock, build_folders, checkout_safety, finis
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.worktree import finished_worktrees, worktree_records, worktrees
+from scripts.worktree import finished_worktrees, settings_template, worktree_records, worktrees
+from scripts.worktree.settings_template_test_support import copy_settings_template
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
 
 
@@ -916,6 +917,49 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state(), before)
         self.assertEqual((tree / "notes.txt").read_text(), "unsaved\n")
         self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
+
+    def test_finish_discard_keeps_a_changed_branch_off_main_with_a_settings_template_copy(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-r1")
+        _ = self.commit(tree, "work.txt", "work\n")
+        self.publish(tree, "renamed-r1")
+        copy = copy_settings_template(self.home / ".claude", tree, self.git)
+        with patch.dict(os.environ, self.environment, clear=True):
+            self.assertEqual(settings_template.template_copies(tree), (settings_template.SETTINGS_FILE,))
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("HEAD is refs/heads/renamed-r1; expected refs/heads/renamed", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+        self.assertEqual(copy.read_text(), "template\n")
+        self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
+
+    def test_finish_gives_the_uncommitted_work_exit_when_the_settings_file_changes_in_the_release(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "late"
+        self.make(tree, "late")
+        _ = self.on_main(tree, "late")
+        copy = copy_settings_template(self.home / ".claude", tree, self.git)
+        before = self.repository_state()
+
+        def release(*_arguments: object, **_options: object) -> list[str]:
+            _ = copy.write_text("changed\n")
+            return []
+
+        with patch.object(phase_reservation, "release_before_removal", release):
+            result = self.finish_worktree(tree)
+
+        self.assertEqual(result.returncode, finished_worktrees.FinishExit.UNCOMMITTED_WORK.value,
+                         result.stdout + result.stderr)
+        self.assertIn(f"ignored files that only the worktree holds: {settings_template.SETTINGS_FILE}", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+        self.assertEqual(copy.read_text(), "changed\n")
 
     def test_finish_discard_drops_the_work_and_both_branches(self) -> None:
         for case in ("uncommitted", "pushed"):

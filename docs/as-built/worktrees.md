@@ -134,7 +134,8 @@ An ignored `.claude/settings.local.json` does not keep a finished worktree when 
 
 `settings_template.template_copies` makes this check. It reads the template versions one time for each run.
 If the history is shallow or Git cannot read it, the file keeps the worktree.
-The rule applies to the sweep and to `worktrees.py finish`, because both end the same finished worktree with the same function.
+The rule applies to the sweep and to `worktrees.py finish` without `--discard`, because both end the same finished worktree with the same function.
+`finish` takes a branch other than the recorded one only if the checkout has no ignored file that keeps it. There a copy of the template counts as such a file, with and without `--discard`.
 Numbered copies, unused outputs and the refusal of a new worktree do not use it.
 
 ### Partial ends and exit codes

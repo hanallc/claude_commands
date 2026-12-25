@@ -52,6 +52,7 @@ from scripts.mac_test import floor_claims
 from scripts.production import duty_alert, retired_units, staff
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
 from scripts.worktree import finished_worktrees, settings_template, worktree_records, worktrees
+from scripts.worktree.settings_template_test_support import copy_settings_template
 
 HOLD_LINE = ("lint sweep: a build hold is in force (hana); this sweep does not start, "
              "and the next timer sweep covers all repositories\n")
@@ -1653,7 +1654,8 @@ class FinishedWorktreeTests(unittest.TestCase):
         remove = finished_worktrees.remove_checkout
 
         def switch_first(path: Path, saved: worktree_records.WorktreeRecord, checked: finished_worktrees.CheckedFinish,
-                         *, discard: bool, recheck: finished_worktrees.RemovalRecheck | None) -> worktrees.Kept | None:
+                         *, discard: bool, recheck: finished_worktrees.RemovalRecheck | None,
+                         ) -> worktrees.Kept | finished_worktrees.UncommittedWork | None:
             # The first HEAD check and the read of origin are complete.
             self.git(path, "switch", "-q", "-c", "other")
             return remove(path, saved, checked, discard=discard, recheck=recheck)
@@ -1750,7 +1752,8 @@ class FinishedWorktreeTests(unittest.TestCase):
         remove = finished_worktrees.remove_checkout
 
         def move_home_first(path: Path, saved: worktree_records.WorktreeRecord, checked: finished_worktrees.CheckedFinish,
-                            *, discard: bool, recheck: finished_worktrees.RemovalRecheck | None) -> worktrees.Kept | None:
+                            *, discard: bool, recheck: finished_worktrees.RemovalRecheck | None,
+                            ) -> worktrees.Kept | finished_worktrees.UncommittedWork | None:
             # The checks of finish are complete. Only the check inside the locks sees the new home.
             _ = record.write_text(record.read_text().replace(str(landed.with_name("home")), str(landed)))
             return remove(path, saved, checked, discard=discard, recheck=recheck)
@@ -2017,32 +2020,33 @@ class FinishedWorktreeTests(unittest.TestCase):
                          worktrees.Kept(landed, "ignored files that only the worktree holds: handoff.md"))
 
     def copy_settings_template(self) -> Path:
-        """Commit a settings template in ~/.claude and give the landed worktree a copy of it."""
-        landed = self.ignore(settings_template.SETTINGS_FILE)
-        claude = self.base / ".claude"
-        for path in (claude / settings_template.TEMPLATE_FILE, landed / settings_template.SETTINGS_FILE):
-            path.parent.mkdir(parents=True)
-            _ = path.write_text(CANARY)
-        self.git(claude, "init", "-q", "--initial-branch=main")
-        self.git(claude, "remote", "add", "origin", "https://example.invalid/claude_commands.git")
-        self.git(claude, "add", settings_template.TEMPLATE_FILE)
-        self.git(claude, "commit", "-q", "-m", "Write the template")
+        """Give the landed worktree a copy of the settings template in ~/.claude."""
+        landed = self.workspace / "proof/unit/landed"
+        _ = copy_settings_template(self.base / ".claude", landed, self.git)
         return landed
 
     def test_a_settings_file_keeps_the_worktree_when_the_template_history_is_not_complete(self) -> None:
         landed = self.copy_settings_template()
         claude = self.base / ".claude"
         head = (claude / ".git/refs/heads/main").read_text()
-        kept = worktrees.Kept(landed, f"ignored files that only the worktree holds: {settings_template.SETTINGS_FILE}")
-        self.assertIsInstance(worktrees.ignored_files_check(landed), worktrees.Clean)
+        kept = finished_worktrees.UncommittedWork(
+            landed, f"ignored files that only the worktree holds: {settings_template.SETTINGS_FILE}")
+        self.assertIsNone(finished_worktrees.ignored_work(landed))
         for name, content in (("HEAD", "ref: refs/heads/absent\n"), ("shallow", head)):
             with self.subTest(name=name):
                 settings_template.template_versions.cache_clear()
                 _ = (claude / ".git" / name).write_text(content)
-                self.assertEqual(worktrees.ignored_files_check(landed), kept)
+                self.assertEqual(finished_worktrees.ignored_work(landed), kept)
                 self.assertIsInstance(settings_template.template_versions(claude),
                                       settings_template.TemplateHistoryUnreadable)
                 _ = (claude / ".git/HEAD").write_text("ref: refs/heads/main\n")
+
+    def test_a_linked_settings_folder_with_a_template_copy_gives_no_template_copy(self) -> None:
+        landed = self.copy_settings_template()
+        self.assertEqual(settings_template.template_copies(landed), (settings_template.SETTINGS_FILE,))
+        folder = (landed / ".claude").rename(self.base / "folder")
+        (landed / ".claude").symlink_to(folder, target_is_directory=True)
+        self.assertEqual(settings_template.template_copies(landed), ())
 
     def test_a_copy_of_the_settings_template_is_finished_for_the_sweep_and_not_for_make(self) -> None:
         landed = self.copy_settings_template()

@@ -384,6 +384,12 @@ def checkout_process_reason(path: Path) -> str:
     return f"{WorktreeKeepReason.IN_USE.value}: {who} in {removal_guard.single_line(str(hits[pid]))}{more}"
 
 
+def ignored_work(path: Path) -> UncommittedWork | None:
+    """Judge the ignored files of a finished worktree. An unchanged copy of the settings template does not keep it."""
+    ignored = worktrees.ignored_files_check(path, generated=settings_template.template_copies(path))
+    return UncommittedWork(path, ignored.reason) if isinstance(ignored, worktrees.Kept) else None
+
+
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
                  timeout: float | None = None) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal removes nothing.
@@ -395,8 +401,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
         dirty = worktrees.dirty_check(path, all_untracked=True)
         if isinstance(dirty, worktrees.Kept):
             return UncommittedWork(path, dirty.reason)
-        if isinstance(ignored := worktrees.ignored_files_check(path), worktrees.Kept):
-            return UncommittedWork(path, ignored.reason)
+        if (ignored := ignored_work(path)) is not None:
+            return ignored
     repo = Path(record.repo)
     snapshot = worktrees.staff_record()
     if kept := worktrees.check_landed_record(record, snapshot, worktree_records.worktree_branches(repo),
@@ -441,7 +447,8 @@ class CheckoutRemovalFailed(worktrees.Kept):
 
 
 def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked: CheckedFinish, *,
-                    discard: bool = False, recheck: RemovalRecheck | None = None) -> worktrees.Kept | None:
+                    discard: bool = False, recheck: RemovalRecheck | None = None,
+                    ) -> worktrees.Kept | UncommittedWork | None:
     """Release the reservations and remove the checkout under its publication names and its lock.
 
     Git refuses a checkout with changes unless discard. The release can wait for Berth, so it holds no move lock.
@@ -477,7 +484,7 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, checked
             if recheck is not None and (reason := worktrees.head_branch_change(path, branch)):
                 return worktrees.Kept(path, reason)
             # Git removes ignored files without a check, so read them again directly before the removal.
-            if not discard and isinstance(ignored := worktrees.ignored_files_check(path), worktrees.Kept):
+            if not discard and (ignored := ignored_work(path)) is not None:
                 return ignored
             failed = git_remove_checkout(path, repository, discard=discard)
             if recheck is not None and not os.path.lexists(path):
