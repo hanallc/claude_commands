@@ -11,6 +11,7 @@ import io
 import fcntl
 import json
 import os
+import re
 from errno import EACCES, EINVAL, EIO
 import select
 import signal
@@ -30,8 +31,11 @@ from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
-from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE, fixture_git_environment
+from scripts.lib.process_supervisor import run as run_managed
+from scripts.lib.removal_bwrap_test_support import (
+    HOLD, LINUX_CHECKOUT, RemovalSandbox, approval_fault_line, inventory, set_removal_mode,
+)
 from scripts.lint import ended_work, session_sweep, sweep, tmp_sweep
 from scripts.mac_test import nextest_log
 from scripts.direct import phase_reservation, recorder_state, work_record
@@ -2703,6 +2707,141 @@ class EndedScratchTests(RunDataCase):
             reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
         self.assertEqual(reason, tmp_sweep.SESSION_RUNS)
         self.assertEqual(payload.read_text(), "needed")
+
+
+# No test can set the ctime of a file, so the command reads a clock that is eight days ahead.
+CLOCK_AHEAD = """
+import runpy
+import sys
+import time
+
+now = time.time
+time.time = lambda: now() + 8 * 86400
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+APPROVED_RUN = "the run with the approval"
+SCRATCH_COMMAND_PROOF = """
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+checkout, hold, clock, approved_run, live, ended, roots, *used = sys.argv[1:]
+sys.path.insert(0, checkout)
+from scripts.lib.process_supervisor import launch, run
+from scripts.lib.removal_approval import RemovalKind
+from scripts.lib.removal_bwrap_test_support import check_kept_without_approval
+from scripts.message.process_identity import process_start
+
+
+def hold_path(path):
+    child = launch([sys.executable, "-c", hold, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert child.stdout.readline() == "ready\\n"
+    return child
+
+
+def sweep():
+    # The nightly job starts the scratch sweep with this command.
+    return run([checkout + "/scripts/lib/py", "-c", clock, checkout + "/scripts/lint/sweep.py",
+                "--unused-folders", "--all-machines"], timeout=60)
+
+
+# The live session has a process. The record of the ended session names the same process with another start.
+session, *holders = map(hold_path, ("/", *used))
+for name, identity, start in (("live", live, process_start(session.pid)), ("ended", ended, "1")):
+    (Path.home() / f".claude/sessions/{name}.json").write_text(json.dumps(
+        dict(pid=session.pid, sessionId=identity, name=name, messagingSocketPath="", updatedAt=1, procStart=start)))
+check_kept_without_approval(RemovalKind.SCRATCH, sweep, *map(Path, roots.split(":")))
+# The first run moved this stamp. Without the stamp, the scratch sweep is due again.
+(Path.home() / "sweep/tmp-sweep.stamp").unlink()
+print(approved_run)
+result = sweep()
+print(result.stdout, end="")
+print(result.stderr, end="", file=sys.stderr)
+raise SystemExit(result.returncode)
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
+class ScratchCommandProofTests(unittest.TestCase):
+    """List 6245: the timer command with the real process scan, session check and staff record.
+
+    The clock is eight days ahead."""
+
+    def test_the_timer_removes_only_folders_of_ended_sessions_and_only_with_the_approval(self) -> None:
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="scratch-command-proof-"))).resolve()
+        sandbox = RemovalSandbox(parent / "fixture")
+        sandbox.configure()
+        set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        sandbox.write_proof(tmp_sweep.ENDED_SCRATCH_RULE.record)
+        tree = Path(f"claude-{os.getuid()}") / PROJECT
+        # The three places of a scratch folder: the old session root, /tmp, and the temporary folder of a named session.
+        forms = (Path("/tmp/claude/session"), Path("/tmp") / tree, Path("/session/show/unit/tmp") / tree)
+        names = ("ended", "live", "staff", "worker", "opened", "working", "unsaved", "kept")
+        ids = {name: fixture_runtime_id(f"scratch-command-{name}") for name in names}
+        folders = {name: [form / session for form in forms] for name, session in ids.items()}
+        for folder in (folder for each in folders.values() for folder in each):
+            _ = write(sandbox.host_path(folder / "work/trace"), folder.name)
+        keep = write(sandbox.host_path(sandbox.home / "keep.txt"), "keep this content\n")
+        for folder in folders["ended"]:
+            sandbox.host_path(folder / "escape").symlink_to(sandbox.home / "keep.txt")
+        for folder in folders["unsaved"]:
+            git = run_managed(["git", "init", "-q", str(sandbox.host_path(folder / "work"))], timeout=30,
+                              env=fixture_git_environment(sandbox.fixture))
+            self.assertEqual(git.returncode, 0, git.stderr)
+        for folder in folders["kept"]:
+            _ = write(sandbox.host_path(folder / "KEEP"), "notes")
+        for form in forms:
+            _ = write(sandbox.host_path(form / "notes/trace"))
+            _ = write(sandbox.host_path(form / "notes.txt"))
+        # The scratch rule does not cover the session folder of the same ended session.
+        _ = write(sandbox.host_path(Path("/session") / ids["ended"] / "notes.txt"))
+        _ = write(sandbox.host_path(Path("/build/proof/notes.txt")))
+        staff_file = sandbox.host_path(sandbox.home / "staff.json")
+        record = cast(dict[str, object], json.loads(staff_file.read_text()))
+        rows = cast(list[dict[str, object]], record["rows"])
+        unit = next(row for row in rows if row["kind"] == "unit")
+        unit["current_session"] = ids["staff"]
+        rows.append({"id": fixture_runtime_id("scratch-command-row"), "parent": unit["id"], "kind": "worker",
+                     "name": "impl1", "current_session": ids["worker"]})
+        _ = staff_file.write_text(json.dumps(record))
+        trees = [sandbox.host_path(Path(name)) for name in ("/session", "/tmp", "/build", str(sandbox.home / "rust"))]
+        before = [inventory(root) for root in trees]
+        outside = sandbox.outside.read_bytes()
+
+        used = [str(folder / "work/trace") for folder in folders["opened"]]
+        used += [str(folder / "work") for folder in folders["working"]]
+        result = sandbox.python("-c", SCRATCH_COMMAND_PROOF, str(LINUX_CHECKOUT), HOLD, CLOCK_AHEAD, APPROVED_RUN,
+                                ids["live"], ids["ended"], f"/session:/tmp/claude:{forms[1].parent}:/build", *used)
+        printed = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, printed)
+        summaries = sandbox.host_path(sandbox.home / "sweep" / tmp_sweep.LOG_NAME).read_text().splitlines()
+        waiting, approved = (cast(dict[str, dict[str, list[str]]], json.loads(line))["kept_paths"] for line in summaries)
+        fault = approval_fault_line(removal_approval.RemovalKind.SCRATCH, sandbox.home)
+        self.assertEqual(waiting[fault], sorted(map(str, folders["ended"])))
+        self.assertNotIn(fault, approved)
+        for name, reason in (("live", tmp_sweep.SESSION_RUNS), ("staff", "a staff row names this session"),
+                             ("worker", "a staff row names this session"), ("opened", tmp_sweep.IN_USE),
+                             ("working", tmp_sweep.IN_USE), ("unsaved", tmp_sweep.UNSAVED_WORK),
+                             ("kept", "KEEP: notes")):
+            for folder in folders[name]:
+                for run in (waiting, approved):
+                    self.assertTrue(any(path.partition(":")[0] == str(folder) for path in run.get(reason, [])),
+                                    (name, folder, run))
+        removed = set(re.findall(r"(?m)^tmp sweep: removed (.+) \(ended session scratch folder\)$",
+                                 printed.partition(APPROVED_RUN)[2]))
+        self.assertEqual(removed, set(map(str, folders["ended"])), printed)
+        gone = [sandbox.host_path(folder) for folder in folders["ended"]]
+        for root, entries in zip(trees, before, strict=True):
+            after = inventory(root)
+            stays = {path: entry for path, entry in entries.items()
+                     if not any((root / path).is_relative_to(folder) for folder in gone)}
+            self.assertEqual({path: after.get(path) for path in stays}, stays, printed)
+        for folder in gone:
+            self.assertFalse(os.path.lexists(folder), printed)
+        self.assertEqual(keep.read_text(), "keep this content\n")
+        self.assertEqual(sandbox.outside.read_bytes(), outside)
 
 
 class NoApprovalTests(RunDataCase):
