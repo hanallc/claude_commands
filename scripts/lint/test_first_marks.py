@@ -5,21 +5,21 @@ from contextlib import redirect_stdout
 from datetime import UTC, datetime
 import fcntl
 import io
-from itertools import count
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
-from types import FrameType
-from typing import Protocol, cast, override
+from typing import TypedDict, cast, override
 import unittest
 from unittest import mock
 
 from scripts.buildlog import index, store
 from scripts.lib import build_folders, conf
+from scripts.lib.process_supervisor import run as managed_run
 from scripts.lib.removal_bwrap_test_support import RemovalSandbox, inventory
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint import first_marks, sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_sweep_finished import set_removal_mode
@@ -29,8 +29,69 @@ from scripts.production.staff_test_support import isolated_staff_file
 DAY = 24 * 60 * 60
 
 
-class TraceFunction(Protocol):
-    def __call__(self, frame: FrameType, event: str, value: object, /) -> TraceFunction | None: ...
+# Each stop has a fork that ends at one line, as a kill does. The first fork that comes to the end ends the loop.
+STOP_AT_EACH_LINE = """
+from itertools import count
+import json
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import build_folders
+from scripts.lint import first_marks
+
+recorded, old = map(float, sys.argv[2:])
+root = build_folders.build_root()
+
+
+def mark_until(folder, stop):
+    lines = count(1)
+
+    def trace(frame, event, value):
+        if Path(frame.f_code.co_filename).name not in ("first_marks.py", "atomic_file.py"):
+            return None
+        if event == "line" and next(lines) == stop:
+            os._exit(1)
+        return trace
+
+    sys.settrace(trace)
+    first_marks.mark_first_use(folder, root, recorded)
+    os._exit(0)
+
+
+def make_folder(name):
+    folder = root / "proof" / name / "stopped"
+    (folder / "debug").mkdir(parents=True)
+    for item in (folder / "debug", folder):
+        os.utime(item, (old, old))
+    return folder
+
+
+# One whole mark fills the caches, so no fork reads the config again.
+assert first_marks.mark_first_use(make_folder("whole"), root, recorded)
+statuses = []
+while not statuses or statuses[-1] == 1:
+    stop = len(statuses) + 1
+    # A parent of its own keeps the number of lines the same for each stop.
+    folder = make_folder(f"unit-{stop}")
+    child = os.fork()
+    if child == 0:
+        try:
+            mark_until(folder, stop)
+        except BaseException:
+            sys.settrace(None)
+            sys.excepthook(*sys.exc_info())
+        finally:
+            os._exit(2)
+    statuses.append(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+print(json.dumps({"root": str(root), "statuses": statuses}))
+"""
+
+
+class StopFacts(TypedDict):
+    root: str
+    statuses: list[int]
 
 
 def record_step(home: Path, target: Path, ended: float, host: str) -> None:
@@ -165,13 +226,17 @@ class FirstMarkTests(unittest.TestCase):
     def test_a_stop_at_each_line_leaves_no_mark_or_a_complete_one(self) -> None:
         _ = write_config_fixture(self.settings, f"roots.workspace={self.base / 'worktrees'}\n")
         self.build = build_folders.build_root()
-        published = stop = 0
-        finished = False
-        while not finished:
-            stop += 1
-            # A parent of its own keeps the number of lines the same for each stop.
-            folder = self.folder(f"proof/unit-{stop}/stopped")
-            finished = self.mark_until(folder, stop)
+        result = managed_run([sys.executable, "-IB", "-c", STOP_AT_EACH_LINE, str(Path(__file__).resolve().parents[2]),
+                              str(self.recorded), str(self.old)], env=os.environ, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        facts = cast(StopFacts, json.loads(result.stdout))
+        # The child read the private config of this test.
+        self.assertEqual(facts["root"], str(self.build))
+        statuses = facts["statuses"]
+        self.assertEqual(statuses, [1] * (len(statuses) - 1) + [0])
+        published = 0
+        for stop in range(1, len(statuses) + 1):
+            folder = self.build / f"proof/unit-{stop}/stopped"
             mark = folder / build_folders.COPY_USE_STAMP
             with self.subTest(stop=stop):
                 if mark.exists():
@@ -185,30 +250,7 @@ class FirstMarkTests(unittest.TestCase):
                 build_folders.mark_folder_use(folder)
         # The stops cover the lines before and after the publication.
         self.assertGreater(published, 1)
-        self.assertGreater(stop, published)
-
-    def mark_until(self, folder: Path, stop: int) -> bool:
-        """Mark the folder in a child that stops at one line, as a kill does. Return whether it came to the end."""
-        child = os.fork()
-        if child == 0:
-            lines = count(1)
-
-            def trace(frame: FrameType, event: str, _value: object) -> TraceFunction | None:
-                if Path(frame.f_code.co_filename).name not in ("first_marks.py", "atomic_file.py"):
-                    return None
-                if event == "line" and next(lines) == stop:
-                    os._exit(1)
-                return trace
-
-            sys.settrace(trace)
-            try:
-                _ = first_marks.mark_first_use(folder, self.build, self.recorded)
-                os._exit(0)
-            finally:
-                os._exit(2)
-        status = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
-        self.assertIn(status, (0, 1))
-        return status == 0
+        self.assertGreater(len(statuses), published)
 
     def test_a_folder_that_is_gone_gets_no_parent_and_no_lock(self) -> None:
         _ = write_config_fixture(self.settings, f"roots.workspace={self.base / 'worktrees'}\n")
