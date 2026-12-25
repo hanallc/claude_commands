@@ -491,7 +491,7 @@ For each output that stays whole, the sweep lists the target folder parts that n
 
 1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
 2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
-3. Kind 3: each incremental crate folder whose newest mtime is older than the sweep cutoff (`folders.unused_days`), and each `build/<package>/<hash>` unit that is also older and that Cargo must build again in any case (`target_leftovers.must_build_again`, L6129).
+3. Kind 3: each incremental crate folder whose newest mtime is older than the sweep cutoff (`folders.unused_days`), and each `build/<package>/<hash>` unit that is also older and that Cargo must build again in any case (`target_units.must_build_again`, L6129).
    The newest crate folder of each crate name and the newest unit of each package stay, also when old.
    The crate name is the crate folder name without its last `-<hash>`. A kind 3 crate folder gets no kind 2 rows.
    Cargo does not change a unit that a build uses again, so an old unit can be a part of the last build.
@@ -500,6 +500,13 @@ For each output that stays whole, the sweep lists the target folder parts that n
    A unit with no record stays. A record that the sweep cannot read keeps each unit of the profile.
    The first unit of a chain of dependencies has no dependency that can be gone, so it stays until the whole folder goes.
    In a folder where no dependency is gone, no old unit goes.
+
+`scripts/lib/target_units.py` is the one source of the unit rule. `target_leftovers` imports it. The CI runner accounts start this file alone, so it imports only the Python standard library.
+`target_units.unused_units` makes passes until a pass finds no more: a unit that needs a unit of an earlier pass is also of no use. The sweep makes one pass in each run.
+`unused_units` selects the newest unit of each package before the first pass, and that unit stays. A link in place of the host profile folder, in the build folders or in the records, or a folder that it cannot read, keeps each unit of the profile.
+`target_units.held_unused_units` is a `with` block. It holds each Cargo lock file that exists in the profile folders at its start, until the block ends. A build that needs one of them waits. A lock that it cannot take gives `TargetBusy` and no list.
+A target that cannot be read raises `OSError`. A profile folder that cannot be read is not in the list.
+`python3 target_units.py list <target> --unused-days N` prints the units and removes nothing. It frees the locks before it prints, and it measures the size of the complete target with no lock.
 
 A held Cargo lock keeps the parts of its profile with no notice.
 Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
