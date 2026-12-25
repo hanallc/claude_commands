@@ -625,6 +625,7 @@ class RunTests(unittest.TestCase):
             # These lines are older than the first operation.
             add_outbox_line(root, ("--to", "nate"), "SENT")
             first, second, third = (Operation(name, (), Tool(OTHER.name, ("read",))) for name in ("first", "second", "third"))
+            self.assertEqual(run.runs_of((first, second, third)), [run.run, run.run, run.run_last])
             self.assertEqual(run.run(first, validation.START).failures, ())
             save_item(41, "Late title", OTHER.id)
             add_outbox_line(root, ("--to", "nate"), "SENT")
@@ -689,12 +690,15 @@ class RunTests(unittest.TestCase):
         command = "change_page.py answer-question --item L41 --question Q1 --text 'Write the answer.'"
         applied = {"immediate": "applied", "later": "applied"}
         not_sent = "action: The page server did not send its message."
-        for action, sends, failure in (
-            (Press("button"), 1, not_sent),
-            (MoveUp(OTHER.name), 1, not_sent),
-            (Press("button", sends=True), 1, not_sent),
-            (Press("button", page="/console/images.html", sends=True), 2, not_sent),
-            (FileQuestion(OTHER.name, "Which color?"), 1, "action: Studio sent no reply command for the Question."),
+        copied = "a" * 32
+        # In the row with `fault`, a fault message of the copied List goes out first. It does not end the wait.
+        for action, sends, fault, failure in (
+            (Press("button"), 1, False, not_sent),
+            (MoveUp(OTHER.name), 1, False, not_sent),
+            (Press("button", sends=True), 1, False, not_sent),
+            (Press("button", sends=True), 1, True, not_sent),
+            (Press("button", page="/console/images.html", sends=True), 2, False, not_sent),
+            (FileQuestion(OTHER.name, "Which color?"), 1, False, "action: Studio sent no reply command for the Question."),
         ):
             for late in (True, False):
                 folder = Path(tempfile.mkdtemp(dir=root))
@@ -719,6 +723,9 @@ class RunTests(unittest.TestCase):
                         answer([])
                     elif isinstance(action, MoveUp) or isinstance(action, Press) and not action.sends:
                         notices["press"] = pending
+                    if fault:
+                        add_outbox_line(folder, ("--from", "review_save_bug", "--text", "Studio works again.",
+                                                 "--key", f"review-save-fault:load:{copied}:0"), "SENT")
                     return dict(applied)
 
                 def send(_seconds: float) -> None:
@@ -729,7 +736,7 @@ class RunTests(unittest.TestCase):
                     if isinstance(action, Press) and action.page:
                         answer([OTHER.id, RUNNER.id][:len(validation.read_outbox(0, validation.outbox_end()))])
 
-                with (self.subTest(action=action, late=late), temporary_run(folder) as run,
+                with (self.subTest(action=action, fault=fault, late=late), temporary_run(folder) as run,
                       patch.object(staff, "list_keeper_id", return_value=test_the_list.MORTY.id),
                       patch.object(review_link, "review_root", return_value=review),
                       patch.object(the_list, "feedback_requests", side_effect=saved_notices),
@@ -739,12 +746,13 @@ class RunTests(unittest.TestCase):
                     item = fixture.add("Task", changes={"item_type": list_records.ItemType.TASK})
                     run.items["task"] = Item(test_the_list.MORTY.id, item.id)
                     run.names.items[item.number] = "task"
+                    run.names.copied_faults.add(copied)
                     run.pages = Mock(spec=validation.Pages, press=page_action, move_up=page_action,
                                      file_question=page_action, read=Mock(return_value={}))
                     items = () if isinstance(action, FileQuestion) else ("task",)
                     result = run.run(Operation("press", items, action), validation.START)
                     self.assertEqual(result.failures, () if late else (failure,))
-                    self.assertEqual(len(cast(list[object], result.outbox)), sends if late else 0)
+                    self.assertEqual(len(cast(list[object], result.outbox)), (sends if late else 0) + fault)
 
     def test_an_item_page_is_current_when_its_last_log_entry_has_no_row(self) -> None:
         fixture = test_the_list.TheListTests()
