@@ -10225,6 +10225,33 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
                        review_keys=chosen, review_links=review_links, keep_unread=keep_unread).item
 
 
+def _transfer_changes(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+    """Move each change that another item holds, with its full record. A repeat finishes an interrupted transfer."""
+    keys = tuple(key for key in dict.fromkeys(reviews) if _moved_change_key(key))
+    if not keys:
+        return
+    from scripts.production import change_review, change_routing, item_changes
+
+    @item_changes.session
+    def transfer() -> None:
+        target = list_records.load(keeper, identity)
+        if target.state is ItemState.CLOSED:
+            _require_available_reviews(keeper, identity, tuple(key for key in keys if key not in target.reviews))
+        items = item_changes.index().items
+        for key in keys:
+            if any(key in row.item.record_details for name, row in items.items() if name != identity):
+                owner, _, row_id = key.partition("/")
+                item_changes.transfer(Path(f"{change_keys.CHANGE_LIST_PREFIX}{owner}.md"),
+                                      key if item_changes.native(key) else row_id, identity)
+
+    root = change_routing.review_root()
+    root.mkdir(parents=True, exist_ok=True)
+    # move-item takes the locks in this order.
+    with (change_review.review_delivery_lock(root), change_review.image_reference_lock(),
+          record_store.list_destination_lock()):
+        transfer()
+
+
 def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...],
                                review_links: LockedReviewLinks | _ReviewLookup = _ReviewLookup.SCAN) -> None:
     rows = review_links.holders(keys) if isinstance(review_links, LockedReviewLinks) else _scan_change_links(keys)
@@ -16193,6 +16220,7 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
                     raise ListError(f"review id is not linked to this item: {selection.value}")
                 resolved.append(match.key)
             if name == "link":
+                _transfer_changes(keeper, identity, resolved)
                 _ = link(keeper, identity, resolved, source=source)
             else:
                 _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
