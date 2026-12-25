@@ -2528,6 +2528,12 @@ If the step is gone, the add box opens in the last step.
 A linked card that opens as a copy of the open row starts with a closed, empty add box.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
+The line also gives the load of the machine.
+After a read that finds the item, the line gives the seconds and the CPU seconds of each step, in order (`item_details.py`).
+The other lines have no steps. A step with little CPU time waited.
+A high CPU time of the other threads shows that the read possibly waited for them. "Before the read" is the time until the read starts. If the read starts again, this time includes the earlier read, and the line gives only the steps of the last read.
+"After the read" is the time from the end of the read to this line. For a request that continues a read, it can include the time until the browser asks again.
+A short request that continues a slow read also writes this line.
 A read gets the kept page while these inputs stay the same.
 - Studio checks the stamps of the files and folders that the render reads.
   For the state root, Studio compares the names of owners with List folders. It ignores temporary files in the root.
