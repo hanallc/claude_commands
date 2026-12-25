@@ -644,3 +644,69 @@ window.sequenceFocus=[];
         self.browser_action_sequence(steps.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")),
                                      reduced_motion=True, add_item=False, markup=initial, open_number=17,
                                      window_size=(1100, 900))
+
+    def check_add_box_in_completed_step(self, completed: range, open_number: int, before: str, after: str) -> None:
+        """Open the add box in the step of the first completed item, complete the items and refresh the page."""
+        root = self.root / "reviews"
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        for number in completed:
+            _ = the_list.update(MORTY.id, f"L{number}", {"state": list_records.ItemState.DELIVERED}, source="morty")
+        fresh = self.render_card_fixture(root, include_counts=False).decode()
+        steps = r"""
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const group=()=>recordDetails(document.querySelector('[data-number="OPEN_NUMBER"]')).querySelector('[data-sequence]');
+ const frame=()=>group().querySelector('.sequence-scroll');
+ const step=()=>group().querySelector('[data-sequence-number="BOX_NUMBER"]').closest('.sequence-step');
+ const add=()=>group().querySelector('[data-link-add]'),input=()=>add().querySelector('input');
+ const boxLeft=()=>add().getBoundingClientRect().left-frame().getBoundingClientRect().left;
+ const old=frame();
+ step().querySelector('[data-sequence-add="after"]').click();
+ input().value='release';input().blur();
+""".replace("OPEN_NUMBER", str(open_number)).replace("BOX_NUMBER", str(completed.start)) + before + r"""
+ refreshMarkup=FRESH_PAGE;
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();
+ await paint();
+ check(frame()!==old && step().hasAttribute('data-completed'),'The refresh shows that the step is complete.');
+ check(step().contains(add()) && input().checkVisibility() && input().value==='release' &&
+  step().querySelector('[data-sequence-add="after"]').getAttribute('aria-expanded')==='true',
+  'The add box and its word stay in the same step.');
+ check(group().querySelector('[data-sequence-stack]').getAttribute('aria-expanded')==='true','The stack is open.');
+""".replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")) + after
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
+                                     open_number=open_number, window_size=(1100, 900))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_add_box_stays_in_its_step_when_the_step_completes(self) -> None:
+        for number in range(1, 8):
+            _ = self.add(f"Parallel check {number}", number=number)
+        self.add_after(self.add("Read the checks", number=8), *range(1, 8))
+        self.add_after(self.add("Publish the checks", number=9), 8)
+        self.check_add_box_in_completed_step(range(1, 8), 9, r"""
+ old.scrollTo(0,old.scrollHeight);
+ await paint();
+ const top=old.scrollTop;
+ check(top>0 && top===old.scrollHeight-old.clientHeight,'The frame is at its end.');
+""", r"""
+ // The completed cards are shorter, so the end of the frame can be nearer.
+ const end=frame().scrollHeight-frame().clientHeight;
+ check(end>0 && frame().scrollTop===Math.min(top,end),'The scroll place stays: '+[top,frame().scrollTop,end]);
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_add_box_keeps_its_place_when_folded_steps_open(self) -> None:
+        for number in range(1, 9):
+            item = self.add(f"Stage {number}", number=number)
+            if number > 1:
+                self.add_after(item, number - 1)
+        for number in (1, 2):
+            _ = the_list.update(MORTY.id, f"L{number}", {"state": list_records.ItemState.DELIVERED}, source="morty")
+        self.check_add_box_in_completed_step(range(3, 4), 8, r"""
+ check(group().querySelector('[data-sequence-stack]').getAttribute('aria-expanded')==='false','Two steps are folded.');
+ old.scrollTo(100,0);
+ await paint();
+ const left=boxLeft();
+ check(old.scrollLeft===100 && left>0 && left<old.clientWidth,'The frame shows the box: '+[old.scrollLeft,left]);
+""", r"""
+ check(Math.abs(boxLeft()-left)<1,'The box stays at its place on the screen: '+[left,boxLeft()]);
+""")

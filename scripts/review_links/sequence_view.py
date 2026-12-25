@@ -435,11 +435,15 @@ function sequenceTip(control){
 // A table refresh can replace the entire detail before it calls installSequence.
 const sequenceViews=new WeakMap();
 const sequenceFrames=new WeakMap();
+/** Give the place of a step on the screen, from the left of its frame. */
+function stepLeft(step){
+ return step.getBoundingClientRect().left-step.closest('.sequence-scroll').getBoundingClientRect().left;
+}
 function rememberSequence(detail){
  const frame=detail.querySelector('.sequence-scroll');
  const active=sequenceFrames.get(frame);
  if(!active || !frame.clientWidth) return;
- active.place={left:frame.scrollLeft,top:frame.scrollTop,
+ active.place={left:frame.scrollLeft,top:frame.scrollTop,steps:[...frame.querySelectorAll('.sequence-step')].map(stepLeft),
   expanded:frame.querySelector('[data-sequence-stack]').getAttribute('aria-expanded')==='true'};
 }
 // A browser drops the scroll place of a frame that moves in the page.
@@ -499,7 +503,8 @@ function installSequence(detail,view){
  };
 }
 const shownSequences=new WeakMap();
-/** A new Sequence section takes the refusal text and the open add box, with its words, from the section it replaces. */
+/** A new Sequence section takes the refusal text and the open add box, with its words, from the section it replaces.
+ The box stays in its step while that step exists. The completed steps open when they would hide a box that was shown. */
 function keepSequenceState(item,view,typing={}){
  if(item!==view.openItem) return;
  const section=recordDetails(item).querySelector('[data-sequence]'),session=view.openSession;
@@ -512,13 +517,30 @@ function keepSequenceState(item,view,typing={}){
  const add=previous.section.querySelector('[data-link-add]');
  if(add.hidden) return;
  const button=previous.section.querySelector('[data-sequence-add][aria-expanded="true"]');
- const numbers=control=>[...control.closest('.sequence-step').querySelectorAll('[data-sequence-number]')]
-  .map(card=>card.dataset.sequenceNumber);
- const shown=numbers(button),places=[...section.querySelectorAll(
-  '.sequence-step:not([hidden]) [data-sequence-add="'+button.dataset.sequenceAdd+'"]')];
- const place=places.find(next=>numbers(next).some(number=>shown.includes(number))) ?? places.at(-1);
- if(!place) return;
+ const numbers=step=>[...step.querySelectorAll('[data-sequence-number]')].map(card=>card.dataset.sequenceNumber);
+ const from=button.closest('.sequence-step'),shown=numbers(from);
+ const steps=[...section.querySelectorAll('.sequence-step')];
+ // Item 410: the words stay when no step has an item of the old step. The box then opens in the last step.
+ const step=steps.find(next=>numbers(next).some(number=>shown.includes(number))) ??
+  steps.findLast(next=>!next.hidden) ?? steps.at(-1);
+ if(!step) return;
+ const opens=!from.hidden && step.hidden && step.hasAttribute('data-completed');
+ if(opens){
+  section.querySelector('[data-sequence-stack]').setAttribute('aria-expanded','true');
+  layoutSequence(section);
+ }
+ const place=step.querySelector('[data-sequence-add="'+button.dataset.sequenceAdd+'"]');
  const words=add.querySelector('[data-link-add-input]'),input=openSequencePicker(place,words.value);
+ // The frame has its full size again, so it can take the scroll place of the frame that it replaces.
+ const scroll=sequenceFrames.get(previous.section.querySelector('.sequence-scroll'))?.place;
+ if(scroll){
+  const frame=section.querySelector('.sequence-scroll');
+  frame.scrollTo(scroll.left,scroll.top);
+  // The steps that open before the box move it to the right. Scroll to put it back at its place on the screen.
+  const index=[...previous.section.querySelectorAll('.sequence-step')].indexOf(from);
+  if(opens) frame.scrollBy(stepLeft(step)-scroll.steps[index],0);
+ }
+ rememberSequence(recordDetails(item));
  if(typing.field!==words) return;
  input.focus({preventScroll:true});
  input.setSelectionRange(...typing.cursor);

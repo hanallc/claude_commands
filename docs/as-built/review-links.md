@@ -2475,6 +2475,9 @@ The row and the linked card show the same words in "Question to you" while the u
 In the Sequence section, the shown detail stays while the cursor is in the add box or the custom wait, or while the "Starts" menu is open.
 The page shows the new detail as soon as the user finishes. This applies to an old detail, an open row and a linked card.
 A new Sequence section keeps the open add box with its words and its cursor, and the text of a refusal.
+The add box stays in its step. If the step completes, the stack opens to show it.
+The frame then scrolls to keep the box at its place on the screen, as far as the frame can scroll.
+If the step is gone, the add box opens in the last step.
 A linked card that opens as a copy of the open row starts with a closed, empty add box.
 If no kept detail is available, the read follows the `202` rule below.
 A detail that takes more than one second writes one line to the server log, with its source: kept copy, kept records, disk or still reading.
@@ -3333,54 +3336,43 @@ That request moves the item to the chip for its state and shows its confirmation
 An unread answer appears in the panel with the question, both times, and an Unread mark.
 Mark read clears the signed update shown by the form.
 The ETA column fits `No ETA yet` on one line.
-The row, the Sequence box, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
+The row, the top-priority band, and the Org chart show `No ETA yet` for Working items with no date.
 A Paused item shows a dash in each of these places.
 
-The **Sequence** follows the full chain of After links from the open item (List 2257).
-It shows the Related links saved on the open item.
-Each step has a left line and a **Step N** header.
-A step with two or more items adds **In parallel** to its header.
-A box shows the type icon, number, title, state, ETA, and owner.
-In every state, a Blocked or Paused mark hides the state pill in a Sequence box (List 2341).
-The box keeps its marks, wait line, and check line.
+[List pages](the-list.md#list-pages) describes the **Sequence** of the open item: its layout, stack, cards and + buttons.
+In every state, a Blocked or Paused mark hides the state pill on a Sequence card (List 2341).
+The card keeps its marks, wait line, and check line.
 The state pill returns when both marks are absent.
 The State box of the List row shows the New answer indicator for unread replies.
-The Sequence box shows the saved New answer mark as a pill.
-The current box shows **This item**.
-The number in another box opens its detail.
+The Sequence card shows the saved New answer mark as a pill.
+The current card has an outline and the label **this item**.
+The number on another card opens its detail.
 A missing record shows `#N not found`.
-On a narrow page, the steps go down the page.
 
-The plus at the right adds After links from the selected item to the selected step.
-The plus below saves a Related link from a readable member of the step to the selected item.
-The List uses the open item when it is in the step.
-The List checks that the selected item will share the step with all its members.
-Open the member that owns the new link to see the selected item.
-Both controls open a search field for item numbers or words.
+An add in parallel saves the Related link on the open item when that item is in the step.
+Both + buttons open a search field for item numbers or words.
 The field searches page rows and excludes items in the group.
-The Unlink control hides a box at once.
+The Unlink control hides a card at once.
 The page sends the unlink to the server at once.
 The server holds it for `undo_seconds.remove`, which is five seconds by default.
 The general Undo setting does not change this time.
-Each item page that shows a link affected by the unlink hides the box until the server answers.
-A second tab joins the existing hold when both requests remove the same box and make the same link changes.
+Each item page that shows a link affected by the unlink hides the card until the server answers.
+A second tab joins the existing hold when both requests remove the same card and make the same link changes.
 The server refuses the second request when its replacement links differ.
-Undo in either tab cancels the hold and restores the box.
+Undo in either tab cancels the hold and restores the card.
 A retry with the same request ID reads the same result after Undo.
 The page shows the reason if the server refuses the unlink.
 The server saves the unlink after the hold ends, even if the page reloads.
-If the replay connection closes during the write, the box stays hidden until the write handler finishes.
-The step headers update when their item counts change.
+If the replay connection closes during the write, the card stays hidden until the write handler finishes.
+The step numbers, the “now” label and the stack count update when a card hides or returns.
 
-The start delay control appears in the current box when it has After links and is open.
-The control and the other boxes' delay notes name only the items they still wait for.
+The start delay control and the delay notes on other cards name only the items they still wait for.
 The delay choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later, and Custom.
 Custom accepts a number in hours, days, or weeks.
 A change saves through `start-delay`.
-The Sequence shows **After item 531** or **After items 371 and 372** for New, Queued and open Blocked items.
 
 The Links section shows other blockers and URLs.
-A full snapshot replaces the whole Sequence when its links or any box change.
+A full snapshot replaces the whole Sequence when its links, any card or the closed count of the Plan change.
 An open Sequence refreshes when one of its check lines becomes overdue.
 A Closed item can open outside the results with its Sequence and read-only detail.
 The snapshot keeps the Closed row summary of a linked item.

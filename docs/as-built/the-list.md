@@ -233,7 +233,7 @@ Each card shows the item number, owner, title, state badges and type icon when a
 An active card shows its ETA or “No ETA yet”. Each time includes the zone.
 The current item keeps its start delay control when it has an After link and remains open.
 Other cards show their delays, waits and checks when applicable.
-With the new model, a New, Queued or Blocked card shows **After item 531** while it waits.
+With the new model, a New, Queued or Blocked card shows **After item 531** or **After items 371 and 372** while it waits.
 With the old model, a Blocked or Paused card, or a card with a start delay, shows **Waits for item 531** or its delay.
 
 Focus a step or point to it to show its two + buttons.
