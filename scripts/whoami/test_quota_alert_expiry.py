@@ -354,7 +354,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(next_moves.read_next_moves(), queue)
         self.assertEqual(usage_store.store_file().read_bytes(), saved)
 
-    def test_mixed_family_group_keeps_both_reminders_for_an_unresolved_fable_refusal(self) -> None:
+    def test_mixed_family_group_keeps_the_weekly_quota_reminder_for_an_unresolved_fable_refusal(self) -> None:
         self.configure_reminder_models()
         _ = write_registry(conf.path("models"), {
             "claude.families": {"sonnet": "sonnet"},
@@ -371,9 +371,9 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
 
         self.check(self.now, left=1)
 
-        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
-        for push in self.noted:
-            self.assertIn("claude6: an unresolved quota refusal", push.title)
+        push, = self.noted
+        self.assertEqual(push.id, "quota.claude_expiry")
+        self.assertIn("claude6: an unresolved quota refusal", push.title)
 
     def test_a_move_at_zero_percent_silences_the_run_out_reminder(self) -> None:
         self.configure_reminder_models()
@@ -436,15 +436,15 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.assertEqual(usage["weekly"]["at"], (self.now + timedelta(seconds=2)).isoformat())
         self.assertEqual(self.noted, [])
 
-    def test_failed_renewal_keeps_both_reminders_and_names_the_expired_login(self) -> None:
+    def test_failed_renewal_keeps_the_weekly_quota_reminder_and_names_the_expired_login(self) -> None:
         self.stale_reminder_target()
         with mock.patch.object(accounts, "renew_login", return_value=accounts.LoginRenewalFailed("fixture")) as probe:
             self.check(self.now, left=1)
         probe.assert_called_once_with("claude6", account_config=mock.ANY)
 
-        self.assertCountEqual([push.id for push in self.noted], ["quota.claude_expiry", "quota.claude_next_move"])
-        for push in self.noted:
-            self.assertIn("claude6: the last quota read found an expired login", push.title)
+        push, = self.noted
+        self.assertEqual(push.id, "quota.claude_expiry")
+        self.assertIn("claude6: the last quota read found an expired login", push.title)
 
     def test_an_unreadable_move_queue_silences_both_reminders(self) -> None:
         _ = next_moves.add_next_move("units", 1, "claude6")

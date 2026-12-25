@@ -41,7 +41,7 @@ from xml.etree import ElementTree
 from scripts.disks import disks_page, report_health
 from scripts.lib import session_folder
 from scripts.aws_target import aws_page, quota_amounts
-from scripts.accounts import login_sittings, moves
+from scripts.accounts import login_sittings, move_faults, moves
 from scripts.alerts import aws_reads
 from scripts.agents import remote
 from scripts.build_queue import kill_action, scheduled_runs
@@ -2622,7 +2622,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   patch.object(stop_resume, "_read_move_source", return_value=source),
                   patch.object(member_account, "repair_home"),
                   patch.object(stop_resume, "_stop") as stop,
-                  patch.object(stop_resume, "_send_move_push")):
+                  patch.object(stop_resume, "_send_move_push"),
+                  patch.object(move_faults, "send", return_value=True)):
                 for _attempt in range(2):
                     with patch.dict(os.environ, {"ACCOUNTS_MOVE_INITIATOR": moves.MoveInitiator.CONSOLE.value}):
                         self.assertEqual(stop_resume.main(["batch", "--log", str(self.root / "retry.log"), *arguments[1:]]), 0)

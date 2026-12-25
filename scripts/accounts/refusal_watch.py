@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import conf, file_lock, registry_rows
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.lib.user_zone import user_zone
-from scripts.accounts import accounts, moves, next_moves, refusals, role_map
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusals, role_map
 from scripts.agents import stop_results
 from scripts.production import showrunners, staff
 from scripts.whoami import account
@@ -160,6 +160,8 @@ class WatchState(TypedDict):
     sessions: dict[str, WatchedSession]
     notices: dict[str, str]
     auto_move_notices: NotRequired[dict[str, str]]
+    # The reason that alert 82 last sent for each queued head.
+    move_fault_notices: NotRequired[dict[str, str]]
     auto_move_holds: NotRequired[dict[str, HoldStarted]]
 
 
@@ -179,6 +181,7 @@ class WatchStateDocument(TypedDict):
     sessions: dict[str, WatchedSession]
     notices: dict[str, str]
     auto_move_notices: NotRequired[dict[str, str]]
+    move_fault_notices: NotRequired[dict[str, str]]
     auto_move_holds: NotRequired[dict[str, HoldStartedDocument]]
 
 
@@ -375,6 +378,10 @@ def _load_state() -> WatchState:
     if isinstance(raw_auto_notices, dict):
         result["auto_move_notices"] = {key: value for key, value in cast(dict[str, object], raw_auto_notices).items()
                                        if isinstance(value, str)}
+    raw_faults = held.get("move_fault_notices")
+    if isinstance(raw_faults, dict):
+        result["move_fault_notices"] = {key: value for key, value in cast(dict[str, object], raw_faults).items()
+                                        if isinstance(value, str)}
     raw_holds = held.get("auto_move_holds")
     if isinstance(raw_holds, dict):
         holds: dict[str, HoldStarted] = {}
@@ -444,6 +451,8 @@ def _state_document(state: WatchState) -> WatchStateDocument:
     document = WatchStateDocument(sessions=state["sessions"], notices=state["notices"])
     if "auto_move_notices" in state:
         document["auto_move_notices"] = state["auto_move_notices"]
+    if "move_fault_notices" in state:
+        document["move_fault_notices"] = state["move_fault_notices"]
     if "auto_move_holds" in state:
         document["auto_move_holds"] = {
             name: _hold_document(hold)
@@ -493,6 +502,12 @@ def _watch_lock() -> Generator[None]:
         yield
 
 
+def _forget_head_notices(state: WatchState, entry_id: str) -> None:
+    """A later block of the same entry sends its notices again."""
+    _ = state.get("auto_move_notices", {}).pop(entry_id, None)
+    _ = state.get("move_fault_notices", {}).pop(entry_id, None)
+
+
 def _clear_queued_move_state(holds: set[str], notices: set[str]) -> None:
     if not holds and not notices:
         return
@@ -501,7 +516,7 @@ def _clear_queued_move_state(holds: set[str], notices: set[str]) -> None:
     for entry_id in holds:
         _ = state.get("auto_move_holds", {}).pop(entry_id, None)
     for entry_id in notices:
-        _ = state.get("auto_move_notices", {}).pop(entry_id, None)
+        _forget_head_notices(state, entry_id)
     if state != original:
         _save_state(state)
 
@@ -994,11 +1009,12 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
     return list(owners.values())
 
 
-def _notify_no_room(text: str, now: datetime) -> bool:
+def _notify_no_room(text: str, now: datetime, *, left_out: str = "") -> bool:
+    """Tell each recipient. The left-out address gets alert 82 for the same event."""
     from scripts.whoami import quota_alert
-    config = quota_alert.load_config()
-    return quota_alert.deliver_notice([quota_alert.Job("", recipient.address, recipient.message(text), "refusal")
-        for recipient in quota_alert.recipients(config)], now.isoformat())
+    jobs = [quota_alert.Job("", recipient.address, recipient.message(text), "refusal")
+            for recipient in quota_alert.recipients(quota_alert.load_config(), left_out or None)]
+    return bool(left_out and not jobs) or quota_alert.deliver_notice(jobs, now.isoformat())
 
 
 def _notify_other_family_refusal(state: WatchState, session_id: str, entry_id: str, text: str, now: datetime) -> bool:
@@ -1026,25 +1042,55 @@ def _blocked_head_line(rule: AutoMoveRule, reason: BlockedHeadReason) -> str:
     return blocked_next_move_line(rule.group, rule.to, rule.entry_id, reason)
 
 
-def _notify_blocked_head(rule: AutoMoveRule, reason: BlockedHeadReason, now: datetime) -> bool:
-    return notify_blocked_next_move(rule.group, rule.to, rule.entry_id, reason, now)
+def _sessions_on_account(members: Iterable[accounts.LiveGroupMember], account_label: str) -> tuple[str, ...]:
+    return tuple(member.name or member.session_id for member in members
+                 if accounts.claude_config_label(member.config_dir) == account_label)
+
+
+def _blocked_head_fault(rule: AutoMoveRule, account_label: str, targets: tuple[str, ...], cause: str) -> move_faults.MoveFault:
+    try:
+        names = _sessions_on_account(_action_group_members().get(rule.group, ()), account_label)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"{rule.group}: cannot read the sessions for the move fault: {error}", file=sys.stderr)
+        names = ()
+    return move_faults.MoveFault(
+        "the queued move did not start.", cause, f"Start the move by hand: accounts.py move {rule.group} <claudeN>",
+        group=rule.group, accounts_to_leave=(account_label,), next_account=", ".join(targets), sessions=names)
 
 
 def _record_blocked_head(state: WatchState, rule: AutoMoveRule, reason: BlockedHeadReason,
-                         now: datetime, dry_run: bool, *,
+                         now: datetime, dry_run: bool, *, account_label: str, fault_only: bool = False,
                          other_targets: tuple[tuple[AutoMoveRule, BlockedHeadReason], ...] = ()) -> str:
+    """Send alert 82 and the notice of recipients once for each entry and reason. Each one keeps its own record.
+
+    With `fault_only`, only alert 82 goes out.
+    """
     blocked = ((rule, reason), *other_targets)
     line = "; ".join(_blocked_head_line(candidate, cause) for candidate, cause in blocked)
-    if not dry_run:
-        notices = state.setdefault("auto_move_notices", {})
-        fingerprint = "|".join(candidate.to + blocked_next_move_reason_key(cause) for candidate, cause in blocked) if other_targets else blocked_next_move_reason_key(reason)
-        if notices.get(rule.entry_id) != fingerprint:
-            _ = notices.pop(rule.entry_id, None)
-            head = next((entry for entry in next_moves.read_next_moves() if entry.group == rule.group), None)
-            if (isinstance(head, next_moves.ClaudeGroupMove) and head.id == rule.entry_id and head.to == rule.to
-                    and head.fallback_targets == rule.fallback_targets):
-                if (_notify_no_room(line, now) if other_targets else _notify_blocked_head(rule, reason, now)):
-                    notices[rule.entry_id] = fingerprint
+    if dry_run:
+        return line
+    fingerprint = "|".join(candidate.to + blocked_next_move_reason_key(cause) for candidate, cause in blocked) if other_targets else blocked_next_move_reason_key(reason)
+    faults = state.setdefault("move_fault_notices", {})
+    records = [faults] if fault_only else [faults, state.setdefault("auto_move_notices", {})]
+    due = [record for record in records if record.get(rule.entry_id) != fingerprint]
+    if not due:
+        return line
+    for record in due:
+        _ = record.pop(rule.entry_id, None)
+    head = next((entry for entry in next_moves.read_next_moves() if entry.group == rule.group), None)
+    if not (isinstance(head, next_moves.ClaudeGroupMove) and head.id == rule.entry_id and head.to == rule.to
+            and head.fallback_targets == rule.fallback_targets):
+        return line
+    for record in due:
+        if record is faults:
+            fault = _blocked_head_fault(rule, account_label, tuple(candidate.to for candidate, _ in blocked), line)
+            sent = move_faults.send(fault, f"move-fault:{rule.entry_id}:{fingerprint}")
+        elif other_targets:
+            sent = _notify_no_room(line, now, left_out=move_faults.receiver())
+        else:
+            sent = notify_blocked_next_move(rule.group, rule.to, rule.entry_id, reason, now, left_out=move_faults.receiver())
+        if sent:
+            record[rule.entry_id] = fingerprint
     return line
 
 
@@ -1518,8 +1564,18 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                     notice_key = login if isinstance(group[0][1], ProofRefusal) else source_login.casefold()
                     if state["notices"].get(notice_key) != fingerprint:
                         _ = state["notices"].pop(notice_key, None)
-                        if _notify_no_room(text, now):
+                        if _notify_no_room(text, now, left_out="" if group_name == "ungrouped" else move_faults.receiver()):
                             state["notices"][notice_key] = fingerprint
+                    fault_key = f"move-fault:{group_name}"
+                    if group_name != "ungrouped" and state["notices"].get(fault_key) != fingerprint:
+                        _ = state["notices"].pop(fault_key, None)
+                        fault = move_faults.MoveFault(
+                            "a refused group did not move.", text,
+                            f"When an account has quota, start the move by hand: accounts.py move {group_name} <claudeN>",
+                            group=group_name, accounts_to_leave=(source,),
+                            sessions=_sessions_on_account(all_members.get(group_name, ()), source))
+                        if move_faults.send(fault, f"{fault_key}:{fingerprint}"):
+                            state["notices"][fault_key] = fingerprint
                     if state != before_decision:
                         _save_state(state)
                 continue
@@ -2188,11 +2244,14 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
         lines = [f"{rule.group}: unchanged"] if dry_run else []
         if not dry_run:
             _remove_auto_move_entries(frozenset({rule.entry_id}))
-            _ = state.get("auto_move_notices", {}).pop(rule.entry_id, None)
+            _forget_head_notices(state, rule.entry_id)
     elif isinstance(action, BlockedAutoMoveTargets):
+        assert isinstance(selection.account, str)
         blocked_rule, reason = action.reasons[0]
-        lines = [reason.reason if not rule.fallback_targets and isinstance(reason, TargetAccountUnavailable)
-                 else _record_blocked_head(state, blocked_rule, reason, now, dry_run, other_targets=action.reasons[1:])]
+        log_only = not rule.fallback_targets and isinstance(reason, TargetAccountUnavailable)
+        line = _record_blocked_head(state, blocked_rule, reason, now, dry_run, account_label=selection.account,
+                                    fault_only=log_only, other_targets=action.reasons[1:])
+        lines = [reason.reason if isinstance(reason, TargetAccountUnavailable) and log_only else line]
     else:
         assert isinstance(selection.account, str)
         why = f"auto: {rule.entry_id}"
@@ -2210,7 +2269,8 @@ def _apply_auto_move_check(rule: AutoMoveRule, selection: GroupSelection, check:
             if isinstance(reading, refusals.FreshReading):
                 admission = accounts.claude_move_usage_refusal(action.to, reading, checked_at)
         if isinstance(admission, accounts.MoveRefused):
-            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False)]
+            lines = [_record_blocked_head(state, rule, TargetPreparationRefused(admission.reason), checked_at, False,
+                                          account_label=selection.account)]
         else:
             trigger = (f"{selection.account} reached its weekly limit" if weekly_limit else
                        f"{rule.to} reset" if isinstance(rule.at_reset, next_moves.TargetReset) else
@@ -2240,7 +2300,7 @@ def _start_scheduled_move(rule: AutoMoveRule, action: AutoMoveRule, source: str,
         except moves.GroupAdmissionClosed:
             transition = None
         _remove_auto_move_entries(frozenset({rule.entry_id}))
-        _ = state.get("auto_move_notices", {}).pop(rule.entry_id, None)
+        _forget_head_notices(state, rule.entry_id)
         _ = state.get("auto_move_holds", {}).pop(rule.entry_id, None)
         _save_state(state)
         if transition is None:
@@ -2282,7 +2342,7 @@ def _replay_auto_moves(rules: list[AutoMoveRule], state: WatchState, now: dateti
             _remove_auto_move_entries(consumed)
             for entry_id in consumed:
                 _ = state.get("auto_move_holds", {}).pop(entry_id, None)
-                _ = state.get("auto_move_notices", {}).pop(entry_id, None)
+                _forget_head_notices(state, entry_id)
             if state != before:
                 _save_state(state)
     return AutoMoveReplay(consumed, frozenset(deferred))
@@ -2309,7 +2369,7 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
     original = deepcopy(state)
     heads = _auto_move_heads(rules)
     head_ids = {rule.entry_id for rule in heads.values()}
-    for hold_ids in (state.get("auto_move_holds", {}), state.get("auto_move_notices", {})):
+    for hold_ids in (state.get("auto_move_holds", {}), state.get("auto_move_notices", {}), state.get("move_fault_notices", {})):
         for entry_id in set(hold_ids) - head_ids:
             del hold_ids[entry_id]
     if not dry_run and state != original:

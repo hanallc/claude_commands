@@ -10,8 +10,8 @@ from threading import Event, Semaphore
 
 from scripts.whoami.note_file import note_name
 
-from scripts.production import staff_sources, staff, staff_test_support
-from scripts.message import session_records
+from scripts.production import duty_alert, staff_sources, staff, staff_test_support, unrouted_alert
+from scripts.message import send_result, session_records
 from scripts.message import sessions as status_sessions
 import io
 import fcntl
@@ -41,7 +41,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.accounts.test_stop_move import stage_group_move
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusals, role_map
+from scripts.accounts import accounts, move_faults, moves, next_moves, refusal_watch, refusals, role_map
 from scripts.accounts.move_test_support import (FakeSessionMoves, MoveCall, make_claude_account, world_home,
                                                write_claude_move_credentials)
 from scripts.agents import stop_resume
@@ -107,6 +107,9 @@ HOLDER = f"pid {os.getpid()}: {shlex.join(sys.argv)}"
 NOW = datetime(2026, 10, 14, 12, tzinfo=timezone.utc)
 FIXTURE_REFRESH_EXPIRY = datetime(2100, 1, 1, tzinfo=timezone.utc)
 SOURCE_LOGIN = "source@example.invalid"
+MESSAGE_SENT = (send_result.send_outcome(0, "SENT: fixture\n"), "")
+MESSAGE_FAILED = (send_result.UnconfirmedSendOutcome(), "fixture failure")
+SEND_MOVE_FAULT = move_faults.send
 FIXED_TEN_MINUTE_HOLD = next_moves.ResolvedHold(10, next_moves.FixedHold(10))
 TARGET_LOGIN = "target@example.invalid"
 def stored_group_labels(path: Path) -> dict[str, str]:
@@ -242,8 +245,13 @@ class RefusalWatchTests(unittest.TestCase):
     owners: list[inventory.Session] = []
     live: list[sessions.SessionRecord] = []
     notifications: list[str] = []
+    left_out: list[str] = []
     moves: FakeSessionMoves = FakeSessionMoves()
     head_deliveries: list[list[quota_alert.Job]] = []
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.move_fault: Mock = Mock()
 
     @override
     def setUp(self) -> None:
@@ -280,8 +288,12 @@ class RefusalWatchTests(unittest.TestCase):
         self.moves = FakeSessionMoves(self.moved)
         _ = self.enterContext(patch.object(stop_resume, "move_sessions", side_effect=self.moves))
         _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
+        self.move_fault = Mock(return_value=True)
+        _ = self.enterContext(patch.object(move_faults, "send", self.move_fault))
+        _ = self.enterContext(patch.object(move_faults, "receiver", return_value=""))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("unfaked subprocess")))
         self.notifications = []
+        self.left_out = []
         _ = self.enterContext(patch.object(refusal_watch, "_notify_no_room", side_effect=self.notified))
         self.head_deliveries = []
         _ = self.enterContext(patch.object(quota_alert, "load_config", return_value={"always": staff.Duty.QUOTA_NOTICES}))
@@ -472,7 +484,8 @@ class RefusalWatchTests(unittest.TestCase):
         _ = plan.write_text(json.dumps({"at": (NOW - timedelta(hours=1)).isoformat(), "groups": {}}))
         return plan.read_bytes()
 
-    def notified(self, text: str, _now: datetime) -> bool:
+    def notified(self, text: str, _now: datetime, *, left_out: str = "") -> bool:
+        self.left_out.append(left_out)
         self.notifications.append(text)
         return True
 
@@ -1222,7 +1235,8 @@ class RefusalWatchTests(unittest.TestCase):
                     hold = refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)
                     save_state(refusal_watch.WatchState(sessions={}, notices={},
                         auto_move_holds={head.id: hold, other.id: hold},
-                        auto_move_notices={head.id: "delivered", other.id: "keep"}))
+                        auto_move_notices={head.id: "delivered", other.id: "keep"},
+                        move_fault_notices={head.id: "delivered", other.id: "keep"}))
                     with quota_alert.state_file() as state:
                         state["workers_move_notices"] = {head.id: "delivered", other.id: "keep"}
                     args = (["move", group, "2", "1"] if edit == "move" else
@@ -1238,6 +1252,7 @@ class RefusalWatchTests(unittest.TestCase):
                     saved = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(saved.get("auto_move_holds"), {other.id: hold})
                     self.assertEqual(saved.get("auto_move_notices"), {other.id: "keep"})
+                    self.assertEqual(saved.get("move_fault_notices"), {other.id: "keep"})
                     with quota_alert.state_file() as state:
                         self.assertEqual(state.get("workers_move_notices"), {other.id: "keep"})
                     self.assertEqual([entry for entry in next_moves.read_next_moves() if entry.group == other.group],
@@ -2669,15 +2684,17 @@ class RefusalWatchTests(unittest.TestCase):
                         (self.low_rule(entry.id, target="claude2"),)):
             with (self.subTest(current=current),
                   patch.object(next_moves, "read_next_moves", return_value=current),
-                  patch.object(refusal_watch, "_notify_blocked_head") as notify):
+                  patch.object(refusal_watch, "notify_blocked_next_move") as notify):
                 state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
-                _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False)  # pyright: ignore[reportPrivateUsage]
+                _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False, account_label="claude1")  # pyright: ignore[reportPrivateUsage]
                 notify.assert_not_called()
+                self.move_fault.assert_not_called()
         with (patch.object(next_moves, "read_next_moves", return_value=(entry,)),
-              patch.object(refusal_watch, "_notify_blocked_head", return_value=True) as notify):
+              patch.object(refusal_watch, "notify_blocked_next_move", return_value=True) as notify):
             state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
-            _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False)  # pyright: ignore[reportPrivateUsage]
-            notify.assert_called_once_with(rule, reason, NOW)
+            _ = refusal_watch._record_blocked_head(state, rule, reason, NOW, False, account_label="claude1")  # pyright: ignore[reportPrivateUsage]
+            notify.assert_called_once_with("units", "claude3", rule.entry_id, reason, NOW, left_out="")
+            self.move_fault.assert_called_once()
 
     def test_blocked_head_leaves_no_notice_after_a_hand_move_during_the_quota_check(self) -> None:
         path = self.groups()
@@ -2714,9 +2731,85 @@ class RefusalWatchTests(unittest.TestCase):
         next_moves.remove_next_move("units", next_moves.GroupPosition(1))
         state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
         self.assertNotIn(entry.id, state.get("auto_move_notices", {}))
+        self.assertNotIn(entry.id, state.get("move_fault_notices", {}))
         self.next_entries(entry)
         _ = self.cli()
         self.assertEqual(len(self.head_deliveries), 2)
+        self.assertEqual(self.move_fault.call_count, 2)
+
+    def test_a_blocked_queued_move_sends_one_urgent_message_to_the_move_faults_duty(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit-one", host="unit")
+        _ = self.owner("unit-two", host="unit")
+        _ = self.owner("elsewhere", host="herdr", label="claude3")
+        self.next_entries(self.low_rule(target="claude3"))
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 0)
+        with (patch.object(move_faults, "send", SEND_MOVE_FAULT),
+              patch.object(duty_alert, "recipient", return_value=duty_alert.Recipient(staff.StaffId("fixture-holder"))) as route,
+              patch.object(unrouted_alert, "message_outcome", side_effect=(MESSAGE_FAILED, MESSAGE_SENT)) as message):
+            _ = self.cli("--dry-run")
+            message.assert_not_called()
+            for _pass in range(3):
+                _ = self.cli()
+        self.assertEqual(message.call_count, 2)
+        self.assertEqual(message.call_args_list[0], message.call_args_list[1])
+        self.assertEqual({str(cast(object, invocation.args[0])) for invocation in route.call_args_list}, {"move-faults"})
+        address, _sender, text, *options = cast(tuple[str, ...], message.call_args.args)
+        self.assertEqual((address, options[-1]), ("staff:fixture-holder", "--urgent"))
+        for fact in ("Group: units", "Account to leave: claude1", "Next account: claude3",
+                     "Sessions: 2: owner unit-one, owner unit-two",
+                     "Cause: units 1 → claude3 due, claude3 has 0% left, at or below 1%"):
+            self.assertIn(fact, text)
+        self.assertEqual(len(self.head_deliveries), 1)
+
+    def test_a_refused_group_with_no_room_sends_one_move_fault_and_retries_a_failed_send(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.transcript("unit")
+        for login in ("main@example.invalid", TARGET_LOGIN):
+            refusals.write_refusal(refusals.AccountRefusal("claude", login,
+                refusals.KnownWindow("weekly"), refusals.KnownReset(WEEKLY_RESET), NOW))
+        self.move_fault.side_effect = (False, True)
+        with patch.object(move_faults, "receiver", return_value="staff:fixture-holder"):
+            _ = self.cli("--dry-run")
+            self.move_fault.assert_not_called()
+            for minute in (0, 2, 4):
+                WatchTime.at = NOW + timedelta(minutes=minute)
+                _ = self.cli()
+        self.assertEqual(self.move_fault.call_count, 2)
+        fault = cast(move_faults.MoveFault, self.move_fault.call_args.args[0])
+        self.assertEqual((fault.group, fault.accounts_to_leave, fault.sessions), ("units", ("claude1",), ("owner unit",)))
+        self.assertEqual(self.notifications, [fault.cause])
+        self.assertEqual(self.left_out, ["staff:fixture-holder"])
+
+    def test_the_old_notice_leaves_out_the_receiver_of_the_move_fault(self) -> None:
+        with (patch.object(quota_alert, "recipients", return_value=[]) as recipients,
+              patch.object(quota_alert, "deliver_notice") as deliver):
+            self.assertTrue(send_no_room_notice("fixture", NOW, left_out="staff:fixture-holder"))
+            self.assertTrue(quota_alert.notify_blocked_next_move(
+                "units", "claude3", "fixture", quota_alert.TargetIsCurrentAccount(), NOW, left_out="staff:fixture-holder"))
+        self.assertEqual([cast(object, invocation.args[1]) for invocation in recipients.call_args_list],
+                         ["staff:fixture-holder"] * 2)
+        deliver.assert_not_called()
+
+    def test_an_unavailable_target_sends_only_the_move_fault(self) -> None:
+        _ = self.groups()
+        _ = self.owner("unit-one", host="unit")
+        self.next_entries(self.low_rule(target="claude3"))
+        self.reading(SOURCE_LOGIN, 1)
+
+        def unavailable(rule: refusal_watch.AutoMoveRule, *_args: object) -> refusal_watch.BlockedAutoMoveTargets:
+            return refusal_watch.BlockedAutoMoveTargets(((rule, refusal_watch.TargetAccountUnavailable("no readable window")),))
+
+        with patch.object(refusal_watch, "_choose_auto_move_target", side_effect=unavailable):
+            for _pass in range(2):
+                self.assertIn("no readable window", self.cli()[1])
+        self.move_fault.assert_called_once()
+        fault = cast(move_faults.MoveFault, self.move_fault.call_args.args[0])
+        self.assertIn("no readable window", fault.cause)
+        self.assertEqual((fault.next_account, fault.sessions), ("claude3", ("owner unit-one",)))
+        self.assertEqual(self.head_deliveries, [])
 
     def test_failed_no_room_delivery_retries_until_it_is_delivered(self) -> None:
         path = self.groups()

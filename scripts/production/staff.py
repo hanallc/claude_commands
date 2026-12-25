@@ -106,6 +106,7 @@ class Duty(StrEnum):
     CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
     ACCOUNT_FAULTS = "account-faults"
+    MOVE_FAULTS = "move-faults"
     SAVE_FAULTS = "save-faults"
     # The receiver of the line that `worktrees.py finish` prints for a pushed branch that is not on main.
     KEPT_BRANCHES = "kept-branches"

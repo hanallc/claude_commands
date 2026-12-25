@@ -104,6 +104,7 @@ The roles use the Accounts page names and order.
 The title shows the time alone for today and the weekday and time for later days.
 Its action is “Move it on the Accounts page.” The push has no body.
 The low quota push `quota.claude_next_move` uses the same title form and action, such as `claude3 (units) has 2% left with no move`.
+It names only the groups with no queued move. A queued move that cannot run sends alert 82 when it is due.
 
 `config/showrunners.conf` sets `claude_expiry.alert_percent=10`.
 The threshold and its host overrides require whole numbers from 1 to 100.
@@ -620,7 +621,12 @@ If the target has no usable sign-in, the check blocks the move before any stop.
 The refusal names the destination label and gives the sign-in command.
 The watcher checks sign-in when it finds a destination for a due queue entry.
 It checks again with the current time before it writes the new selection and removes the entry.
-If no destination is ready, the watcher keeps the entry queued and notifies showrunners when the reason changes.
+If no destination is ready, the watcher keeps the entry queued and sends alert 82 when the reason changes.
+Alert 82 is one urgent message to the holder of the `move-faults` duty. With no holder, the console owner gets it.
+It names the group, the account to leave, the next account, the sessions on the account and the cause.
+A refused group with no destination sends the same alert.
+The `quota-notices` holder and the showrunners get the account notice. The receiver of alert 82 gets no second message for the event.
+A failed send tries again at the next check.
 Staff rows define the group.
 The live registry supplies each member's account.
 A local row lock keeps an eligible member in the batch even without a local process or worktree.
@@ -1069,7 +1075,9 @@ Historical jobs remain keyed by session id.
 Account notes count sessions from the local roster only. Historical rows stay in the notes.
 A failed roster read reports one anomaly and sets the derived count to zero.
 Recovery keeps its grace period, dispatch limit, and result until a fresh observation confirms the session state.
-The watchdog sends no phone push, showrunner notice, or message to a live session.
+The watchdog sends one alert for a failed restart, through `stop_resume.send_restart_failure`.
+After an account move, the alert goes to the `move-faults` duty holder. Without a known move, it is a phone push.
+The watchdog sends no showrunner notice and no message to a live session.
 
 Retained record-driven restart paths share a durable alert ledger.
 The [shutdown design](shutdown-and-restart.md#outage-alert-ledger) describes claims, delivery, leases, machine ownership, and observation-scoped clearing.

@@ -549,14 +549,13 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
         self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
 
-    def test_self_targeting_entry_does_not_silence_the_two_percent_claude_reminder(self) -> None:
+    def test_a_queued_self_targeting_move_is_in_the_status_and_not_on_the_phone(self) -> None:
         _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
         entry = next_moves.add_next_move("units", 1, "claude2")
         note = self.note("claude2.md", "active", "2")
         for minute in (0, 2, 32):
-            _ = self.alert([note], self.now + timedelta(minutes=minute))
-        self.assertEqual([push.values["account"] for push in self.noted], ["claude2"])
-        self.assertEqual((self.sent, self.pushed), ([], []))
+            self.assertIn("quota status claude2: units → claude2", "\n".join(self.alert([note], self.now + timedelta(minutes=minute))))
+        self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
         self.assertEqual(next_moves.read_next_moves(), (entry,))
 
     def test_claude_account_used_only_by_ungrouped_sessions_sends_no_phone_reminder(self) -> None:
@@ -571,16 +570,14 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             _ = self.alert([note], self.now + timedelta(minutes=minute))
         self.assertEqual((self.noted, self.pushed, self.sent), ([], [], []))
 
-    def test_self_targeting_claude_head_with_a_later_move_still_sends_the_reminder(self) -> None:
+    def test_a_queued_self_targeting_move_with_a_later_move_sends_no_phone_reminder(self) -> None:
         head = next_moves.add_next_move("units", 1, "claude2")
         later = next_moves.add_next_move("units", 1, "claude3")
         note = self.note("claude2.md", "active", "1")
         for minute in (0, 2, 32):
             _ = self.alert([note], self.now + timedelta(minutes=minute))
-        self.assertEqual([push.id for push in self.noted], ["quota.claude_next_move"])
-        self.assertEqual(self.noted[0].values["account"], "claude2")
         self.assertEqual(next_moves.read_next_moves(), (head, later))
-        self.assertEqual((self.sent, self.pushed), ([], []))
+        self.assertEqual((self.noted, self.sent, self.pushed), ([], [], []))
 
     def test_claude_reminder_is_suppressed_only_when_every_group_on_the_account_has_an_entry(self) -> None:
         self.configure_reminder_models()
@@ -600,6 +597,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         next_moves.remove_next_move("showrunners", next_moves.GroupPosition(1))
         _ = self.alert([note], self.now + timedelta(minutes=32))
         self.assertEqual(len(self.noted), 1)
+        self.assertEqual(self.noted[0].values["roles"], "showrunners")
         _ = self.alert([note], self.now + timedelta(minutes=64))
         self.assertEqual(len(self.noted), 1)
         self.assertEqual(self.sent, [])

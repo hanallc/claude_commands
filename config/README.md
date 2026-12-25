@@ -314,6 +314,7 @@ The alert names the missing duty.
 | Duty | Alerts |
 | --- | --- |
 | `account-launch-warnings` | Accounts page launch warnings. |
+| `move-faults` | Account moves that do not start or do not finish, and sessions that do not start after a move. |
 | `build-folder-sweep-alerts` | Build folders that need manual removal and failures in the nightly sweep. |
 | `gate-alerts` | Gate memory stops. |
 | `template-fix-notices` | Push templates that need a fix after failed review. |

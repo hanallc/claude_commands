@@ -17,8 +17,10 @@ For example, the title is “claude3 (units) has 2% left with no move”.
 Both next-move reminders use the full account labels and show positive quota below 1% as `<1%`.
 The action is “Move it on the Accounts page.”
 The reminder has no body.
-Only entries that target another account and have readable role history count as coverage.
-Entries that cover every group on the account suppress the reminder.
+Each queued entry with readable role history counts as coverage.
+The reminder names only the groups with no queued move.
+Entries that cover every group on the account suppress the reminder, also when a queued move cannot run.
+When such a move is due, the `move-faults` duty holder gets one urgent message, alert 82.
 Accounts with only ungrouped sessions send no reminder.
 A failed delivery retries at the next check.
 A successful delivery ends retries for the episode.
@@ -185,6 +187,7 @@ The alert pass sends phone pushes and writes move journal rows.
 `/quota_refresh` sends the workers-back notice when it clears no-worker mode.
 Showrunners keep no held quota-alert list.
 `always` selects the `quota-notices` duty. The holder and the running showrunners get Claude five-hour notices, Claude no-room notices, and blocked account move notices.
+The receiver of alert 82 gets only that alert for a group with no room or a blocked group move.
 
 The Codex `5-hour limit:` notice from `five_hour.py` writes one log line per low spell, with its back-above line also logged. The Claude five-hour notice is unchanged: tell the user in one line and change nothing else. Escalation goes to the phone unless the user types in a terminal within 15 minutes.
 

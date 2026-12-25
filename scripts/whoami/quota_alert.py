@@ -1199,30 +1199,46 @@ def _claude_reminder_history() -> role_map.RecordedAutoMoves | role_map.Unreadab
     return role_map.UnreadableAutoMoveHistory()
 
 
-def _claude_reminder_roles(note: AgentNote, roles: tuple[str, ...], now: datetime) -> str | None:
-    """Return the roles and move problems for a push, or None if all roles have capacity."""
+@dataclass(frozen=True)
+class ReminderRoles:
+    """The roles of an account that need a reminder. Each empty text means that there is none."""
+
+    # The roles, with each move problem, for the weekly quota alert.
+    described: str
+    # The roles without a queued move, for the low quota alert.
+    without_move: str
+    # The problems of queued moves. The refusal watch sends alert 82 when such a move is due.
+    problems: str = ""
+
+
+def _claude_reminder_roles(note: AgentNote, roles: tuple[str, ...], now: datetime) -> ReminderRoles:
+    """Check the queued move of each group on the account."""
     from scripts.accounts import accounts
 
     groups = _claude_move_groups(roles)
     roles_text = push_roles(roles)
     if not groups:
-        return roles_text
+        return ReminderRoles(roles_text, roles_text)
     entries = next_moves.read_next_moves()
     history = _claude_reminder_history()
     if not isinstance(history, role_map.RecordedAutoMoves):
-        return f"{roles_text}: the move history is unavailable"
+        unknown = f"{roles_text}: the move history is unavailable"
+        return ReminderRoles(unknown, unknown)
     heads: dict[role_map.ClaudeGroup, next_moves.ClaudeGroupMove] = {}
     for entry in entries:
         if isinstance(entry, next_moves.ClaudeGroupMove) and entry.group in groups and entry.id not in history.entry_ids:
             _ = heads.setdefault(entry.group, entry)
     if not heads:
-        return roles_text
+        return ReminderRoles(roles_text, roles_text)
+    without_move = ("" if len(heads) == len(groups) else
+                    ", ".join(role for role in roles_text.split(", ") if role not in heads))
     saved = usage_store.load()
     stale_after = timedelta(minutes=accounts.read_account_settings().whole("usage_stale_minutes"))
     try:
         held = refusals.load()
     except refusals.RefusalsError:
-        return ", ".join(f"{group} → {head.to}: quota refusals are unavailable" for group, head in heads.items())
+        unread = ", ".join(f"{group} → {head.to}: quota refusals are unavailable" for group, head in heads.items())
+        return ReminderRoles(unread, without_move, unread)
     problems: dict[str, str] = {}
     for group, head in heads.items():
         families = accounts.group_model_families(group)
@@ -1235,9 +1251,9 @@ def _claude_reminder_roles(note: AgentNote, roles: tuple[str, ...], now: datetim
                 _ = problems.pop(group, None)
                 break
             _ = problems.setdefault(group, f"{group} → {label}: {problem}")
-    if len(heads) == len(groups) and not problems:
-        return None
-    return ", ".join(problems.get(role, role) for role in roles_text.split(", "))
+    described = "" if len(heads) == len(groups) and not problems else ", ".join(
+        problems.get(role, role) for role in roles_text.split(", "))
+    return ReminderRoles(described, without_move, ", ".join(problems.values()))
 
 
 def _claude_quota_sender() -> bool:
@@ -1254,13 +1270,13 @@ def claude_next_move_push(note: AgentNote, now: datetime) -> QuotaNotice:
         roles = _claude_roles_on_account(note.label, note.get_list("role"))
         if not {"units", "showrunners"}.intersection(_claude_move_groups(roles)):
             return QuotaStatusNote(note.label, "no units or showrunners use this account")
-        description = _claude_reminder_roles(note, roles, now)
+        reminder = _claude_reminder_roles(note, roles, now)
     except (role_map.RoleMapUnavailable, next_moves.NextMoveError, registry_rows.ObsoleteRoleSection, UnicodeError) as error:
         return QuotaStatusNote(note.label, str(error))
-    if description is None:
-        return QuotaStatusNote(note.label, "what happens next is set up")
+    if not reminder.without_move:
+        return QuotaStatusNote(note.label, reminder.problems or "what happens next is set up")
     return UserPush(note.label, render("quota.claude_next_move", account=note.label,
-                                       roles=description, remaining=percent(note, whole=True)))
+                                       roles=reminder.without_move, remaining=percent(note, whole=True)))
 
 
 def codex_next_move_push(note: AgentNote, now: datetime | None = None, *,
@@ -1421,11 +1437,12 @@ def blocked_next_move_line(group: str, target: str, _entry_id: str, reason: Bloc
 
 
 def notify_blocked_next_move(group: str, target: str, entry_id: str, reason: BlockedHeadReason,
-                             now: datetime) -> bool:
-    config = load_config()
+                             now: datetime, *, left_out: str = "") -> bool:
+    """Tell each recipient. The left-out address gets alert 82 for the same event."""
     text = blocked_next_move_line(group, target, entry_id, reason)
-    return deliver_notice([Job("", recipient.address, recipient.message(text), "account move blocked")
-        for recipient in recipients(config)], now.isoformat())
+    jobs = [Job("", recipient.address, recipient.message(text), "account move blocked")
+            for recipient in recipients(load_config(), left_out or None)]
+    return bool(left_out and not jobs) or deliver_notice(jobs, now.isoformat())
 
 
 def workers_entry_pending() -> bool:
@@ -3267,12 +3284,12 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     label = note.label
     roles = note.get_list("role")
     try:
-        description = _claude_reminder_roles(note, roles, now)
+        description = _claude_reminder_roles(note, roles, now).described
     except registry_rows.ObsoleteRoleSection as error:
         return [f"quota Claude expiry {label}: {error}"]
     except (next_moves.NextMoveError, UnicodeError):
         return []
-    if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):
+    if not description or silence.active() or not alert_allowed("quota.claude_expiry"):
         return []
     zone = user_zone()
     empty_at = forecast.empty_at.astimezone(zone)
