@@ -7483,7 +7483,7 @@ with open(sys.argv[1], "a") as log:
         info = source.stat()
         checkpoint = self.root / "position.scan"
         _ = checkpoint.write_text(json.dumps({f"{source}:{info.st_dev}:{info.st_ino}": {
-            "offset": 0, "number": 5, "enqueued": {}, "received": [], "damage": []}}))
+            "offset": 0, "number": 5, "enqueued": {}, "received": [], "damage": [], "late": None}}))
         damage: list[str] = []
         with redirect_stderr(io.StringIO()):
             _ = send.unread_peers(previous, current, "staff:reader", damage, checkpoint)
@@ -7520,7 +7520,8 @@ with open(sys.argv[1], "a") as log:
 
         _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=1")
         text = '<cross-session-message from-name="relay/Writer">\nLate\n</cross-session-message>'
-        _ = source.write_text('{}\n{}\n' + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+        # The third try ends directly after the last record, which has no line end. The fourth try reads it again.
+        _ = source.write_text('{}\n' * 5 + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
         read = transcripts.transcript_lines
 
         def timed_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
@@ -7531,6 +7532,8 @@ with open(sys.argv[1], "a") as log:
 
         with ((folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()),
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              # A busy lock must wait on the same clock.
+              mock.patch.object(review_hold, "monotonic", side_effect=lambda: elapsed),
               mock.patch.object(transcripts, "transcript_lines", timed_lines)):
             fcntl.flock(lock, fcntl.LOCK_EX)
             review_hold.request_unread_delivery(identity, previous)
@@ -7538,7 +7541,7 @@ with open(sys.argv[1], "a") as log:
             # Each timeout of an old request counts, also when the scan advances.
             os.utime(request, (0, 0))
             for attempt in range(5):
-                _ = send.drain_release_requests(folder, expires=elapsed + 1)
+                _ = send.drain_release_requests(folder, expires=elapsed + 2)
                 if attempt == 1:
                     with self.subTest(case="notice before the next timeout"):
                         pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
@@ -7865,8 +7868,10 @@ with open(sys.argv[1], "a") as log:
         begin = send.TranscriptPosition()
         for case, count, age, writer, start, notices in (
                 ("progress", 2, 0, write_text_atomic, begin, 0), ("no progress", 0, 0, write_text_atomic, begin, 1),
-                ("no progress after a saved position", 0, 0, write_text_atomic, send.TranscriptPosition(3, 1), 1),
-                ("progress in a shorter file", 2, 0, write_text_atomic, send.TranscriptPosition(9999, 99), 0),
+                ("no progress after a saved position", 0, 0, write_text_atomic,
+                 send.TranscriptPosition.after(b"{}\n", 3, 1), 1),
+                ("progress in a shorter file", 2, 0, write_text_atomic,
+                 send.TranscriptPosition.after(b"{}\n", 9999, 99), 0),
                 ("old request", 2, 16 * 60, write_text_atomic, begin, 1),
                 ("no checkpoint", 2, 0, refuse_checkpoint, begin, 1)):
             with (self.subTest(case=case), (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO())):
@@ -7943,10 +7948,11 @@ with open(sys.argv[1], "a") as log:
         identity, session, source = self.restarted_session()
         owner = send.staff_queue_key(identity)
         at = datetime.now(timezone.utc)
-        _ = source.write_text("{}\n" + self.queued_peer(at - timedelta(minutes=5), "Saved"))
+        record = self.queued_peer(at - timedelta(minutes=5), "Saved")
+        _ = source.write_text("{}\n" + record)
         size = source.stat().st_size
         search = send.unread_peers(session, session, owner, [], self.root / "first.scan", live=True, restarted=at)
-        self.assertEqual(list(search.next_starts.values()), [send.TranscriptPosition(size, 2)])
+        self.assertEqual(list(search.next_starts.values()), [send.TranscriptPosition.after(record.encode(), size, 2)])
         send.save_recovered_until(owner, session, at, search.next_starts)
         with source.open("a") as stream:
             _ = stream.write('{"type":"queue-operation","operation":"enqueue","content":"<cross-session-message\n')
@@ -7956,36 +7962,77 @@ with open(sys.argv[1], "a") as log:
                                       restarted=at + timedelta(minutes=10))
         self.assertEqual([again.messages, damage], [[], [f"{source}:3: skipped a damaged transcript record."]])
 
+    @staticmethod
+    def rewritten(record: str, position: int) -> str:
+        """The record is before the position, and a line end is directly before the position."""
+        return record.rstrip("\n").ljust(position - 1) + "\n" + "{}\n" * 400
+
+    def test_an_unread_checkpoint_continues_only_in_an_unchanged_file(self) -> None:
+        at = datetime.now(timezone.utc)
+        read = transcripts.transcript_lines
+        filler = "{}\n" * 400
+        for case, next_offsets in (("unchanged file", [1200]), ("rewritten file", [0]), ("no late value", [0]),
+                                   ("no mark", [0]), ("found record removed", [0]), ("late line end", [1197, 0])):
+            with self.subTest(case=case):
+                identity, session, source = self.restarted_session()
+                owner = send.staff_queue_key(identity)
+                lost = self.queued_peer(at - timedelta(minutes=5), "Lost")
+                _ = source.write_text(lost + filler if case == "found record removed" else
+                                      filler.rstrip("\n") if case == "late line end" else filler + lost)
+                checkpoint = self.root / f"{case}.scan"
+                offsets: list[int] = []
+
+                def recorded(path: Path, *, offset: int = 0) -> Generator[bytes]:
+                    offsets.append(offset)
+                    yield from read(path, offset=offset)
+
+                def expired(path: Path, *, offset: int = 0) -> Generator[bytes]:
+                    for _, line in zip(range(400), recorded(path, offset=offset)):
+                        yield line
+                    raise TimeoutError("deadline passed")
+
+                def expired_try() -> None:
+                    with (mock.patch.object(transcripts, "transcript_lines", expired),
+                          self.assertRaises(send.UnreadScanAdvanced)):
+                        _ = send.unread_peers(session, session, owner, [], checkpoint, live=True, restarted=at)
+
+                expired_try()
+                match case:
+                    case "rewritten file":
+                        _ = source.write_text(self.rewritten(lost, len(filler)))
+                    case "found record removed":
+                        _ = source.write_text(self.rewritten("{}", len(lost + filler) - 3))
+                    case "late line end":
+                        _ = source.write_text(filler)
+                        expired_try()
+                        _ = source.write_text(self.rewritten(lost, len(filler)))
+                    case "no late value" | "no mark":
+                        removed = {"late"} if case == "no late value" else {"tail_size", "tail_hash"}
+                        scans = send.as_dict(send.loads(checkpoint.read_text()))
+                        _ = checkpoint.write_text(json.dumps({
+                            key: {name: value for name, value in send.as_dict(scan).items() if name not in removed}
+                            for key, scan in scans.items()}))
+                    case _:
+                        pass
+                with mock.patch.object(transcripts, "transcript_lines", recorded):
+                    found = send.unread_peers(session, session, owner, [], checkpoint, live=True, restarted=at).messages
+                self.assertEqual(offsets, [0, *next_offsets])
+                self.assertEqual(sum("Lost" in message.text for message in found), 1)
+
     def test_an_unsafe_start_position_gives_a_full_read(self) -> None:
         at = datetime.now(timezone.utc)
         read = transcripts.transcript_lines
         late = self.queued_peer(at + timedelta(minutes=5), "Late")
 
-        for case in ("saved position", "replaced file", "shorter file", "position in a record", "damaged file",
-                     "old form", "damaged offset", "damaged number", "old checkpoint"):
+        for case in ("saved position", "replaced file", "shorter file", "position in a record",
+                     "line end before the position", "damaged file", "old form", "damaged offset", "damaged number",
+                     "no mark", "empty mark", "damaged mark"):
             with self.subTest(case=case), redirect_stderr(io.StringIO()):
                 identity, session, source = self.restarted_session()
                 owner = send.staff_queue_key(identity)
                 text = "{}\n" * 400 + self.queued_peer(at - timedelta(minutes=5), "Saved") + late
                 _ = source.write_text(text)
                 checkpoint = self.root / f"{case}.scan"
-                if case == "old checkpoint":
-                    def expired(path: Path, *, offset: int = 0) -> Generator[bytes]:
-                        yield from read(path, offset=offset)
-                        raise TimeoutError("deadline passed")
-
-                    def expired_try() -> None:
-                        with (mock.patch.object(transcripts, "transcript_lines", expired),
-                              self.assertRaises(TimeoutError)):
-                            _ = send.unread_peers(session, session, owner, [], checkpoint, live=True, restarted=at)
-
-                    expired_try()
-                    scans = send.as_dict(send.loads(checkpoint.read_text()))
-                    for scan in scans.values():
-                        del send.as_dict(scan)["late"]
-                    _ = checkpoint.write_text(json.dumps(scans))
-                    # The next checkpoint must keep the unknown position.
-                    expired_try()
                 search = send.unread_peers(session, session, owner, [], checkpoint, live=True, restarted=at)
                 send.save_recovered_until(owner, session, at, search.next_starts)
                 recovered = send.queue_path(owner).with_suffix(".recovered")
@@ -7998,16 +8045,24 @@ with open(sys.argv[1], "a") as log:
                     case "position in a record":
                         # The same inode has a shorter start and a longer end.
                         _ = source.write_text(text[30:] + "{}\n" * 20)
+                    case "line end before the position":
+                        _ = source.write_text(self.rewritten(late, text.index(late)))
                     case "damaged file":
                         _ = recovered.write_text("{")
                     case "old form":
                         del saved["starts"]
                         _ = recovered.write_text(json.dumps(saved))
-                    case "damaged offset" | "damaged number":
-                        damaged = {"offset": "1", "number": 1} if case == "damaged offset" else {"offset": 0, "number": 5}
-                        saved["starts"] = {key: damaged for key in send.as_dict(saved["starts"])}
+                    case "damaged offset" | "damaged number" | "no mark" | "empty mark" | "damaged mark":
+                        damage: dict[str, object] = {
+                            "damaged offset": {"offset": "1"}, "damaged number": {"offset": 0, "number": 5},
+                            "no mark": {"tail_size": None, "tail_hash": None},
+                            "empty mark": {"tail_size": 0, "tail_hash": send.text_hash("")},
+                            "damaged mark": {"tail_hash": "0" * 64}}
+                        saved["starts"] = {key: send.as_dict(start) | send.as_dict(damage[case])
+                                           for key, start in send.as_dict(saved["starts"]).items()}
                         _ = recovered.write_text(json.dumps(saved))
-                        self.assertEqual(send.saved_recovery(owner, session).starts, {})
+                        self.assertEqual([start.number for start in send.saved_recovery(owner, session).starts.values()],
+                                         {"damaged number": [0], "damaged mark": [401]}.get(case, []))
                     case _:
                         pass
                 offsets: list[int] = []

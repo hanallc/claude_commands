@@ -206,12 +206,18 @@ The worker reads the transcript once and ignores each message that arrived after
 The new process holds those messages in its own queue.
 The worker then saves the restart time in `queue/<mailbox>.recovered`.
 A later recovery of that session skips the messages and the damage from before this time.
-The same file holds a start position for each transcript file of that session: a byte offset and a line number.
+The same file holds a start position for each transcript file of that session: a byte offset, a line number and a mark.
+The mark is the length and the hash of the last bytes, at most 4096, of the line directly before the position.
 The position is the start of the first message record from the restart time or later. Without such a record, it is the end of the read.
+If the last record has no line end, the position is the start of that record.
 A later recovery of that session starts its read there, so it reads only the new part of the transcript.
 The path, the device and the inode identify the transcript file.
-A replaced file, a file shorter than the position, or a missing or damaged position causes a full read.
-For a plain file, a position that does not come directly after a line end also causes a full read.
+A replaced file or a missing or damaged position causes a full read.
+Before a scan of a plain file continues at a position, the worker compares the mark with the bytes in the file.
+This check applies to a start position and to the saved position of a scan that timed out. A difference causes a full read.
+After such a difference, the full read keeps the messages that an earlier try found.
+The check does not find a rewrite that has the same bytes directly before the position.
+The worker does not compare a compressed transcript, because nothing rewrites it.
 Without a saved time, the worker searches the full transcript. A repeated message is possible, but no message is lost.
 Each resume starts this recovery, also after an account move. One worker reads the transcripts in sequence.
 A Codex restart uses the program change below.
@@ -235,8 +241,8 @@ The worker processes notices before scans. Each notice has its own time limit wi
 The worker removes the notice only after it saves the message and the delivery request for the pending reader.
 A refusal can still stop delivery after this transfer.
 The worker checks its deadline during directory searches and between transcript records.
-After a timeout, it saves the byte position and the peer records for each transcript.
-It also saves the start of the first message record from the restart time or later.
+After a timeout, it saves the position with its mark and the peer records for each transcript.
+It also saves the start of the first message record from the restart time or later, if there is one.
 The next worker resumes the scan. A timeout does not count as a failure if the scan advanced and the worker saved its position.
 When the request is older than `session_batch_minutes`, each timeout counts.
 Thus a scan that does not finish still gives a notice. A compressed transcript requires decoding from the start.

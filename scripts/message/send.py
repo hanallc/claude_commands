@@ -157,7 +157,7 @@ from contextlib import AbstractContextManager, ExitStack, closing, contextmanage
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from enum import Enum, StrEnum
+from enum import Enum
 from functools import cache, partial
 from io import StringIO
 from pathlib import Path
@@ -17407,35 +17407,45 @@ def possible_peer_enqueue(line: bytes) -> bool:
                for prefix in (b"<cross-session-message", b"Another Claude session sent a message:"))
 
 
+POSITION_TAIL_BYTES = 4096
+
+
 @dataclass(frozen=True)
 class TranscriptPosition:
-    """The start of a record: its byte offset and the number of lines before it."""
+    """The start of a record: its byte offset and the number of lines before it.
+
+    The tail is the end of the line directly before the position. It shows a rewrite of the file in place.
+    """
     offset: int = 0
     number: int = 0
+    tail_size: int = 0
+    tail_hash: str = ""
+
+    @classmethod
+    def after(cls, line: bytes, offset: int, number: int) -> TranscriptPosition:
+        tail = line[-POSITION_TAIL_BYTES:]
+        return cls(offset, number, len(tail), hashlib.sha256(tail).hexdigest())
+
+    def is_current(self, source: Path) -> bool:
+        # Nothing rewrites a compressed transcript, and a comparison must decode it.
+        if self.offset == 0 or source.suffix == ".zst":
+            return True
+        with source.open("rb") as stream:
+            _ = stream.seek(self.offset - self.tail_size)
+            return hashlib.sha256(stream.read(self.tail_size)).hexdigest() == self.tail_hash
 
 
-class NoPosition(StrEnum):
-    """The reason that a scan has no position for the first message record from the restart time or later."""
-    NO_LATE_RECORD = "no late record"
-    UNKNOWN = "unknown"
-
-
-def _saved_position(value: object) -> TranscriptPosition | NoPosition:
+def _saved_position(value: object) -> TranscriptPosition:
     saved = as_dict(value)
     offset, number = saved.get("offset"), saved.get("number")
-    if (type(offset) is not int or offset < 0 or type(number) is not int or number < 0
-            or offset == 0 and number > 0):
-        return NoPosition.UNKNOWN
-    return TranscriptPosition(offset, number)
-
-
-def _starts_a_line(source: Path, offset: int) -> bool:
-    """A transcript that was rewritten in place can have a record across a saved position."""
+    if type(offset) is not int or offset < 0 or type(number) is not int or number < 0:
+        raise ValueError("Invalid transcript position")
     if offset == 0:
-        return True
-    with source.open("rb") as stream:
-        _ = stream.seek(offset - 1)
-        return stream.read(1) == b"\n"
+        return TranscriptPosition()
+    size, digest = saved.get("tail_size"), saved.get("tail_hash")
+    if type(size) is not int or not 0 < size <= min(offset, POSITION_TAIL_BYTES) or not isinstance(digest, str):
+        raise ValueError("Invalid transcript position")
+    return TranscriptPosition(offset, number, size, digest)
 
 
 class UnreadScanAdvanced(TimeoutError):
@@ -17444,22 +17454,34 @@ class UnreadScanAdvanced(TimeoutError):
 
 @dataclass
 class UnreadScan:
-    offset: int = 0
-    number: int = 0
+    # The position at which this try started.
+    start: TranscriptPosition = TranscriptPosition()
     enqueued: dict[str, str] = field(default_factory=dict)
     received: list[str] = field(default_factory=list)
     damage: list[str] = field(default_factory=list)
     times: dict[str, str] = field(default_factory=dict)
     # The time of the last record that the scan read.
     at: str = ""
-    # The first message record from the restart time or later. The new process holds its message.
-    late: TranscriptPosition | NoPosition = NoPosition.NO_LATE_RECORD
-    # The byte offset at which this try started.
-    start_offset: int = 0
+    # The first message record from the restart time or later, if there is one. The new process holds its message.
+    late: TranscriptPosition | None = None
+    offset: int = field(init=False)
+    number: int = field(init=False)
+    last_line: bytes = field(init=False, default=b"")
 
-    def next_start(self) -> TranscriptPosition | NoPosition:
-        """The next recovery must read the first message record from the restart time or later again."""
-        return TranscriptPosition(self.offset, self.number) if self.late is NoPosition.NO_LATE_RECORD else self.late
+    def __post_init__(self) -> None:
+        self.offset, self.number = self.start.offset, self.start.number
+
+    def position(self) -> TranscriptPosition:
+        if self.offset == self.start.offset:
+            return self.start
+        return TranscriptPosition.after(self.last_line, self.offset, self.number)
+
+    def next_start(self) -> TranscriptPosition:
+        return self.late or self.position()
+
+    def checkpoint(self) -> dict[str, object]:
+        return {**asdict(self.position()), "enqueued": self.enqueued, "received": self.received, "damage": self.damage,
+                "times": self.times, "at": self.at, "late": asdict(self.late) if self.late else None}
 
     def lines(self, source: Path) -> Generator[bytes]:
         stream = (transcripts.transcript_lines(source, offset=self.offset) if self.offset
@@ -17471,11 +17493,11 @@ class UnreadScan:
                 return
             yield line
             complete = line.endswith(b"\n")
-            # The writer can still append to an incomplete final record.
-            if complete or transcripts.transcript_fields(line) is not None:
-                # A late newline ends the same line.
-                self.number += complete
+            # The writer can still append to an incomplete final record. The next scan reads it again.
+            if complete:
+                self.number += 1
                 self.offset += len(line)
+                self.last_line = line
             operation_deadline.check()
 
 
@@ -17499,17 +17521,15 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
             received = as_list(record.get("received"))
             damaged = as_list(record.get("damage"))
             times = as_dict(record.get("times"))
-            if (not isinstance(position, TranscriptPosition) or not isinstance(record.get("enqueued"), dict)
+            if ("late" not in record or not isinstance(record.get("enqueued"), dict)
                     or not isinstance(record.get("received"), list) or not isinstance(record.get("damage"), list)
                     or not all(isinstance(text, str)
                                for text in (*enqueued.values(), *received, *damaged, *times.values()))):
                 raise ValueError("Invalid scan position")
-            scans[key] = UnreadScan(position.offset, position.number, cast(dict[str, str], enqueued),
+            scans[key] = UnreadScan(position, cast(dict[str, str], enqueued),
                                     cast(list[str], received), cast(list[str], damaged), cast(dict[str, str], times),
                                     as_str(record.get("at")),
-                                    # Without this value, an earlier message record from the restart time is possible.
-                                    NoPosition.NO_LATE_RECORD if record.get("late") == NoPosition.NO_LATE_RECORD
-                                    else _saved_position(record.get("late")), position.offset)
+                                    None if record["late"] is None else _saved_position(record["late"]))
     except FileNotFoundError:
         pass
     except (ValueError, TypeError):
@@ -17518,8 +17538,9 @@ def unread_peers(previous: str, current: str, owner: str, damage: list[str], che
     try:
         return scan_unread_peers(previous, current, owner, damage, scans, recovery, live=live, restarted=restarted)
     except TimeoutError as error:
-        write_atomic(checkpoint, json.dumps({key: asdict(scan) for key, scan in scans.items()}), new_file_mode=0o600)
-        if any(scan.offset > scan.start_offset for scan in scans.values()):
+        write_atomic(checkpoint, json.dumps({key: scan.checkpoint() for key, scan in scans.items()}),
+                     new_file_mode=0o600)
+        if any(scan.offset > scan.start.offset for scan in scans.values()):
             raise UnreadScanAdvanced(str(error)) from error
         raise
 
@@ -17556,9 +17577,11 @@ def saved_recovery(owner: str, session: str) -> SavedRecovery:
         at = as_str(saved.get("until"))
         if not at or saved.get("session") != session:
             return SavedRecovery()
-        positions = {key: _saved_position(value) for key, value in as_dict(saved.get("starts")).items()}
-        return SavedRecovery(_transcript_time(datetime.fromisoformat(at)),
-                             {key: start for key, start in positions.items() if isinstance(start, TranscriptPosition)})
+        starts: dict[str, TranscriptPosition] = {}
+        for key, value in as_dict(saved.get("starts")).items():
+            with suppress(ValueError):
+                starts[key] = _saved_position(value)
+        return SavedRecovery(_transcript_time(datetime.fromisoformat(at)), starts)
     except (OSError, ValueError):
         # A new search of the full transcript can only repeat a message.
         return SavedRecovery()
@@ -17595,15 +17618,12 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
             info = source.stat()
             key = f"{source}:{info.st_dev}:{info.st_ino}"
             if key not in scans:
-                start = recovery.starts.get(key)
-                if start and (source.suffix == ".zst" or _starts_a_line(source, start.offset)):
-                    # The records before the start position are older than the saved time.
-                    scans[key] = UnreadScan(start.offset, start.number, at=since, start_offset=start.offset)
-                else:
-                    scans[key] = UnreadScan()
+                # The records before the start position are older than the saved time.
+                scans[key] = UnreadScan(recovery.starts[key], at=since) if key in recovery.starts else UnreadScan()
             scan = scans[key]
-            if source.suffix != ".zst" and info.st_size < scan.offset:
-                scan = scans[key] = UnreadScan()
+            if not scan.start.is_current(source):
+                # The file can have lost a record that an earlier try found.
+                scan = scans[key] = UnreadScan(enqueued=scan.enqueued, received=scan.received, times=scan.times)
             for line in scan.lines(source):
                 if b"cross-session-message" not in line and b'"queue-operation"' not in line:
                     continue
@@ -17619,8 +17639,8 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                             damage.append(detail)
                     continue
                 at = scan.at = as_str(row.get("timestamp")) or scan.at
-                if end and at >= end and scan.late is NoPosition.NO_LATE_RECORD:
-                    scan.late = TranscriptPosition(scan.offset, scan.number)
+                if end and at >= end and scan.late is None:
+                    scan.late = scan.position()
                 match row:
                     case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
                         if (session == previous and at >= since and (not end or at < end)
@@ -17641,8 +17661,8 @@ def scan_unread_peers(previous: str, current: str, owner: str, damage: list[str]
                 for text in texts:
                     if message := transcript_peer(text, owner):
                         scan.received.append(message.delivery_id)
-            if session == previous and isinstance(start := scan.next_start(), TranscriptPosition):
-                next_starts[key] = start
+            if session == previous:
+                next_starts[key] = scan.next_start()
             damage.extend(scan.damage)
             received.update(scan.received)
             for tag, item in scan.enqueued.items():
