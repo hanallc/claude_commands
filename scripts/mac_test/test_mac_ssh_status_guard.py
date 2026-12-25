@@ -21,6 +21,11 @@ ALLOW = {
      "transport_failed = reply.returncode == 255 and any(map(eligibility.ssh_transport_failed, "
      + "errors.decode(errors='replace').splitlines()))"),
     ("scripts/mac_test/offload.py", "remote_fixed_folder", "status = holder.wait(timeout=max(0, deadline - time.monotonic()))"),
+    # These two reads prove only a lost link: status 255 with a transport error of SSH.
+    ("scripts/mac_test/offload.py", "remote_fixed_folder", "holder_link_failed(holder.returncode, holder_errors)"),
+    ("scripts/mac_test/offload.py", "remote_fixed_folder",
+     "no_reply = clear_ordered and (not reply.endswith(b'\\n')) and (reply_timed_out or "
+     + "holder_link_failed(holder.returncode, holder_errors))"),
     ("scripts/mac_test/mac_transport.py", "stop_remote",
      "return result.returncode == 0 and result.stdout in (receipt + b'\\n', receipt + b'\\r\\n')"),
     ("scripts/mac_test/mac_queue_run.py", "read_smoke_result", "result.returncode or not result.stdout"),

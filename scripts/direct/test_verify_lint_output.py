@@ -43,7 +43,7 @@ sweep_after_step() { :; }
 
     def attempt_functions(self) -> str:
         return "\n".join(self.function_body(name) for name in (
-            "buildlog_retry_unstarted_step", "without_progress_frames", "buildlog_exec_with_progress",
+            "with_gate_report", "buildlog_retry_unstarted_step", "without_progress_frames", "buildlog_exec_with_progress",
             "buildlog_prepare_step_attempt", "buildlog_admit_step_attempt", "buildlog_execute_step_attempt",
             "buildlog_save_step_attempt", "run_step_attempt", "run_once", "buildlog_resume_step_attempt"))
 
