@@ -12681,6 +12681,8 @@ class PreparedReplyRead:
     shown: bool
     later: bool
     save_changes: Callable[[], None]
+    # The receipts of the changes that this item holds. The save of the item, which has the write lock, keeps them.
+    with_receipts: Callable[[ListItem], ListItem] = lambda item: item
 
 
 def read_investigation_answer(answer: investigation.MovedAnswer) -> None:
@@ -12732,6 +12734,7 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 console_text.require_fast(page_request.words, "list field", refusal=ListError)
         if prepared is not None:
             prepared.save_changes()
+            item = prepared.with_receipts(item)
             if shown:
                 cutoff = prepared.cutoff
         elif shown and (question or not changed):

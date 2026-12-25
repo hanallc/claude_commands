@@ -3467,10 +3467,16 @@ def linked_change_answers(source: review_items.ChangeSource,
     return answers
 
 
+def withdrawn_change(item: ReviewItem) -> bool:
+    source = item.source
+    assert isinstance(source, review_items.ChangeSource)
+    return source.row.get('Verdict') == change_review.WITHDRAWN
+
+
 def linked_change_actions(item: ReviewItem) -> tuple[str, ...]:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    if not isinstance(source.assignment.production, Path) or source.row.get('Verdict') == change_review.WITHDRAWN:
+    if not isinstance(source.assignment.production, Path) or withdrawn_change(item):
         return ()
     state = linked_change_state(item)
     if state in (ReviewState.DONE, ReviewState.WAITING):

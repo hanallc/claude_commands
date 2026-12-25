@@ -4,7 +4,7 @@ from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, issues as issue_store, change_review, change_routing, footer_counts,
     investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list,
-    update_registration,
+    unrouted_alert, update_registration,
 )
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.change_review_test_support import pictured_changes
@@ -37,7 +37,7 @@ from scripts.for_you.action import ActionStore, PRICE_READ_REQUESTER
 from scripts.nightly_review import candidates
 from scripts.production.production_doc import read_production
 from scripts.production.issues import Issue
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.review_links import (
     answer_sources, change_browser, change_page, console, for_you, record_table, review_items, review_page,
     question_path, question_record, review_link, for_you_page, list_page, staff_names, test_change_page,
@@ -2436,6 +2436,27 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertIsInstance(third_result, change_review.VerdictSaved)
         page = self.studio_item_detail(keeper.id, list_records.load(keeper.id, saved.id))
         self.assertEqual(re.findall(r'<h3>Validation result</h3><p>(.*?)</p>', page), [words])
+
+    def test_move_review_waits_tells_the_missing_agent_holder_once(self) -> None:
+        keeper = fixture_member('producer', name='morty')
+        producer = fixture_member('producer', name='writer')
+        holder = fixture_member('producer', name='last-resort')
+        _ = staff.move_duty(staff.Duty.MISSING_AGENT_QUESTIONS, holder.id)
+        _ = staff.set_hold(producer.id, staff.Exited('2026-12-25T00:00:00+00:00', 'nate', 'The work ended.'))
+        listing = self.fixture.review_list
+        _ = listing.write_text(listing.read_text().replace(self.fixture.unit.id, producer.id))
+        _ = write_config_fixture(conf.path('review_links'), 'unrouted_alert_recipient=unrouted-alerts\n')
+        with (production_staff_record(), patch.object(unrouted_alert, 'send_message') as send,
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(staff, 'caller_identity', return_value=keeper.current_session),
+              patch.object(review_link, 'review_root', return_value=self.root)):
+            for _run in range(2):
+                self.assertEqual(the_list.main(['move-review-waits']), 0)
+        sent = [cast(tuple[str, str, str], call.args) for call in send.call_args_list]
+        self.assertEqual({recipient for recipient, _, _ in sent}, {f'staff:{holder.id}'},
+                         'move-review-waits sent the alert to the unrouted-alerts holder.')
+        self.assertEqual([line for _, _, message in sent for line in message.splitlines() if line.startswith('Row: ')],
+                         ['Row: C1', 'Row: C2', 'Row: C3'], 'Each change must have one message.')
 
     def test_move_review_waits_retries_without_duplicate_items_or_log_lines(self) -> None:
         keeper = fixture_member('producer', name='morty')

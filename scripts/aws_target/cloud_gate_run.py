@@ -29,7 +29,7 @@ from typing import BinaryIO, Literal, TextIO, cast, get_args, override
 from uuid import uuid4
 import zlib
 
-from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger
+from scripts.aws_target import gate_box, gate_dispatch, gate_source, key_refusal, ledger, style_tools
 from scripts.aws_target.aws_cli import AwsUnavailable
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, CloudGateSwitch, account_settings_path, cloud_gate_launch_switch,
@@ -552,7 +552,12 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
     if urlsplit(origin).password or urlsplit(origin).query or ('://' in origin and urlsplit(origin).username):
         raise GateRequestRefused('The origin URL must contain no credential')
     folder.mkdir(parents=True, exist_ok=True)
+    try:
+        pins = style_tools.commits(repo, commit)
+    except ValueError as error:
+        raise GateRequestRefused(str(error)) from error
     request: dict[str, object] = {'attempt': folder.name, 'commit': commit, 'head': head, 'tree': tree, 'dirty_paths': sorted(dirty), 'origin': origin,
+        'style_commits': pins,
         'origin_main': origin_main, 'clone_url': gate_availability.settings().text('clone_url'),
         'mode': mode.value, 'modules': modules, 'source_key': '',
         'expires': int(time.time()) + gate_availability.settings().whole('lifetime_minutes') * 60,

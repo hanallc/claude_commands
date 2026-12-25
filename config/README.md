@@ -1212,3 +1212,8 @@ It runs the affected modules in that copy.
 `build_steps.conf` defines `names.gate`, `names.test-affected`, and `prose.gate`.
 `build_admission.conf` defines `program_first_peak_gib.gate` and `program_first_peak_gib.test-affected`.
 It also defines `peak_hold_seconds.gate` and `peak_hold_seconds.test-affected`.
+
+## AWS Python gates
+
+`style_reader.cargo_style_commit` names the full cargo-liner commit for cargo-style and its ticket extension.
+The style unit changes the key in the same commit as its Python part.
